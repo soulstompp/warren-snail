@@ -2,15 +2,15 @@
 //! order in order, each block's pages copied as they lie and the footer written beside them.
 
 use super::{Snail, Wasted};
-use crate::catalog::{ColumnType, Level, Table};
+use crate::catalog::{ColumnType, Leaf, Level, Table};
 use crate::directory::{decode_page, read_map, ColumnPages, Entry, Head, PageMap};
-use crate::encode::{decode, descriptor};
+use crate::encode::{decode_leaf, leaf_descriptor};
 use crate::values::Values;
 use crate::{Error, Result};
 use bytes::Bytes;
-use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
+use parquet::basic::{Compression, Encoding, PageType, Repetition, Type as PhysicalType};
 use parquet::column::writer::ColumnCloseResult;
-use parquet::data_type::ByteArray;
+use parquet::data_type::{ByteArray, FixedLenByteArray};
 use parquet::file::metadata::{
     ColumnChunkMetaData, ColumnIndexBuilder, KeyValue, OffsetIndexBuilder, PageEncodingStats,
     SortingColumn,
@@ -25,8 +25,22 @@ use std::sync::Arc;
 /// The key under which a file out names its table's DDL.
 pub const DDL_KEY: &str = "warren-snail.ddl";
 
+/// The key under which a file out names the PostgreSQL release its snail's OIDs came from, which
+/// `write` takes.
+pub const RELEASE_KEY: &str = "warren-snail.release";
+
+/// The key under which a file out of a table holding money names the lc_monetary its money was
+/// written under, which `write` takes.
+pub const MONETARY_KEY: &str = "warren-snail.lc_monetary";
+
+/// The key under which a file out names the columns holding an extreme kept for a value its page
+/// form has no value of its own for: an infinity, or a time's 24:00:00. A reader reads each as the
+/// number it lies as.
+pub const EXTREMES_KEY: &str = "warren-snail.extremes";
+
 /// A table written out.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct TableOut {
     pub table: String,
     /// The table's file, or, where it passes the snail's span, the directory of its files.
@@ -38,53 +52,164 @@ pub struct TableOut {
     pub pages: u64,
     /// The blocks pruned on their way out.
     pub pruned: u64,
+    /// The columns holding an infinity or a time's 24:00:00, kept as the extremes of their page
+    /// forms.
+    pub extremes: Vec<String>,
 }
 
-/// A value's least or greatest, as Parquet orders the column: a number, or bytes.
+/// The columns of `table` holding an extreme, by the least and greatest each block of `order` keeps
+/// of their leaves: an infinity at the ends of its leaf, a time's 24:00:00, an interval's infinity
+/// with each of its leaves at an end.
+fn held_extremes(table: &Table, order: &crate::catalog::Order, blocks: &[Entry]) -> Vec<String> {
+    use crate::times::TIME_END;
+    let mut out = Vec::new();
+    for (c, col) in table.columns.iter().enumerate() {
+        let Some(slots) = order.slots(table, c) else {
+            continue;
+        };
+        let holds = |at: &dyn Fn(&[crate::directory::Summary]) -> bool| {
+            blocks.iter().any(|e| {
+                let s = &e.columns[slots.clone()];
+                s[0].nulls < e.rows && at(s)
+            })
+        };
+        let ends = |lo: i128, hi: i128| {
+            move |s: &[crate::directory::Summary]| s[0].min == lo || s[0].max == hi
+        };
+        let found = match col.ty {
+            ColumnType::Date => holds(&ends(i32::MIN.into(), i32::MAX.into())),
+            ColumnType::Timestamptz
+            | ColumnType::TimestamptzRounded(_)
+            | ColumnType::Timestamp(_) => holds(&ends(i64::MIN.into(), i64::MAX.into())),
+            ColumnType::Time(_) | ColumnType::Timetz(_) => {
+                holds(&|s| s[0].max == i128::from(TIME_END))
+            }
+            ColumnType::Interval { .. } => holds(&|s| {
+                let at = |pick: fn(&crate::directory::Summary) -> i128, e: [i128; 3]| {
+                    s.iter().zip(e).all(|(x, e)| pick(x) == e)
+                };
+                at(
+                    |x| x.max,
+                    [i32::MAX.into(), i32::MAX.into(), i64::MAX.into()],
+                ) || at(
+                    |x| x.min,
+                    [i32::MIN.into(), i32::MIN.into(), i64::MIN.into()],
+                )
+            }),
+            _ => false,
+        };
+        if found {
+            out.push(col.name.clone());
+        }
+    }
+    out
+}
+
+/// A value's least or greatest, as Parquet orders the column: a number, bytes, or a float by its
+/// key, then its own bits.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Extreme {
     Int(i64),
     Bytes(Vec<u8>),
+    Float(i64, u64),
+    /// A decimal's integer, and the bytes the file writes it in.
+    Decimal(i128, Vec<u8>),
 }
 
 impl Extreme {
     fn plain(&self, physical: PhysicalType) -> Vec<u8> {
         match (self, physical) {
+            (Extreme::Decimal(_, b), _) => b.clone(),
+            (Extreme::Float(_, b), PhysicalType::FLOAT) => (*b as u32).to_le_bytes().to_vec(),
+            (Extreme::Float(_, b), _) => b.to_le_bytes().to_vec(),
             (Extreme::Int(v), PhysicalType::INT32) => (*v as i32).to_le_bytes().to_vec(),
+            (Extreme::Int(v), PhysicalType::BOOLEAN) => vec![*v as u8],
             (Extreme::Int(v), _) => v.to_le_bytes().to_vec(),
             (Extreme::Bytes(b), _) => b.clone(),
         }
     }
 }
 
-/// The least and greatest of rows `from..to` present, and the rows NULL among them.
-fn extremes(values: &Values, from: usize, to: usize) -> (Option<(Extreme, Extreme)>, u64) {
+/// The least and greatest of rows `from..to` present, and the rows NULL among them, in a leaf held
+/// as `ty`, an unsigned number of `bits` bits where it holds one. A float's are as the plain parquet
+/// library writes them: a NaN neither, and a zero least `-0` and a zero greatest `0`.
+fn extremes(
+    values: &Values,
+    ty: ColumnType,
+    bits: u32,
+    from: usize,
+    to: usize,
+) -> (Option<(Extreme, Extreme)>, u64) {
     let mut out: Option<(Extreme, Extreme)> = None;
     let mut nulls = 0;
     for i in from..to {
+        if values.is_null(i) {
+            nulls += 1;
+            continue;
+        }
         let v = match values {
+            // An enum's rank, written as its label.
+            Values::Int(_) if crate::composed::labels(ty).is_some() => values.int(i).map(|k| {
+                Extreme::Bytes(
+                    crate::composed::labels(ty).unwrap()[k as usize]
+                        .as_bytes()
+                        .to_vec(),
+                )
+            }),
             Values::Int(_) => values.int(i).map(Extreme::Int),
+            // A decimal's integer, signed as Parquet orders it, in the bytes of its length.
+            Values::Wide(w) if ty.is_numeric() => w[i].map(|k| {
+                let n = ty.width().unwrap_or(16);
+                Extreme::Decimal(k, k.to_be_bytes()[16 - n..].to_vec())
+            }),
+            Values::Wide(w) => w[i].map(|k| Extreme::Bytes(crate::scalars::uuid_bytes(k).to_vec())),
+            Values::Float4(f) => f[i]
+                .filter(|&b| !f32::from_bits(b).is_nan())
+                .map(|b| Extreme::Float(crate::scalars::float4_key(b), u64::from(b))),
+            Values::Float8(f) => f[i]
+                .filter(|&b| !f64::from_bits(b).is_nan())
+                .map(|b| Extreme::Float(crate::scalars::float8_key(b), b)),
             _ => values
                 .text_value(i)
                 .map(|b| Extreme::Bytes(b.data().to_vec())),
         };
-        match v {
-            None => nulls += 1,
-            Some(v) => {
-                out = Some(match out {
-                    None => (v.clone(), v),
-                    Some((lo, hi)) => (lo.min(v.clone()), hi.max(v)),
-                })
-            }
+        if let Some(v) = v {
+            out = Some(match out {
+                None => (v.clone(), v),
+                Some((lo, hi)) => (lo.min(v.clone()), hi.max(v)),
+            })
         }
     }
-    (out, nulls)
+    // An unsigned number's keys sort as its own bits do, which are what the file writes.
+    let raw = |e: Extreme, least: bool| match e {
+        Extreme::Int(k) if ty.fixed_bytes().is_some() => {
+            Extreme::Bytes(crate::scalars::fixed_of_key(ty, k))
+        }
+        Extreme::Int(k) => Extreme::Int(crate::scalars::raw_of_bits(k, bits)),
+        // A bit string, held as its key, is written as its bits.
+        Extreme::Bytes(k) if ty.is_bits() => Extreme::Bytes(crate::strings::bits_of_key(&k).1),
+        Extreme::Float(k, _) if k == 0 => Extreme::Float(
+            k,
+            match (ty, least) {
+                (ColumnType::Float4, true) => u64::from((-0.0f32).to_bits()),
+                (ColumnType::Float4, false) => u64::from(0.0f32.to_bits()),
+                (_, true) => (-0.0f64).to_bits(),
+                (_, false) => 0.0f64.to_bits(),
+            },
+        ),
+        other => other,
+    };
+    (out.map(|(lo, hi)| (raw(lo, true), raw(hi, false))), nulls)
 }
 
 fn statistics(physical: PhysicalType, range: Option<(Extreme, Extreme)>, nulls: u64) -> Statistics {
     let ints = |e: &Extreme| match e {
         Extreme::Int(v) => *v,
-        Extreme::Bytes(_) => unreachable!("a number's column holds numbers"),
+        _ => unreachable!("a number's column holds numbers"),
+    };
+    let floats = |e: &Extreme| match e {
+        Extreme::Float(_, b) => *b,
+        _ => unreachable!("a float's column holds floats"),
     };
     let (lo, hi) = match &range {
         Some((lo, hi)) => (Some(lo), Some(hi)),
@@ -101,6 +226,31 @@ fn statistics(physical: PhysicalType, range: Option<(Extreme, Extreme)>, nulls: 
         PhysicalType::INT64 => {
             Statistics::int64(lo.map(ints), hi.map(ints), None, Some(nulls), false)
         }
+        PhysicalType::FLOAT => Statistics::float(
+            lo.map(|e| f32::from_bits(floats(e) as u32)),
+            hi.map(|e| f32::from_bits(floats(e) as u32)),
+            None,
+            Some(nulls),
+            false,
+        ),
+        PhysicalType::DOUBLE => Statistics::double(
+            lo.map(|e| f64::from_bits(floats(e))),
+            hi.map(|e| f64::from_bits(floats(e))),
+            None,
+            Some(nulls),
+            false,
+        ),
+        PhysicalType::BOOLEAN => Statistics::boolean(
+            lo.map(|e| ints(e) != 0),
+            hi.map(|e| ints(e) != 0),
+            None,
+            Some(nulls),
+            false,
+        ),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+            let bytes = |e: &Extreme| FixedLenByteArray::from(e.plain(physical));
+            Statistics::fixed_len_byte_array(lo.map(bytes), hi.map(bytes), None, Some(nulls), false)
+        }
         _ => {
             let bytes = |e: &Extreme| ByteArray::from(e.plain(physical));
             Statistics::byte_array(lo.map(bytes), hi.map(bytes), None, Some(nulls), false)
@@ -109,6 +259,69 @@ fn statistics(physical: PhysicalType, range: Option<(Extreme, Extreme)>, nulls: 
 }
 
 impl Snail {
+    /// The snail written afresh at `to`, where no file may be yet, every order cut under the rules
+    /// this build reads it under: each table out as `out` writes it, into a directory beside `to`,
+    /// then written back as `write` writes it, carrying where its sequences stand and the
+    /// `lc_monetary` of its money. The way across for an order cut under a collation's other
+    /// version, which is refused until re-cut.
+    pub fn recut(&mut self, to: &Path) -> Result<Vec<crate::write::Written>> {
+        if to.exists() {
+            return Err(Error::new(format!("{} exists already", to.display())));
+        }
+        let mut parts = to.as_os_str().to_owned();
+        parts.push(".parts");
+        let parts = PathBuf::from(parts);
+        std::fs::create_dir_all(&parts)
+            .map_err(|e| Error::new(format!("{}: {e}", parts.display())))?;
+        let written = self.recut_through(to, &parts);
+        let _ = std::fs::remove_dir_all(&parts);
+        written
+    }
+
+    fn recut_through(&mut self, to: &Path, parts: &Path) -> Result<Vec<crate::write::Written>> {
+        self.out(parts)?;
+        let catalog = crate::catalog::Catalog::parse_kept(&self.catalog.ddl, usize::MAX)?;
+        let mut tables = Vec::new();
+        let mut sources = Vec::new();
+        for t in &catalog.tables {
+            let files = crate::write::parquet_files(&parts.join(format!("{}.parquet", t.name)))?;
+            let mut batches = Vec::new();
+            for f in &files {
+                let file = std::fs::File::open(f)
+                    .map_err(|e| Error::new(format!("{}: {e}", f.display())))?;
+                for b in
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
+                        .build()?
+                {
+                    batches.push(b?);
+                }
+            }
+            tables.push((
+                t.name.clone(),
+                crate::write::Rows::from_batches(t, &batches)?,
+            ));
+            sources.push((t.name.clone(), crate::write::sources(&files, t)?));
+        }
+        let sequences = if self.root.sequences.bytes > 0 {
+            crate::file::decode_sequences(&self.reader.read_extent(self.root.sequences)?)?
+        } else {
+            Vec::new()
+        };
+        let carried = crate::write::Carried {
+            sequences,
+            monetary: self.root.monetary.clone(),
+        };
+        crate::write::write_carried(
+            to,
+            &catalog,
+            &tables,
+            &sources,
+            crate::file::FILE_PAGES,
+            self.root.release,
+            &carried,
+        )
+    }
+
     /// Every table out to `<dir>/<table>.parquet`. A block holding a dead row, or a row past its
     /// sorted ones, is pruned first, as a snail open to write prunes; then each block of the
     /// table's order is one row group, its pages as they lie.
@@ -178,36 +391,119 @@ impl Snail {
     fn table_out(&self, table: &Table, oi: usize, dir: &Path, pruned: u64) -> Result<TableOut> {
         let order = &table.orders[oi];
         let (head, blocks) = self.blocks_of(table, oi)?;
-        let descs = table
-            .columns
-            .iter()
-            .map(|c| descriptor(&c.name, c.ty, !c.not_null))
-            .collect::<Result<Vec<_>>>()?;
+        // The columns it stores: a virtual one is computed again from them when read.
+        let stored: Vec<usize> = (0..table.columns.len())
+            .filter(|&c| !table.columns[c].is_virtual())
+            .collect();
+        // Each stored column's leaves, each with its column, its descriptor and its slot in the order.
+        let mut leaves = Vec::new();
+        let mut fields = Vec::with_capacity(stored.len());
+        for &c in &stored {
+            let col = &table.columns[c];
+            let slots = order.slots(table, c).ok_or_else(|| {
+                Error::new(format!(
+                    "{}.{} is not held by {}",
+                    table.name, col.name, order.name
+                ))
+            })?;
+            let mut types = Vec::new();
+            for (leaf, s) in table.column_leaves(c).into_iter().zip(slots) {
+                let desc = leaf_descriptor(&col.name, &leaf, !col.not_null)?;
+                types.push(desc.self_type_ptr());
+                leaves.push((c, leaf, desc, s));
+            }
+            // A composed column is the tree of its leaves, and so is a path, a polygon or a snapshot.
+            if col.ty.tree().is_some() {
+                fields.push(Arc::new(crate::composed::parquet_type(
+                    &col.name, col.ty, true,
+                )?));
+                continue;
+            }
+            // A column of one leaf is that leaf; a column of more is a group of them, which holds
+            // the column's NULLs.
+            fields.push(match types.as_slice() {
+                [one] => one.clone(),
+                _ => Arc::new(
+                    Type::group_type_builder(&col.name)
+                        .with_repetition(if col.not_null {
+                            Repetition::REQUIRED
+                        } else {
+                            Repetition::OPTIONAL
+                        })
+                        .with_fields(types)
+                        .build()?,
+                ),
+            });
+        }
         let schema = Arc::new(
             Type::group_type_builder("schema")
-                .with_fields(descs.iter().map(|d| d.self_type_ptr()).collect())
+                .with_fields(fields)
                 .build()?,
         );
+        // Each level of the order sorts on its column's leaves, each as its index among the file's;
+        // a numeric held as its text lies in its classes' order, not its text's, and names none, as
+        // does a string under a library collation, which lies in the collation's order.
         let sorting = order
             .levels
             .iter()
             .map(|l| match l {
-                Level::Column(c) => Some(SortingColumn {
-                    column_idx: *c as i32,
-                    descending: false,
-                    nulls_first: false,
-                }),
+                Level::Column(c)
+                    if matches!(table.columns[*c].ty, ColumnType::NumericText(_))
+                        || table.columns[*c].collated() =>
+                {
+                    None
+                }
+                // A composed level sorts on its key, which no leaf's order in the file is.
+                Level::Column(c) if matches!(table.columns[*c].ty, ColumnType::Composed(_)) => None,
+                Level::Column(c) => {
+                    let mut on: Vec<SortingColumn> = leaves
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, x)| x.0 == *c)
+                        .map(|(i, _)| SortingColumn {
+                            column_idx: i as i32,
+                            descending: false,
+                            nulls_first: false,
+                        })
+                        .collect();
+                    // A numeric's NaN lies after its numbers: its rows sort on whether it is NaN,
+                    // then on its decimal.
+                    if table.may_hold_nan(*c) {
+                        on.reverse();
+                    }
+                    Some(on)
+                }
                 Level::MonthUtc(_) => None,
             })
-            .collect::<Option<Vec<_>>>();
+            .collect::<Option<Vec<_>>>()
+            .map(|levels| levels.concat());
+        let held_extremes = held_extremes(table, order, &blocks);
         let props = WriterProperties::builder()
             .set_writer_version(WriterVersion::PARQUET_1_0)
             .set_compression(Compression::UNCOMPRESSED)
             .set_sorting_columns(sorting)
-            .set_key_value_metadata(Some(vec![KeyValue::new(
-                DDL_KEY.to_string(),
-                self.catalog.ddl_of(&table.name)?,
-            )]))
+            .set_key_value_metadata(Some(
+                std::iter::once(KeyValue::new(
+                    DDL_KEY.to_string(),
+                    self.catalog.ddl_of(&table.name)?,
+                ))
+                .chain(std::iter::once(KeyValue::new(
+                    RELEASE_KEY.to_string(),
+                    table.release.to_string(),
+                )))
+                .chain(
+                    table
+                        .columns
+                        .iter()
+                        .any(|c| c.ty.holds_money())
+                        .then(|| KeyValue::new(MONETARY_KEY.to_string(), table.monetary.name())),
+                )
+                .chain(
+                    (!held_extremes.is_empty())
+                        .then(|| KeyValue::new(EXTREMES_KEY.to_string(), held_extremes.join(","))),
+                )
+                .collect(),
+            ))
             .build();
         let props = Arc::new(props);
         // A table whose pages pass the span of the snail's own files goes out as files of whole row
@@ -265,16 +561,10 @@ impl Snail {
             in_file += b;
             let n = map.rows() as usize;
             let mut rg = w.next_row_group()?;
-            for (c, col) in table.columns.iter().enumerate() {
-                let s = order.slot(c).ok_or_else(|| {
-                    Error::new(format!(
-                        "{}.{} is not held by {}",
-                        table.name, col.name, order.name
-                    ))
-                })?;
-                let cp = &map.columns[s];
+            for (_, leaf, desc, s) in &leaves {
+                let cp = &map.columns[*s];
                 pages += cp.pages.len() as u64 + cp.dictionary.is_some() as u64;
-                let (chunk, close) = self.chunk(&descs[c], col.ty, cp, n)?;
+                let (chunk, close) = self.chunk(desc, leaf, cp, n)?;
                 rg.append_column(&Bytes::from(chunk), close)?;
             }
             rg.close()?;
@@ -289,18 +579,20 @@ impl Snail {
             row_groups: blocks.len() as u64,
             pages,
             pruned,
+            extremes: held_extremes,
         })
     }
 
-    /// One block's column as a Parquet column chunk: its pages as they lie, one after another, and
+    /// One block's leaf as a Parquet column chunk: its pages as they lie, one after another, and
     /// what the footer says of them.
     fn chunk(
         &self,
         desc: &ColumnDescPtr,
-        ty: ColumnType,
+        leaf: &Leaf,
         cp: &ColumnPages,
         rows: usize,
     ) -> Result<(Vec<u8>, ColumnCloseResult)> {
+        let ty = leaf.ty;
         let dictionary = cp
             .dictionary
             .map(|d| self.reader.read_extent(d))
@@ -325,14 +617,26 @@ impl Snail {
             .iter()
             .map(|&(at, len, _, _)| &bytes[at..at + len])
             .collect();
-        let values = decode(desc, ty, dictionary.as_deref(), &slices, rows)?;
+        let decoded = decode_leaf(desc, leaf, dictionary.as_deref(), &slices, rows)?;
+        // A leaf of a composed column holds its values an entry of its levels: its statistics are
+        // of those, and its rows begin where its entries repeated at no level do.
+        let (values, entries) = match &decoded {
+            Values::Nested(n) => (&n.values, Some(&n.starts)),
+            v => (v, None),
+        };
+        let at = |r: usize| entries.map_or(r, |s| s[r] as usize);
+        let num_values = at(rows);
         let physical = desc.physical_type();
         let mut index = ColumnIndexBuilder::new(physical);
         let mut whole: Option<(Extreme, Extreme)> = None;
         let mut nulls = 0;
+        // A page holding values and no least or greatest, only NaNs, leaves the chunk without a column
+        // index, as the plain library leaves it.
+        let mut indexed = true;
         for &(_, _, first, n) in &spans {
-            let (range, page_nulls) = extremes(&values, first, first + n);
+            let (range, page_nulls) = extremes(values, ty, leaf.bits, at(first), at(first + n));
             nulls += page_nulls;
+            indexed &= range.is_some() || page_nulls == (at(first + n) - at(first)) as u64;
             match &range {
                 Some((lo, hi)) => index.append(
                     false,
@@ -377,7 +681,7 @@ impl Snail {
         let len = bytes.len() as i64;
         let metadata = ColumnChunkMetaData::builder(desc.clone())
             .set_encodings(encodings)
-            .set_num_values(rows as i64)
+            .set_num_values(num_values as i64)
             .set_compression(Compression::UNCOMPRESSED)
             .set_total_compressed_size(len)
             .set_total_uncompressed_size(len)
@@ -393,7 +697,7 @@ impl Snail {
                 rows_written: rows as u64,
                 metadata,
                 bloom_filter: None,
-                column_index: Some(index.build()?),
+                column_index: if indexed { Some(index.build()?) } else { None },
                 offset_index: Some(offsets.build()),
             },
         ))

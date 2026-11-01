@@ -1,0 +1,5273 @@
+//! The DDL the snail reads itself, token by token, where sqlparser 0.63 reads it otherwise than it is
+//! written, or not at all: CREATE TYPE and ALTER TYPE, CREATE DOMAIN and ALTER DOMAIN, CREATE
+//! SEQUENCE and ALTER SEQUENCE, CREATE COLLATION; and, inside a CREATE TABLE, a column's identity, its
+//! generation expression and its UNIQUE NULLS [NOT] DISTINCT, taken out before sqlparser reads the
+//! rest. Each form refuses by name what it does not know.
+
+use crate::catalog::{
+    assignable, format_type, held_type, ident, level, object_name, shape, Action, Catalog, Check,
+    Collation, Column, ColumnType, Domain, DomainCheck, Fact, ForeignKey, Function, Generated,
+    Identity, KeyConstraint, Level, Method, Order, Reading, Sequence, SequenceType, Shape,
+    StatementRead, Table, Type, TypeKind, TEXT_OPCLASSES,
+};
+use crate::{Error, Result};
+use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
+use sqlparser::ast::{
+    ColumnOption, ConstraintCharacteristics, CreateFunctionBody, DataType, DeferrableInitial, Expr,
+    FunctionArg, FunctionArgExpr, FunctionArguments, NullsDistinctOption, ObjectNamePart,
+    OrderBySort, SelectItem, SetExpr, Statement, TableConstraint, Value,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+
+/// A statement's tokens without their white space and comments, read in turn.
+pub(crate) struct Cursor {
+    t: Vec<Token>,
+    i: usize,
+}
+
+/// An identifier as PostgreSQL keeps it: folded to lower case unless quoted.
+fn folded(w: &sqlparser::tokenizer::Word) -> String {
+    if w.quote_style.is_some() {
+        w.value.clone()
+    } else {
+        w.value.to_lowercase()
+    }
+}
+
+impl Cursor {
+    pub(crate) fn new(tokens: &[Token]) -> Cursor {
+        Cursor {
+            t: tokens
+                .iter()
+                .filter(|t| !matches!(t, Token::Whitespace(_)))
+                .cloned()
+                .collect(),
+            i: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.t.get(self.i)
+    }
+
+    fn peek_at(&self, k: usize) -> Option<&Token> {
+        self.t.get(self.i + k)
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        self.i >= self.t.len()
+    }
+
+    fn word_is(t: Option<&Token>, k: &str) -> bool {
+        matches!(t, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(k))
+    }
+
+    pub(crate) fn is(&self, k: &str) -> bool {
+        Self::word_is(self.peek(), k)
+    }
+
+    /// Takes the keyword where it comes next.
+    pub(crate) fn kw(&mut self, k: &str) -> bool {
+        if self.is(k) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Takes the keywords where all of them come next, in turn.
+    pub(crate) fn kws(&mut self, ks: &[&str]) -> bool {
+        if ks
+            .iter()
+            .enumerate()
+            .all(|(n, k)| Self::word_is(self.peek_at(n), k))
+        {
+            self.i += ks.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn expect(&mut self, k: &str) -> Result<()> {
+        if self.kw(k) {
+            Ok(())
+        } else {
+            Err(self.wanted(k))
+        }
+    }
+
+    fn wanted(&self, what: &str) -> Error {
+        match self.peek() {
+            Some(t) => Error::new(format!("{what} is wanted where {t} is written")),
+            None => Error::new(format!("{what} is wanted where the statement ends")),
+        }
+    }
+
+    fn token(&mut self, t: Token) -> bool {
+        if self.peek() == Some(&t) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_token(&mut self, t: Token) -> Result<()> {
+        if self.token(t.clone()) {
+            Ok(())
+        } else {
+            Err(self.wanted(&t.to_string()))
+        }
+    }
+
+    /// One identifier, folded unless quoted.
+    pub(crate) fn ident(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(Token::Word(w)) => {
+                let s = folded(w);
+                self.i += 1;
+                Ok(s)
+            }
+            _ => Err(self.wanted("a name")),
+        }
+    }
+
+    /// A name, qualified or not, its parts folded unless quoted and joined by a period.
+    pub(crate) fn name(&mut self) -> Result<String> {
+        let mut parts = vec![self.ident()?];
+        while self.peek() == Some(&Token::Period) {
+            self.i += 1;
+            parts.push(self.ident()?);
+        }
+        Ok(parts.join("."))
+    }
+
+    pub(crate) fn string(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(Token::SingleQuotedString(s)) => {
+                let s = s.clone();
+                self.i += 1;
+                Ok(s)
+            }
+            _ => Err(self.wanted("a quoted string")),
+        }
+    }
+
+    /// A whole number, signed or not.
+    pub(crate) fn integer(&mut self) -> Result<i64> {
+        let neg = if self.token(Token::Minus) {
+            true
+        } else {
+            self.token(Token::Plus);
+            false
+        };
+        match self.peek() {
+            Some(Token::Number(n, _)) => {
+                let text = if neg { format!("-{n}") } else { n.clone() };
+                let v = text
+                    .parse::<i64>()
+                    .map_err(|_| Error::new(format!("{text} is not a bigint")))?;
+                self.i += 1;
+                Ok(v)
+            }
+            _ => Err(self.wanted("a number")),
+        }
+    }
+
+    /// A value an option is set to: a name, a quoted string or a number, as its text.
+    fn option_value(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(Token::SingleQuotedString(_)) => self.string(),
+            Some(Token::Number(..)) | Some(Token::Minus) | Some(Token::Plus) => {
+                Ok(self.integer()?.to_string())
+            }
+            _ => self.name(),
+        }
+    }
+
+    /// The tokens inside the parentheses that come next, the parentheses taken.
+    pub(crate) fn group(&mut self) -> Result<Vec<Token>> {
+        self.expect_token(Token::LParen)?;
+        let start = self.i;
+        let mut depth = 1;
+        while let Some(t) = self.peek() {
+            match t {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner = self.t[start..self.i].to_vec();
+                        self.i += 1;
+                        return Ok(inner);
+                    }
+                }
+                _ => {}
+            }
+            self.i += 1;
+        }
+        Err(Error::new("a parenthesis is left open"))
+    }
+
+    /// The tokens up to the first comma outside parentheses, or the end; the comma taken.
+    fn item(&mut self) -> Vec<Token> {
+        let start = self.i;
+        let mut depth = 0;
+        while let Some(t) = self.peek() {
+            match t {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth -= 1,
+                Token::Comma if depth == 0 => {
+                    let out = self.t[start..self.i].to_vec();
+                    self.i += 1;
+                    return out;
+                }
+                _ => {}
+            }
+            self.i += 1;
+        }
+        self.t[start..self.i].to_vec()
+    }
+
+    /// The comma-separated items of the parentheses that come next.
+    fn items(&mut self) -> Result<Vec<Vec<Token>>> {
+        let inner = self.group()?;
+        let mut c = Cursor { t: inner, i: 0 };
+        let mut out = Vec::new();
+        while !c.done() {
+            out.push(c.item());
+        }
+        Ok(out)
+    }
+
+    /// An expression, read by sqlparser up to the first of `stops` standing outside parentheses
+    /// after its first token, or the end; all of it must be read.
+    pub(crate) fn expr_until(&mut self, stops: &[&str]) -> Result<Expr> {
+        let start = self.i;
+        let mut depth = 0;
+        let mut end = self.t.len();
+        for (k, t) in self.t.iter().enumerate().skip(start) {
+            match t {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth -= 1,
+                _ if depth == 0 && k > start && stops.iter().any(|s| Self::word_is(Some(t), s)) => {
+                    end = k;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let e = expression(&self.t[start..end])?;
+        self.i = end;
+        Ok(e)
+    }
+
+    /// A data type, read by sqlparser from the tokens up to the first comma or the end.
+    fn data_type_item(tokens: &[Token]) -> Result<DataType> {
+        let mut p = Parser::new(&PostgreSqlDialect {}).with_tokens(tokens.to_vec());
+        let dt = p.parse_data_type()?;
+        if p.index() < tokens.len() {
+            return Err(Error::new(format!(
+                "{} is read after the type {dt}",
+                text(&tokens[p.index()..])
+            )));
+        }
+        Ok(dt)
+    }
+
+    /// A data type, read by sqlparser from where the cursor stands.
+    fn data_type(&mut self) -> Result<DataType> {
+        let mut p = Parser::new(&PostgreSqlDialect {}).with_tokens(self.t[self.i..].to_vec());
+        let dt = p.parse_data_type()?;
+        self.i += p.index();
+        Ok(dt)
+    }
+
+    pub(crate) fn rest(&self) -> String {
+        text(&self.t[self.i.min(self.t.len())..])
+    }
+}
+
+/// Tokens as text, a space between each.
+pub(crate) fn text(tokens: &[Token]) -> String {
+    tokens
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An expression read by sqlparser from tokens, every one of them read.
+pub(crate) fn expression(tokens: &[Token]) -> Result<Expr> {
+    if tokens.is_empty() {
+        return Err(Error::new("an expression is wanted"));
+    }
+    let mut p = Parser::new(&PostgreSqlDialect {}).with_tokens(tokens.to_vec());
+    let e = p.parse_expr()?;
+    if p.index() < tokens.len() {
+        return Err(Error::new(format!(
+            "{} is read after the expression {e}",
+            text(&tokens[p.index()..])
+        )));
+    }
+    Ok(e)
+}
+
+/// A statement the snail reads itself.
+pub(crate) enum Form {
+    CreateType(Type),
+    AlterType(String, AlterType),
+    CreateDomain(Domain),
+    AlterDomain(String, AlterDomain),
+    CreateSequence {
+        sequence: Sequence,
+        if_not_exists: bool,
+        options: Vec<SequenceOption>,
+    },
+    AlterSequence {
+        name: String,
+        if_exists: bool,
+        options: Vec<SequenceOption>,
+    },
+    CreateCollation {
+        collation: Collation,
+        if_not_exists: bool,
+    },
+}
+
+pub(crate) enum AlterType {
+    AddValue {
+        label: String,
+        if_not_exists: bool,
+        /// The label it goes before (true) or after (false).
+        beside: Option<(bool, String)>,
+    },
+    RenameValue {
+        from: String,
+        to: String,
+    },
+}
+
+pub(crate) enum AlterDomain {
+    SetDefault(Expr),
+    DropDefault,
+    SetNotNull,
+    DropNotNull,
+    AddCheck {
+        name: Option<String>,
+        check: Expr,
+        valid: bool,
+    },
+    AddNotNull {
+        name: Option<String>,
+    },
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
+    RenameConstraint {
+        from: String,
+        to: String,
+    },
+    ValidateConstraint(String),
+}
+
+/// One option of a sequence, as CREATE SEQUENCE, ALTER SEQUENCE and an identity column write it.
+#[derive(Clone, Debug)]
+pub(crate) enum SequenceOption {
+    As(SequenceType),
+    Increment(i64),
+    MinValue(Option<i64>),
+    MaxValue(Option<i64>),
+    Start(i64),
+    Restart(Option<i64>),
+    Cache(i64),
+    Cycle(bool),
+    OwnedBy(Option<(String, String)>),
+    /// An identity column's sequence named.
+    SequenceName(String),
+}
+
+/// Reads a statement the snail reads itself; none where it is no such form.
+pub(crate) fn read(tokens: &[Token]) -> Option<Result<Form>> {
+    let mut c = Cursor::new(tokens);
+    if c.kws(&["CREATE", "TYPE"]) {
+        return Some(create_type(&mut c));
+    }
+    if c.kws(&["ALTER", "TYPE"]) {
+        return Some(alter_type(&mut c));
+    }
+    if c.kws(&["CREATE", "DOMAIN"]) {
+        return Some(create_domain(&mut c));
+    }
+    if c.kws(&["ALTER", "DOMAIN"]) {
+        return Some(alter_domain(&mut c));
+    }
+    for kind in ["TEMP", "TEMPORARY", "UNLOGGED"] {
+        if c.kws(&["CREATE", kind, "SEQUENCE"]) {
+            return Some(Err(Error::new(format!(
+                "CREATE {kind} SEQUENCE: a snail's sequences are kept in its file, so none is {}",
+                if kind == "UNLOGGED" {
+                    "unlogged"
+                } else {
+                    "temporary"
+                }
+            ))));
+        }
+    }
+    if c.kws(&["CREATE", "SEQUENCE"]) {
+        return Some(create_sequence(&mut c));
+    }
+    if c.kws(&["ALTER", "SEQUENCE"]) {
+        return Some(alter_sequence(&mut c));
+    }
+    if c.kws(&["CREATE", "COLLATION"]) {
+        return Some(create_collation(&mut c));
+    }
+    None
+}
+
+fn end(c: &Cursor, what: &str) -> Result<()> {
+    if c.done() {
+        Ok(())
+    } else {
+        Err(Error::new(format!("{what}: {} is not read", c.rest())))
+    }
+}
+
+/// The multirange PostgreSQL names for a range where its DDL names none: "multi" put before the
+/// first "range" in its name, or "_multirange" after it.
+pub(crate) fn multirange_name(range: &str) -> String {
+    let (schema, bare) = match range.rsplit_once('.') {
+        Some((s, b)) => (Some(s), b),
+        None => (None, range),
+    };
+    let name = match bare.find("range") {
+        Some(at) => format!("{}multi{}", &bare[..at], &bare[at..]),
+        None => format!("{bare}_multirange"),
+    };
+    match schema {
+        Some(s) => format!("{s}.{name}"),
+        None => name,
+    }
+}
+
+fn create_type(c: &mut Cursor) -> Result<Form> {
+    let name = c.name()?;
+    if c.done() {
+        return Err(Error::new(format!(
+            "CREATE TYPE {name}: a shell type stands for a base type, written in C, which a snail does not run"
+        )));
+    }
+    if c.is("(") || c.peek() == Some(&Token::LParen) {
+        return Err(Error::new(format!(
+            "CREATE TYPE {name} (…): a base type is written in C, which a snail does not run"
+        )));
+    }
+    c.expect("AS")?;
+    let kind = if c.kw("ENUM") {
+        let mut labels: Vec<String> = Vec::new();
+        for item in c.items()? {
+            let mut i = Cursor { t: item, i: 0 };
+            let label = i.string()?;
+            end(&i, &format!("{name}'s label"))?;
+            if labels.contains(&label) {
+                return Err(Error::new(format!(
+                    "{name}: the label \"{label}\" is written twice"
+                )));
+            }
+            labels.push(label);
+        }
+        TypeKind::Enum { labels }
+    } else if c.kw("RANGE") {
+        let mut subtype = None;
+        let mut range = crate::catalog::RangeType::default();
+        for item in c.items()? {
+            let mut i = Cursor { t: item, i: 0 };
+            let key = i.ident()?;
+            i.expect_token(Token::Eq)?;
+            match key.as_str() {
+                "subtype" => subtype = Some(format_type(&Cursor::data_type_item(&i.t[i.i..])?)),
+                "subtype_opclass" => range.opclass = Some(i.name()?),
+                "collation" => range.collation = Some(i.name()?),
+                "canonical" => range.canonical = Some(i.name()?),
+                "subtype_diff" => range.subtype_diff = Some(i.name()?),
+                "multirange_type_name" => range.multirange = i.name()?,
+                other => {
+                    return Err(Error::new(format!(
+                        "CREATE TYPE {name} AS RANGE: {other} is no option of a range"
+                    )))
+                }
+            }
+            if key != "subtype" {
+                end(&i, &format!("{name}'s {key}"))?;
+            }
+        }
+        range.subtype = subtype.ok_or_else(|| {
+            Error::new(format!(
+                "CREATE TYPE {name} AS RANGE: its SUBTYPE is wanted"
+            ))
+        })?;
+        if range.multirange.is_empty() {
+            range.multirange = multirange_name(&name);
+        } else if !range.multirange.contains('.') {
+            if let Some((schema, _)) = name.rsplit_once('.') {
+                range.multirange = format!("{schema}.{}", range.multirange);
+            }
+        }
+        TypeKind::Range(range)
+    } else if c.peek() == Some(&Token::LParen) {
+        let mut fields = Vec::new();
+        for item in c.items()? {
+            if item.is_empty() {
+                continue;
+            }
+            let mut i = Cursor { t: item, i: 0 };
+            let field = i.ident()?;
+            let dt = i.data_type()?;
+            let collation = if i.kw("COLLATE") {
+                Some(i.name()?)
+            } else {
+                None
+            };
+            end(&i, &format!("{name}.{field}"))?;
+            fields.push((field, format_type(&dt), collation));
+        }
+        TypeKind::Composite { fields }
+    } else {
+        return Err(Error::new(format!(
+            "CREATE TYPE {name} AS {}: only ENUM, RANGE and a composite are read",
+            c.rest()
+        )));
+    };
+    end(c, &format!("CREATE TYPE {name}"))?;
+    Ok(Form::CreateType(Type { name, kind }))
+}
+
+fn alter_type(c: &mut Cursor) -> Result<Form> {
+    let name = c.name()?;
+    let change = if c.kws(&["ADD", "VALUE"]) {
+        let if_not_exists = c.kws(&["IF", "NOT", "EXISTS"]);
+        let label = c.string()?;
+        let beside = if c.kw("BEFORE") {
+            Some((true, c.string()?))
+        } else if c.kw("AFTER") {
+            Some((false, c.string()?))
+        } else {
+            None
+        };
+        AlterType::AddValue {
+            label,
+            if_not_exists,
+            beside,
+        }
+    } else if c.kws(&["RENAME", "VALUE"]) {
+        let from = c.string()?;
+        c.expect("TO")?;
+        AlterType::RenameValue {
+            from,
+            to: c.string()?,
+        }
+    } else {
+        return Err(Error::new(format!(
+            "ALTER TYPE {name} {}: only ADD VALUE and RENAME VALUE are read",
+            c.rest()
+        )));
+    };
+    end(c, &format!("ALTER TYPE {name}"))?;
+    Ok(Form::AlterType(name, change))
+}
+
+/// The keywords that end a DEFAULT's expression in a domain or a column, as PostgreSQL's b_expr
+/// does: an expression there holds no NOT, NULL, CHECK or constraint of its own.
+const AFTER_DEFAULT: [&str; 12] = [
+    "CONSTRAINT",
+    "NOT",
+    "NULL",
+    "CHECK",
+    "COLLATE",
+    "DEFAULT",
+    "PRIMARY",
+    "UNIQUE",
+    "REFERENCES",
+    "GENERATED",
+    "DEFERRABLE",
+    "INITIALLY",
+];
+
+fn create_domain(c: &mut Cursor) -> Result<Form> {
+    let name = c.name()?;
+    c.kw("AS");
+    let dt = c.data_type()?;
+    let mut d = Domain {
+        name: name.clone(),
+        base: format_type(&dt),
+        base_type: crate::catalog::held_type(&dt).ok(),
+        collation: None,
+        default: None,
+        not_null: false,
+        not_null_name: None,
+        checks: Vec::new(),
+    };
+    let mut nullness: Option<bool> = None;
+    while !c.done() {
+        if c.kw("COLLATE") {
+            d.collation = Some(c.name()?);
+            continue;
+        }
+        if c.kw("DEFAULT") {
+            if d.default.is_some() {
+                return Err(Error::new(format!(
+                    "CREATE DOMAIN {name}: multiple default expressions"
+                )));
+            }
+            d.default = Some(c.expr_until(&AFTER_DEFAULT)?);
+            continue;
+        }
+        let constraint = if c.kw("CONSTRAINT") {
+            Some(c.ident()?)
+        } else {
+            None
+        };
+        if c.kws(&["NOT", "NULL"]) {
+            if nullness == Some(false) {
+                return Err(Error::new(format!(
+                    "CREATE DOMAIN {name}: conflicting NULL/NOT NULL constraints"
+                )));
+            }
+            nullness = Some(true);
+            d.not_null = true;
+            d.not_null_name = constraint;
+        } else if c.kw("NULL") {
+            if nullness == Some(true) {
+                return Err(Error::new(format!(
+                    "CREATE DOMAIN {name}: conflicting NULL/NOT NULL constraints"
+                )));
+            }
+            nullness = Some(false);
+        } else if c.kw("CHECK") {
+            let check = expression(&c.group()?)?;
+            if c.kws(&["NO", "INHERIT"]) {
+                return Err(Error::new(format!(
+                    "CREATE DOMAIN {name}: a domain's CHECK is never NO INHERIT"
+                )));
+            }
+            d.checks.push(DomainCheck {
+                name: constraint.unwrap_or_default(),
+                check,
+                valid: true,
+            });
+        } else {
+            return Err(Error::new(format!(
+                "CREATE DOMAIN {name}: {} is not read: a domain takes COLLATE, DEFAULT, NOT NULL, \
+                 NULL and CHECK",
+                c.rest()
+            )));
+        }
+    }
+    Ok(Form::CreateDomain(d))
+}
+
+fn alter_domain(c: &mut Cursor) -> Result<Form> {
+    let name = c.name()?;
+    let change = if c.kws(&["SET", "DEFAULT"]) {
+        AlterDomain::SetDefault(c.expr_until(&[])?)
+    } else if c.kws(&["DROP", "DEFAULT"]) {
+        AlterDomain::DropDefault
+    } else if c.kws(&["SET", "NOT", "NULL"]) {
+        AlterDomain::SetNotNull
+    } else if c.kws(&["DROP", "NOT", "NULL"]) {
+        AlterDomain::DropNotNull
+    } else if c.kw("ADD") {
+        let constraint = if c.kw("CONSTRAINT") {
+            Some(c.ident()?)
+        } else {
+            None
+        };
+        if c.kw("CHECK") {
+            let check = expression(&c.group()?)?;
+            let valid = !c.kws(&["NOT", "VALID"]);
+            AlterDomain::AddCheck {
+                name: constraint,
+                check,
+                valid,
+            }
+        } else if c.kws(&["NOT", "NULL"]) {
+            AlterDomain::AddNotNull { name: constraint }
+        } else {
+            return Err(Error::new(format!(
+                "ALTER DOMAIN {name} ADD {}: a domain's constraint is a CHECK or NOT NULL",
+                c.rest()
+            )));
+        }
+    } else if c.kws(&["DROP", "CONSTRAINT"]) {
+        let if_exists = c.kws(&["IF", "EXISTS"]);
+        let constraint = c.ident()?;
+        if !c.kw("RESTRICT") {
+            c.kw("CASCADE");
+        }
+        AlterDomain::DropConstraint {
+            name: constraint,
+            if_exists,
+        }
+    } else if c.kws(&["RENAME", "CONSTRAINT"]) {
+        let from = c.ident()?;
+        c.expect("TO")?;
+        AlterDomain::RenameConstraint {
+            from,
+            to: c.ident()?,
+        }
+    } else if c.kws(&["VALIDATE", "CONSTRAINT"]) {
+        AlterDomain::ValidateConstraint(c.ident()?)
+    } else {
+        return Err(Error::new(format!(
+            "ALTER DOMAIN {name} {}: only its default, NOT NULL and its constraints are read",
+            c.rest()
+        )));
+    };
+    end(c, &format!("ALTER DOMAIN {name}"))?;
+    Ok(Form::AlterDomain(name, change))
+}
+
+/// The options of a sequence, until the end or a closing parenthesis. `identity` reads SEQUENCE
+/// NAME, which only an identity column's options may give.
+pub(crate) fn sequence_options(
+    c: &mut Cursor,
+    what: &str,
+    identity: bool,
+) -> Result<Vec<SequenceOption>> {
+    let mut out = Vec::new();
+    while !c.done() {
+        let o = if c.kw("AS") {
+            let dt = c.data_type()?;
+            SequenceOption::As(SequenceType::of(&dt).ok_or_else(|| {
+                Error::new(format!(
+                    "{what}: sequence type must be smallint, integer, or bigint"
+                ))
+            })?)
+        } else if c.kw("INCREMENT") {
+            c.kw("BY");
+            SequenceOption::Increment(c.integer()?)
+        } else if c.kw("MINVALUE") {
+            SequenceOption::MinValue(Some(c.integer()?))
+        } else if c.kws(&["NO", "MINVALUE"]) {
+            SequenceOption::MinValue(None)
+        } else if c.kw("MAXVALUE") {
+            SequenceOption::MaxValue(Some(c.integer()?))
+        } else if c.kws(&["NO", "MAXVALUE"]) {
+            SequenceOption::MaxValue(None)
+        } else if c.kw("START") {
+            c.kw("WITH");
+            SequenceOption::Start(c.integer()?)
+        } else if c.kw("RESTART") {
+            let with = c.kw("WITH");
+            if with
+                || matches!(
+                    c.peek(),
+                    Some(Token::Number(..) | Token::Minus | Token::Plus)
+                )
+            {
+                SequenceOption::Restart(Some(c.integer()?))
+            } else {
+                SequenceOption::Restart(None)
+            }
+        } else if c.kw("CACHE") {
+            SequenceOption::Cache(c.integer()?)
+        } else if c.kw("CYCLE") {
+            SequenceOption::Cycle(true)
+        } else if c.kws(&["NO", "CYCLE"]) {
+            SequenceOption::Cycle(false)
+        } else if c.kws(&["OWNED", "BY"]) {
+            if c.kw("NONE") {
+                SequenceOption::OwnedBy(None)
+            } else {
+                let full = c.name()?;
+                let (table, column) = full.rsplit_once('.').ok_or_else(|| {
+                    Error::new(format!("{what}: OWNED BY names a table's column"))
+                })?;
+                SequenceOption::OwnedBy(Some((table.to_string(), column.to_string())))
+            }
+        } else if identity && c.kws(&["SEQUENCE", "NAME"]) {
+            SequenceOption::SequenceName(c.name()?)
+        } else if c.is("LOGGED") || c.is("UNLOGGED") {
+            return Err(Error::new(format!(
+                "{what}: {} is not read: a snail's sequences are kept in its file",
+                c.rest()
+            )));
+        } else {
+            return Err(Error::new(format!(
+                "{what}: {} is no option of a sequence the snail reads",
+                c.rest()
+            )));
+        };
+        out.push(o);
+    }
+    Ok(out)
+}
+
+fn create_sequence(c: &mut Cursor) -> Result<Form> {
+    let if_not_exists = c.kws(&["IF", "NOT", "EXISTS"]);
+    let name = c.name()?;
+    let what = format!("CREATE SEQUENCE {name}");
+    let options = sequence_options(c, &what, false)?;
+    let sequence = Sequence::made(&name, &options, &what)?;
+    Ok(Form::CreateSequence {
+        sequence,
+        if_not_exists,
+        options,
+    })
+}
+
+fn alter_sequence(c: &mut Cursor) -> Result<Form> {
+    let if_exists = c.kws(&["IF", "EXISTS"]);
+    let name = c.name()?;
+    if c.is("RENAME") || c.is("OWNER") || (c.is("SET") && !c.is("SEQUENCE")) {
+        return Err(Error::new(format!(
+            "ALTER SEQUENCE {name} {}: only a sequence's options are read",
+            c.rest()
+        )));
+    }
+    let options = sequence_options(c, &format!("ALTER SEQUENCE {name}"), false)?;
+    Ok(Form::AlterSequence {
+        name,
+        if_exists,
+        options,
+    })
+}
+
+fn create_collation(c: &mut Cursor) -> Result<Form> {
+    let if_not_exists = c.kws(&["IF", "NOT", "EXISTS"]);
+    let name = c.name()?;
+    let mut k = Collation {
+        name: name.clone(),
+        provider: "libc".into(),
+        locale: None,
+        lc_collate: None,
+        lc_ctype: None,
+        deterministic: true,
+        rules: None,
+        from: None,
+    };
+    if c.kw("FROM") {
+        k.from = Some(c.name()?);
+    } else {
+        for item in c.items()? {
+            let mut i = Cursor { t: item, i: 0 };
+            let key = i.ident()?;
+            i.expect_token(Token::Eq)?;
+            let value = i.option_value()?;
+            end(&i, &format!("CREATE COLLATION {name}'s {key}"))?;
+            match key.as_str() {
+                "provider" => k.provider = value.to_lowercase(),
+                "locale" => k.locale = Some(value),
+                "lc_collate" => k.lc_collate = Some(value),
+                "lc_ctype" => k.lc_ctype = Some(value),
+                "deterministic" => {
+                    k.deterministic = match value.to_lowercase().as_str() {
+                        "true" | "on" | "yes" | "1" => true,
+                        "false" | "off" | "no" | "0" => false,
+                        _ => {
+                            return Err(Error::new(format!(
+                            "CREATE COLLATION {name}: deterministic is true or false, not {value}"
+                        )))
+                        }
+                    }
+                }
+                "rules" => k.rules = Some(value),
+                other => {
+                    return Err(Error::new(format!(
+                        "CREATE COLLATION {name}: {other} is not read"
+                    )))
+                }
+            }
+        }
+    }
+    end(c, &format!("CREATE COLLATION {name}"))?;
+    Ok(Form::CreateCollation {
+        collation: k,
+        if_not_exists,
+    })
+}
+
+/// A collation CREATE COLLATION makes, checked as PostgreSQL checks it: one of byte order as it is;
+/// one that calls a library only with the feature `collations`, an ICU locale given in the
+/// standard form of a language tag, as PostgreSQL stores it, with its notice.
+fn made_collation(k: &mut Collation, declared: &[Collation]) -> Result<Vec<String>> {
+    if k.bytes_casing(declared).is_some() {
+        return Ok(Vec::new());
+    }
+    if let Some(f) = &k.from {
+        crate::catalog::collation_casing(f, declared)
+            .map_err(|e| Error::new(format!("CREATE COLLATION {}: {e}", k.name)))?;
+        return Ok(Vec::new());
+    }
+    if !k.deterministic && k.provider != "icu" {
+        return Err(Error::new(
+            "nondeterministic collations not supported with this provider",
+        ));
+    }
+    if k.rules.is_some() && k.provider != "icu" {
+        return Err(Error::new(
+            "ICU rules cannot be specified unless locale provider is ICU",
+        ));
+    }
+    if !cfg!(feature = "collations") {
+        return Err(Error::new(format!(
+            "CREATE COLLATION {}: {}",
+            k.name,
+            crate::catalog::NOT_HELD
+        )));
+    }
+    let mut notices = Vec::new();
+    if k.provider == "icu" {
+        let locale = k
+            .locale
+            .clone()
+            .ok_or_else(|| Error::new("parameter \"locale\" must be specified"))?;
+        let tag = crate::collations::language_tag(&locale)?;
+        if tag != locale {
+            notices.push(format!(
+                "using standard form \"{tag}\" for ICU locale \"{locale}\""
+            ));
+            k.locale = Some(tag);
+        }
+    }
+    let spec = k
+        .spec(declared)
+        .ok_or_else(|| Error::new(format!("CREATE COLLATION {}: {}", k.name, NOT_READ)))?;
+    crate::collations::open(&spec, &k.name)?;
+    Ok(notices)
+}
+
+/// Why a collation of a provider the snail does not read is refused.
+const NOT_READ: &str = "its provider is not read";
+
+/// A FOREIGN KEY as written, before its names are found: in a column's REFERENCES, a table's
+/// FOREIGN KEY, or ALTER TABLE … ADD.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyReference {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    /// Its last column written PERIOD.
+    pub period: bool,
+    pub parent: String,
+    /// The parent's columns, where written; else its primary key's.
+    pub parent_columns: Option<Vec<String>>,
+    /// The parent's last column written PERIOD.
+    pub parent_period: bool,
+    pub full: bool,
+    /// Each action as PostgreSQL's catalog codes it (`a`, `r`, `c`, `n`, `d`), with the columns
+    /// SET NULL or SET DEFAULT lists.
+    pub on_delete: (char, Vec<String>),
+    pub on_update: (char, Vec<String>),
+    pub deferrable: bool,
+    pub deferred: bool,
+    pub enforced: bool,
+    pub not_valid: bool,
+}
+
+/// The attributes written after a constraint, as PostgreSQL's grammar reads them: [NOT]
+/// DEFERRABLE, INITIALLY DEFERRED or IMMEDIATE, [NOT] ENFORCED, and where `table`, NOT VALID and
+/// NO INHERIT. Returns (deferrable, deferred, enforced, not valid), each as written.
+fn constraint_attributes(
+    c: &mut Cursor,
+    table: bool,
+    what: &str,
+) -> Result<(Option<bool>, Option<bool>, Option<bool>, bool)> {
+    let (mut deferrable, mut deferred, mut enforced, mut not_valid) = (None, None, None, false);
+    let set = |slot: &mut Option<bool>, v: bool| -> Result<()> {
+        if slot.is_some_and(|s| s != v) {
+            return Err(Error::new(format!(
+                "{what}: conflicting constraint properties"
+            )));
+        }
+        *slot = Some(v);
+        Ok(())
+    };
+    loop {
+        if c.kws(&["NOT", "DEFERRABLE"]) {
+            set(&mut deferrable, false)?;
+        } else if c.kw("DEFERRABLE") {
+            set(&mut deferrable, true)?;
+        } else if c.kws(&["INITIALLY", "DEFERRED"]) {
+            set(&mut deferred, true)?;
+        } else if c.kws(&["INITIALLY", "IMMEDIATE"]) {
+            set(&mut deferred, false)?;
+        } else if c.kws(&["NOT", "ENFORCED"]) {
+            set(&mut enforced, false)?;
+        } else if c.kw("ENFORCED") {
+            set(&mut enforced, true)?;
+        } else if table && c.kws(&["NOT", "VALID"]) {
+            not_valid = true;
+        } else if table && c.kws(&["NO", "INHERIT"]) {
+            return Err(Error::new(format!(
+                "{what}: FOREIGN KEY constraints cannot be marked NO INHERIT"
+            )));
+        } else {
+            break;
+        }
+        if deferrable == Some(false) && deferred == Some(true) {
+            return Err(Error::new(format!(
+                "{what}: constraint declared INITIALLY DEFERRED must be DEFERRABLE"
+            )));
+        }
+    }
+    Ok((deferrable, deferred, enforced, not_valid))
+}
+
+/// One referential action, after ON DELETE or ON UPDATE: its code, and the columns SET NULL or SET
+/// DEFAULT lists, only ON DELETE's.
+fn referential_action(c: &mut Cursor, delete: bool, what: &str) -> Result<(char, Vec<String>)> {
+    let code = if c.kws(&["NO", "ACTION"]) {
+        'a'
+    } else if c.kw("RESTRICT") {
+        'r'
+    } else if c.kw("CASCADE") {
+        'c'
+    } else if c.kws(&["SET", "NULL"]) {
+        'n'
+    } else if c.kws(&["SET", "DEFAULT"]) {
+        'd'
+    } else {
+        return Err(c.wanted("NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT"));
+    };
+    let mut columns = Vec::new();
+    if matches!(code, 'n' | 'd') && c.peek() == Some(&Token::LParen) {
+        let set = if code == 'n' {
+            "SET NULL"
+        } else {
+            "SET DEFAULT"
+        };
+        if !delete {
+            return Err(Error::new(format!(
+                "{what}: a column list with {set} is only supported for ON DELETE actions"
+            )));
+        }
+        let mut g = Cursor {
+            t: c.group()?,
+            i: 0,
+        };
+        loop {
+            columns.push(g.ident()?);
+            if !g.token(Token::Comma) {
+                break;
+            }
+        }
+        end(&g, what)?;
+    }
+    Ok((code, columns))
+}
+
+/// A foreign key's REFERENCES and what follows it, the cursor standing at REFERENCES: the parent,
+/// its columns, MATCH, the actions and the attributes. `table` where it is a table's constraint.
+fn key_reference(
+    c: &mut Cursor,
+    name: Option<String>,
+    (columns, period): (Vec<String>, bool),
+    table: bool,
+    what: &str,
+) -> Result<KeyReference> {
+    c.expect("REFERENCES")?;
+    let parent = c.name()?;
+    let (parent_columns, parent_period) = if c.peek() == Some(&Token::LParen) {
+        let (out, period) = period_columns(c, what)?;
+        (Some(out), period)
+    } else {
+        (None, false)
+    };
+    let full = if c.kw("MATCH") {
+        if c.kw("FULL") {
+            true
+        } else if c.kw("SIMPLE") {
+            false
+        } else if c.kw("PARTIAL") {
+            return Err(Error::new(format!(
+                "{what}: MATCH PARTIAL not yet implemented"
+            )));
+        } else {
+            return Err(c.wanted("FULL, PARTIAL or SIMPLE"));
+        }
+    } else {
+        false
+    };
+    let (mut on_delete, mut on_update) = (None, None);
+    loop {
+        if on_delete.is_none() && c.kws(&["ON", "DELETE"]) {
+            on_delete = Some(referential_action(c, true, what)?);
+        } else if on_update.is_none() && c.kws(&["ON", "UPDATE"]) {
+            on_update = Some(referential_action(c, false, what)?);
+        } else {
+            break;
+        }
+    }
+    let (deferrable, deferred, enforced, not_valid) = constraint_attributes(c, table, what)?;
+    let deferred = deferred.unwrap_or(false);
+    Ok(KeyReference {
+        name,
+        columns,
+        period,
+        parent,
+        parent_columns,
+        parent_period,
+        full,
+        on_delete: on_delete.unwrap_or(('a', Vec::new())),
+        on_update: on_update.unwrap_or(('a', Vec::new())),
+        // INITIALLY DEFERRED makes it DEFERRABLE, as PostgreSQL's grammar does.
+        deferrable: deferrable.unwrap_or(false) || deferred,
+        deferred,
+        enforced: enforced.unwrap_or(true),
+        not_valid,
+    })
+}
+
+/// A table's FOREIGN KEY constraint, the cursor standing at its first word: [CONSTRAINT name]
+/// FOREIGN KEY (columns) REFERENCES …; none where it is another constraint.
+fn table_key_reference(c: &mut Cursor, what: &str) -> Result<Option<KeyReference>> {
+    let start = c.i;
+    let name = if c.kw("CONSTRAINT") {
+        Some(c.ident()?)
+    } else {
+        None
+    };
+    if !c.kws(&["FOREIGN", "KEY"]) {
+        c.i = start;
+        return Ok(None);
+    }
+    let columns = period_columns(c, what)?;
+    key_reference(c, name, columns, true, what).map(Some)
+}
+
+/// A foreign key's columns in parentheses, the cursor standing at the parenthesis, as PostgreSQL's
+/// grammar reads them: one or more, and PERIOD before the last where there are two or more.
+/// Returns the columns, and whether the last is PERIOD.
+fn period_columns(c: &mut Cursor, what: &str) -> Result<(Vec<String>, bool)> {
+    let mut g = Cursor {
+        t: c.group()?,
+        i: 0,
+    };
+    let mut columns = Vec::new();
+    let mut period = false;
+    loop {
+        // PERIOD before a name; a column named period stands alone.
+        if g.is("PERIOD") && matches!(g.peek_at(1), Some(Token::Word(_))) {
+            if columns.is_empty() {
+                return Err(Error::new(format!(
+                    "{what}: PERIOD is read only before the last of two or more columns"
+                )));
+            }
+            g.i += 1;
+            period = true;
+        }
+        columns.push(g.ident()?);
+        if !g.token(Token::Comma) {
+            break;
+        }
+        if period {
+            return Err(Error::new(format!(
+                "{what}: PERIOD is read only before the last of two or more columns"
+            )));
+        }
+    }
+    end(&g, what)?;
+    Ok((columns, period))
+}
+
+/// What a column of a CREATE TABLE writes that sqlparser 0.63 does not read, taken out of its
+/// tokens: its identity and the sequence's options, its generation expression, and NULLS [NOT]
+/// DISTINCT on its UNIQUE.
+#[derive(Default)]
+pub(crate) struct ColumnExtras {
+    pub identity: Option<(bool, Vec<SequenceOption>)>,
+    pub generated: Option<Generated>,
+    pub unique_nulls_distinct: Option<bool>,
+}
+
+/// A CREATE TABLE's tokens with what sqlparser does not read taken out, what each column wrote, its
+/// foreign keys, in the order written, and which of its PRIMARY KEYs and UNIQUEs, counted in the
+/// order written, are WITHOUT OVERLAPS.
+pub(crate) type TableExtras = (
+    Vec<Token>,
+    Vec<(String, ColumnExtras)>,
+    Vec<KeyReference>,
+    Vec<usize>,
+);
+
+/// A CREATE INDEX's tokens with its operator classes' parameters taken out, and those, by key.
+pub(crate) type IndexExtras = (Vec<Token>, Vec<(usize, String)>);
+
+/// A CREATE TABLE's tokens with what sqlparser does not read taken out, and what was taken, by
+/// column name. Refuses by name the forms of a key or a column the snail does not hold.
+pub(crate) fn create_table_extras(tokens: &[Token]) -> Result<Option<TableExtras>> {
+    let c = Cursor::new(tokens);
+    let mut head = Cursor {
+        t: c.t.clone(),
+        i: 0,
+    };
+    if !head.kw("CREATE") {
+        return Ok(None);
+    }
+    for kind in ["TEMP", "TEMPORARY", "UNLOGGED", "GLOBAL", "LOCAL"] {
+        if head.is(kind) {
+            return Err(Error::new(format!(
+                "CREATE {kind} TABLE: a snail's tables are kept in its file, each one logged and lasting"
+            )));
+        }
+    }
+    if !head.kw("TABLE") {
+        return Ok(None);
+    }
+    head.kws(&["IF", "NOT", "EXISTS"]);
+    let table = head.name()?;
+    let open = head.i;
+    if head.peek() != Some(&Token::LParen) {
+        return Ok(None);
+    }
+    let elements = head.items()?;
+    let close = head.i;
+    let mut extras = Vec::new();
+    let mut references = Vec::new();
+    let mut kept_elements: Vec<Vec<Token>> = Vec::new();
+    let (mut keys, mut without_overlaps) = (0, Vec::new());
+    for element in elements {
+        let mut e = Cursor { t: element, i: 0 };
+        let first = matches!(e.peek(), Some(Token::Word(w)) if w.quote_style.is_none()
+            && ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "LIKE"]
+                .iter()
+                .any(|k| w.value.eq_ignore_ascii_case(k)));
+        if first {
+            if let Some(r) = table_key_reference(&mut e, &table)? {
+                end(&e, &format!("{table}'s FOREIGN KEY"))?;
+                references.push(r);
+                continue;
+            }
+            // A PRIMARY KEY or a UNIQUE whose last column is WITHOUT OVERLAPS: the two words taken
+            // out, and the key counted among the table's PRIMARY KEYs and UNIQUEs.
+            let mut k = Cursor {
+                t: e.t.clone(),
+                i: 0,
+            };
+            if k.kw("CONSTRAINT") {
+                k.ident()?;
+            }
+            let keyed = k.kws(&["PRIMARY", "KEY"]) || k.kw("UNIQUE");
+            let written = e.t.windows(2).position(|w| {
+                Cursor::word_is(Some(&w[0]), "WITHOUT") && Cursor::word_is(Some(&w[1]), "OVERLAPS")
+            });
+            if let Some(at) = written {
+                let closes = keyed && {
+                    let _ = k.kws(&["NULLS", "NOT", "DISTINCT"]) || k.kws(&["NULLS", "DISTINCT"]);
+                    k.peek() == Some(&Token::LParen) && k.group().is_ok() && at + 3 == k.i
+                };
+                if !closes {
+                    return Err(Error::new(format!(
+                        "{table}: WITHOUT OVERLAPS is read only after the last column of a \
+                         PRIMARY KEY's or a UNIQUE's columns"
+                    )));
+                }
+                without_overlaps.push(keys);
+                let mut t = e.t;
+                t.drain(at..at + 2);
+                kept_elements.push(t);
+            } else {
+                kept_elements.push(e.t);
+            }
+            keys += usize::from(keyed);
+            continue;
+        }
+        let column = e.ident()?;
+        let mut x = ColumnExtras::default();
+        let mut out: Vec<Token> = e.t[..e.i].to_vec();
+        while !e.done() {
+            // A REFERENCES, named or not, with its MATCH, actions and attributes.
+            if e.is("REFERENCES")
+                || (e.is("CONSTRAINT") && Cursor::word_is(e.peek_at(2), "REFERENCES"))
+            {
+                let name = if e.kw("CONSTRAINT") {
+                    Some(e.ident()?)
+                } else {
+                    None
+                };
+                let what = format!("{table}.{column}");
+                references.push(key_reference(
+                    &mut e,
+                    name,
+                    (vec![column.clone()], false),
+                    false,
+                    &what,
+                )?);
+                continue;
+            }
+            if e.kws(&["GENERATED", "ALWAYS", "AS", "IDENTITY"])
+                || e.kws(&["GENERATED", "BY", "DEFAULT", "AS", "IDENTITY"])
+            {
+                let always = Cursor::word_is(e.t.get(e.i - 3), "ALWAYS");
+                let options = if e.peek() == Some(&Token::LParen) {
+                    let inner = e.group()?;
+                    let mut o = Cursor { t: inner, i: 0 };
+                    sequence_options(&mut o, &format!("{table}.{column}'s identity"), true)?
+                } else {
+                    Vec::new()
+                };
+                x.identity = Some((always, options));
+                continue;
+            }
+            if e.kws(&["GENERATED", "ALWAYS", "AS"]) {
+                let expr = expression(&e.group()?)?;
+                let stored = if e.kw("STORED") {
+                    true
+                } else {
+                    e.kw("VIRTUAL");
+                    false
+                };
+                x.generated = Some(Generated { expr, stored });
+                continue;
+            }
+            if e.kw("UNIQUE") {
+                out.push(e.t[e.i - 1].clone());
+                if e.kws(&["NULLS", "NOT", "DISTINCT"]) {
+                    x.unique_nulls_distinct = Some(false);
+                } else if e.kws(&["NULLS", "DISTINCT"]) {
+                    x.unique_nulls_distinct = Some(true);
+                }
+                continue;
+            }
+            if e.is("NATIONAL")
+                && (Cursor::word_is(e.peek_at(1), "CHARACTER")
+                    || Cursor::word_is(e.peek_at(1), "CHAR"))
+            {
+                // PostgreSQL reads NATIONAL CHARACTER as CHARACTER.
+                e.i += 1;
+                continue;
+            }
+            if e.peek() == Some(&Token::LParen) {
+                let start = e.i;
+                e.group()?;
+                out.extend_from_slice(&e.t[start..e.i]);
+                continue;
+            }
+            out.push(e.t[e.i].clone());
+            e.i += 1;
+        }
+        kept_elements.push(out);
+        extras.push((column, x));
+    }
+    let mut kept: Vec<Token> = c.t[..open + 1].to_vec();
+    for (n, element) in kept_elements.into_iter().enumerate() {
+        if n > 0 {
+            kept.push(Token::Comma);
+        }
+        kept.extend(element);
+    }
+    kept.extend_from_slice(&c.t[close - 1..]);
+    Ok(Some((kept, extras, references, without_overlaps)))
+}
+
+/// A CREATE INDEX's tokens with each operator class's parameters taken out, and those taken, by
+/// the position of the key they follow.
+pub(crate) fn index_extras(tokens: &[Token]) -> Result<IndexExtras> {
+    let c = Cursor::new(tokens);
+    let mut head = Cursor {
+        t: c.t.clone(),
+        i: 0,
+    };
+    // The key list is the first parenthesis after ON's table.
+    while !head.done() && !head.is("ON") {
+        head.i += 1;
+    }
+    if head.done() {
+        return Ok((c.t, Vec::new()));
+    }
+    head.i += 1;
+    head.kw("ONLY");
+    head.name()?;
+    if head.kw("USING") {
+        head.ident()?;
+    }
+    if head.peek() != Some(&Token::LParen) {
+        return Ok((c.t, Vec::new()));
+    }
+    let open = head.i;
+    let keys = head.items()?;
+    let close = head.i;
+    let mut kept: Vec<Token> = c.t[..open + 1].to_vec();
+    let mut params = Vec::new();
+    for (n, key) in keys.into_iter().enumerate() {
+        if n > 0 {
+            kept.push(Token::Comma);
+        }
+        // An operator class's parameters: a parenthesis after a name, past the key's expression.
+        let mut k = Cursor { t: key, i: 0 };
+        let mut out = Vec::new();
+        while !k.done() {
+            let after_word = k.i > 0 && matches!(k.t.get(k.i - 1), Some(Token::Word(_)));
+            if k.peek() == Some(&Token::LParen) && after_word && !out.is_empty() && k.i > 1 {
+                let start = k.i;
+                let inner = k.group()?;
+                // A function's arguments follow its name with nothing between; an operator class
+                // follows the key's expression, so a parenthesis after a word that follows another
+                // word or a closing parenthesis is the operator class's.
+                let before = &k.t[start - 2];
+                if matches!(before, Token::Word(_) | Token::RParen) {
+                    params.push((n, text(&inner)));
+                    continue;
+                }
+                out.extend_from_slice(&k.t[start..k.i]);
+                continue;
+            }
+            out.push(k.t[k.i].clone());
+            k.i += 1;
+        }
+        kept.extend(out);
+    }
+    kept.extend_from_slice(&c.t[close - 1..]);
+    Ok((kept, params))
+}
+
+/// The statements of a DDL, split on their semicolons by sqlparser's PostgreSQL tokenizer.
+pub(crate) fn statements(ddl: &str) -> Result<Vec<Vec<Token>>> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, ddl).tokenize()?;
+    let mut out = vec![Vec::new()];
+    for t in tokens {
+        if t == Token::SemiColon {
+            out.push(Vec::new());
+        } else {
+            out.last_mut().unwrap().push(t);
+        }
+    }
+    Ok(out
+        .into_iter()
+        .filter(|s| {
+            s.iter().any(|t| {
+                !matches!(
+                    t,
+                    Token::Whitespace(
+                        Whitespace::Space
+                            | Whitespace::Tab
+                            | Whitespace::Newline
+                            | Whitespace::SingleLineComment { .. }
+                            | Whitespace::MultiLineComment(_)
+                    )
+                )
+            })
+        })
+        .collect())
+}
+
+/// A statement as written, without the comments before it.
+pub(crate) fn written(tokens: &[Token]) -> String {
+    let start = tokens
+        .iter()
+        .position(|t| !matches!(t, Token::Whitespace(_)))
+        .unwrap_or(tokens.len());
+    tokens[start..]
+        .iter()
+        .map(token_written)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// A token as it reads again as itself: a quoted string, or a quoted name, its quotes inside it
+/// doubled, or escaped in an E'' string, where sqlparser 0.63 prints them bare.
+fn token_written(t: &Token) -> String {
+    match t {
+        Token::SingleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
+        Token::NationalStringLiteral(s) => format!("N'{}'", s.replace('\'', "''")),
+        Token::EscapedStringLiteral(s) => {
+            format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+        }
+        Token::Word(w) if w.quote_style == Some('"') => {
+            format!("\"{}\"", w.value.replace('"', "\"\""))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// `ALTER TABLE <table> CLUSTER ON <index>`, which sqlparser does not parse: (table, index).
+pub(crate) fn cluster_on(tokens: &[Token]) -> Option<(String, String)> {
+    let mut c = Cursor::new(tokens);
+    if !c.kws(&["ALTER", "TABLE"]) {
+        return None;
+    }
+    c.kw("ONLY");
+    let table = c.name().ok()?;
+    if !c.kws(&["CLUSTER", "ON"]) {
+        return None;
+    }
+    let index = c.ident().ok()?;
+    c.done().then_some((table, index))
+}
+
+/// What a statement's first words say it is, and the name it gives, as best its tokens tell.
+pub(crate) fn head(tokens: &[Token]) -> (String, String) {
+    let c = Cursor::new(tokens);
+    let mut kind = Vec::new();
+    let mut i = 0;
+    let skip = [
+        "OR",
+        "REPLACE",
+        "UNIQUE",
+        "TEMP",
+        "TEMPORARY",
+        "UNLOGGED",
+        "GLOBAL",
+        "LOCAL",
+    ];
+    let objects = [
+        "TABLE",
+        "INDEX",
+        "TYPE",
+        "DOMAIN",
+        "SEQUENCE",
+        "COLLATION",
+        "FUNCTION",
+        "VIEW",
+        "SCHEMA",
+        "EXTENSION",
+        "TRIGGER",
+        "PROCEDURE",
+        "AGGREGATE",
+        "OPERATOR",
+        "POLICY",
+        "RULE",
+    ];
+    while let Some(Token::Word(w)) = c.t.get(i) {
+        let v = w.value.to_uppercase();
+        if w.quote_style.is_some() {
+            break;
+        }
+        kind.push(v.clone());
+        i += 1;
+        if objects.contains(&v.as_str()) {
+            break;
+        }
+        if i > 1 && !skip.contains(&v.as_str()) {
+            break;
+        }
+    }
+    let mut c = Cursor { t: c.t, i };
+    c.kws(&["IF", "NOT", "EXISTS"]);
+    c.kws(&["IF", "EXISTS"]);
+    c.kw("CONCURRENTLY");
+    c.kw("ONLY");
+    if kind.last().is_some_and(|k| k == "INDEX") && c.is("ON") {
+        // An index the DDL leaves unnamed: named for its table.
+        c.kw("ON");
+        c.kw("ONLY");
+        return (
+            kind.join(" "),
+            format!("an index on {}", c.name().unwrap_or_default()),
+        );
+    }
+    let object = c.name().unwrap_or_default();
+    (kind.join(" "), object)
+}
+
+/// The words of a statement, white space and comments left out, unquoted words folded: what
+/// sqlparser's own printing of it must give back.
+fn words(tokens: &[Token]) -> Vec<String> {
+    let mut out: Vec<String> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .map(|t| match t {
+            Token::Word(w) if w.quote_style.is_none() => w.value.to_lowercase(),
+            Token::Word(w) => format!("\"{}\"", w.value),
+            other => other.to_string(),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Refuses a statement sqlparser read otherwise than it is written: one whose printing back holds
+/// other words than it, so nothing it declares is dropped without a word. The words are compared
+/// as a whole, in any order, since sqlparser prints a statement's clauses in an order of its own.
+pub(crate) fn read_as_written(tokens: &[Token], st: &Statement, what: &str) -> Result<()> {
+    let back = Tokenizer::new(&PostgreSqlDialect {}, &st.to_string()).tokenize()?;
+    let (a, b) = (words(tokens), words(&back));
+    if a == b {
+        return Ok(());
+    }
+    // Each word counted as often as it is written.
+    let less = |x: &[String], y: &[String]| {
+        let mut y = y.to_vec();
+        let mut out = Vec::new();
+        for w in x {
+            match y.iter().position(|v| v == w) {
+                Some(i) => {
+                    y.remove(i);
+                }
+                None => out.push(w.clone()),
+            }
+        }
+        out
+    };
+    let lost = less(&a, &b);
+    let more = less(&b, &a);
+    Err(Error::new(format!(
+        "{what}: sqlparser 0.63 reads it otherwise than it is written ({}{})",
+        if lost.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "it drops {}",
+                lost.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        },
+        if more.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}it adds {}",
+                if lost.is_empty() { "" } else { "; " },
+                more.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        }
+    )))
+}
+
+const NAMEDATALEN: usize = 64;
+
+/// The longest prefix of `s` of at most `n` bytes that ends on a character.
+fn clip(s: &str, n: usize) -> &str {
+    let mut n = n.min(s.len());
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+/// A name made of two names and a label, as PostgreSQL's makeObjectName makes it: the longer name
+/// cut first until the whole fits 63 bytes.
+fn object_name_of(name1: &str, name2: Option<&str>, label: &str) -> String {
+    let mut overhead = label.len() + 1;
+    if name2.is_some() {
+        overhead += 1;
+    }
+    let avail = NAMEDATALEN - 1 - overhead;
+    let (mut n1, mut n2) = (name1.len(), name2.map_or(0, str::len));
+    while n1 + n2 > avail {
+        if n1 > n2 {
+            n1 -= 1;
+        } else {
+            n2 -= 1;
+        }
+    }
+    let mut out = clip(name1, n1).to_string();
+    if let Some(n) = name2 {
+        out.push('_');
+        out.push_str(clip(n, n2));
+    }
+    out.push('_');
+    out.push_str(label);
+    out
+}
+
+/// A name no other in the schema holds, as PostgreSQL's ChooseRelationName and
+/// ChooseConstraintName choose one: the label, then the label and 1, 2 and on.
+fn choose(name1: &str, name2: Option<&str>, label: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let mut pass = 0;
+    let mut modlabel = label.to_string();
+    loop {
+        let n = object_name_of(name1, name2, &modlabel);
+        if !taken(&n) {
+            return n;
+        }
+        pass += 1;
+        modlabel = format!("{label}{pass}");
+    }
+}
+
+/// The names of an index's columns joined for its name, as PostgreSQL's ChooseIndexNameAddition
+/// joins them.
+fn name_addition(names: &[String]) -> String {
+    let mut buf = String::new();
+    for n in names {
+        if !buf.is_empty() {
+            buf.push('_');
+        }
+        let room = NAMEDATALEN - 1 - buf.len();
+        buf.push_str(clip(n, room));
+        if buf.len() >= NAMEDATALEN - 1 {
+            break;
+        }
+    }
+    buf
+}
+
+/// The name PostgreSQL gives an index's key in its name: a column's own, a function's, the type of
+/// a cast, or "expr"; a name given twice takes a number.
+fn key_names(keys: &[Expr]) -> Vec<String> {
+    fn figure(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Identifier(i) => Some(ident(i)),
+            Expr::CompoundIdentifier(p) => p.last().map(ident),
+            Expr::Nested(x) | Expr::Collate { expr: x, .. } => figure(x),
+            Expr::Function(f) => f.name.0.last().map(|p| match p {
+                ObjectNamePart::Identifier(i) => ident(i),
+                other => other.to_string(),
+            }),
+            Expr::Extract { .. } => Some("extract".into()),
+            Expr::Cast {
+                expr, data_type, ..
+            } => figure(expr).or_else(|| {
+                Some(
+                    format_type(data_type)
+                        .split(['(', ' '])
+                        .next()
+                        .unwrap_or("expr")
+                        .to_string(),
+                )
+            }),
+            _ => None,
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for k in keys {
+        let orig = figure(k).unwrap_or_else(|| "expr".into());
+        let mut name = orig.clone();
+        let mut i = 1;
+        while out.contains(&name) {
+            let suffix = i.to_string();
+            name = format!("{}{suffix}", clip(&orig, NAMEDATALEN - 1 - suffix.len()));
+            i += 1;
+        }
+        out.push(name);
+    }
+    out
+}
+
+fn schema_of(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(s, _)| s)
+}
+
+fn bare(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+fn qualified(schema: &str, name: &str) -> String {
+    if schema.is_empty() {
+        name.to_string()
+    } else {
+        format!("{schema}.{name}")
+    }
+}
+
+/// An index of a table, read as an order.
+#[derive(Clone, Debug)]
+struct Keyed {
+    name: String,
+    method: Method,
+    predicate: Option<String>,
+    /// The columns its predicate reads, which its strand carries.
+    predicate_columns: Vec<usize>,
+    exclusion: Option<crate::catalog::Exclusion>,
+    levels: Vec<Level>,
+    include: Vec<usize>,
+    unique: bool,
+    nulls_first: Vec<bool>,
+    nulls_distinct: bool,
+    desc: Vec<bool>,
+    keys: Vec<String>,
+    opclasses: Vec<String>,
+    options: Vec<(String, String)>,
+    constraint: Option<KeyConstraint>,
+}
+
+/// A table as the DDL has declared it so far.
+#[derive(Clone, Debug)]
+struct Declared {
+    name: String,
+    columns: Vec<Column>,
+    primary: Option<Keyed>,
+    uniques: Vec<Keyed>,
+    checks: Vec<Check>,
+    indexes: Vec<Keyed>,
+    clustered: Option<String>,
+    foreign_keys: Vec<ForeignKey>,
+}
+
+impl Declared {
+    fn keys(&self) -> impl Iterator<Item = &Keyed> {
+        self.primary
+            .iter()
+            .chain(self.uniques.iter())
+            .chain(self.indexes.iter())
+    }
+}
+
+/// The catalog as the DDL has declared it so far.
+#[derive(Clone, Debug, Default)]
+struct Draft {
+    functions: Vec<Function>,
+    tables: Vec<Declared>,
+    types: Vec<Type>,
+    domains: Vec<Domain>,
+    sequences: Vec<Sequence>,
+    collations: Vec<Collation>,
+    /// The CHECKs' and the foreign keys' names, each schema-qualified, which PostgreSQL chooses
+    /// unique in a schema beside the keys' names.
+    check_names: Vec<String>,
+    /// Whether the statement now read is the file's own, which a build without the feature
+    /// `collations` reads naming a library collation, refusing that collation only where used.
+    kept: bool,
+}
+
+/// A key a CREATE TABLE writes, before its name is chosen.
+struct KeySpec {
+    name: Option<String>,
+    primary: bool,
+    columns: Vec<String>,
+    include: Vec<String>,
+    nulls_distinct: bool,
+    deferrable: bool,
+    /// Its last column WITHOUT OVERLAPS.
+    without_overlaps: bool,
+}
+
+impl Draft {
+    fn table(&self, name: &str) -> Option<&Declared> {
+        self.tables.iter().find(|t| t.name == name)
+    }
+
+    fn table_mut(&mut self, name: &str) -> Option<&mut Declared> {
+        self.tables.iter_mut().find(|t| t.name == name)
+    }
+
+    /// Whether a relation of that name lies in the schema: a table, an index or a sequence.
+    fn relation(&self, schema: &str, name: &str) -> bool {
+        self.tables.iter().any(|t| {
+            (schema_of(&t.name) == schema && bare(&t.name) == name)
+                || (schema_of(&t.name) == schema && t.keys().any(|k| k.name == name))
+        }) || self
+            .sequences
+            .iter()
+            .any(|s| schema_of(&s.name) == schema && bare(&s.name) == name)
+    }
+
+    /// Whether a constraint of that name lies in the schema: a key's or a CHECK's.
+    fn constraint(&self, schema: &str, name: &str) -> bool {
+        self.check_names.contains(&qualified(schema, name))
+            || self.tables.iter().any(|t| {
+                schema_of(&t.name) == schema
+                    && t.primary
+                        .iter()
+                        .chain(t.uniques.iter())
+                        .any(|k| k.name == name)
+            })
+    }
+
+    fn type_named(&self, name: &str) -> Option<&'static str> {
+        if self.types.iter().any(|t| t.name == name) {
+            return Some("type");
+        }
+        if self.types.iter().any(|t| match &t.kind {
+            TypeKind::Range(r) => r.multirange == name,
+            _ => false,
+        }) {
+            return Some("multirange");
+        }
+        if self.domains.iter().any(|d| d.name == name) {
+            return Some("domain");
+        }
+        if self.tables.iter().any(|t| t.name == name) {
+            return Some("table's row type");
+        }
+        None
+    }
+
+    /// A type as the DDL names it, and the domain it names where it names one, whose base type it
+    /// is held as: a type built in, an array of any type held, an enum, a composite or a range the
+    /// DDL declares, a range's multirange, or a table's row type.
+    fn held(&self, dt: &DataType, what: &str) -> Result<(ColumnType, Option<String>)> {
+        use crate::composed::{type_of, Composed, Field};
+        let refused = |why: String| Error::new(format!("{what}: {why}"));
+        if let DataType::Array(def) = dt {
+            let inner = match def {
+                sqlparser::ast::ArrayElemTypeDef::SquareBracket(t, _)
+                | sqlparser::ast::ArrayElemTypeDef::AngleBracket(t)
+                | sqlparser::ast::ArrayElemTypeDef::Parenthesis(t)
+                | sqlparser::ast::ArrayElemTypeDef::Qualified(t, _) => t,
+                sqlparser::ast::ArrayElemTypeDef::None => {
+                    return Err(refused("an array names its element's type".into()))
+                }
+            };
+            let (element, domain) = self.held(inner, what)?;
+            // PostgreSQL holds an array of any number of dimensions as one type.
+            if let ColumnType::Composed(r) = element {
+                if domain.is_none() && matches!(r.def(), Composed::Array { .. }) {
+                    return Ok((element, None));
+                }
+            }
+            return Ok((type_of(Composed::Array { element, domain }), None));
+        }
+        if let DataType::Custom(name, args) = dt {
+            if args.is_empty() {
+                let n = object_name(name);
+                let n = n.strip_prefix("pg_catalog.").unwrap_or(&n).to_string();
+                if let Some(t) = self.types.iter().find(|t| t.name == n) {
+                    return Ok((self.declared_type(t, what)?, None));
+                }
+                if let Some(t) = self.types.iter().find(|t| match &t.kind {
+                    TypeKind::Range(r) => r.multirange == n,
+                    _ => false,
+                }) {
+                    let range = self.declared_type(t, what)?;
+                    return Ok((type_of(Composed::Multirange { name: n, range }), None));
+                }
+                if let Some(t) = crate::composed::built_in(&n) {
+                    return Ok((t, None));
+                }
+                if let Some(d) = self.domains.iter().find(|d| d.name == n) {
+                    let (base, _) = self.held(&parse_type(&d.base)?, what)?;
+                    return Ok((base, Some(d.name.clone())));
+                }
+                if let Some(t) = self.tables.iter().find(|t| t.name == n) {
+                    let fields = t
+                        .columns
+                        .iter()
+                        .map(|c| Field {
+                            name: c.name.clone(),
+                            ty: c.ty,
+                            domain: c.domain.clone(),
+                        })
+                        .collect();
+                    return Ok((type_of(Composed::Record { name: n, fields }), None));
+                }
+                if let Some(e) = n.strip_prefix('_') {
+                    if let Ok(inner) = parse_type(e) {
+                        if let Ok((element, domain)) = self.held(&inner, what) {
+                            return Ok((type_of(Composed::Array { element, domain }), None));
+                        }
+                    }
+                }
+            }
+        }
+        held_type(dt)
+            .map(|t| (t, None))
+            .map_err(|e| Error::new(format!("{what}: {e}")))
+    }
+
+    /// A type the DDL declares, as the snail holds it.
+    fn declared_type(&self, t: &Type, what: &str) -> Result<ColumnType> {
+        use crate::composed::{type_of, Composed, Field};
+        let refused = |why: String| Error::new(format!("{what}: {}, {why}", t.name));
+        Ok(match &t.kind {
+            TypeKind::Enum { labels } => type_of(Composed::Enum {
+                name: t.name.clone(),
+                labels: labels.clone(),
+            }),
+            TypeKind::Composite { fields } => {
+                let fields = fields
+                    .iter()
+                    .map(|(name, ty, collation)| {
+                        if let Some(k) = collation {
+                            if crate::catalog::collation_held(k, &self.collations).is_none() {
+                                return Err(refused(format!(
+                                    "its field {name} names COLLATE {k}: text is compared by its bytes"
+                                )));
+                            }
+                        }
+                        let (ty, domain) = self.held(&parse_type(ty)?, what)?;
+                        Ok(Field {
+                            name: name.clone(),
+                            ty,
+                            domain,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                type_of(Composed::Record {
+                    name: t.name.clone(),
+                    fields,
+                })
+            }
+            TypeKind::Range(r) => {
+                if let Some(c) = &r.canonical {
+                    return Err(refused(format!(
+                        "a range whose CANONICAL is {c}, a function the snail does not run"
+                    )));
+                }
+                if let Some(k) = &r.collation {
+                    if crate::catalog::collation_held(k, &self.collations).is_none() {
+                        return Err(refused(format!(
+                            "a range under COLLATE {k}: text is compared by its bytes"
+                        )));
+                    }
+                }
+                let (subtype, domain) = self.held(&parse_type(&r.subtype)?, what)?;
+                if domain.is_some() || subtype.is_nested() || subtype.is_bits() {
+                    return Err(refused(format!(
+                        "a range of {}, which is not held",
+                        r.subtype
+                    )));
+                }
+                if let Some(o) = &r.opclass {
+                    if *o != subtype.default_opclass() {
+                        return Err(refused(format!(
+                            "a range on the operator class {o}, where only {}'s default is read",
+                            r.subtype
+                        )));
+                    }
+                }
+                if !subtype.ordered() {
+                    return Err(refused(format!(
+                        "a range of {}, which has no B-tree",
+                        r.subtype
+                    )));
+                }
+                type_of(Composed::Range {
+                    name: t.name.clone(),
+                    subtype,
+                    discrete: false,
+                })
+            }
+        })
+    }
+
+    /// A sequence named as nextval's argument names it, `'s.seq'` or `'s.seq'::regclass`.
+    fn nextval_of(&self, e: &Expr) -> Result<String> {
+        let text = match e {
+            Expr::Value(v) => match &v.value {
+                Value::SingleQuotedString(s) => s.clone(),
+                _ => return Err(Error::new(format!("nextval({e}) names no sequence"))),
+            },
+            Expr::Cast { expr, .. } | Expr::Nested(expr) => return self.nextval_of(expr),
+            _ => return Err(Error::new(format!("nextval({e}) names no sequence"))),
+        };
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &text).tokenize()?;
+        let mut c = Cursor::new(&tokens);
+        let name = c
+            .name()
+            .map_err(|_| Error::new(format!("nextval('{text}') names no sequence")))?;
+        if !c.done() || !self.sequences.iter().any(|s| s.name == name) {
+            return Err(Error::new(format!(
+                "nextval('{text}'): the DDL declares no sequence {name}"
+            )));
+        }
+        Ok(name)
+    }
+
+    /// Refuses a DEFAULT the snail cannot fill a column of type `ty` with: one that reads a column,
+    /// calls what it does not read, or hands out a value PostgreSQL would not assign to the column.
+    fn check_default(&self, e: &Expr, ty: ColumnType, what: &str) -> Result<()> {
+        // A sequence's value or the clock is a DEFAULT alone, or cast; never computed with.
+        let mut top = e;
+        while let Expr::Nested(x) | Expr::Cast { expr: x, .. } = top {
+            top = x;
+        }
+        let mut within = false;
+        each_expr(e, &mut |x| {
+            within |= !std::ptr::eq(x, top) && crate::catalog::hands_out(x)
+        });
+        if within && !crate::catalog::hands_out(top)
+            || (within && !matches!(top, Expr::Function(_)))
+        {
+            return Err(Error::new(format!(
+                "{what}: a DEFAULT that computes with nextval or the clock is not read: give it alone"
+            )));
+        }
+        let given = self.default_type(e, what)?;
+        if let Some(g) = given {
+            if !assignable(g, ty) {
+                return Err(Error::new(format!(
+                    "{what} is of type {} but default expression is of type {}",
+                    ty.pg_name(),
+                    g.pg_name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The type a DEFAULT hands out where a function decides it; none for an expression of
+    /// literals, whose type its column decides.
+    fn default_type(&self, e: &Expr, what: &str) -> Result<Option<ColumnType>> {
+        Ok(match e {
+            Expr::Value(_) => None,
+            Expr::Nested(x) | Expr::UnaryOp { expr: x, .. } => self.default_type(x, what)?,
+            Expr::Cast { expr, .. } => {
+                self.default_type(expr, what)?;
+                None
+            }
+            Expr::BinaryOp { left, right, .. } => {
+                self.default_type(left, what)?;
+                self.default_type(right, what)?;
+                None
+            }
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                return Err(Error::new(format!(
+                    "{what}: cannot use column reference in DEFAULT expression"
+                )))
+            }
+            Expr::Function(f) => {
+                let name = object_name(&f.name).to_lowercase();
+                let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+                let args: Vec<&Expr> = match &f.args {
+                    FunctionArguments::List(l) => l
+                        .args
+                        .iter()
+                        .map(|a| match a {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Ok(e),
+                            other => Err(Error::new(format!(
+                                "{what}: the argument {other} is not read"
+                            ))),
+                        })
+                        .collect::<Result<_>>()?,
+                    _ => Vec::new(),
+                };
+                match (name, args.as_slice()) {
+                    ("nextval", [s]) => {
+                        self.nextval_of(s)
+                            .map_err(|e| Error::new(format!("{what}: {e}")))?;
+                        Some(ColumnType::Int8)
+                    }
+                    (
+                        "now"
+                        | "current_timestamp"
+                        | "transaction_timestamp"
+                        | "statement_timestamp"
+                        | "clock_timestamp",
+                        [],
+                    ) => Some(ColumnType::Timestamptz),
+                    ("gen_random_uuid" | "uuidv7" | "uuidv4", []) => Some(ColumnType::Uuid),
+                    ("uuidv7", [_]) => {
+                        return Err(Error::new(format!(
+                            "{what}: {e} shifts its instant by an interval, which is not held"
+                        )))
+                    }
+                    ("mod" | "abs", _) => {
+                        for a in args {
+                            self.default_type(a, what)?;
+                        }
+                        None
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "{what}: the DEFAULT calls {}, which the snail does not read",
+                            f.name
+                        )))
+                    }
+                }
+            }
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                for c in conditions {
+                    self.default_type(&c.condition, what)?;
+                    self.default_type(&c.result, what)?;
+                }
+                if let Some(x) = else_result {
+                    self.default_type(x, what)?;
+                }
+                None
+            }
+            other => {
+                return Err(Error::new(format!(
+                    "{what}: the DEFAULT {other} is not read"
+                )))
+            }
+        })
+    }
+
+    fn sequence_mut(&mut self, name: &str) -> Option<&mut Sequence> {
+        self.sequences.iter_mut().find(|s| s.name == name)
+    }
+
+    /// A sequence a serial or an identity column makes: named for its table and column, in the
+    /// table's schema, unless it is named.
+    fn column_sequence(
+        &mut self,
+        table: &str,
+        column: &str,
+        ty: SequenceType,
+        options: &[SequenceOption],
+        identity: bool,
+    ) -> Result<String> {
+        let schema = schema_of(table).to_string();
+        let named = options.iter().find_map(|o| match o {
+            SequenceOption::SequenceName(n) => Some(n.clone()),
+            _ => None,
+        });
+        let name = match named {
+            Some(n) if n.contains('.') => n,
+            Some(n) => qualified(&schema, &n),
+            None => {
+                let t = bare(table).to_string();
+                qualified(
+                    &schema,
+                    &choose(&t, Some(column), "seq", &|n| self.relation(&schema, n)),
+                )
+            }
+        };
+        if self.relation(schema_of(&name), bare(&name)) {
+            return Err(Error::new(format!("relation \"{name}\" already exists")));
+        }
+        let mut given: Vec<SequenceOption> = vec![SequenceOption::As(ty)];
+        given.extend(
+            options
+                .iter()
+                .filter(|o| !matches!(o, SequenceOption::SequenceName(_)))
+                .cloned(),
+        );
+        let what = format!("{table}.{column}'s sequence");
+        let mut s = Sequence::made(&name, &given, &what)?;
+        s.owned_by = Some((table.to_string(), column.to_string()));
+        s.identity = identity;
+        self.sequences.push(s);
+        Ok(name)
+    }
+
+    /// Reads one statement into the draft, or refuses it by name. Returns what it says of what it
+    /// read and did nothing with.
+    fn apply(&mut self, tokens: &[Token]) -> Result<Vec<String>> {
+        if let Some((table, index)) = cluster_on(tokens) {
+            let t = self.table_mut(&table).ok_or_else(|| {
+                Error::new(format!(
+                    "CLUSTER ON names {table}, which the DDL does not create"
+                ))
+            })?;
+            if t.clustered.is_some() {
+                return Err(Error::new(format!("{table} is clustered on two indexes")));
+            }
+            match t.keys().find(|k| k.name == index) {
+                None => {
+                    return Err(Error::new(format!(
+                        "{table} is clustered on {index}, which is no index of it"
+                    )))
+                }
+                Some(k) if !k.method.clusters() => {
+                    return Err(Error::new(format!(
+                        "cannot cluster on index \"{index}\" because access method does not \
+                         support clustering"
+                    )))
+                }
+                Some(k) if k.predicate.is_some() => {
+                    return Err(Error::new(format!(
+                        "cannot cluster on partial index \"{index}\""
+                    )))
+                }
+                Some(_) => {}
+            }
+            t.clustered = Some(index);
+            return Ok(Vec::new());
+        }
+        if let Some(form) = read(tokens) {
+            return self.form(form?);
+        }
+        if let Some((kept, extras, fks, temporal)) = create_table_extras(tokens)? {
+            return self.create_table(&kept, extras, fks, &temporal);
+        }
+        let (kind, object) = head(tokens);
+        if kind == "CREATE INDEX" || kind == "CREATE UNIQUE INDEX" {
+            return self.create_index(tokens);
+        }
+        if kind == "ALTER TABLE" {
+            return self.alter_table(tokens, &object);
+        }
+        let st = Parser::new(&PostgreSqlDialect {})
+            .with_tokens(tokens.to_vec())
+            .parse_statement()
+            .map_err(|e| {
+                Error::new(format!(
+                    "{kind} {object}: sqlparser 0.63 reads no such statement ({e})"
+                ))
+            })?;
+        match &st {
+            Statement::CreateFunction(f) => {
+                read_as_written(tokens, &st, &format!("{kind} {object}"))?;
+                let f = function(f)?;
+                if self.functions.iter().any(|g| g.name == f.name) {
+                    return Err(Error::new(format!("function {} already exists", f.name)));
+                }
+                self.functions.push(f);
+                Ok(Vec::new())
+            }
+            _ => Err(Error::new(format!(
+                "the statement {kind} {object} is not read"
+            ))),
+        }
+    }
+
+    fn form(&mut self, form: Form) -> Result<Vec<String>> {
+        let mut notices = Vec::new();
+        match form {
+            Form::CreateType(t) => {
+                if let Some(k) = self.type_named(&t.name) {
+                    return Err(Error::new(format!(
+                        "type \"{}\" already exists, a {k}",
+                        t.name
+                    )));
+                }
+                if let TypeKind::Enum { labels } = &t.kind {
+                    if let Some(l) = labels.iter().find(|l| l.len() > NAMEDATALEN - 1) {
+                        return Err(Error::new(format!(
+                            "{}: invalid enum label \"{l}\": labels must be {} bytes or less",
+                            t.name,
+                            NAMEDATALEN - 1
+                        )));
+                    }
+                }
+                if let TypeKind::Range(r) = &t.kind {
+                    if self.type_named(&r.multirange).is_some() {
+                        return Err(Error::new(format!(
+                            "type \"{}\" already exists",
+                            r.multirange
+                        )));
+                    }
+                }
+                self.types.push(t);
+            }
+            Form::AlterType(name, change) => {
+                let t = self
+                    .types
+                    .iter_mut()
+                    .find(|t| t.name == name)
+                    .ok_or_else(|| Error::new(format!("type \"{name}\" does not exist")))?;
+                let TypeKind::Enum { labels } = &mut t.kind else {
+                    return Err(Error::new(format!("{name} is not an enum")));
+                };
+                let was = crate::composed::type_of(crate::composed::Composed::Enum {
+                    name: name.clone(),
+                    labels: labels.clone(),
+                });
+                match change {
+                    AlterType::AddValue {
+                        label,
+                        if_not_exists,
+                        beside,
+                    } => {
+                        if labels.contains(&label) {
+                            if if_not_exists {
+                                notices.push(format!(
+                                    "enum label \"{label}\" already exists, skipping"
+                                ));
+                                return Ok(notices);
+                            }
+                            return Err(Error::new(format!(
+                                "enum label \"{label}\" already exists"
+                            )));
+                        }
+                        if label.len() > NAMEDATALEN - 1 {
+                            return Err(Error::new(format!("invalid enum label \"{label}\"")));
+                        }
+                        let at = match beside {
+                            None => labels.len(),
+                            Some((before, other)) => {
+                                let i =
+                                    labels.iter().position(|l| *l == other).ok_or_else(|| {
+                                        Error::new(format!(
+                                            "\"{other}\" is not an existing enum label"
+                                        ))
+                                    })?;
+                                if before {
+                                    i
+                                } else {
+                                    i + 1
+                                }
+                            }
+                        };
+                        labels.insert(at, label);
+                    }
+                    AlterType::RenameValue { from, to } => {
+                        if labels.contains(&to) {
+                            return Err(Error::new(format!("enum label \"{to}\" already exists")));
+                        }
+                        let i = labels.iter().position(|l| *l == from).ok_or_else(|| {
+                            Error::new(format!("\"{from}\" is not an existing enum label"))
+                        })?;
+                        labels[i] = to;
+                    }
+                }
+                // Every column of the enum, or of a type holding it, takes its labels as they now stand.
+                let now = crate::composed::type_of(crate::composed::Composed::Enum {
+                    name: name.clone(),
+                    labels: labels.clone(),
+                });
+                for t in &mut self.tables {
+                    for c in &mut t.columns {
+                        c.ty = crate::composed::replace(c.ty, was, now);
+                    }
+                }
+            }
+            Form::CreateDomain(mut d) => {
+                if let Some(k) = self.type_named(&d.name) {
+                    return Err(Error::new(format!(
+                        "type \"{}\" already exists, a {k}",
+                        d.name
+                    )));
+                }
+                let schema = schema_of(&d.name).to_string();
+                let domain = bare(&d.name).to_string();
+                let mut used: Vec<String> = Vec::new();
+                for k in &mut d.checks {
+                    if k.name.is_empty() {
+                        k.name = choose(&domain, None, "check", &|n| {
+                            self.constraint(&schema, n) || used.iter().any(|u| u == n)
+                        });
+                    } else if used.contains(&k.name) {
+                        return Err(Error::new(format!(
+                            "constraint \"{}\" for domain \"{}\" already exists",
+                            k.name, d.name
+                        )));
+                    }
+                    used.push(k.name.clone());
+                }
+                for n in used {
+                    self.check_names.push(qualified(&schema, &n));
+                }
+                self.domains.push(d);
+            }
+            Form::AlterDomain(name, change) => {
+                let schema = schema_of(&name).to_string();
+                let domain = bare(&name).to_string();
+                let taken: Vec<String> = self.check_names.clone();
+                let tables_taken = |n: &str| {
+                    taken.contains(&qualified(&schema, n))
+                        || self.tables.iter().any(|t| {
+                            schema_of(&t.name) == schema
+                                && t.primary
+                                    .iter()
+                                    .chain(t.uniques.iter())
+                                    .any(|k| k.name == n)
+                        })
+                };
+                let chosen = choose(&domain, None, "check", &tables_taken);
+                let d = self
+                    .domains
+                    .iter_mut()
+                    .find(|d| d.name == name)
+                    .ok_or_else(|| Error::new(format!("type \"{name}\" does not exist")))?;
+                match change {
+                    AlterDomain::SetDefault(e) => d.default = Some(e),
+                    AlterDomain::DropDefault => d.default = None,
+                    AlterDomain::SetNotNull => d.not_null = true,
+                    AlterDomain::DropNotNull => {
+                        d.not_null = false;
+                        d.not_null_name = None;
+                    }
+                    AlterDomain::AddNotNull { name: n } => {
+                        d.not_null = true;
+                        d.not_null_name = n;
+                    }
+                    AlterDomain::AddCheck {
+                        name: n,
+                        check,
+                        valid,
+                    } => {
+                        let n = match n {
+                            Some(n) => {
+                                if d.checks.iter().any(|k| k.name == n) {
+                                    return Err(Error::new(format!(
+                                        "constraint \"{n}\" for domain \"{name}\" already exists"
+                                    )));
+                                }
+                                n
+                            }
+                            None => chosen,
+                        };
+                        self.check_names.push(qualified(&schema, &n));
+                        let d = self.domains.iter_mut().find(|d| d.name == name).unwrap();
+                        d.checks.push(DomainCheck {
+                            name: n,
+                            check,
+                            valid,
+                        });
+                    }
+                    AlterDomain::DropConstraint { name: n, if_exists } => {
+                        match d.checks.iter().position(|k| k.name == n) {
+                            Some(i) => {
+                                d.checks.remove(i);
+                                let q = qualified(&schema, &n);
+                                self.check_names.retain(|x| *x != q);
+                            }
+                            None if d.not_null_name.as_deref() == Some(n.as_str()) => {
+                                d.not_null = false;
+                                d.not_null_name = None;
+                            }
+                            None if if_exists => notices.push(format!(
+                                "constraint \"{n}\" of domain \"{name}\" does not exist, skipping"
+                            )),
+                            None => {
+                                return Err(Error::new(format!(
+                                    "constraint \"{n}\" of domain \"{name}\" does not exist"
+                                )))
+                            }
+                        }
+                    }
+                    AlterDomain::RenameConstraint { from, to } => {
+                        if d.checks.iter().any(|k| k.name == to) {
+                            return Err(Error::new(format!(
+                                "constraint \"{to}\" for domain \"{name}\" already exists"
+                            )));
+                        }
+                        let k = d
+                            .checks
+                            .iter_mut()
+                            .find(|k| k.name == from)
+                            .ok_or_else(|| {
+                                Error::new(format!(
+                                    "constraint \"{from}\" of domain \"{name}\" does not exist"
+                                ))
+                            })?;
+                        k.name = to.clone();
+                        let q = qualified(&schema, &from);
+                        for x in &mut self.check_names {
+                            if *x == q {
+                                *x = qualified(&schema, &to);
+                            }
+                        }
+                    }
+                    AlterDomain::ValidateConstraint(n) => {
+                        let k = d.checks.iter_mut().find(|k| k.name == n).ok_or_else(|| {
+                            Error::new(format!(
+                                "constraint \"{n}\" of domain \"{name}\" does not exist"
+                            ))
+                        })?;
+                        k.valid = true;
+                    }
+                }
+            }
+            Form::CreateSequence {
+                mut sequence,
+                if_not_exists,
+                options,
+            } => {
+                if self.relation(schema_of(&sequence.name), bare(&sequence.name)) {
+                    if if_not_exists {
+                        notices.push(format!(
+                            "relation \"{}\" already exists, skipping",
+                            sequence.name
+                        ));
+                        return Ok(notices);
+                    }
+                    return Err(Error::new(format!(
+                        "relation \"{}\" already exists",
+                        sequence.name
+                    )));
+                }
+                sequence.owned_by = self.owner(&sequence.name, &options, None)?;
+                self.sequences.push(sequence);
+            }
+            Form::AlterSequence {
+                name,
+                if_exists,
+                options,
+            } => {
+                let owned = self
+                    .sequences
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.owned_by.clone());
+                let Some(owned) = owned else {
+                    if if_exists {
+                        notices.push(format!("relation \"{name}\" does not exist, skipping"));
+                        return Ok(notices);
+                    }
+                    return Err(Error::new(format!("relation \"{name}\" does not exist")));
+                };
+                let owned_by = self.owner(&name, &options, owned)?;
+                let s = self.sequence_mut(&name).unwrap();
+                s.alter(&options, &format!("ALTER SEQUENCE {name}"))?;
+                s.owned_by = owned_by;
+            }
+            Form::CreateCollation {
+                collation,
+                if_not_exists,
+            } => {
+                if self.collations.iter().any(|c| c.name == collation.name) {
+                    if if_not_exists {
+                        notices.push(format!(
+                            "collation \"{}\" already exists, skipping",
+                            collation.name
+                        ));
+                        return Ok(notices);
+                    }
+                    return Err(Error::new(format!(
+                        "collation \"{}\" already exists",
+                        collation.name
+                    )));
+                }
+                let mut collation = collation;
+                if !self.kept {
+                    notices.extend(made_collation(&mut collation, &self.collations)?);
+                }
+                self.collations.push(collation);
+            }
+        }
+        Ok(notices)
+    }
+
+    /// The table and column a sequence's OWNED BY names, checked; or what it was owned by before.
+    fn owner(
+        &self,
+        sequence: &str,
+        options: &[SequenceOption],
+        before: Option<(String, String)>,
+    ) -> Result<Option<(String, String)>> {
+        let Some(owned) = options.iter().rev().find_map(|o| match o {
+            SequenceOption::OwnedBy(x) => Some(x.clone()),
+            _ => None,
+        }) else {
+            return Ok(before);
+        };
+        let Some((table, column)) = owned else {
+            return Ok(None);
+        };
+        let t = self
+            .table(&table)
+            .ok_or_else(|| Error::new(format!("relation \"{table}\" does not exist")))?;
+        if !t.columns.iter().any(|c| c.name == column) {
+            return Err(Error::new(format!(
+                "column \"{column}\" of relation \"{table}\" does not exist"
+            )));
+        }
+        if schema_of(&table) != schema_of(sequence) {
+            return Err(Error::new(format!(
+                "{sequence}: sequence must be in same schema as table it is linked to"
+            )));
+        }
+        Ok(Some((table, column)))
+    }
+
+    /// ALTER TABLE … ADD [CONSTRAINT n] CHECK (…) [NOT VALID], ADD [CONSTRAINT n] FOREIGN KEY …, and
+    /// VALIDATE CONSTRAINT; CLUSTER ON is read before. Any other form is refused by name.
+    fn alter_table(&mut self, tokens: &[Token], object: &str) -> Result<Vec<String>> {
+        let mut c = Cursor::new(tokens);
+        c.kws(&["ALTER", "TABLE"]);
+        c.kw("ONLY");
+        let name = c.name()?;
+        let schema = schema_of(&name).to_string();
+        if self.table(&name).is_none() {
+            return Err(Error::new(format!("relation \"{name}\" does not exist")));
+        }
+        let mut notices = Vec::new();
+        if c.kws(&["VALIDATE", "CONSTRAINT"]) {
+            let n = c.ident()?;
+            end(&c, &format!("ALTER TABLE {name}"))?;
+            let t = self.table_mut(&name).unwrap();
+            if let Some(k) = t.foreign_keys.iter_mut().find(|k| k.name == n) {
+                if !k.enforced {
+                    return Err(Error::new(format!(
+                        "cannot validate NOT ENFORCED constraint \"{n}\" of relation \"{}\"",
+                        bare(&name)
+                    )));
+                }
+                k.valid = true;
+                return Ok(notices);
+            }
+            let k = t.checks.iter_mut().find(|k| k.name == n).ok_or_else(|| {
+                Error::new(format!(
+                    "constraint \"{n}\" of relation \"{name}\" does not exist"
+                ))
+            })?;
+            k.valid = true;
+            return Ok(notices);
+        }
+        if !c.kw("ADD") {
+            return Err(Error::new(format!(
+                "ALTER TABLE {object}: only ADD CHECK, ADD FOREIGN KEY, VALIDATE CONSTRAINT and \
+                 CLUSTER ON are read"
+            )));
+        }
+        let at = c.i;
+        if let Some(r) = table_key_reference(&mut c, &format!("ALTER TABLE {name}"))? {
+            end(&c, &format!("ALTER TABLE {name} ADD FOREIGN KEY"))?;
+            let k = self.reference(&name, r, false)?;
+            parting(&name, &self.table(&name).unwrap().foreign_keys, &k)?;
+            self.check_names.push(qualified(&schema, &k.name));
+            self.table_mut(&name).unwrap().foreign_keys.push(k);
+            return Ok(notices);
+        }
+        c.i = at;
+        let given = if c.kw("CONSTRAINT") {
+            Some(c.ident()?)
+        } else {
+            None
+        };
+        if !c.kw("CHECK") {
+            return Err(Error::new(format!(
+                "ALTER TABLE {object} ADD {}: only a CHECK or a FOREIGN KEY is added",
+                c.rest()
+            )));
+        }
+        let expr = expression(&c.group()?)?;
+        let mut valid = true;
+        let mut enforced = true;
+        while !c.done() {
+            if c.kws(&["NOT", "VALID"]) {
+                valid = false;
+            } else if c.kws(&["NOT", "ENFORCED"]) {
+                enforced = false;
+            } else if c.kw("ENFORCED") {
+            } else if c.kws(&["NO", "INHERIT"]) {
+                notices.push(format!(
+                    "{name}: NO INHERIT is read, and does nothing: no table of a snail inherits"
+                ));
+            } else {
+                return Err(Error::new(format!(
+                    "ALTER TABLE {name} ADD CHECK: {} is not read",
+                    c.rest()
+                )));
+            }
+        }
+        let t = self.table(&name).unwrap();
+        for r in references(&expr) {
+            if !t.columns.iter().any(|x| x.name == r) {
+                return Err(Error::new(format!("column \"{r}\" does not exist")));
+            }
+        }
+        let n = match given {
+            Some(n) => {
+                if t.checks.iter().any(|k| k.name == n) || self.constraint(&schema, &n) {
+                    return Err(Error::new(format!(
+                        "constraint \"{n}\" for relation \"{name}\" already exists"
+                    )));
+                }
+                n
+            }
+            None => {
+                let refs = references(&expr);
+                let col = match refs.as_slice() {
+                    [one] => Some(one.as_str()),
+                    _ => None,
+                };
+                choose(bare(&name), col, "check", &|n| self.constraint(&schema, n))
+            }
+        };
+        self.check_names.push(qualified(&schema, &n));
+        self.table_mut(&name).unwrap().checks.push(Check {
+            name: n,
+            expr,
+            enforced,
+            valid: valid && enforced,
+        });
+        Ok(notices)
+    }
+
+    fn create_table(
+        &mut self,
+        kept: &[Token],
+        mut extras: Vec<(String, ColumnExtras)>,
+        fks: Vec<KeyReference>,
+        without_overlaps: &[usize],
+    ) -> Result<Vec<String>> {
+        let mut notices = Vec::new();
+        let st = Parser::new(&PostgreSqlDialect {})
+            .with_tokens(kept.to_vec())
+            .parse_statement()?;
+        let Statement::CreateTable(t) = &st else {
+            return Err(Error::new(
+                "CREATE TABLE: sqlparser reads another statement",
+            ));
+        };
+        let name = object_name(&t.name);
+        let what = format!("CREATE TABLE {name}");
+        read_as_written(kept, &st, &what)?;
+        let plain = Statement::CreateTable(
+            CreateTableBuilder::new(t.name.clone())
+                .columns(t.columns.clone())
+                .constraints(t.constraints.clone())
+                .if_not_exists(t.if_not_exists)
+                .build(),
+        );
+        if plain.to_string() != st.to_string() {
+            let a = Tokenizer::new(&PostgreSqlDialect {}, &st.to_string()).tokenize()?;
+            let b = Tokenizer::new(&PostgreSqlDialect {}, &plain.to_string()).tokenize()?;
+            let (a, b) = (Cursor::new(&a).t, Cursor::new(&b).t);
+            let at = a
+                .iter()
+                .zip(&b)
+                .position(|(x, y)| x != y)
+                .unwrap_or(b.len());
+            return Err(Error::new(format!(
+                "{what}: {} is not read: only a table's columns, its constraints and IF NOT \
+                 EXISTS are",
+                text(&a[at..(at + 8).min(a.len())])
+            )));
+        }
+        let schema = schema_of(&name).to_string();
+        if self.table(&name).is_some() || self.relation(&schema, bare(&name)) {
+            if t.if_not_exists {
+                notices.push(format!("relation \"{name}\" already exists, skipping"));
+                return Ok(notices);
+            }
+            return Err(Error::new(format!("relation \"{name}\" already exists")));
+        }
+        if let Some(k) = self.type_named(&name) {
+            return Err(Error::new(format!("type \"{name}\" already exists, a {k}")));
+        }
+        let mut columns: Vec<Column> = Vec::new();
+        let mut keys: Vec<KeySpec> = Vec::new();
+        // Each CHECK: its name where written, its expression, NOT ENFORCED, and the column it is
+        // written on.
+        let mut checks: Vec<(Option<String>, Expr, bool)> = Vec::new();
+        let mut excludes: Vec<sqlparser::ast::ExcludeConstraint> = Vec::new();
+        let mut serials: Vec<(String, SequenceType)> = Vec::new();
+        let mut identities: Vec<(String, SequenceType, bool, Vec<SequenceOption>)> = Vec::new();
+        for c in &t.columns {
+            let cname = ident(&c.name);
+            let cwhat = format!("{name}.{cname}");
+            if columns.iter().any(|x| x.name == cname) {
+                return Err(Error::new(format!(
+                    "column \"{cname}\" specified more than once"
+                )));
+            }
+            let x = match extras.iter().position(|(n, _)| *n == cname) {
+                Some(i) => extras.remove(i).1,
+                None => ColumnExtras::default(),
+            };
+            let serial = match &c.data_type {
+                DataType::Custom(n, args) if args.is_empty() => match object_name(n).as_str() {
+                    "serial" | "serial4" => Some(SequenceType::Int4),
+                    "smallserial" | "serial2" => Some(SequenceType::Int2),
+                    "bigserial" | "serial8" => Some(SequenceType::Int8),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let (ty, domain) = match serial {
+                Some(s) => (s.column(), None),
+                None => self.held(&c.data_type, &cwhat)?,
+            };
+            let mut col = Column {
+                name: cname.clone(),
+                ty,
+                not_null: false,
+                default: None,
+                generated: None,
+                identity: None,
+                collation: None,
+                domain,
+                library: None,
+            };
+            let mut nullness: Option<bool> = None;
+            for o in &c.options {
+                let given = o.name.as_ref().map(ident);
+                match &o.option {
+                    ColumnOption::NotNull | ColumnOption::Null => {
+                        let not = matches!(o.option, ColumnOption::NotNull);
+                        if nullness.is_some_and(|n| n != not) {
+                            return Err(Error::new(format!(
+                                "conflicting NULL/NOT NULL declarations for column \"{cname}\" of table \"{name}\""
+                            )));
+                        }
+                        nullness = Some(not);
+                        col.not_null |= not;
+                    }
+                    ColumnOption::Default(e) => {
+                        if col.default.is_some() {
+                            return Err(Error::new(format!(
+                                "multiple default values specified for column \"{cname}\" of table \"{name}\""
+                            )));
+                        }
+                        col.default = Some(e.clone());
+                    }
+                    ColumnOption::PrimaryKey(p) => keys.push(KeySpec {
+                        name: given.or_else(|| p.name.as_ref().map(ident)),
+                        primary: true,
+                        columns: vec![cname.clone()],
+                        include: Vec::new(),
+                        nulls_distinct: true,
+                        deferrable: deferrable(p.characteristics.as_ref(), &cwhat)?,
+                        without_overlaps: false,
+                    }),
+                    ColumnOption::Unique(u) => keys.push(KeySpec {
+                        name: given.or_else(|| u.name.as_ref().map(ident)),
+                        primary: false,
+                        columns: vec![cname.clone()],
+                        include: Vec::new(),
+                        nulls_distinct: x.unique_nulls_distinct.unwrap_or(true),
+                        deferrable: deferrable(u.characteristics.as_ref(), &cwhat)?,
+                        without_overlaps: false,
+                    }),
+                    ColumnOption::Check(k) => {
+                        if k.no_inherit {
+                            notices.push(format!(
+                                "{cwhat}: NO INHERIT is read, and does nothing: no table of a \
+                                 snail inherits"
+                            ));
+                        }
+                        checks.push((
+                            given.or_else(|| k.name.as_ref().map(ident)),
+                            (*k.expr).clone(),
+                            k.enforced != Some(false),
+                        ));
+                    }
+                    ColumnOption::Collation(n) => {
+                        let collation = object_name(n);
+                        if !collatable(ty) {
+                            return Err(Error::new(format!(
+                                "{cwhat}: COLLATE {collation} on a column that is not text"
+                            )));
+                        }
+                        if !self.kept {
+                            match crate::catalog::collation_casing(&collation, &self.collations) {
+                                Ok(_) => {}
+                                Err(_) if !cfg!(feature = "collations") => {
+                                    return Err(Error::new(format!(
+                                        "{cwhat}: COLLATE {collation}: {}",
+                                        crate::catalog::NOT_HELD
+                                    )))
+                                }
+                                Err(e) => return Err(Error::new(format!("{cwhat}: {e}"))),
+                            }
+                        }
+                        col.library = crate::catalog::library_spec(&collation, &self.collations);
+                        col.collation = Some(collation);
+                    }
+                    ColumnOption::ForeignKey(_) => {
+                        return Err(Error::new(format!(
+                            "{cwhat}: a FOREIGN KEY is not held yet"
+                        )))
+                    }
+                    other => {
+                        return Err(Error::new(format!(
+                            "{cwhat}: the option {other} is not read"
+                        )))
+                    }
+                }
+            }
+            if let Some(s) = serial {
+                if col.default.is_some() {
+                    return Err(Error::new(format!(
+                        "multiple default values specified for column \"{cname}\" of table \"{name}\""
+                    )));
+                }
+                col.not_null = true;
+                serials.push((cname.clone(), s));
+            }
+            if let Some((always, options)) = x.identity {
+                if col.default.is_some() {
+                    return Err(Error::new(format!(
+                        "both default and identity specified for column \"{cname}\" of table \"{name}\""
+                    )));
+                }
+                let s = match ty {
+                    ColumnType::Int2 => SequenceType::Int2,
+                    ColumnType::Int4 => SequenceType::Int4,
+                    ColumnType::Int8 => SequenceType::Int8,
+                    _ => {
+                        return Err(Error::new(format!(
+                            "{cwhat}: identity column type must be smallint, integer, or bigint"
+                        )))
+                    }
+                };
+                col.not_null = true;
+                identities.push((cname.clone(), s, always, options));
+            }
+            if let Some(g) = x.generated {
+                if col.default.is_some() {
+                    return Err(Error::new(format!(
+                        "both default and generation expression specified for column \"{cname}\" of table \"{name}\""
+                    )));
+                }
+                if !identities.iter().all(|(n, ..)| *n != cname) {
+                    return Err(Error::new(format!(
+                        "both identity and generation expression specified for column \"{cname}\" of table \"{name}\""
+                    )));
+                }
+                col.generated = Some(g);
+            }
+            columns.push(col);
+        }
+        // The table's PRIMARY KEYs and UNIQUEs, counted in the order written.
+        let mut table_keys = 0;
+        let mut overlapping = || {
+            table_keys += 1;
+            without_overlaps.contains(&(table_keys - 1))
+        };
+        for k in &t.constraints {
+            match k {
+                TableConstraint::PrimaryKey(p) => keys.push(KeySpec {
+                    name: p.name.as_ref().map(ident),
+                    primary: true,
+                    columns: key_columns(&p.columns, &name)?,
+                    include: p.include.iter().map(ident).collect(),
+                    nulls_distinct: true,
+                    deferrable: deferrable(p.characteristics.as_ref(), &name)?,
+                    without_overlaps: overlapping(),
+                }),
+                TableConstraint::Unique(u) => {
+                    if u.index_name.is_some()
+                        || u.index_type.is_some()
+                        || !u.index_options.is_empty()
+                    {
+                        return Err(Error::new(format!(
+                            "{name}: the constraint {k} is not read"
+                        )));
+                    }
+                    keys.push(KeySpec {
+                        name: u.name.as_ref().map(ident),
+                        primary: false,
+                        columns: key_columns(&u.columns, &name)?,
+                        include: u.include.iter().map(ident).collect(),
+                        nulls_distinct: u.nulls_distinct != NullsDistinctOption::NotDistinct,
+                        deferrable: deferrable(u.characteristics.as_ref(), &name)?,
+                        without_overlaps: overlapping(),
+                    })
+                }
+                TableConstraint::Check(c) => {
+                    if c.no_inherit {
+                        notices.push(format!(
+                            "{name}: NO INHERIT is read, and does nothing: no table of a snail \
+                             inherits"
+                        ));
+                    }
+                    checks.push((
+                        c.name.as_ref().map(ident),
+                        (*c.expr).clone(),
+                        c.enforced != Some(false),
+                    ))
+                }
+                TableConstraint::ForeignKey(_) => {
+                    return Err(Error::new(format!("{name}: a FOREIGN KEY is not held yet")))
+                }
+                TableConstraint::Exclude(x) => excludes.push(x.clone()),
+                other => {
+                    return Err(Error::new(format!(
+                        "{name}: the constraint {other} is not read"
+                    )))
+                }
+            }
+        }
+        if keys.iter().filter(|k| k.primary).count() > 1 {
+            return Err(Error::new(format!(
+                "multiple primary keys for table \"{name}\" are not allowed"
+            )));
+        }
+        // The draft's own view of the table, so that the columns' defaults and the sequences their
+        // serials and identities make are checked against it.
+        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+        let column_index = |n: &str| names.iter().position(|c| c == n);
+        for k in &keys {
+            for n in k.columns.iter().chain(&k.include) {
+                let Some(i) = column_index(n) else {
+                    return Err(Error::new(format!(
+                        "column \"{n}\" named in key does not exist"
+                    )));
+                };
+                if columns[i].is_virtual() {
+                    return Err(Error::new(format!(
+                        "{name}.{n}: a key on a virtual generated column is not supported"
+                    )));
+                }
+            }
+            if k.without_overlaps {
+                let last = k.columns.last().expect("a key names a column");
+                let ty = columns[column_index(last).unwrap()].ty;
+                if !crate::spans::is_period(ty) {
+                    return Err(Error::new(format!(
+                        "column \"{last}\" in WITHOUT OVERLAPS is not a range or multirange type"
+                    )));
+                }
+                if k.columns.len() < 2 {
+                    return Err(Error::new(
+                        "constraint using WITHOUT OVERLAPS needs at least two columns",
+                    ));
+                }
+            }
+        }
+        for k in keys.iter().filter(|k| k.primary) {
+            for n in &k.columns {
+                let i = column_index(n).unwrap();
+                columns[i].not_null = true;
+            }
+        }
+        for col in &columns {
+            if let Some(g) = &col.generated {
+                for r in references(&g.expr) {
+                    match columns.iter().find(|c| c.name == r) {
+                        None => {
+                            return Err(Error::new(format!(
+                                "{name}.{}: column \"{r}\" does not exist",
+                                col.name
+                            )))
+                        }
+                        Some(c) if c.generated.is_some() => {
+                            return Err(Error::new(format!(
+                                "{name}.{}: cannot use generated column \"{r}\" in column \
+                                 generation expression",
+                                col.name
+                            )))
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        for (_, e, _) in &checks {
+            for r in references(e) {
+                if !columns.iter().any(|c| c.name == r) {
+                    return Err(Error::new(format!("{name}: column \"{r}\" does not exist")));
+                }
+            }
+        }
+        // The sequences, then the defaults that read them.
+        let mut next = self.clone();
+        next.tables.push(Declared {
+            name: name.clone(),
+            columns: columns.clone(),
+            primary: None,
+            uniques: Vec::new(),
+            checks: Vec::new(),
+            indexes: Vec::new(),
+            clustered: None,
+            foreign_keys: Vec::new(),
+        });
+        for (cname, s) in serials {
+            let seq = next.column_sequence(&name, &cname, s, &[], false)?;
+            let i = columns.iter().position(|c| c.name == cname).unwrap();
+            columns[i].default = Some(nextval_expr(&seq));
+        }
+        for (cname, s, always, options) in identities {
+            let seq = next.column_sequence(&name, &cname, s, &options, true)?;
+            let i = columns.iter().position(|c| c.name == cname).unwrap();
+            columns[i].identity = Some(Identity {
+                always,
+                sequence: seq,
+            });
+        }
+        for col in &columns {
+            if let Some(e) = &col.default {
+                next.check_default(e, col.ty, &format!("column \"{}\"", col.name))?;
+            }
+        }
+        // The keys, named as PostgreSQL names them: the primary key first, then each UNIQUE in the
+        // order written, one written twice made once.
+        keys.sort_by_key(|k| !k.primary);
+        let mut made: Vec<Keyed> = Vec::new();
+        for k in keys {
+            let levels: Vec<Level> = k
+                .columns
+                .iter()
+                .map(|n| Level::Column(column_index(n).unwrap()))
+                .collect();
+            let include: Vec<usize> = k.include.iter().map(|n| column_index(n).unwrap()).collect();
+            let method = if k.without_overlaps {
+                Method::Gist
+            } else {
+                Method::Btree
+            };
+            if let Some(prior) = made.iter_mut().find(|m| {
+                m.levels == levels
+                    && m.include == include
+                    && m.nulls_distinct == k.nulls_distinct
+                    && m.constraint.as_ref().map(|c| c.deferrable) == Some(k.deferrable)
+                    && m.method == method
+            }) {
+                if let Some(c) = prior.constraint.as_mut() {
+                    c.primary |= k.primary;
+                }
+                continue;
+            }
+            let kname = match &k.name {
+                Some(n) => {
+                    if next.relation(&schema, n) || made.iter().any(|m| &m.name == n) {
+                        return Err(Error::new(format!("relation \"{n}\" already exists")));
+                    }
+                    n.clone()
+                }
+                None => {
+                    // PostgreSQL names a key for its columns and those it includes.
+                    let all: Vec<String> = k.columns.iter().chain(&k.include).cloned().collect();
+                    let addition = name_addition(&all);
+                    choose(
+                        bare(&name),
+                        if k.primary { None } else { Some(&addition) },
+                        if k.primary { "pkey" } else { "key" },
+                        &|n| {
+                            next.relation(&schema, n)
+                                || next.constraint(&schema, n)
+                                || made.iter().any(|m| m.name == n)
+                        },
+                    )
+                }
+            };
+            // A key WITHOUT OVERLAPS is an EXCLUDE on GiST: `=` on each column but its last, `&&`
+            // on its last, as PostgreSQL's ComputeIndexAttrs finds them in each column's operator
+            // class.
+            let (opclasses, exclusion) = if k.without_overlaps {
+                let mut opclasses = Vec::new();
+                let mut operators = Vec::new();
+                for (i, l) in levels.iter().enumerate() {
+                    let ty = columns[l.column()].ty;
+                    let op = crate::methods::opclass(Method::Gist, ty, None)?;
+                    let operator = if i + 1 == levels.len() { "&&" } else { "=" };
+                    if crate::methods::exclusion_operator(Method::Gist, &op, ty, operator).is_err()
+                    {
+                        return Err(Error::new(format!(
+                            "could not identify an equality operator for type {}",
+                            crate::methods::bare_name(ty)
+                        )));
+                    }
+                    if !crate::methods::held(Method::Gist, &op) {
+                        return Err(Error::new(format!(
+                            "{name}: a key WITHOUT OVERLAPS on {}: USING gist with the operator \
+                             class {op} is not held yet",
+                            columns[l.column()].name
+                        )));
+                    }
+                    opclasses.push(op);
+                    operators.push(operator.to_string());
+                }
+                let exclusion = crate::catalog::Exclusion {
+                    operators,
+                    deferrable: k.deferrable,
+                };
+                (opclasses, Some(exclusion))
+            } else {
+                let opclasses = levels
+                    .iter()
+                    .map(|l| columns[l.column()].ty.default_opclass().to_string())
+                    .collect();
+                (opclasses, None)
+            };
+            made.push(Keyed {
+                name: kname,
+                method,
+                predicate: None,
+                predicate_columns: Vec::new(),
+                // A key WITHOUT OVERLAPS refuses what overlaps, the same key among it, by its
+                // EXCLUDE.
+                unique: exclusion.is_none(),
+                exclusion,
+                nulls_first: vec![false; levels.len()],
+                desc: vec![false; levels.len()],
+                keys: k.columns.clone(),
+                opclasses,
+                levels,
+                include,
+                nulls_distinct: k.nulls_distinct,
+                options: Vec::new(),
+                constraint: Some(KeyConstraint {
+                    primary: k.primary,
+                    deferrable: k.deferrable,
+                }),
+            });
+        }
+        let mut used: Vec<String> = Vec::new();
+        let mut table_checks = Vec::new();
+        for (given, expr, enforced) in checks {
+            let n = match given {
+                Some(n) => {
+                    if used.contains(&n) || table_checks.iter().any(|c: &Check| c.name == n) {
+                        return Err(Error::new(format!(
+                            "constraint \"{n}\" for relation \"{name}\" already exists"
+                        )));
+                    }
+                    n
+                }
+                None => {
+                    let refs = references(&expr);
+                    let col = match refs.as_slice() {
+                        [one] => Some(one.as_str()),
+                        _ => None,
+                    };
+                    choose(bare(&name), col, "check", &|n| {
+                        next.constraint(&schema, n)
+                            || made.iter().any(|m| m.name == n)
+                            || used.iter().any(|u| u == n)
+                    })
+                }
+            };
+            used.push(n.clone());
+            // PostgreSQL marks a CHECK NOT ENFORCED never validated.
+            table_checks.push(Check {
+                name: n,
+                expr,
+                enforced,
+                valid: enforced,
+            });
+        }
+        for n in &used {
+            next.check_names.push(qualified(&schema, n));
+        }
+        let d = next.tables.last_mut().unwrap();
+        d.columns = columns;
+        let mut made = made.into_iter();
+        let first = made.next();
+        match first {
+            Some(k) if k.constraint.as_ref().is_some_and(|c| c.primary) => {
+                d.primary = Some(k);
+                d.uniques = made.collect();
+            }
+            Some(k) => {
+                d.uniques = std::iter::once(k).chain(made).collect();
+            }
+            None => {}
+        }
+        d.checks = table_checks;
+        for x in excludes {
+            notices.extend(next.exclude(&name, &x)?);
+        }
+        // The foreign keys, named as PostgreSQL names them, in the order written: once the table's
+        // own keys and EXCLUDEs are made, so that it may reference itself. Each is valid, the table
+        // being empty.
+        for r in fks {
+            let k = next.reference(&name, r, true)?;
+            parting(&name, &next.table(&name).unwrap().foreign_keys, &k)?;
+            next.check_names.push(qualified(&schema, &k.name));
+            next.table_mut(&name).unwrap().foreign_keys.push(k);
+        }
+        *self = next;
+        Ok(notices)
+    }
+
+    /// An EXCLUDE constraint of a table: the index of its method that stands for it, read as its
+    /// CREATE INDEX would be, each element's operator commutative and of its operator class.
+    fn exclude(
+        &mut self,
+        table: &str,
+        x: &sqlparser::ast::ExcludeConstraint,
+    ) -> Result<Vec<String>> {
+        let schema = schema_of(table).to_string();
+        let method = match &x.index_method {
+            None => Method::Btree,
+            Some(m) => {
+                let m = ident(m).to_lowercase();
+                Method::of_name(&m)
+                    .ok_or_else(|| Error::new(format!("access method \"{m}\" does not exist")))?
+            }
+        };
+        let am = method.name();
+        if matches!(method, Method::Gin | Method::Brin) {
+            return Err(Error::new(format!(
+                "access method \"{am}\" does not support exclusion constraints"
+            )));
+        }
+        let keys: Vec<Expr> = x
+            .elements
+            .iter()
+            .map(|e| e.column.column.expr.clone())
+            .collect();
+        let name = match &x.name {
+            Some(n) => ident(n),
+            None => {
+                let addition = name_addition(&key_names(&keys));
+                choose(bare(table), Some(&addition), "excl", &|n| {
+                    self.relation(&schema, n) || self.constraint(&schema, n)
+                })
+            }
+        };
+        let deferrable = deferrable(x.characteristics.as_ref(), &name)?;
+        let mut text = format!(
+            "CREATE INDEX \"{}\" ON {table} USING {am} ({})",
+            name.replace('"', "\"\""),
+            x.elements
+                .iter()
+                .map(|e| e.column.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if !x.include.is_empty() {
+            let include: Vec<String> = x.include.iter().map(|i| i.to_string()).collect();
+            text.push_str(&format!(" INCLUDE ({})", include.join(", ")));
+        }
+        if let Some(p) = &x.where_clause {
+            text.push_str(&format!(" WHERE ({p})"));
+        }
+        let tokens = statements(&text)?.into_iter().next().unwrap_or_default();
+        let notices = self.create_index(&tokens)?;
+        let t = self.table_mut(table).unwrap();
+        let columns = t.columns.clone();
+        let k = t.indexes.last_mut().unwrap();
+        let mut operators = Vec::new();
+        for (i, e) in x.elements.iter().enumerate() {
+            let op = e.operator.to_string();
+            let ty = columns[k.levels[i].column()].ty;
+            crate::methods::exclusion_operator(method, &k.opclasses[i], ty, &op)?;
+            operators.push(op);
+        }
+        k.exclusion = Some(crate::catalog::Exclusion {
+            operators,
+            deferrable,
+        });
+        Ok(notices)
+    }
+
+    /// A foreign key of the table `child` as written, its columns and its parent's key found: the
+    /// parent a table the draft holds, the child itself among them. `made` where the child is made
+    /// by the statement, so that NOT VALID has nothing to pass over.
+    fn reference(&self, child: &str, r: KeyReference, made: bool) -> Result<ForeignKey> {
+        let t = self.table(child).expect("the child the draft holds");
+        let schema = schema_of(child);
+        let column_of = |d: &Declared, n: &str| -> Result<usize> {
+            d.columns.iter().position(|c| c.name == n).ok_or_else(|| {
+                Error::new(format!(
+                    "column \"{n}\" referenced in foreign key constraint does not exist"
+                ))
+            })
+        };
+        let columns: Vec<usize> = r
+            .columns
+            .iter()
+            .map(|n| column_of(t, n))
+            .collect::<Result<_>>()?;
+        let parent = self
+            .table(&r.parent)
+            .ok_or_else(|| Error::new(format!("relation \"{}\" does not exist", r.parent)))?;
+        let pname = bare(&parent.name);
+        let with_period = r.period || r.parent_period;
+        let referenced_only = || {
+            Error::new(
+                "foreign key uses PERIOD on the referenced table but not the referencing table",
+            )
+        };
+        if with_period && !r.period {
+            return Err(referenced_only());
+        }
+        // The key referenced: the primary key where no columns are written, else the first unique
+        // key on those columns, as PostgreSQL's transformFkeyCheckAttrs finds it; with PERIOD, the
+        // first EXCLUDE, a key WITHOUT OVERLAPS among them, whose last column is the PERIOD.
+        let (key, parent_columns) = match &r.parent_columns {
+            None => {
+                let p = parent.primary.as_ref().ok_or_else(|| {
+                    Error::new(format!(
+                        "there is no primary key for referenced table \"{pname}\""
+                    ))
+                })?;
+                if p.constraint.as_ref().is_some_and(|k| k.deferrable) {
+                    return Err(Error::new(format!(
+                        "cannot use a deferrable primary key for referenced table \"{pname}\""
+                    )));
+                }
+                if p.exclusion.is_some() && !r.period {
+                    return Err(referenced_only());
+                }
+                (p, p.levels.iter().map(|l| l.column()).collect::<Vec<_>>())
+            }
+            Some(names) => {
+                let wanted: Vec<usize> = names
+                    .iter()
+                    .map(|n| column_of(parent, n))
+                    .collect::<Result<_>>()?;
+                if dedup(wanted.iter().copied()).len() != wanted.len() {
+                    return Err(Error::new(
+                        "foreign key referenced-columns list must not contain duplicates",
+                    ));
+                }
+                if with_period && !r.parent_period {
+                    return Err(Error::new(
+                        "foreign key uses PERIOD on the referencing table but not the referenced \
+                         table",
+                    ));
+                }
+                let mut deferrable = false;
+                let mut found = None;
+                let candidate = |k: &&Keyed| {
+                    k.predicate.is_none()
+                        && if with_period {
+                            k.exclusion.is_some()
+                        } else {
+                            k.unique || (k.exclusion.is_some() && k.constraint.is_some())
+                        }
+                };
+                for k in parent.keys().filter(candidate) {
+                    let mut on: Vec<usize> = Vec::new();
+                    for l in &k.levels {
+                        match l {
+                            Level::Column(c) => on.push(*c),
+                            Level::MonthUtc(_) => on.clear(),
+                        }
+                    }
+                    let mut a = on.clone();
+                    let mut b = wanted.clone();
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    if on.len() != k.levels.len() || a != b {
+                        continue;
+                    }
+                    if with_period && on.last() != wanted.last() {
+                        continue;
+                    }
+                    if k.constraint.as_ref().is_some_and(|c| c.deferrable) {
+                        deferrable = true;
+                        continue;
+                    }
+                    found = Some(k);
+                    break;
+                }
+                match found {
+                    Some(k) => (k, wanted),
+                    None if deferrable => {
+                        return Err(Error::new(format!(
+                            "cannot use a deferrable unique constraint for referenced table \
+                             \"{pname}\""
+                        )))
+                    }
+                    None => {
+                        return Err(Error::new(format!(
+                            "there is no unique constraint matching given keys for referenced \
+                             table \"{pname}\""
+                        )))
+                    }
+                }
+            }
+        };
+        if key.exclusion.is_some() && !with_period {
+            return Err(Error::new(
+                "foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS",
+            ));
+        }
+        if r.period {
+            for (when, (code, _)) in [("ON UPDATE", &r.on_update), ("ON DELETE", &r.on_delete)] {
+                if *code != 'a' {
+                    return Err(Error::new(format!(
+                        "unsupported {when} action for foreign key constraint using PERIOD"
+                    )));
+                }
+            }
+        }
+        if columns.len() != parent_columns.len() {
+            return Err(Error::new(
+                "number of referencing and referenced columns for foreign key disagree",
+            ));
+        }
+        // A PERIOD is compared by its key's `&&`, and is a range or a multirange.
+        if with_period {
+            let last = key.opclasses.len() - 1;
+            if key.method != Method::Gist
+                || crate::methods::exclusion_operator(
+                    key.method,
+                    &key.opclasses[last],
+                    parent.columns[key.levels[last].column()].ty,
+                    "&&",
+                )
+                .is_err()
+            {
+                return Err(Error::new(
+                    "could not identify an overlaps operator for foreign key",
+                ));
+            }
+        }
+        let name = match &r.name {
+            Some(n) => {
+                let own = t
+                    .keys()
+                    .filter(|k| k.constraint.is_some())
+                    .map(|k| k.name.as_str())
+                    .chain(t.checks.iter().map(|k| k.name.as_str()))
+                    .chain(t.foreign_keys.iter().map(|k| k.name.as_str()));
+                if own.into_iter().any(|x| x == n) {
+                    return Err(Error::new(format!(
+                        "constraint \"{n}\" for relation \"{}\" already exists",
+                        bare(child)
+                    )));
+                }
+                n.clone()
+            }
+            None => choose(
+                bare(child),
+                Some(&name_addition(&r.columns)),
+                "fkey",
+                &|n| self.constraint(schema, n) || t.foreign_keys.iter().any(|k| k.name == n),
+            ),
+        };
+        for (&c, &p) in columns.iter().zip(&parent_columns) {
+            let (a, b) = (t.columns[c].ty, parent.columns[p].ty);
+            if !comparable(a, b) {
+                return Err(Error::new(format!(
+                    "foreign key constraint \"{name}\" cannot be implemented: key columns \"{}\" \
+                     of the referencing table and \"{}\" of the referenced table are of types {} \
+                     and {}, and the snail compares a reference with a key of its own type only, \
+                     an integer with any integer",
+                    t.columns[c].name,
+                    parent.columns[p].name,
+                    a.pg_name(),
+                    b.pg_name()
+                )));
+            }
+        }
+        if with_period {
+            let p = parent_columns[parent_columns.len() - 1];
+            if !crate::spans::is_period(parent.columns[p].ty) {
+                return Err(Error::new(
+                    "invalid type for PERIOD part of foreign key: only range and multirange are \
+                     supported",
+                ));
+            }
+        }
+        let action = |(code, listed): (char, Vec<String>)| -> Result<Action> {
+            let mut set: Vec<usize> = Vec::new();
+            for n in &listed {
+                match column_of(t, n) {
+                    Ok(c) if columns.contains(&c) => {
+                        if !set.contains(&c) {
+                            set.push(c);
+                        }
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "column \"{n}\" referenced in ON DELETE SET action must be part of \
+                             foreign key"
+                        )))
+                    }
+                }
+            }
+            Ok(match code {
+                'r' => Action::Restrict,
+                'c' => Action::Cascade,
+                'n' => Action::SetNull(set),
+                'd' => Action::SetDefault(set),
+                _ => Action::NoAction,
+            })
+        };
+        let on_delete = action(r.on_delete)?;
+        let on_update = action(r.on_update)?;
+        for &c in &columns {
+            match &t.columns[c].generated {
+                Some(g) if !g.stored => {
+                    return Err(Error::new(
+                        "foreign key constraints on virtual generated columns are not supported",
+                    ))
+                }
+                Some(_) => {
+                    for (when, a) in [("ON UPDATE", &on_update), ("ON DELETE", &on_delete)] {
+                        let refused = match a {
+                            Action::SetNull(_) | Action::SetDefault(_) => true,
+                            Action::Cascade => when == "ON UPDATE",
+                            _ => false,
+                        };
+                        if refused {
+                            return Err(Error::new(format!(
+                                "invalid {when} action for foreign key constraint containing \
+                                 generated column"
+                            )));
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(ForeignKey {
+            name,
+            columns,
+            parent: parent.name.clone(),
+            parent_columns,
+            key: key.name.clone(),
+            full: r.full,
+            on_delete,
+            on_update,
+            deferrable: r.deferrable,
+            deferred: r.deferred,
+            enforced: r.enforced,
+            valid: r.enforced && (made || !r.not_valid),
+            period: with_period,
+        })
+    }
+
+    fn create_index(&mut self, tokens: &[Token]) -> Result<Vec<String>> {
+        let mut notices = Vec::new();
+        let (kept, params) = index_extras(tokens)?;
+        let st = Parser::new(&PostgreSqlDialect {})
+            .with_tokens(kept.clone())
+            .parse_statement()?;
+        let Statement::CreateIndex(i) = &st else {
+            return Err(Error::new(
+                "CREATE INDEX: sqlparser reads another statement",
+            ));
+        };
+        let table_name = object_name(&i.table_name);
+        let shown = i
+            .name
+            .as_ref()
+            .map(object_name)
+            .unwrap_or_else(|| format!("an index on {table_name}"));
+        read_as_written(&kept, &st, &format!("CREATE INDEX {shown}"))?;
+        let schema = schema_of(&table_name).to_string();
+        let functions = self.functions.clone();
+        let t = self.table(&table_name).ok_or_else(|| {
+            Error::new(format!(
+                "{shown} is on {table_name}, which the DDL does not create"
+            ))
+        })?;
+        if i.r#async || !i.index_options.is_empty() || !i.alter_options.is_empty() {
+            return Err(Error::new(format!("{shown}: {st} is not read")));
+        }
+        let method = match &i.using {
+            None => Method::Btree,
+            Some(m) => {
+                let m = m.to_string().to_lowercase();
+                Method::of_name(&m)
+                    .ok_or_else(|| Error::new(format!("access method \"{m}\" does not exist")))?
+            }
+        };
+        let am = method.name();
+        if i.unique && !method.unique() {
+            return Err(Error::new(format!(
+                "access method \"{am}\" does not support unique indexes"
+            )));
+        }
+        if !i.include.is_empty() && !method.includes() {
+            return Err(Error::new(format!(
+                "access method \"{am}\" does not support included columns"
+            )));
+        }
+        if i.columns.len() > 1 && !method.several_keys() {
+            return Err(Error::new(format!(
+                "access method \"{am}\" does not support multicolumn indexes"
+            )));
+        }
+        let (predicate, predicate_columns) = match &i.predicate {
+            None => (None, Vec::new()),
+            Some(p) => {
+                // The predicate is read as a question's WHERE on the table alone.
+                let alone = Catalog {
+                    ddl: String::new(),
+                    tables: vec![Table {
+                        name: t.name.clone(),
+                        columns: t.columns.clone(),
+                        orders: Vec::new(),
+                        checks: Vec::new(),
+                        release: crate::regs::LATEST,
+                        foreign_keys: Vec::new(),
+                        monetary: crate::monetary::Monetary::C,
+                        format: crate::file::FORMAT,
+                    }],
+                    functions: self.functions.clone(),
+                    types: self.types.clone(),
+                    domains: self.domains.clone(),
+                    sequences: self.sequences.clone(),
+                    collations: self.collations.clone(),
+                    release: crate::regs::LATEST,
+                    monetary: crate::monetary::Monetary::C,
+                };
+                let text = p.to_string();
+                let read = crate::read::partial::Predicate::read(&alone, &alone.tables[0], &text)
+                    .map_err(
+                    |e| {
+                        Error::new(format!(
+                            "{shown}: its predicate, WHERE {text}, is read only as comparisons of \
+                             its columns with values, IS NULL and IS NOT NULL, and the truth tests: \
+                             {e}"
+                        ))
+                    })?;
+                (Some(text), read.columns())
+            }
+        };
+        let mut levels = Vec::new();
+        let mut desc = Vec::new();
+        let mut nulls_first = Vec::new();
+        let mut opclasses = Vec::new();
+        let mut keys: Vec<Expr> = Vec::new();
+        for (n, c) in i.columns.iter().enumerate() {
+            let s = shape(
+                &c.column.expr,
+                &table_name,
+                None,
+                &t.columns,
+                &functions,
+                &[],
+            )
+            .map_err(|e| Error::new(format!("{shown}: {e}")))?;
+            if let Shape::Column(k) = s {
+                if t.columns[k].is_virtual() {
+                    return Err(Error::new(format!(
+                        "{shown}: indexes on virtual generated columns are not supported"
+                    )));
+                }
+            }
+            let d = match &c.column.options.sort {
+                None | Some(OrderBySort::Asc) => false,
+                Some(OrderBySort::Desc) => true,
+                Some(OrderBySort::Using(other)) => {
+                    return Err(Error::new(format!(
+                        "{shown}: {} USING {other} is not read",
+                        c.column.expr
+                    )))
+                }
+            };
+            let default = match s {
+                Shape::Column(k) => t.columns[k].ty.default_opclass(),
+                Shape::Clock(_) => "timestamp_ops",
+                Shape::MonthUtc(_) => "int2_ops",
+            };
+            let key_type = match s {
+                Shape::Column(k) => t.columns[k].ty,
+                Shape::Clock(_) => ColumnType::Timestamp(None),
+                Shape::MonthUtc(_) => ColumnType::Int2,
+            };
+            let named = c.operator_class.as_ref().map(|o| {
+                let o = object_name(o);
+                o.strip_prefix("pg_catalog.").unwrap_or(&o).to_string()
+            });
+            let op = match &c.operator_class {
+                _ if method != Method::Btree => {
+                    crate::methods::opclass(method, key_type, named.as_deref())?
+                }
+                None => default.to_string(),
+                Some(o) => {
+                    let o = object_name(o);
+                    let o = o.strip_prefix("pg_catalog.").unwrap_or(&o).to_string();
+                    let text = matches!(s, Shape::Column(k) if t.columns[k].ty.is_text());
+                    let bpchar = matches!(s, Shape::Column(k) if matches!(t.columns[k].ty, ColumnType::Bpchar(_)));
+                    if o != default
+                        && !(text && TEXT_OPCLASSES.contains(&o.as_str()))
+                        && !(bpchar && o == "bpchar_pattern_ops")
+                    {
+                        return Err(Error::new(format!(
+                            "{shown}: the operator class {o} is not read on {}",
+                            c.column.expr
+                        )));
+                    }
+                    o
+                }
+            };
+            if let Shape::Column(k) = s {
+                if t.columns[k].collated() && op.ends_with("_pattern_ops") {
+                    return Err(Error::new(format!(
+                        "{shown}: the operator class {op} orders {} by its bytes, which a column \
+                         under a library collation is not cut on",
+                        c.column.expr
+                    )));
+                }
+            }
+            if !method.orders() {
+                if c.column.options.sort.is_some() {
+                    return Err(Error::new(format!(
+                        "access method \"{am}\" does not support ASC/DESC options"
+                    )));
+                }
+                if c.column.options.nulls_first.is_some() {
+                    return Err(Error::new(format!(
+                        "access method \"{am}\" does not support NULLS FIRST/LAST options"
+                    )));
+                }
+            }
+            for (_, p) in params.iter().filter(|(k, _)| *k == n) {
+                crate::methods::opclass_params(method, &op, p)?;
+            }
+            if d {
+                notices.push(format!(
+                    "{shown}: {} DESC is held rising, its NULLs where PostgreSQL's index read \
+                     backwards holds them",
+                    c.column.expr
+                ));
+            }
+            nulls_first.push(c.column.options.nulls_first.unwrap_or(d) != d);
+            desc.push(d);
+            opclasses.push(op);
+            levels.push(level(s));
+            keys.push(c.column.expr.clone());
+        }
+        let mut include = Vec::new();
+        for c in &i.include {
+            let c = ident(c);
+            let k =
+                t.columns.iter().position(|x| x.name == c).ok_or_else(|| {
+                    Error::new(format!("{shown}: {table_name} has no column {c}"))
+                })?;
+            if t.columns[k].is_virtual() {
+                return Err(Error::new(format!(
+                    "{shown}: indexes on virtual generated columns are not supported"
+                )));
+            }
+            include.push(k);
+        }
+        let mut options = Vec::new();
+        for w in &i.with {
+            let (k, v) = match w {
+                Expr::BinaryOp {
+                    left,
+                    op: sqlparser::ast::BinaryOperator::Eq,
+                    right,
+                } => (left.to_string().to_lowercase(), right.to_string()),
+                other => return Err(Error::new(format!("{shown}: WITH ({other}) is not read"))),
+            };
+            let v = crate::methods::storage_param(method, &k, &v)
+                .map_err(|e| Error::new(format!("{shown}: {e}")))?;
+            if options.iter().any(|(x, _)| *x == k) {
+                return Err(Error::new(format!(
+                    "{shown}: parameter \"{k}\" specified more than once"
+                )));
+            }
+            options.push((k, v));
+        }
+        if !options.is_empty() {
+            notices.push(format!(
+                "{shown}: WITH ({}) is read, and does nothing: a snail's blocks are cut by their \
+                 counts",
+                options
+                    .iter()
+                    .map(|(k, v)| format!("{k} = {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if i.concurrently {
+            notices.push(format!(
+                "{shown}: CONCURRENTLY is read, and does nothing: a snail lays an index out in one \
+                 round"
+            ));
+        }
+        let name = match &i.name {
+            Some(n) => {
+                n.0.last()
+                    .map(|p| match p {
+                        ObjectNamePart::Identifier(id) => ident(id),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default()
+            }
+            None => {
+                let mut all = keys.clone();
+                all.extend(i.include.iter().map(|c| Expr::Identifier(c.clone())));
+                let addition = name_addition(&key_names(&all));
+                choose(bare(&table_name), Some(&addition), "idx", &|n| {
+                    self.relation(&schema, n)
+                })
+            }
+        };
+        if self.relation(&schema, &name) {
+            if i.if_not_exists {
+                notices.push(format!("relation \"{name}\" already exists, skipping"));
+                return Ok(notices);
+            }
+            return Err(Error::new(format!("relation \"{name}\" already exists")));
+        }
+        if let Some(o) = opclasses.iter().find(|o| !crate::methods::held(method, o)) {
+            return Err(Error::new(format!(
+                "{shown}: USING {am} with the operator class {o} is not held yet"
+            )));
+        }
+        let keyed = Keyed {
+            name,
+            method,
+            predicate,
+            predicate_columns,
+            exclusion: None,
+            levels,
+            include,
+            unique: i.unique,
+            nulls_first,
+            nulls_distinct: i.nulls_distinct != Some(false),
+            desc,
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            opclasses,
+            options,
+            constraint: None,
+        };
+        self.table_mut(&table_name).unwrap().indexes.push(keyed);
+        Ok(notices)
+    }
+
+    /// The tables, each given its order and its indexes; a table with no order is refused.
+    fn finish(&self) -> Vec<std::result::Result<Table, (String, Error)>> {
+        self.tables
+            .iter()
+            .map(|d| finish_table(d).map_err(|e| (d.name.clone(), e)))
+            .collect()
+    }
+}
+
+fn finish_table(d: &Declared) -> Result<Table> {
+    let name = &d.name;
+    let columns = &d.columns;
+    let all: Vec<usize> = (0..columns.len())
+        .filter(|&c| !columns[c].is_virtual())
+        .collect();
+    let mut strands: Vec<Keyed> = d.uniques.iter().chain(d.indexes.iter()).cloned().collect();
+    let ordered = match &d.clustered {
+        Some(c) if d.primary.as_ref().is_some_and(|p| &p.name == c) => d.primary.clone().unwrap(),
+        Some(c) => {
+            let pos = strands.iter().position(|s| &s.name == c).ok_or_else(|| {
+                Error::new(format!(
+                    "{name} is clustered on {c}, which is no index of it"
+                ))
+            })?;
+            // The order holds every column, so what its index includes adds nothing.
+            let mut s = strands.remove(pos);
+            s.unique = s.unique
+                || d.primary
+                    .as_ref()
+                    .is_some_and(|p| p.unique && p.levels == s.levels);
+            s
+        }
+        None => d.primary.clone().ok_or_else(|| {
+            Error::new(format!(
+                "{name} has no order: name one with CLUSTER ON, or give it a primary key"
+            ))
+        })?,
+    };
+    if d.clustered.is_some() {
+        if let Some(p) = &d.primary {
+            if p.levels != ordered.levels {
+                strands.insert(0, p.clone());
+            }
+        }
+    }
+    let key: Vec<usize> = dedup(ordered.levels.iter().map(|l| l.column()));
+    let mut orders = vec![Order {
+        name: ordered.name,
+        method: ordered.method,
+        levels: ordered.levels,
+        columns: all,
+        unique: ordered.unique,
+        table_order: true,
+        nulls_first: ordered.nulls_first,
+        nulls_distinct: ordered.nulls_distinct,
+        desc: ordered.desc,
+        keys: ordered.keys,
+        opclasses: ordered.opclasses,
+        include: ordered.include,
+        options: ordered.options,
+        constraint: ordered.constraint,
+        clustered: d.clustered.is_some(),
+        predicate: None,
+        exclusion: ordered.exclusion,
+    }];
+    for s in strands {
+        let held = dedup(
+            s.levels
+                .iter()
+                .map(|l| l.column())
+                .chain(s.include.iter().copied())
+                .chain(key.iter().copied())
+                .chain(s.predicate_columns.iter().copied()),
+        );
+        orders.push(Order {
+            name: s.name,
+            method: s.method,
+            levels: s.levels,
+            columns: held,
+            unique: s.unique,
+            table_order: false,
+            nulls_first: s.nulls_first,
+            nulls_distinct: s.nulls_distinct,
+            desc: s.desc,
+            keys: s.keys,
+            opclasses: s.opclasses,
+            include: s.include.clone(),
+            options: s.options,
+            constraint: s.constraint,
+            clustered: false,
+            predicate: s.predicate,
+            exclusion: s.exclusion,
+        });
+    }
+    for o in &orders {
+        // xid and cid have only a hash operator class, so PostgreSQL keys no B-tree on them.
+        let unordered = |l: &&Level| o.method == Method::Btree && !columns[l.column()].ty.ordered();
+        if let Some(l) = o.levels.iter().find(unordered) {
+            return Err(Error::new(format!(
+                "data type {} has no default operator class for access method \"btree\"",
+                columns[l.column()].ty.pg_name()
+            )));
+        }
+    }
+    Ok(Table {
+        name: name.clone(),
+        columns: columns.clone(),
+        orders,
+        checks: d.checks.clone(),
+        release: crate::regs::LATEST,
+        foreign_keys: d.foreign_keys.clone(),
+        monetary: crate::monetary::Monetary::C,
+        format: crate::file::FORMAT,
+    })
+}
+
+/// Whether a reference of type `a` is compared with a key of type `b` as the snail compares a key:
+/// of one type, an integer with any integer, text with text, a numeric with one of its scale.
+fn comparable(a: ColumnType, b: ColumnType) -> bool {
+    use ColumnType::*;
+    match (a, b) {
+        (Int2 | Int4 | Int8, Int2 | Int4 | Int8) | (Text(_), Text(_)) => true,
+        (Numeric { scale: x, .. }, Numeric { scale: y, .. }) => x == y,
+        _ => a == b,
+    }
+}
+
+fn dedup(items: impl Iterator<Item = usize>) -> Vec<usize> {
+    let mut out = Vec::new();
+    for i in items {
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// The names of a key's columns, each written plain.
+fn key_columns(columns: &[sqlparser::ast::IndexColumn], table: &str) -> Result<Vec<String>> {
+    columns
+        .iter()
+        .map(|c| match &c.column.expr {
+            Expr::Identifier(i) if c.operator_class.is_none() => Ok(ident(i)),
+            other => Err(Error::new(format!("{table}: a key on {other} is not read"))),
+        })
+        .collect()
+}
+
+/// Whether a key is DEFERRABLE; refused where it is INITIALLY DEFERRED, which checks it at the
+/// commit, or NOT ENFORCED, which PostgreSQL refuses on a key.
+fn deferrable(c: Option<&ConstraintCharacteristics>, what: &str) -> Result<bool> {
+    let Some(c) = c else { return Ok(false) };
+    if c.initially == Some(DeferrableInitial::Deferred) {
+        return Err(Error::new(format!(
+            "{what}: a key INITIALLY DEFERRED is not held: the snail checks a key at each \
+             statement's end"
+        )));
+    }
+    if c.enforced.is_some() {
+        return Err(Error::new(format!(
+            "{what}: a key is always enforced, so ENFORCED and NOT ENFORCED are not read on one"
+        )));
+    }
+    Ok(c.deferrable == Some(true))
+}
+
+fn truth(b: bool) -> String {
+    if b { "true" } else { "false" }.to_string()
+}
+
+/// Every fact of a catalog: its tables' columns, keys, CHECKs and indexes, and its types, domains,
+/// sequences and collations. An expression is given as written; the comparison reads both sides'
+/// alike.
+pub(crate) fn facts(c: &Catalog) -> Vec<Fact> {
+    let mut out = Vec::new();
+    let mut fact = |kind: &str, object: &str, fact: &str, value: String| {
+        out.push(Fact {
+            kind: kind.into(),
+            object: object.into(),
+            fact: fact.into(),
+            value,
+        })
+    };
+    for t in &c.tables {
+        fact("table", &t.name, "columns", t.columns.len().to_string());
+        for (i, col) in t.columns.iter().enumerate() {
+            let o = format!("{}.{}", t.name, col.name);
+            fact("column", &o, "position", (i + 1).to_string());
+            fact(
+                "column",
+                &o,
+                "type",
+                col.domain.clone().unwrap_or_else(|| col.ty.pg_name()),
+            );
+            fact("column", &o, "not_null", truth(col.not_null));
+            if let Some(d) = &col.default {
+                fact("column", &o, "default", d.to_string());
+            }
+            if let Some(g) = &col.generated {
+                let s = if g.stored { "stored" } else { "virtual" };
+                fact("column", &o, "generated", s.into());
+                fact("column", &o, "generation", g.expr.to_string());
+            }
+            if let Some(id) = &col.identity {
+                let s = if id.always { "always" } else { "by default" };
+                fact("column", &o, "identity", s.into());
+            }
+            if let Some(own) = collation_of(col.ty) {
+                fact(
+                    "column",
+                    &o,
+                    "collation",
+                    col.collation.clone().unwrap_or_else(|| own.into()),
+                );
+            }
+        }
+        let names = |levels: &[Level]| {
+            levels
+                .iter()
+                .map(|l| t.columns[l.column()].name.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for o in &t.orders {
+            let obj = format!("{}.{}", t.name, o.name);
+            if let Some(k) = &o.constraint {
+                let ty = if k.primary { "p" } else { "u" };
+                fact("constraint", &obj, "type", ty.into());
+                fact("constraint", &obj, "columns", names(&o.levels));
+                fact("constraint", &obj, "deferrable", truth(k.deferrable));
+                fact("constraint", &obj, "period", truth(o.without_overlaps()));
+                if !k.primary {
+                    fact(
+                        "constraint",
+                        &obj,
+                        "nulls_distinct",
+                        truth(o.nulls_distinct),
+                    );
+                }
+            }
+            fact("index", &obj, "method", o.method.name().into());
+            // PostgreSQL marks a key WITHOUT OVERLAPS's index unique, its EXCLUDE refusing the
+            // same key.
+            fact(
+                "index",
+                &obj,
+                "unique",
+                truth(o.unique || o.without_overlaps()),
+            );
+            fact(
+                "index",
+                &obj,
+                "primary",
+                truth(o.constraint.as_ref().is_some_and(|k| k.primary)),
+            );
+            fact("index", &obj, "keys", o.keys.join(","));
+            fact(
+                "index",
+                &obj,
+                "desc",
+                o.desc
+                    .iter()
+                    .map(|&d| truth(d))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            // PostgreSQL's NULLS FIRST is in the index's own direction; the order's, as its values
+            // lie rising.
+            fact(
+                "index",
+                &obj,
+                "nulls_first",
+                o.nulls_first
+                    .iter()
+                    .zip(&o.desc)
+                    .map(|(&f, &d)| truth(f != d))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            fact("index", &obj, "opclasses", o.opclasses.join(","));
+            let include: Vec<String> = o
+                .include
+                .iter()
+                .map(|&i| t.columns[i].name.clone())
+                .collect();
+            fact("index", &obj, "include", include.join(","));
+            fact(
+                "index",
+                &obj,
+                "options",
+                o.options
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            fact("index", &obj, "nulls_distinct", truth(o.nulls_distinct));
+            fact("index", &obj, "clustered", truth(o.clustered));
+        }
+        for k in &t.checks {
+            let obj = format!("{}.{}", t.name, k.name);
+            fact("constraint", &obj, "type", "c".into());
+            fact("constraint", &obj, "check", k.expr.to_string());
+            fact("constraint", &obj, "enforced", truth(k.enforced));
+            fact("constraint", &obj, "validated", truth(k.valid));
+        }
+        let names_of = |table: &Table, columns: &[usize]| {
+            columns
+                .iter()
+                .map(|&i| table.columns[i].name.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for k in &t.foreign_keys {
+            let obj = format!("{}.{}", t.name, k.name);
+            let code = |a: &Action| match a {
+                Action::NoAction => "a",
+                Action::Restrict => "r",
+                Action::Cascade => "c",
+                Action::SetNull(_) => "n",
+                Action::SetDefault(_) => "d",
+            };
+            fact("constraint", &obj, "type", "f".into());
+            fact("constraint", &obj, "columns", names_of(t, &k.columns));
+            if let Some(p) = c.table(&k.parent) {
+                fact(
+                    "constraint",
+                    &obj,
+                    "references",
+                    format!("{}({})", p.name, names_of(p, &k.parent_columns)),
+                );
+            }
+            fact("constraint", &obj, "key", k.key.clone());
+            fact(
+                "constraint",
+                &obj,
+                "match",
+                if k.full { "f" } else { "s" }.into(),
+            );
+            fact("constraint", &obj, "on_delete", code(&k.on_delete).into());
+            fact("constraint", &obj, "on_update", code(&k.on_update).into());
+            let listed = match &k.on_delete {
+                Action::SetNull(c) | Action::SetDefault(c) => names_of(t, c),
+                _ => String::new(),
+            };
+            fact("constraint", &obj, "delete_columns", listed);
+            fact("constraint", &obj, "deferrable", truth(k.deferrable));
+            fact("constraint", &obj, "period", truth(k.period));
+            fact("constraint", &obj, "deferred", truth(k.deferred));
+            fact("constraint", &obj, "enforced", truth(k.enforced));
+            fact("constraint", &obj, "validated", truth(k.valid));
+        }
+    }
+    for ty in &c.types {
+        match &ty.kind {
+            TypeKind::Enum { labels } => {
+                fact("type", &ty.name, "kind", "enum".into());
+                fact(
+                    "type",
+                    &ty.name,
+                    "labels",
+                    labels
+                        .iter()
+                        .map(|l| format!("'{}'", l.replace('\'', "''")))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+            TypeKind::Composite { fields } => {
+                fact("type", &ty.name, "kind", "composite".into());
+                fact(
+                    "type",
+                    &ty.name,
+                    "fields",
+                    fields
+                        .iter()
+                        .map(|(n, t, k)| match k {
+                            Some(k) => format!("{n} {t} COLLATE {k}"),
+                            None => format!("{n} {t}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+            TypeKind::Range(r) => {
+                fact("type", &ty.name, "kind", "range".into());
+                fact("type", &ty.name, "subtype", r.subtype.clone());
+                fact("type", &ty.name, "multirange", r.multirange.clone());
+                for (f, v) in [
+                    ("opclass", &r.opclass),
+                    ("collation", &r.collation),
+                    ("canonical", &r.canonical),
+                    ("subtype_diff", &r.subtype_diff),
+                ] {
+                    if let Some(v) = v {
+                        fact("type", &ty.name, f, v.clone());
+                    }
+                }
+                fact("type", &r.multirange, "kind", "multirange".into());
+                fact("type", &r.multirange, "range", ty.name.clone());
+            }
+        }
+    }
+    for d in &c.domains {
+        fact("domain", &d.name, "base", d.base.clone());
+        fact("domain", &d.name, "not_null", truth(d.not_null));
+        if let Some(e) = &d.default {
+            fact("domain", &d.name, "default", e.to_string());
+        }
+        if let Some(k) = &d.collation {
+            fact("domain", &d.name, "collation", k.clone());
+        }
+        for k in &d.checks {
+            let obj = format!("{}.{}", d.name, k.name);
+            fact("domain constraint", &obj, "check", k.check.to_string());
+            fact("domain constraint", &obj, "validated", truth(k.valid));
+        }
+    }
+    for s in &c.sequences {
+        let n = &s.name;
+        fact("sequence", n, "type", s.ty.column().pg_name());
+        fact("sequence", n, "start", s.start.to_string());
+        fact("sequence", n, "increment", s.increment.to_string());
+        fact("sequence", n, "min", s.min.to_string());
+        fact("sequence", n, "max", s.max.to_string());
+        fact("sequence", n, "cache", s.cache.to_string());
+        fact("sequence", n, "cycle", truth(s.cycle));
+        fact("sequence", n, "last_value", s.last_value.to_string());
+        fact("sequence", n, "is_called", truth(s.is_called));
+        fact(
+            "sequence",
+            n,
+            "owned_by",
+            s.owned_by
+                .as_ref()
+                .map(|(t, c)| format!("{t}.{c}"))
+                .unwrap_or_default(),
+        );
+        fact("sequence", n, "identity", truth(s.identity));
+    }
+    for k in &c.collations {
+        fact("collation", &k.name, "provider", k.provider.clone());
+        if k.provider == "libc" {
+            let base = k.locale.clone().unwrap_or_default();
+            fact(
+                "collation",
+                &k.name,
+                "collate",
+                k.lc_collate.clone().unwrap_or(base.clone()),
+            );
+            fact(
+                "collation",
+                &k.name,
+                "ctype",
+                k.lc_ctype.clone().unwrap_or(base),
+            );
+        } else {
+            fact(
+                "collation",
+                &k.name,
+                "locale",
+                k.locale.clone().unwrap_or_default(),
+            );
+        }
+        fact(
+            "collation",
+            &k.name,
+            "deterministic",
+            truth(k.deterministic),
+        );
+        if let Some(r) = &k.rules {
+            fact("collation", &k.name, "rules", r.clone());
+        }
+    }
+    out.sort();
+    out
+}
+/// Calls `f` on an expression and on each expression inside it that the snail reads.
+pub(crate) fn each_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    match e {
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            each_expr(left, f);
+            each_expr(right, f);
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::Extract { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr) => each_expr(expr, f),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            each_expr(expr, f);
+            each_expr(low, f);
+            each_expr(high, f);
+        }
+        Expr::InList { expr, list, .. } => {
+            each_expr(expr, f);
+            for x in list {
+                each_expr(x, f);
+            }
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            each_expr(expr, f);
+            each_expr(pattern, f);
+        }
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => {
+            each_expr(timestamp, f);
+            each_expr(time_zone, f);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(x) = operand {
+                each_expr(x, f);
+            }
+            for c in conditions {
+                each_expr(&c.condition, f);
+                each_expr(&c.result, f);
+            }
+            if let Some(x) = else_result {
+                each_expr(x, f);
+            }
+        }
+        Expr::Function(func) => {
+            if let FunctionArguments::List(l) = &func.args {
+                for a in &l.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(x),
+                        ..
+                    } = a
+                    {
+                        each_expr(x, f);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a foreign key's action writes where a parent's row is deleted or its key updated: nothing,
+/// the rows that reference it, or the columns it sets in them.
+enum Writes {
+    Nothing,
+    Rows,
+    Columns(Vec<usize>),
+}
+
+fn writes(k: &ForeignKey, action: &Action, deleting: bool) -> Writes {
+    match action {
+        Action::NoAction | Action::Restrict => Writes::Nothing,
+        Action::Cascade if deleting => Writes::Rows,
+        _ => Writes::Columns(k.set_by(action)),
+    }
+}
+
+/// Whether two keys on one parent, acting on one of its rows deleted or updated, meet: one writes
+/// rows or columns the other reads or writes, and the two are not one key written twice.
+fn meet(k: &ForeignKey, a: &Action, o: &ForeignKey, b: &Action, deleting: bool) -> bool {
+    let pairs = |f: &ForeignKey| {
+        let mut p: Vec<(usize, usize)> = f
+            .columns
+            .iter()
+            .copied()
+            .zip(f.parent_columns.iter().copied())
+            .collect();
+        p.sort();
+        p
+    };
+    if a == b && pairs(k) == pairs(o) {
+        return false;
+    }
+    let reads = |set: &[usize], f: &ForeignKey| set.iter().any(|c| f.columns.contains(c));
+    match (writes(k, a, deleting), writes(o, b, deleting)) {
+        (Writes::Nothing, Writes::Nothing) | (Writes::Rows, Writes::Rows) => false,
+        (Writes::Rows, Writes::Nothing) | (Writes::Nothing, Writes::Rows) => true,
+        (Writes::Rows, Writes::Columns(c)) | (Writes::Nothing, Writes::Columns(c)) => reads(&c, k),
+        (Writes::Columns(c), Writes::Rows) | (Writes::Columns(c), Writes::Nothing) => reads(&c, o),
+        (Writes::Columns(c), Writes::Columns(d)) => reads(&c, o) || reads(&d, k),
+    }
+}
+
+/// Refuses a foreign key that meets another enforced key of its table on the same parent, ON
+/// DELETE or ON UPDATE: PostgreSQL acts on the two in the order its names for their triggers sort.
+fn parting(child: &str, keys: &[ForeignKey], k: &ForeignKey) -> Result<()> {
+    if !k.enforced {
+        return Ok(());
+    }
+    for o in keys.iter().filter(|o| o.enforced && o.parent == k.parent) {
+        for (a, b, deleting) in [
+            (&k.on_delete, &o.on_delete, true),
+            (&k.on_update, &o.on_update, false),
+        ] {
+            if meet(k, a, o, b, deleting) {
+                return Err(Error::new(format!(
+                    "foreign keys \"{}\" and \"{}\" of relation \"{}\" both act ON {} of \"{}\", \
+                     one writing what the other reads, and PostgreSQL's answer follows the order \
+                     their triggers fire in: such a pair is not read",
+                    o.name,
+                    k.name,
+                    bare(child),
+                    if deleting { "DELETE" } else { "UPDATE" },
+                    bare(&k.parent)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The columns an expression reads, each once, in the order it first reads them.
+pub(crate) fn references(e: &Expr) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    each_expr(e, &mut |x| {
+        let n = match x {
+            Expr::Identifier(i) => Some(ident(i)),
+            Expr::CompoundIdentifier(p) => p.last().map(ident),
+            _ => None,
+        };
+        if let Some(n) = n {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    });
+    out
+}
+
+/// `nextval('<sequence>'::regclass)`, as PostgreSQL writes a serial's DEFAULT.
+fn nextval_expr(sequence: &str) -> Expr {
+    expression(
+        &Tokenizer::new(
+            &PostgreSqlDialect {},
+            &format!("nextval('{}'::regclass)", sequence.replace('\'', "''")),
+        )
+        .tokenize()
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// A function written in SQL: its name, its arguments' types and its body's one expression.
+fn function(f: &sqlparser::ast::CreateFunction) -> Result<Function> {
+    let name = object_name(&f.name);
+    let language = f.language.as_ref().map(ident).unwrap_or_default();
+    if language != "sql" {
+        return Err(Error::new(format!("{name}: only LANGUAGE sql is read")));
+    }
+    let mut args = Vec::new();
+    for a in f.args.as_deref().unwrap_or(&[]) {
+        if a.name.is_some() {
+            return Err(Error::new(format!("{name}: named arguments are not read")));
+        }
+        args.push(held_type(&a.data_type).map_err(|e| Error::new(format!("{name}: {e}")))?);
+    }
+    let text = match &f.function_body {
+        Some(CreateFunctionBody::AsBeforeOptions {
+            body: Expr::Value(v),
+            ..
+        }) => match &v.value {
+            Value::DollarQuotedString(s) => s.value.clone(),
+            Value::SingleQuotedString(s) => s.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    let parsed = Parser::parse_sql(&PostgreSqlDialect {}, &text)
+        .map_err(|e| Error::new(format!("{name}: its body: {e}")))?;
+    let body = match parsed.as_slice() {
+        [Statement::Query(q)] => match q.body.as_ref() {
+            SetExpr::Select(s)
+                if s.from.is_empty() && s.selection.is_none() && s.projection.len() == 1 =>
+            {
+                match &s.projection[0] {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        e.clone()
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "{name}: its body is not one expression"
+                        )))
+                    }
+                }
+            }
+            _ => {
+                return Err(Error::new(format!(
+                    "{name}: its body is not one expression"
+                )))
+            }
+        },
+        _ => return Err(Error::new(format!("{name}: its body is not one SELECT"))),
+    };
+    Ok(Function { name, args, body })
+}
+
+/// Reads a DDL a statement at a time. `strict` stops at the first statement refused, as a file's
+/// own DDL is read.
+pub(crate) fn read_ddl(ddl: &str, strict: bool) -> Result<Reading> {
+    read_ddl_kept(ddl, strict, 0)
+}
+
+/// Reads a DDL as `read_ddl` does, its first `kept` statements as the file's own: a library
+/// collation they name taken by a build without the feature `collations`.
+pub(crate) fn read_ddl_kept(ddl: &str, strict: bool, kept: usize) -> Result<Reading> {
+    let mut draft = Draft::default();
+    let mut statements: Vec<StatementRead> = Vec::new();
+    for (at, tokens) in statements_of(ddl)?.into_iter().enumerate() {
+        draft.kept = at < kept;
+        let (kind, object) = head(&tokens);
+        let mut next = draft.clone();
+        let read = match next.apply(&tokens) {
+            Ok(notices) => {
+                draft = next;
+                StatementRead {
+                    text: written(&tokens),
+                    kind,
+                    object,
+                    refused: None,
+                    notices,
+                }
+            }
+            Err(e) => {
+                // A statement on a table refused before it is refused for that.
+                let on = if kind.contains("INDEX") {
+                    index_on(&written(&tokens))
+                } else if kind == "ALTER TABLE" {
+                    Some(object.clone())
+                } else {
+                    None
+                };
+                let why = match on {
+                    Some(t)
+                        if draft.table(&t).is_none()
+                            && statements
+                                .iter()
+                                .any(|s| s.refused.is_some() && s.object == t) =>
+                    {
+                        format!("{object} is on {t}, which is refused")
+                    }
+                    _ => e.0,
+                };
+                StatementRead {
+                    text: written(&tokens),
+                    kind,
+                    object,
+                    refused: Some(why),
+                    notices: Vec::new(),
+                }
+            }
+        };
+        let stop = strict && read.refused.is_some();
+        statements.push(read);
+        if stop {
+            break;
+        }
+    }
+    let mut finished = draft.finish();
+    // A table whose foreign key references a table refused is refused for it, in turn.
+    loop {
+        let refused: Vec<String> = finished
+            .iter()
+            .filter_map(|r| r.as_ref().err().map(|(n, _)| n.clone()))
+            .collect();
+        let mut more = false;
+        for r in &mut finished {
+            if let Ok(t) = r {
+                if let Some(k) = t.foreign_keys.iter().find(|k| refused.contains(&k.parent)) {
+                    let e = Error::new(format!(
+                        "{}: its foreign key {} references {}, which is refused",
+                        t.name, k.name, k.parent
+                    ));
+                    *r = Err((t.name.clone(), e));
+                    more = true;
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let mut tables = Vec::new();
+    for r in finished {
+        match r {
+            Ok(t) => tables.push(t),
+            Err((name, e)) => {
+                // The table and every statement that names it are refused.
+                for s in &mut statements {
+                    if s.refused.is_none()
+                        && (s.object == name
+                            || (s.kind.contains("INDEX")
+                                && index_on(&s.text) == Some(name.clone())))
+                    {
+                        s.refused = Some(if s.object == name {
+                            e.0.clone()
+                        } else {
+                            format!("{} is on {name}, which is refused", s.object)
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let taken: Vec<String> = statements
+        .iter()
+        .filter(|s| s.refused.is_none())
+        .map(|s| format!("{};", s.text))
+        .collect();
+    Ok(Reading {
+        catalog: Catalog {
+            ddl: if taken.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", taken.join("\n"))
+            },
+            tables,
+            functions: draft.functions,
+            types: draft.types,
+            domains: draft.domains,
+            sequences: draft.sequences,
+            collations: draft.collations,
+            release: crate::regs::LATEST,
+            monetary: crate::monetary::Monetary::C,
+        },
+        statements,
+    })
+}
+
+/// The number of statements a DDL holds.
+pub(crate) fn statements_in(ddl: &str) -> Result<usize> {
+    Ok(statements_of(ddl)?.len())
+}
+
+fn statements_of(ddl: &str) -> Result<Vec<Vec<Token>>> {
+    statements(ddl)
+}
+
+/// SET CONSTRAINTS { ALL | name [, …] } { DEFERRED | IMMEDIATE }: the names, none for ALL, and
+/// whether deferred; none where the statement is another.
+pub(crate) fn set_constraints(tokens: &[Token]) -> Option<Result<(Option<Vec<String>>, bool)>> {
+    let mut c = Cursor::new(tokens);
+    if !c.kws(&["SET", "CONSTRAINTS"]) {
+        return None;
+    }
+    let read = (|| {
+        let names = if c.kw("ALL") {
+            None
+        } else {
+            let mut out = vec![c.name()?];
+            while c.token(Token::Comma) {
+                out.push(c.name()?);
+            }
+            Some(out)
+        };
+        let deferred = if c.kw("DEFERRED") {
+            true
+        } else if c.kw("IMMEDIATE") {
+            false
+        } else {
+            return Err(c.wanted("DEFERRED or IMMEDIATE"));
+        };
+        end(&c, "SET CONSTRAINTS")?;
+        Ok((names, deferred))
+    })();
+    Some(read)
+}
+
+/// What a statement declares, where it declares something the catalog holds: CREATE TABLE, INDEX,
+/// SEQUENCE, TYPE, DOMAIN or COLLATION, or ALTER TABLE, SEQUENCE, TYPE or DOMAIN.
+pub(crate) fn declares(sql: &str) -> Option<&'static str> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    let (kind, _) = head(&tokens);
+    Some(match kind.as_str() {
+        "CREATE TABLE" => "CREATE TABLE",
+        "CREATE INDEX" | "CREATE UNIQUE INDEX" => "CREATE INDEX",
+        "CREATE SEQUENCE" => "CREATE SEQUENCE",
+        "CREATE TYPE" => "CREATE TYPE",
+        "CREATE DOMAIN" => "CREATE DOMAIN",
+        "CREATE COLLATION" => "CREATE COLLATION",
+        "ALTER TABLE" => "ALTER TABLE",
+        "ALTER SEQUENCE" => "ALTER SEQUENCE",
+        "ALTER TYPE" => "ALTER TYPE",
+        "ALTER DOMAIN" => "ALTER DOMAIN",
+        _ => return None,
+    })
+}
+
+/// A relation's name as text, as PostgreSQL's regclass reads it: its parts folded unless quoted.
+pub(crate) fn regclass(text: &str) -> Result<String> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize()?;
+    let mut c = Cursor::new(&tokens);
+    let name = c.name()?;
+    if !c.done() {
+        return Err(Error::new(format!("'{text}' is no relation's name")));
+    }
+    Ok(name)
+}
+/// The table a CREATE INDEX is on.
+fn index_on(text: &str) -> Option<String> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text)
+        .tokenize()
+        .ok()?;
+    let mut c = Cursor::new(&tokens);
+    while !c.done() && !c.is("ON") {
+        c.i += 1;
+    }
+    c.kw("ON");
+    c.kw("ONLY");
+    c.name().ok()
+}
+
+/// The statements of a DDL that declare its functions, as they are written.
+pub(crate) fn function_statements(ddl: &str) -> Result<Vec<String>> {
+    Ok(statements(ddl)?
+        .iter()
+        .filter(|t| {
+            matches!(
+                head(t).0.as_str(),
+                "CREATE FUNCTION" | "CREATE OR REPLACE FUNCTION"
+            )
+        })
+        .map(|t| format!("{};", written(t)))
+        .collect())
+}
+
+/// The statements that declare a table, as they are written: the table, its indexes and its order,
+/// with every function, type, domain and collation of the DDL, and the sequences its columns take
+/// values from.
+pub(crate) fn ddl_of(catalog: &Catalog, table: &str) -> Result<String> {
+    let t = catalog
+        .table(table)
+        .ok_or_else(|| Error::new(format!("{table} is not in the snail")))?;
+    let mut sequences: Vec<String> = catalog
+        .sequences
+        .iter()
+        .filter(|s| s.owned_by.as_ref().is_some_and(|(o, _)| o == table))
+        .map(|s| s.name.clone())
+        .collect();
+    let draft = Draft {
+        sequences: catalog.sequences.clone(),
+        ..Draft::default()
+    };
+    for c in &t.columns {
+        if let Some(e) = &c.default {
+            each_expr(e, &mut |x| {
+                if let Expr::Function(f) = x {
+                    if object_name(&f.name).to_lowercase().ends_with("nextval") {
+                        if let FunctionArguments::List(l) = &f.args {
+                            if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(a))) =
+                                l.args.first()
+                            {
+                                if let Ok(n) = draft.nextval_of(a) {
+                                    if !sequences.contains(&n) {
+                                        sequences.push(n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+    let mut out = Vec::new();
+    for tokens in statements(&catalog.ddl)? {
+        let (kind, object) = head(&tokens);
+        let keep = match kind.as_str() {
+            "CREATE FUNCTION"
+            | "CREATE OR REPLACE FUNCTION"
+            | "CREATE TYPE"
+            | "ALTER TYPE"
+            | "CREATE DOMAIN"
+            | "ALTER DOMAIN"
+            | "CREATE COLLATION" => true,
+            "CREATE SEQUENCE" | "ALTER SEQUENCE" => sequences.contains(&object),
+            "CREATE TABLE" => object == table,
+            "CREATE INDEX" | "CREATE UNIQUE INDEX" => {
+                index_on(&written(&tokens)).as_deref() == Some(table)
+            }
+            "ALTER TABLE" => object == table,
+            _ => false,
+        };
+        if keep {
+            out.push(format!("{};", written(&tokens)));
+        }
+    }
+    Ok(out.join("\n"))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::tokenizer::Tokenizer;
+
+    fn tokens(s: &str) -> Vec<Token> {
+        Tokenizer::new(&PostgreSqlDialect {}, s).tokenize().unwrap()
+    }
+
+    fn form(s: &str) -> Result<Form> {
+        read(&tokens(s)).expect("a form the snail reads")
+    }
+
+    #[test]
+    fn an_expression_stops_where_a_domain_s_next_clause_begins() {
+        let mut c = Cursor::new(&tokens("1 NOT NULL CHECK (VALUE > 0)"));
+        assert_eq!(c.expr_until(&AFTER_DEFAULT).unwrap().to_string(), "1");
+        assert!(c.kws(&["NOT", "NULL"]));
+        let mut c = Cursor::new(&tokens("(1 + 2) * 3 CONSTRAINT x"));
+        assert_eq!(
+            c.expr_until(&AFTER_DEFAULT).unwrap().to_string(),
+            "(1 + 2) * 3"
+        );
+        assert!(c.is("CONSTRAINT"));
+    }
+
+    #[test]
+    fn a_domain_is_read_whole_where_sqlparser_drops_its_clauses() {
+        let Form::CreateDomain(d) =
+            form("CREATE DOMAIN s.q AS integer NOT NULL DEFAULT 1 CHECK (VALUE > 0)").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((d.base.as_str(), d.not_null), ("integer", true));
+        assert_eq!(d.default.unwrap().to_string(), "1");
+        assert_eq!(d.checks[0].check.to_string(), "VALUE > 0");
+        let Form::CreateDomain(d) =
+            form("CREATE DOMAIN s.e text NOT NULL CHECK (position('@' in VALUE) > 1)").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((d.base.as_str(), d.not_null), ("text", true));
+        let Form::CreateDomain(d) =
+            form("CREATE DOMAIN s.p AS smallint CHECK (VALUE BETWEEN 0 AND 100) DEFAULT 0")
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(d.default.unwrap().to_string(), "0");
+        let Form::CreateDomain(d) = form("CREATE DOMAIN s.f AS text COLLATE s.ci").unwrap() else {
+            panic!()
+        };
+        assert_eq!(d.collation.as_deref(), Some("s.ci"));
+        for (sql, why) in [
+            ("CREATE DOMAIN s.x AS int NULL NOT NULL", "conflicting"),
+            (
+                "CREATE DOMAIN s.x AS int DEFAULT 1 DEFAULT 2",
+                "multiple default",
+            ),
+            ("CREATE DOMAIN s.x AS int UNIQUE", "UNIQUE is not read"),
+        ] {
+            let e = form(sql).err().unwrap().to_string();
+            assert!(e.contains(why), "{sql}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_range_names_its_multirange_as_postgresql_does() {
+        assert_eq!(multirange_name("s.floatrange"), "s.floatmultirange");
+        assert_eq!(multirange_name("s.timeslot"), "s.timeslot_multirange");
+        assert_eq!(multirange_name("rangeish"), "multirangeish");
+        let Form::CreateType(t) = form(
+            "CREATE TYPE s.c AS RANGE (SUBTYPE = text, SUBTYPE_OPCLASS = text_pattern_ops, \
+             COLLATION = \"C\", MULTIRANGE_TYPE_NAME = codes)",
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let TypeKind::Range(r) = t.kind else { panic!() };
+        assert_eq!(
+            (
+                r.subtype.as_str(),
+                r.multirange.as_str(),
+                r.collation.as_deref()
+            ),
+            ("text", "s.codes", Some("C"))
+        );
+        let Form::CreateType(t) =
+            form("CREATE TYPE s.ts AS RANGE (SUBTYPE = timestamp with time zone)").unwrap()
+        else {
+            panic!()
+        };
+        let TypeKind::Range(r) = t.kind else { panic!() };
+        assert_eq!(r.subtype, "timestamp with time zone");
+    }
+
+    #[test]
+    fn an_identity_and_a_generation_are_taken_out_of_a_create_table() {
+        let (kept, extras, _, _) = create_table_extras(&tokens(
+            "CREATE TABLE s.t (id bigint GENERATED BY DEFAULT AS IDENTITY (START WITH 10 \
+             INCREMENT BY 5), q int NOT NULL, n numeric(12,2) GENERATED ALWAYS AS (q * 2) VIRTUAL, \
+             s int GENERATED ALWAYS AS (q + 1) STORED, u int UNIQUE NULLS NOT DISTINCT, \
+             PRIMARY KEY (id))",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            text(&kept),
+            "CREATE TABLE s . t ( id bigint , q int NOT NULL , n numeric ( 12 , 2 ) , s int , u int \
+             UNIQUE , PRIMARY KEY ( id ) )"
+        );
+        let (always, options) = extras[0].1.identity.as_ref().unwrap();
+        assert!(!always);
+        assert!(matches!(
+            options[..],
+            [SequenceOption::Start(10), SequenceOption::Increment(5)]
+        ));
+        let g = extras[2].1.generated.as_ref().unwrap();
+        assert_eq!((g.expr.to_string().as_str(), g.stored), ("q * 2", false));
+        assert!(extras[3].1.generated.as_ref().unwrap().stored);
+        assert_eq!(extras[4].1.unique_nulls_distinct, Some(false));
+    }
+
+    #[test]
+    fn without_overlaps_is_taken_out_of_a_key_and_its_key_counted() {
+        let (kept, _, _, temporal) = create_table_extras(&tokens(
+            "CREATE TABLE s.r (room int4range, valid daterange, UNIQUE (room), CHECK (true), \
+             CONSTRAINT r_k UNIQUE NULLS NOT DISTINCT (room, valid WITHOUT OVERLAPS), \
+             PRIMARY KEY (room, valid WITHOUT OVERLAPS) INCLUDE (room))",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            text(&kept),
+            "CREATE TABLE s . r ( room int4range , valid daterange , UNIQUE ( room ) , CHECK ( \
+             true ) , CONSTRAINT r_k UNIQUE NULLS NOT DISTINCT ( room , valid ) , PRIMARY KEY ( \
+             room , valid ) INCLUDE ( room ) )"
+        );
+        assert_eq!(temporal, [1, 2]);
+        for ddl in [
+            "CREATE TABLE s.r (room int4range, valid daterange, UNIQUE (valid WITHOUT OVERLAPS, room))",
+            "CREATE TABLE s.r (room int4range, valid daterange, CHECK (valid WITHOUT OVERLAPS))",
+        ] {
+            let e = create_table_extras(&tokens(ddl)).err().unwrap().to_string();
+            assert!(e.contains("after the last column"), "{ddl}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_key_is_taken_out_of_a_create_table_whole_in_the_order_written() {
+        let (kept, _, keys, _) = create_table_extras(&tokens(
+            "CREATE TABLE s.t (id int PRIMARY KEY, a int NOT NULL CONSTRAINT ta REFERENCES s.u \
+             MATCH FULL ON UPDATE CASCADE ON DELETE SET NULL (a) DEFERRABLE INITIALLY DEFERRED \
+             DEFAULT 1, CONSTRAINT tb FOREIGN KEY (b, a) REFERENCES s.v (x, y) NOT ENFORCED NOT \
+             VALID, b int REFERENCES s.v (x))",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            text(&kept),
+            "CREATE TABLE s . t ( id int PRIMARY KEY , a int NOT NULL DEFAULT 1 , b int )"
+        );
+        let read: Vec<_> = keys
+            .iter()
+            .map(|k| {
+                (
+                    k.name.as_deref(),
+                    k.columns.join(","),
+                    k.parent.as_str(),
+                    k.parent_columns.as_ref().map(|c| c.join(",")),
+                    k.full,
+                    k.on_delete.clone(),
+                    k.on_update.clone(),
+                    (k.deferrable, k.deferred, k.enforced, k.not_valid),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read[0],
+            (
+                Some("ta"),
+                "a".into(),
+                "s.u",
+                None,
+                true,
+                ('n', vec!["a".to_string()]),
+                ('c', vec![]),
+                (true, true, true, false)
+            )
+        );
+        assert_eq!(read[1].0, Some("tb"));
+        assert_eq!(
+            (read[1].1.as_str(), read[1].7),
+            ("b,a", (false, false, false, true))
+        );
+        assert_eq!((read[2].0, read[2].3.as_deref()), (None, Some("x")));
+        let (_, _, keys, _) = create_table_extras(&tokens(
+            "CREATE TABLE s.t (a int, r int4range, period int, FOREIGN KEY (a, PERIOD r) \
+             REFERENCES s.u (b, PERIOD q), FOREIGN KEY (a, period) REFERENCES s.v)",
+        ))
+        .unwrap()
+        .unwrap();
+        let read: Vec<_> = keys
+            .iter()
+            .map(|k| (k.columns.join(","), k.period, k.parent_period))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("a,r".to_string(), true, true),
+                ("a,period".to_string(), false, false)
+            ]
+        );
+        for (ddl, why) in [
+            ("CREATE TABLE s.t (a int REFERENCES s.u ON UPDATE SET DEFAULT (a))", "only supported for ON DELETE"),
+            ("CREATE TABLE s.t (a int REFERENCES s.u MATCH PARTIAL)", "MATCH PARTIAL not yet implemented"),
+            ("CREATE TABLE s.t (a int REFERENCES s.u NOT DEFERRABLE INITIALLY DEFERRED)", "must be DEFERRABLE"),
+            ("CREATE TABLE s.t (a int REFERENCES s.u DEFERRABLE NOT DEFERRABLE)", "conflicting constraint properties"),
+            ("CREATE TABLE s.t (a int, r int, FOREIGN KEY (PERIOD r) REFERENCES s.u (a, PERIOD r))", "PERIOD is read only before the last"),
+            ("CREATE TABLE s.t (a int, r int, FOREIGN KEY (PERIOD a, r) REFERENCES s.u (a, PERIOD r))", "PERIOD is read only before the last"),
+            ("CREATE TABLE s.t (a int, r int, FOREIGN KEY (a, PERIOD r) REFERENCES s.u (PERIOD a, r))", "PERIOD is read only before the last"),
+            ("CREATE TABLE s.t (a int, FOREIGN KEY (a) REFERENCES s.u NO INHERIT)", "NO INHERIT"),
+        ] {
+            let e = create_table_extras(&tokens(ddl)).err().unwrap().to_string();
+            assert!(e.contains(why), "{ddl}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_operator_class_s_parameters_are_taken_out_of_a_create_index() {
+        let (kept, params) = index_extras(&tokens(
+            "CREATE INDEX i ON s.t USING gist (body tsvector_ops (siglen = 100), lower(x), y)",
+        ))
+        .unwrap();
+        assert_eq!(
+            text(&kept),
+            "CREATE INDEX i ON s . t USING gist ( body tsvector_ops , lower ( x ) , y )"
+        );
+        assert_eq!(params, [(0, "siglen = 100".to_string())]);
+    }
+
+    #[test]
+    fn the_order_reads_cluster_on_through_the_tokenizer() {
+        assert_eq!(
+            cluster_on(&tokens("ALTER TABLE \"S\".t CLUSTER ON \"Ix\"")),
+            Some(("S.t".to_string(), "Ix".to_string()))
+        );
+        assert_eq!(
+            cluster_on(&tokens("ALTER TABLE s.t ADD COLUMN x int")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_statement_as_written_reads_again_as_its_own_tokens() {
+        let sql = "INSERT INTO \"Mixed\"\"Case\".t (a, \"b\"\"c\") VALUES ('it''s', E'back\\\\slash \\'quote\\'', N'n''s', '')";
+        let once = tokens(sql);
+        let again = tokens(&written(&once));
+        assert_eq!(
+            Cursor::new(&again).t,
+            Cursor::new(&once).t,
+            "{}",
+            written(&once)
+        );
+        assert!(written(&once).contains("'it''s'"), "{}", written(&once));
+    }
+}
+
+/// A type written as text, as sqlparser reads it: a composite's field's, a domain's base, a range's
+/// subtype.
+fn parse_type(text: &str) -> Result<DataType> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize()?;
+    let tokens: Vec<Token> = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    let mut p = Parser::new(&PostgreSqlDialect {}).with_tokens(tokens.clone());
+    let dt = p.parse_data_type()?;
+    if p.index() < tokens.len() && !matches!(tokens[p.index()], Token::EOF) {
+        return Err(Error::new(format!("{text} is not one type")));
+    }
+    Ok(dt)
+}
+
+/// Whether a column of the type has a collation, as PostgreSQL gives one: a string type, or an array
+/// of a type that has one.
+fn collatable(ty: ColumnType) -> bool {
+    collation_of(ty).is_some()
+}
+
+/// The collation a column of the type takes where its DDL names none: name's own, C; any other
+/// string type's the database's default; an array's its element's.
+fn collation_of(ty: ColumnType) -> Option<&'static str> {
+    match ty {
+        ColumnType::Composed(r) => match r.def() {
+            crate::composed::Composed::Array { element, .. } => collation_of(*element),
+            _ => None,
+        },
+        ColumnType::Name => Some("C"),
+        ty if ty.is_string() => Some("default"),
+        _ => None,
+    }
+}

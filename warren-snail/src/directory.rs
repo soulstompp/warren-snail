@@ -6,21 +6,89 @@ use crate::file::{Extent, In, Out, Place, Reader};
 use crate::places::KeyValue;
 use crate::{Error, Result};
 
-/// What an entry keeps of one of its columns.
+/// What an entry keeps of one of the leaves its order holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Summary {
     pub nulls: u32,
-    /// The least and greatest value present; both 0 where every row is NULL, and for text, which keeps
-    /// neither.
-    pub min: i64,
-    pub max: i64,
-    /// The disk pages the column takes under the entry, dictionaries among them.
+    /// The least and greatest value present, as their keys; both 0 where every row is NULL, and for
+    /// text, which keeps neither.
+    pub min: i128,
+    pub max: i128,
+    /// The disk pages the leaf takes under the entry, dictionaries among them.
     pub pages: u32,
+    /// Whether the leaf is keyed in 128 bits, so that its least and greatest take 16 bytes each.
+    pub wide: bool,
+}
+
+impl Summary {
+    /// The bytes it takes in its entry.
+    fn size(&self) -> usize {
+        if self.wide {
+            40
+        } else {
+            24
+        }
+    }
+}
+
+/// What an entry keeps of a column a GiST or SP-GiST strand names: the least lower bound and the
+/// greatest upper bound of its values, as bytes that sort as the bounds do, and whether it holds an
+/// empty value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Span {
+    /// Whether it holds a value with bounds: where none, `lo` and `hi` are empty.
+    pub present: bool,
+    pub lo: Vec<u8>,
+    pub hi: Vec<u8>,
+    /// Whether it holds an empty value: an empty range or multirange.
+    pub empty: bool,
+}
+
+impl Span {
+    /// The bytes it takes in its entry.
+    fn size(&self) -> usize {
+        1 + if self.present {
+            8 + self.lo.len() + self.hi.len()
+        } else {
+            0
+        }
+    }
+
+    /// It widened to hold a value's bounds, or an empty value where none are given.
+    pub fn widen(&mut self, bounds: Option<(&[u8], &[u8])>) {
+        match bounds {
+            None => self.empty = true,
+            Some((lo, hi)) if !self.present => {
+                self.present = true;
+                self.lo = lo.to_vec();
+                self.hi = hi.to_vec();
+            }
+            Some((lo, hi)) => {
+                if lo < self.lo.as_slice() {
+                    self.lo = lo.to_vec();
+                }
+                if hi > self.hi.as_slice() {
+                    self.hi = hi.to_vec();
+                }
+            }
+        }
+    }
+
+    /// It widened to hold every value another holds.
+    pub fn join(&mut self, other: &Span) {
+        if other.present {
+            self.widen(Some((&other.lo, &other.hi)));
+        }
+        self.empty |= other.empty;
+    }
 }
 
 /// An entry of an order's directory: a block, or above the blocks a directory page, with the counts
 /// of every row under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Entry {
     /// The sublevels a block's place is cut to; 0 for an entry above the blocks.
     pub depth: u32,
@@ -29,46 +97,96 @@ pub struct Entry {
     /// The first and last row's key, one value a level.
     pub first: Vec<KeyValue>,
     pub last: Vec<KeyValue>,
-    /// One for each column the order holds, in its order.
+    /// One for each leaf the order holds, each column's in turn.
     pub columns: Vec<Summary>,
     /// The rows on each month, January first, for each of the order's month columns.
     pub months: Vec<[u32; 12]>,
+    /// The rows at `-infinity` and at `infinity`, for each of the order's month columns: an
+    /// infinite instant has no month.
+    pub ends: Vec<[u32; 2]>,
     /// The bytes of the text present, as PostgreSQL's `octet_length` counts them, for each of the
     /// order's text columns.
     pub bytes: Vec<u32>,
+    /// The span of each column a GiST or SP-GiST strand names, as the head's `span_slots` list them.
+    pub spans: Vec<Span>,
     /// A block's page map, or the directory page below an entry above the blocks.
     pub child: Extent,
 }
 
 /// What an order's top page holds besides its entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Head {
-    /// The counting unit k of each column the order holds.
+    /// The counting unit k of each leaf the order holds.
     pub units: Vec<u32>,
-    /// Which of the held columns keep month counts, by their place among the held columns.
+    /// Which of the held leaves keep month counts, by their place among the held leaves.
     pub month_slots: Vec<u32>,
-    /// Which of the held columns are text, whose bytes each entry keeps.
+    /// Which of the held leaves are text, whose bytes each entry keeps.
     pub text_slots: Vec<u32>,
-    /// For each level of the order, the sublevels it is cut on where it is text, and 0 where it is a
-    /// number.
+    /// For each level of the order, the sublevels it is cut on where it is text, `WIDE_LEVEL` where
+    /// it is keyed in 128 bits, and 0 where it is a number.
     pub level_text: Vec<u32>,
     /// The levels of directory pages, the top among them: 1 where the top holds the blocks.
     pub height: u32,
+    /// Which of the held leaves are keyed in 128 bits, by their place among the held leaves.
+    pub wide_slots: Vec<u32>,
+    /// For each level of the order, what it was cut under where a library orders it: its
+    /// collation and the version its library gave, as `Column::cut_under` says; empty where none.
+    /// An order cut under other rules than the reader's is refused by name until re-cut.
+    pub cut_under: Vec<String>,
+    /// Which of the held leaves are the first of a column whose span each entry keeps, by their place
+    /// among the held leaves.
+    pub span_slots: Vec<u32>,
 }
+
+/// What `Head::level_text` holds for a level keyed in 128 bits.
+pub const WIDE_LEVEL: u32 = 1 << 31;
+
+/// The bit `Head::level_text` sets beside its sublevels for a level keyed by bytes that need not
+/// be text: a bytea's, a bit string's.
+pub const BYTES_LEVEL: u32 = 1 << 30;
+
+/// The top bit of a head's height, set where the order holds a column keyed in 128 bits: the
+/// columns' places follow it. A head holding none is written as before.
+const HEAD_WIDE: u32 = 1 << 31;
+
+/// The bit of a head's height set where a level of the order was cut under a library: what each
+/// level was cut under follows the columns keyed in 128 bits. A head with none is written as before.
+const HEAD_CUT: u32 = 1 << 30;
+
+/// The bit of a head's height set where the order keeps the span of a column a GiST or SP-GiST
+/// strand names: the slots follow what each level was cut under, and each entry keeps a span for
+/// each. A head with none is written as before.
+const HEAD_SPANS: u32 = 1 << 29;
 
 fn add(a: u32, b: u32) -> Result<u32> {
     a.checked_add(b)
         .ok_or_else(|| Error::new("a directory entry counts more than its counts hold"))
 }
 
+/// The top bit of an entry's depth, set where its month columns hold an infinite instant: their
+/// counts at each end follow their months. An entry holding none is written as format 8 writes it.
+const ENTRY_ENDS: u32 = 1 << 31;
+
 impl Entry {
+    /// Whether any of its month columns holds an infinite instant.
+    fn has_ends(&self) -> bool {
+        self.ends.iter().any(|e| e[0] > 0 || e[1] > 0)
+    }
+
     /// The bytes the entry takes in its page.
     pub fn size(&self) -> usize {
         36 + keys_len(&self.first)
             + keys_len(&self.last)
-            + 24 * self.columns.len()
+            + self.columns.iter().map(Summary::size).sum::<usize>()
             + 48 * self.months.len()
+            + if self.has_ends() {
+                8 * self.ends.len()
+            } else {
+                0
+            }
             + 4 * self.bytes.len()
+            + self.spans.iter().map(Span::size).sum::<usize>()
     }
 
     /// The entry for a directory page: the counts of the entries it holds, summed.
@@ -83,9 +201,18 @@ impl Entry {
             dead: 0,
             first: first.first.clone(),
             last: last.last.clone(),
-            columns: vec![Summary::default(); first.columns.len()],
+            columns: first
+                .columns
+                .iter()
+                .map(|c| Summary {
+                    wide: c.wide,
+                    ..Summary::default()
+                })
+                .collect(),
             months: vec![[0u32; 12]; first.months.len()],
+            ends: vec![[0u32; 2]; first.months.len()],
             bytes: vec![0u32; first.bytes.len()],
+            spans: vec![Span::default(); first.spans.len()],
             child,
         };
         let mut seen = vec![false; e.columns.len()];
@@ -112,23 +239,37 @@ impl Entry {
                     e.months[m][i] = add(e.months[m][i], n)?;
                 }
             }
+            for (m, ends) in x.ends.iter().enumerate() {
+                for (i, &n) in ends.iter().enumerate() {
+                    e.ends[m][i] = add(e.ends[m][i], n)?;
+                }
+            }
             for (t, &n) in x.bytes.iter().enumerate() {
                 e.bytes[t] = add(e.bytes[t], n)?;
+            }
+            for (s, span) in x.spans.iter().enumerate() {
+                e.spans[s].join(span);
             }
         }
         Ok(e)
     }
 
     fn encode(&self, o: &mut Out) {
-        o.u32(self.depth);
+        let ends = self.has_ends();
+        o.u32(self.depth | if ends { ENTRY_ENDS } else { 0 });
         o.u32(self.rows);
         o.u32(self.dead);
         keys_out(o, &self.first);
         keys_out(o, &self.last);
         for c in &self.columns {
             o.u32(c.nulls);
-            o.i64(c.min);
-            o.i64(c.max);
+            if c.wide {
+                o.i128(c.min);
+                o.i128(c.max);
+            } else {
+                o.i64(c.min as i64);
+                o.i64(c.max as i64);
+            }
             o.u32(c.pages);
         }
         for m in &self.months {
@@ -136,25 +277,47 @@ impl Entry {
                 o.u32(n);
             }
         }
+        if ends {
+            for e in &self.ends {
+                o.u32(e[0]);
+                o.u32(e[1]);
+            }
+        }
         for &n in &self.bytes {
             o.u32(n);
+        }
+        for s in &self.spans {
+            o.u8(u8::from(s.present) | (u8::from(s.empty) << 1));
+            if s.present {
+                o.bytes(&s.lo);
+                o.bytes(&s.hi);
+            }
         }
         o.extent(self.child);
     }
 
     fn decode(i: &mut In, head: &Head) -> Result<Entry> {
         let depth = i.u32()?;
+        let (depth, ends) = (depth & !ENTRY_ENDS, depth & ENTRY_ENDS != 0);
         let rows = i.u32()?;
         let dead = i.u32()?;
         let first = keys_in(i, &head.level_text)?;
         let last = keys_in(i, &head.level_text)?;
         let mut columns = Vec::with_capacity(head.units.len());
-        for _ in 0..head.units.len() {
+        for s in 0..head.units.len() {
+            let wide = head.wide_slots.contains(&(s as u32));
+            let nulls = i.u32()?;
+            let (min, max) = if wide {
+                (i.i128()?, i.i128()?)
+            } else {
+                (i.i64()? as i128, i.i64()? as i128)
+            };
             columns.push(Summary {
-                nulls: i.u32()?,
-                min: i.i64()?,
-                max: i.i64()?,
+                nulls,
+                min,
+                max,
                 pages: i.u32()?,
+                wide,
             });
         }
         let mut months = Vec::with_capacity(head.month_slots.len());
@@ -165,9 +328,31 @@ impl Entry {
             }
             months.push(m);
         }
+        let mut at_ends = vec![[0u32; 2]; head.month_slots.len()];
+        if ends {
+            for e in at_ends.iter_mut() {
+                *e = [i.u32()?, i.u32()?];
+            }
+        }
         let bytes = (0..head.text_slots.len())
             .map(|_| i.u32())
             .collect::<Result<Vec<_>>>()?;
+        let mut spans = Vec::with_capacity(head.span_slots.len());
+        for _ in 0..head.span_slots.len() {
+            let flags = i.u8()?;
+            let present = flags & 1 != 0;
+            let (lo, hi) = if present {
+                (i.bytes()?, i.bytes()?)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            spans.push(Span {
+                present,
+                lo,
+                hi,
+                empty: flags & 2 != 0,
+            });
+        }
         let child = i.extent()?;
         Ok(Entry {
             depth,
@@ -177,41 +362,79 @@ impl Entry {
             last,
             columns,
             months,
+            ends: at_ends,
             bytes,
+            spans,
             child,
         })
     }
 }
 
-/// A key's bytes: a number in 8, text in its length and its bytes.
+/// The top bit of a key's count, set where the key holds a NULL: each level's value then follows a
+/// byte saying what it is, a value (0), or a NULL before its level's values (1) or after them (2),
+/// which takes no more. A key holding none is written as format 8 writes it.
+const KEY_NULLS: u32 = 1 << 31;
+
+/// A key's bytes past its count: a number in 8, text in its length and its bytes, and where the key
+/// holds a NULL, a byte a level.
 fn keys_len(key: &[KeyValue]) -> usize {
-    key.iter()
-        .map(|v| match v {
-            KeyValue::Int(_) => 8,
-            KeyValue::Text(s) => 4 + s.len(),
-        })
-        .sum()
+    let marks = if key.iter().any(KeyValue::is_null) {
+        key.len()
+    } else {
+        0
+    };
+    marks
+        + key
+            .iter()
+            .map(|v| match v {
+                KeyValue::Int(_) => 8,
+                KeyValue::Text(s) => 4 + s.len(),
+                KeyValue::Wide(_) => 16,
+                KeyValue::Bytes(b) => 4 + b.len(),
+                KeyValue::Null { .. } => 0,
+            })
+            .sum::<usize>()
 }
 
 fn keys_out(o: &mut Out, key: &[KeyValue]) {
-    o.u32(key.len() as u32);
+    let marked = key.iter().any(KeyValue::is_null);
+    o.u32(key.len() as u32 | if marked { KEY_NULLS } else { 0 });
     for v in key {
+        if marked {
+            o.u8(match v {
+                KeyValue::Null { first: true } => 1,
+                KeyValue::Null { first: false } => 2,
+                _ => 0,
+            });
+        }
         match v {
             KeyValue::Int(x) => o.i64(*x),
             KeyValue::Text(s) => o.str(s),
+            KeyValue::Wide(x) => o.i128(*x),
+            KeyValue::Bytes(b) => o.bytes(b),
+            KeyValue::Null { .. } => {}
         }
     }
 }
 
-/// A key, its levels' kinds told by `level_text`: text where it is not 0.
+/// A key, its levels' kinds told by `level_text`: keyed in 128 bits where it is `WIDE_LEVEL`, by
+/// bytes where it holds `BYTES_LEVEL`, else text where it is not 0.
 fn keys_in(i: &mut In, level_text: &[u32]) -> Result<Vec<KeyValue>> {
-    let n = i.u32()? as usize;
-    (0..n)
+    let count = i.u32()?;
+    let marked = count & KEY_NULLS != 0;
+    (0..(count & !KEY_NULLS) as usize)
         .map(|k| {
-            Ok(if level_text.get(k).copied().unwrap_or(0) > 0 {
-                KeyValue::Text(i.str()?.into_boxed_str())
-            } else {
-                KeyValue::Int(i.i64()?)
+            match if marked { i.u8()? } else { 0 } {
+                0 => {}
+                1 => return Ok(KeyValue::Null { first: true }),
+                2 => return Ok(KeyValue::Null { first: false }),
+                other => return Err(Error::new(format!("a key's level is marked {other}"))),
+            }
+            Ok(match level_text.get(k).copied().unwrap_or(0) {
+                WIDE_LEVEL => KeyValue::Wide(i.i128()?),
+                0 => KeyValue::Int(i.i64()?),
+                n if n & BYTES_LEVEL != 0 => KeyValue::Bytes(i.bytes()?.into_boxed_slice()),
+                _ => KeyValue::Text(i.str()?.into_boxed_str()),
             })
         })
         .collect()
@@ -235,19 +458,65 @@ pub fn encode_top(head: &Head, entries: &[Entry]) -> Vec<u8> {
     u32s(&mut o, &head.month_slots);
     u32s(&mut o, &head.text_slots);
     u32s(&mut o, &head.level_text);
-    o.u32(head.height);
+    let cut = head.cut_under.iter().any(|c| !c.is_empty());
+    let mut height = head.height;
+    if !head.wide_slots.is_empty() {
+        height |= HEAD_WIDE;
+    }
+    if cut {
+        height |= HEAD_CUT;
+    }
+    if !head.span_slots.is_empty() {
+        height |= HEAD_SPANS;
+    }
+    o.u32(height);
+    if !head.wide_slots.is_empty() {
+        u32s(&mut o, &head.wide_slots);
+    }
+    if cut {
+        o.u32(head.cut_under.len() as u32);
+        for c in &head.cut_under {
+            o.str(c);
+        }
+    }
+    if !head.span_slots.is_empty() {
+        u32s(&mut o, &head.span_slots);
+    }
     o.0.extend_from_slice(&encode_page(entries));
     o.0
 }
 
 pub fn decode_top(buf: &[u8]) -> Result<(Head, Vec<Entry>)> {
     let mut i = In::new(buf);
+    let units = read_u32s(&mut i)?;
+    let month_slots = read_u32s(&mut i)?;
+    let text_slots = read_u32s(&mut i)?;
+    let level_text = read_u32s(&mut i)?;
+    let height = i.u32()?;
+    let wide_slots = if height & HEAD_WIDE != 0 {
+        read_u32s(&mut i)?
+    } else {
+        Vec::new()
+    };
+    let cut_under = if height & HEAD_CUT != 0 {
+        (0..i.u32()?).map(|_| i.str()).collect::<Result<Vec<_>>>()?
+    } else {
+        vec![String::new(); level_text.len()]
+    };
+    let span_slots = if height & HEAD_SPANS != 0 {
+        read_u32s(&mut i)?
+    } else {
+        Vec::new()
+    };
     let head = Head {
-        units: read_u32s(&mut i)?,
-        month_slots: read_u32s(&mut i)?,
-        text_slots: read_u32s(&mut i)?,
-        level_text: read_u32s(&mut i)?,
-        height: i.u32()?,
+        units,
+        month_slots,
+        text_slots,
+        level_text,
+        height: height & !(HEAD_WIDE | HEAD_CUT | HEAD_SPANS),
+        wide_slots,
+        cut_under,
+        span_slots,
     };
     let entries = decode_page(&buf[i.at()..], &head)?;
     Ok((head, entries))
@@ -329,6 +598,7 @@ pub fn pack(entries: Vec<Entry>) -> Result<Vec<Vec<Entry>>> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PageEntry {
     pub at: Extent,
     pub first_row: u32,
@@ -338,6 +608,7 @@ pub struct PageEntry {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColumnPages {
     pub dictionary: Option<Extent>,
     pub pages: Vec<PageEntry>,
@@ -473,8 +744,9 @@ impl MapPages {
     }
 }
 
-/// A block's page map: where each of its columns' pages lie, and which of its rows are dead.
+/// A block's page map: where each of its leaves' pages lie, and which of its rows are dead.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PageMap {
     pub columns: Vec<ColumnPages>,
     /// The rows in the order's order, from the block's first; the rows after them were written into
@@ -574,6 +846,9 @@ mod tests {
             text_slots: vec![2],
             level_text: vec![0, 0],
             height: 1,
+            wide_slots: vec![],
+            cut_under: vec![String::new(); 2],
+            span_slots: Vec::new(),
         }
     }
 
@@ -587,30 +862,60 @@ mod tests {
             columns: vec![
                 Summary {
                     nulls: 0,
-                    min: -i,
-                    max: i,
+                    min: -(i as i128),
+                    max: i as i128,
                     pages: 1,
+                    ..Default::default()
                 },
                 Summary {
                     nulls: rows,
                     min: 0,
                     max: 0,
                     pages: 2,
+                    ..Default::default()
                 },
                 Summary {
                     nulls: 0,
                     min: 0,
                     max: 0,
                     pages: 2,
+                    ..Default::default()
                 },
             ],
             months: vec![[rows, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]],
+            ends: vec![[0, 0]],
             bytes: vec![10 * rows],
+            spans: Vec::new(),
             child: Extent {
                 start: child,
                 bytes: 300,
             },
         }
+    }
+
+    #[test]
+    fn an_entry_above_the_blocks_keeps_the_span_of_every_block_under_it() {
+        let span = |lo: u8, hi: u8, empty: bool| Span {
+            present: true,
+            lo: vec![1, lo],
+            hi: vec![1, hi],
+            empty,
+        };
+        let mut a = block(1, 10, 0);
+        a.spans = vec![span(5, 9, false)];
+        let mut b = block(2, 10, 1);
+        b.spans = vec![span(2, 6, true)];
+        let over = Entry::over(&[a.clone(), b], Extent::default()).unwrap();
+        assert_eq!(over.spans, [span(2, 9, true)]);
+        // Written with a head that names the span's column, read back the same.
+        let head = Head {
+            span_slots: vec![0],
+            ..head()
+        };
+        let (read, entries) = decode_top(&encode_top(&head, &[a.clone(), over])).unwrap();
+        assert_eq!(read.span_slots, [0]);
+        assert_eq!(entries[0].spans, a.spans);
+        assert_eq!(entries[1].spans, [span(2, 9, true)]);
     }
 
     #[test]
@@ -646,6 +951,109 @@ mod tests {
             chains: vec![(4, ints([12, 7]))],
         };
         assert_eq!(PageMap::decode(&map.encode(), &[0, 0]).unwrap(), map);
+    }
+
+    #[test]
+    fn a_wide_key_and_a_wide_column_s_least_and_greatest_come_back_and_others_as_before() {
+        // A head holding no wide column is written as before: the same bytes.
+        let h = head();
+        let entries = vec![block(1, 3892, 40)];
+        let mut before = Out::default();
+        u32s(&mut before, &h.units);
+        u32s(&mut before, &h.month_slots);
+        u32s(&mut before, &h.text_slots);
+        u32s(&mut before, &h.level_text);
+        before.u32(h.height);
+        before.0.extend_from_slice(&encode_page(&entries));
+        assert_eq!(encode_top(&h, &entries), before.0);
+        // A uuid level and a uuid column held beside an integer.
+        let wide = Head {
+            units: vec![1, 1],
+            month_slots: vec![],
+            text_slots: vec![],
+            level_text: vec![WIDE_LEVEL],
+            height: 1,
+            wide_slots: vec![0],
+            cut_under: vec![String::new()],
+            span_slots: Vec::new(),
+        };
+        let key = |k: i128| vec![KeyValue::Wide(k)];
+        let e = Entry {
+            depth: 3,
+            rows: 256,
+            dead: 0,
+            first: key(i128::MIN),
+            last: key(i128::MAX - 1),
+            columns: vec![
+                Summary {
+                    nulls: 0,
+                    min: i128::MIN,
+                    max: i128::MAX - 1,
+                    pages: 1,
+                    wide: true,
+                },
+                Summary {
+                    nulls: 2,
+                    min: -9,
+                    max: 9,
+                    pages: 1,
+                    wide: false,
+                },
+            ],
+            months: vec![],
+            ends: vec![],
+            bytes: vec![],
+            spans: Vec::new(),
+            child: Extent {
+                start: 7,
+                bytes: 64,
+            },
+        };
+        let mut o = Out::default();
+        e.encode(&mut o);
+        assert_eq!(e.size(), o.0.len());
+        assert_eq!(
+            decode_top(&encode_top(&wide, std::slice::from_ref(&e))).unwrap(),
+            (wide.clone(), vec![e.clone()])
+        );
+        let map = PageMap {
+            columns: vec![],
+            sorted: 256,
+            dead: vec![],
+            chains: vec![(3, key(42))],
+        };
+        assert_eq!(
+            PageMap::decode(&map.encode(), &wide.level_text).unwrap(),
+            map
+        );
+    }
+
+    #[test]
+    fn a_key_holding_a_null_comes_back_as_written_and_one_holding_none_as_format_eight_wrote_it() {
+        let text = |s: &str| KeyValue::Text(s.into());
+        let (first, last) = (
+            KeyValue::Null { first: true },
+            KeyValue::Null { first: false },
+        );
+        for key in [
+            vec![last.clone(), KeyValue::Int(-7), text("ab")],
+            vec![KeyValue::Int(i64::MIN), first.clone(), last.clone()],
+            vec![first.clone(), first.clone(), first.clone()],
+            vec![KeyValue::Int(3), KeyValue::Int(4), text("")],
+        ] {
+            let mut o = Out::default();
+            keys_out(&mut o, &key);
+            assert_eq!(o.0.len(), 4 + keys_len(&key), "{key:?}");
+            assert_eq!(keys_in(&mut In::new(&o.0), &[0, 0, 1]).unwrap(), key);
+        }
+        // A key holding no NULL: its count, then each value, as format 8 wrote it.
+        let mut o = Out::default();
+        keys_out(&mut o, &[KeyValue::Int(5), text("x")]);
+        let mut eight = 2u32.to_le_bytes().to_vec();
+        eight.extend(5i64.to_le_bytes());
+        eight.extend(1u32.to_le_bytes());
+        eight.push(b'x');
+        assert_eq!(o.0, eight);
     }
 
     #[test]
@@ -716,7 +1124,8 @@ mod tests {
                 nulls: 0,
                 min: -5,
                 max: 5,
-                pages: 2
+                pages: 2,
+                ..Default::default()
             }
         );
         let mut a = block(3, 10, 1);
@@ -727,12 +1136,14 @@ mod tests {
             min: 0,
             max: 0,
             pages: 1,
+            ..Default::default()
         };
         b.columns[0] = Summary {
             nulls: 1,
             min: 4,
             max: 9,
             pages: 3,
+            ..Default::default()
         };
         b.months[0][4] = 6;
         let e = Entry::over(
@@ -754,7 +1165,8 @@ mod tests {
                 nulls: 11,
                 min: 4,
                 max: 9,
-                pages: 4
+                pages: 4,
+                ..Default::default()
             }
         );
         assert_eq!(e.columns[1].nulls, 30);

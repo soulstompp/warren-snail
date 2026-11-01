@@ -2,17 +2,20 @@
 //! question may hold rows, its pages predicted from the page maps, then read.
 
 use super::answer::{same, Answer, Cell, Dict, Text};
-use super::question::{Countable, Interval, Side, TextCond};
+use super::question::{Cond, Countable, OpCond, Side, TextCond};
 use super::{Snail, Wasted};
-use crate::catalog::{Level, Order, Shape, Table};
-use crate::directory::{decode_page, decode_top, Entry, Head, PageMap};
-use crate::encode::{decode_with, descriptor};
+use crate::catalog::{ColumnType, Level, Order, Shape, Table};
+use crate::directory::{decode_page, decode_top, Entry, Head, PageMap, Summary};
+use crate::encode::decode_leaf_with;
 use crate::file::Extent;
-use crate::places::{key, month_of, KeyValue};
+use crate::places::{level_key, month_of, null_key, KeyValue};
 use crate::values::Values;
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::ops::Bound;
+
+/// A column's collator, where a library orders its text.
+type Coll = Option<&'static crate::collations::Collator>;
 
 /// Where a scan hands the rows it keeps.
 pub trait Sink {
@@ -70,13 +73,13 @@ pub struct Want<'a> {
 pub struct KeySet {
     /// This table's columns they meet, in the join's order.
     pub columns: Vec<usize>,
-    /// Each key's values, the keys sorted, laid flat.
-    keys: Vec<i64>,
+    /// Each key's values as this table's levels key them, the keys sorted, laid flat.
+    keys: Vec<KeyValue>,
 }
 
 impl KeySet {
-    pub fn new<'a>(columns: Vec<usize>, keys: impl IntoIterator<Item = &'a Vec<i64>>) -> KeySet {
-        let mut sorted: Vec<&[i64]> = keys.into_iter().map(|k| k.as_slice()).collect();
+    pub fn new(columns: Vec<usize>, keys: impl IntoIterator<Item = Vec<KeyValue>>) -> KeySet {
+        let mut sorted: Vec<Vec<KeyValue>> = keys.into_iter().collect();
         sorted.sort_unstable();
         sorted.dedup();
         KeySet {
@@ -89,30 +92,23 @@ impl KeySet {
         self.keys.len().checked_div(self.columns.len()).unwrap_or(0)
     }
 
-    fn key(&self, i: usize) -> &[i64] {
+    fn key(&self, i: usize) -> &[KeyValue] {
         let w = self.columns.len();
         &self.keys[i * w..(i + 1) * w]
     }
 
     /// Whether some key lies from `first` to `last`, both read on their first `j` values.
     fn meets(&self, first: &[KeyValue], last: &[KeyValue]) -> bool {
-        let cmp = |key: &[i64], bound: &[KeyValue]| -> Ordering {
-            key.iter()
-                .zip(bound)
-                .map(|(k, b)| k.cmp(&b.int()))
-                .find(|o| *o != Ordering::Equal)
-                .unwrap_or(Ordering::Equal)
-        };
         let (mut lo, mut hi) = (0, self.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if cmp(self.key(mid), first) == Ordering::Less {
+            if self.key(mid) < first {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        lo < self.len() && cmp(self.key(lo), last) != Ordering::Greater
+        lo < self.len() && self.key(lo) <= last
     }
 }
 
@@ -131,6 +127,10 @@ struct Open {
     rest_may: Vec<usize>,
     /// The conditions on text the entry may hold.
     text_may: Vec<usize>,
+    /// The tests for NULL the entry's counts leave open.
+    null_may: Vec<usize>,
+    /// The conditions by an operator a GiST or SP-GiST strand answers that the entry may hold.
+    op_may: Vec<usize>,
     /// The columns the round reads under it.
     slots: Vec<usize>,
 }
@@ -143,9 +143,13 @@ pub struct Walk {
     m: usize,
     lo: Vec<KeyValue>,
     hi: Vec<KeyValue>,
-    rest: Vec<(Shape, Interval)>,
+    /// Whether the last level fixed leaves out its bound's own key, at its low end and at its high.
+    ends_open: (bool, bool),
+    rest: Vec<Cond>,
     /// The conditions on text no level fixes, by their place among the side's.
     pub(super) texts: Vec<usize>,
+    /// The tests for NULL no level fixes, by their place among the side's.
+    nulls: Vec<usize>,
     /// How many leading levels are the join's columns another table's keys restrict, or 0.
     keyed: usize,
     /// The entries left open, all on one level.
@@ -176,6 +180,43 @@ impl Walk {
         !self.open.is_empty()
     }
 
+    /// Whether a key ordered so against the low end of the run the leading levels fix lies before it.
+    fn short_of(&self, o: Ordering) -> bool {
+        o == Ordering::Less || (o == Ordering::Equal && self.ends_open.0)
+    }
+
+    /// Whether a key ordered so against the run's high end lies past it.
+    fn over(&self, o: Ordering) -> bool {
+        o == Ordering::Greater || (o == Ordering::Equal && self.ends_open.1)
+    }
+
+    /// Whether keys of the leading levels lie before the run they fix.
+    fn before(&self, k: &[KeyValue]) -> bool {
+        self.short_of(k.cmp(self.lo.as_slice()))
+    }
+
+    /// Whether keys of the leading levels lie past the run they fix.
+    fn past(&self, k: &[KeyValue]) -> bool {
+        self.over(k.cmp(self.hi.as_slice()))
+    }
+
+    /// `before` and `past`, holding the run's ends alone.
+    fn bounds(&self) -> (impl Fn(&[KeyValue]) -> bool, impl Fn(&[KeyValue]) -> bool) {
+        let (lo, hi, (lo_open, hi_open)) = (self.lo.clone(), self.hi.clone(), self.ends_open);
+        (
+            move |k: &[KeyValue]| match k.cmp(lo.as_slice()) {
+                Ordering::Less => true,
+                Ordering::Equal => lo_open,
+                Ordering::Greater => false,
+            },
+            move |k: &[KeyValue]| match k.cmp(hi.as_slice()) {
+                Ordering::Greater => true,
+                Ordering::Equal => hi_open,
+                Ordering::Less => false,
+            },
+        )
+    }
+
     /// The directory pages the round reads next, under the entries left open: a directory page each
     /// above the blocks, and the pages that hold the blocks' page maps at them, each once.
     pub fn below(&self) -> impl Iterator<Item = u64> + '_ {
@@ -200,6 +241,8 @@ struct BlockRead {
     interval_may: bool,
     rest_may: Vec<usize>,
     text_may: Vec<usize>,
+    null_may: Vec<usize>,
+    op_may: Vec<usize>,
     /// For every column read, its slot and the pages read of it, ascending.
     reads: Vec<(usize, Vec<usize>)>,
 }
@@ -259,8 +302,10 @@ pub fn s_column(s: Shape) -> usize {
 pub fn condition_columns(side: &Side) -> Vec<usize> {
     side.conds
         .iter()
-        .map(|(s, _)| s_column(*s))
+        .map(|c| s_column(c.shape))
         .chain(side.texts.iter().map(|t| t.column))
+        .chain(side.nulls.iter().map(|&(c, _)| c))
+        .chain(side.ops.iter().map(|o| o.column))
         .collect()
 }
 
@@ -287,42 +332,88 @@ impl Snail {
     pub(super) fn start(&self, oi: usize, want: &Want) -> Result<Walk> {
         let order = &want.table.orders[oi];
         let (head, entries, pages) = self.top(want.table, oi)?;
+        crate::write::cut_checked(want.table, order, &head)?;
         let conds = &want.side.conds;
         let texts = &want.side.texts;
+        let nulls = &want.side.nulls;
         let mut used = vec![false; conds.len()];
         let mut used_texts = vec![false; texts.len()];
+        let mut used_nulls = vec![false; nulls.len()];
         let (mut lo, mut hi) = (Vec::new(), Vec::new());
-        for l in &order.levels {
-            // A text level is fixed by an equality on it; a range on text stays a condition to read.
+        let mut ends_open = (false, false);
+        // For each level fixed, the test for NULL that fixed it, if one did.
+        let mut by_null: Vec<Option<usize>> = Vec::new();
+        for (li, l) in order.levels.iter().enumerate() {
+            // A level is fixed on its NULL rows' own run by IS NULL on its column.
+            if let Some(i) = nulls.iter().position(|&n| n == (l.column(), true)) {
+                used_nulls[i] = true;
+                lo.push(null_key(order, li));
+                hi.push(null_key(order, li));
+                by_null.push(Some(i));
+                continue;
+            }
+            by_null.push(None);
+            // A level of a string type, bytea or a bit string is fixed by an equality on it, or by a
+            // range, each end its bound's key; an end left open by the NULLs on its side, which no
+            // value is.
             if let Level::Column(c) = *l {
-                if want.table.columns[c].ty.is_text() {
+                let ty = want.table.columns[c].ty;
+                if ty.keyed_by_text() || ty.keyed_by_bytes() {
+                    let column = &want.table.columns[c];
                     let fixed = texts.iter().position(|t| {
-                        t.column == c && matches!((&t.lo, &t.hi), (Bound::Included(a), Bound::Included(b)) if a == b)
+                        t.column == c && t.gaps.is_empty() && matches!((&t.lo, &t.hi), (Bound::Included(a), Bound::Included(b)) if a == b)
                     });
-                    match fixed {
-                        Some(i) => {
-                            used_texts[i] = true;
-                            let Bound::Included(v) = &texts[i].lo else {
-                                unreachable!()
-                            };
-                            lo.push(KeyValue::Text(v.as_str().into()));
-                            hi.push(KeyValue::Text(v.as_str().into()));
-                            continue;
-                        }
-                        None => break,
+                    if let Some(i) = fixed {
+                        used_texts[i] = true;
+                        let Bound::Included(v) = &texts[i].lo else {
+                            unreachable!()
+                        };
+                        lo.push(crate::places::column_byte_key(column, v));
+                        hi.push(crate::places::column_byte_key(column, v));
+                        continue;
                     }
+                    let ranged = texts.iter().position(|t| {
+                        t.column == c
+                            && t.is_range()
+                            && !matches!((&t.lo, &t.hi), (Bound::Unbounded, Bound::Unbounded))
+                    });
+                    if let Some(i) = ranged {
+                        used_texts[i] = true;
+                        let end = |b: &Bound<Vec<u8>>, first: bool| match b {
+                            Bound::Included(v) => {
+                                (crate::places::column_byte_key(column, v), false)
+                            }
+                            Bound::Excluded(v) => (crate::places::column_byte_key(column, v), true),
+                            Bound::Unbounded => (KeyValue::Null { first }, true),
+                        };
+                        let (l, lo_open) = end(&texts[i].lo, true);
+                        let (h, hi_open) = end(&texts[i].hi, false);
+                        lo.push(l);
+                        hi.push(h);
+                        ends_open = (lo_open, hi_open);
+                    }
+                    break;
                 }
             }
             let wanted = match *l {
                 Level::Column(c) => Shape::Column(c),
                 Level::MonthUtc(c) => Shape::MonthUtc(c),
             };
-            match conds.iter().position(|(s, _)| *s == wanted) {
+            // A level is fixed by a range on it; `<>`, and a test that keeps NULLs, stay
+            // conditions to read.
+            match conds.iter().position(|c| c.shape == wanted && c.is_range()) {
                 Some(i) => {
                     used[i] = true;
-                    let iv = conds[i].1;
-                    lo.push(KeyValue::Int(iv.lo));
-                    hi.push(KeyValue::Int(iv.hi));
+                    let iv = conds[i].kept;
+                    let bound = |v: i128| {
+                        if want.table.columns[l.column()].ty.is_wide() {
+                            KeyValue::Wide(v)
+                        } else {
+                            KeyValue::Int(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+                        }
+                    };
+                    lo.push(bound(iv.lo));
+                    hi.push(bound(iv.hi));
                     if iv.lo != iv.hi {
                         break;
                     }
@@ -330,14 +421,24 @@ impl Snail {
                 None => break,
             }
         }
+        // A NULL run fixed last narrows nothing the NULLs counted do not, and the counts close a
+        // block holding values beside it, so IS NULL fixes a level only ahead of another fixed.
+        by_null.truncate(lo.len());
+        while let Some(Some(i)) = by_null.last().copied() {
+            used_nulls[i] = false;
+            by_null.pop();
+            lo.pop();
+            hi.pop();
+        }
         let m = lo.len();
-        let rest: Vec<(Shape, Interval)> = conds
+        let rest: Vec<Cond> = conds
             .iter()
             .zip(&used)
             .filter(|(_, u)| !**u)
-            .map(|(c, _)| *c)
+            .map(|(c, _)| c.clone())
             .collect();
         let texts: Vec<usize> = (0..texts.len()).filter(|&i| !used_texts[i]).collect();
+        let nulls: Vec<usize> = (0..nulls.len()).filter(|&i| !used_nulls[i]).collect();
         let keyed = match want.keys {
             Some(k)
                 if order.levels.len() >= k.columns.len()
@@ -358,8 +459,10 @@ impl Snail {
             m,
             lo,
             hi,
+            ends_open,
             rest,
             texts,
+            nulls,
             keyed,
             open: Vec::new(),
             level,
@@ -406,12 +509,12 @@ impl Snail {
     pub(super) fn predict(&self, mut walk: Walk, want: &Want) -> Result<Plan> {
         let mut column_pages = 0u64;
         let mut rows_estimate = walk.rows_closed as f64;
-        let order = &want.table.orders[walk.order];
         let mut reads = Vec::with_capacity(walk.open.len());
         // The pages that hold the page maps last read: blocks side by side share them.
         let mut held: Option<(u64, Vec<u8>)> = None;
         for o in std::mem::take(&mut walk.open) {
-            let (m, lo, hi, j) = (walk.m, &walk.lo, &walk.hi, walk.keyed);
+            let (m, j) = (walk.m, walk.keyed);
+            let (before, past) = walk.bounds();
             let b = &o.entry;
             let (run, at) = b.map_run();
             let pages = run.pages();
@@ -421,7 +524,7 @@ impl Snail {
                 walk.directory_pages += pages;
             }
             let map = PageMap::decode(&held.as_ref().unwrap().1[at..], &walk.head.level_text)?;
-            rows_estimate += estimate(&o, &map, &walk, order);
+            rows_estimate += estimate(&o, &map, &walk, want.table, &want.side.nulls);
             let mut block_reads = Vec::new();
             let mut waste = 0u64;
             for &s in &o.slots {
@@ -440,8 +543,7 @@ impl Snail {
                 let fits = |p: usize| {
                     pages[p].first_row < map.sorted
                         && (!o.interval_may
-                            || (pages[p].first[..m] <= *hi.as_slice()
-                                && next(p)[..m] >= *lo.as_slice()))
+                            || (!past(&pages[p].first[..m]) && !before(&next(p)[..m])))
                         && (j == 0
                             || want
                                 .keys
@@ -491,6 +593,8 @@ impl Snail {
                 interval_may: o.interval_may,
                 rest_may: o.rest_may,
                 text_may: o.text_may,
+                null_may: o.null_may,
+                op_may: o.op_may,
                 reads: block_reads,
             });
         }
@@ -544,11 +648,25 @@ impl Snail {
         let mut cells: Vec<Cell> = vec![Cell::Null; columns.len()];
         let mut sent: Vec<Dict> = vec![None; columns.len()];
         let lead = sink.lead();
+        let leaves = order.leaves(table);
+        // The casings a condition by a pattern is held under.
+        let casings = super::pipeline::Casings::of_table(table, &self.catalog.collations);
+        // Each column's collator the round reads, where a library orders its text.
+        let mut orderers: Vec<Coll> = vec![None; table.columns.len()];
+        for c in columns
+            .iter()
+            .map(|&(c, _)| c)
+            .chain(want.side.texts.iter().map(|t| t.column))
+            .chain(order.levels.iter().map(|l| l.column()))
+        {
+            orderers[c] = table.columns[c].orderer()?;
+        }
+        let descs = crate::write::leaf_descriptors(table, order)?;
         for br in &plan.reads[blocks] {
-            // For every column read, its runs of pages decoded: (slot, [(first row, values)]).
+            // For every leaf read, its runs of pages decoded: (slot, [(first row, values)]).
             let mut held: Vec<(usize, Vec<(usize, Values)>)> = Vec::new();
             for (s, chosen) in &br.reads {
-                let col = &table.columns[order.columns[*s]];
+                let leaf = &leaves[*s].1;
                 let cp = &br.map.columns[*s];
                 let mut runs = Vec::new();
                 if !chosen.is_empty() {
@@ -556,7 +674,7 @@ impl Snail {
                         Some(d) => Some(self.reader.read_extent(d)?),
                         None => None,
                     };
-                    let desc = descriptor(&col.name, col.ty, !col.not_null)?;
+                    let desc = &descs[*s];
                     let mut dict = None;
                     let mut i = 0;
                     while i < chosen.len() {
@@ -585,9 +703,9 @@ impl Snail {
                         let rows: usize = pages.iter().map(|p| p.rows as usize).sum();
                         runs.push((
                             pages[0].first_row as usize,
-                            decode_with(
-                                &desc,
-                                col.ty,
+                            decode_leaf_with(
+                                desc,
+                                leaf,
                                 dictionary.as_deref(),
                                 &slices,
                                 rows,
@@ -599,7 +717,7 @@ impl Snail {
                 }
                 held.push((*s, runs));
             }
-            // The rows every column read holds. Within one of these ranges each column is one run.
+            // The rows every leaf read holds. Within one of these ranges each leaf is one run.
             let mut rows: Vec<(usize, usize)> = vec![(0, br.map.rows() as usize)];
             let dead = &br.map.dead;
             for (_, runs) in &held {
@@ -614,9 +732,16 @@ impl Snail {
                 }
                 rows = kept;
             }
-            let slot_of = |c: usize| order.slot(c).unwrap();
+            // The columns read whose values are a group of leaves.
+            let mut groups: Vec<usize> = Vec::new();
+            for (s, _) in &br.reads {
+                let c = leaves[*s].0;
+                if table.is_group(c) && !groups.contains(&c) {
+                    groups.push(c);
+                }
+            }
             for &(from, to) in &rows {
-                // Each slot read: the run that holds this range, and its first row.
+                // Each leaf read: the run that holds this range, and its first row.
                 let run = |s: usize| -> (usize, &Values) {
                     let (_, runs) = held.iter().find(|h| h.0 == s).unwrap();
                     let (start, v) = runs
@@ -625,58 +750,154 @@ impl Snail {
                         .unwrap();
                     (*start, v)
                 };
+                // A group's values over this range, made from its leaves'.
+                let joined: Vec<(usize, Values)> = groups
+                    .iter()
+                    .map(|&c| {
+                        let parts = order
+                            .slots(table, c)
+                            .unwrap()
+                            .map(|s| {
+                                let (start, v) = run(s);
+                                v.gather(&(from - start..to - start).collect::<Vec<_>>())
+                            })
+                            .collect();
+                        (c, Values::from_leaves(table.columns[c].ty, parts))
+                    })
+                    .collect();
+                // Each column read: the values that hold this range, and their first row.
+                let column = |c: usize| -> (usize, &Values) {
+                    match joined.iter().find(|j| j.0 == c) {
+                        Some((_, v)) => (from, v),
+                        None => run(order.leaf_slot(table, c).unwrap()),
+                    }
+                };
                 let fixed = if br.interval_may {
                     &order.levels[..walk.m]
                 } else {
                     &[][..]
                 };
-                let levels: Vec<(Level, bool, usize, &Values)> = fixed
+                let levels: Vec<(Level, ColumnType, usize, &Values, Coll)> = fixed
                     .iter()
                     .map(|&l| {
-                        let (start, v) = run(slot_of(l.column()));
-                        (l, table.columns[l.column()].ty.is_text(), start, v)
+                        let (start, v) = column(l.column());
+                        (
+                            l,
+                            table.columns[l.column()].ty,
+                            start,
+                            v,
+                            orderers[l.column()],
+                        )
                     })
                     .collect();
-                let rests: Vec<(Shape, Interval, usize, &Values)> = br
+                let rests: Vec<(&Cond, usize, &Values)> = br
                     .rest_may
                     .iter()
                     .map(|&ri| {
-                        let (s, iv) = walk.rest[ri];
-                        let (start, v) = run(slot_of(s_column(s)));
-                        (s, iv, start, v)
+                        let c = &walk.rest[ri];
+                        let (start, v) = column(s_column(c.shape));
+                        (c, start, v)
                     })
                     .collect();
-                let texts: Vec<(&TextCond, usize, &Values)> = br
+                let texts: Vec<(&TextCond, ColumnType, usize, &Values, Coll)> = br
                     .text_may
                     .iter()
                     .map(|&ti| {
                         let t = &want.side.texts[ti];
-                        let (start, v) = run(slot_of(t.column));
-                        (t, start, v)
+                        let (start, v) = column(t.column);
+                        (t, table.columns[t.column].ty, start, v, orderers[t.column])
+                    })
+                    .collect();
+                let nulls: Vec<(bool, usize, &Values)> = br
+                    .null_may
+                    .iter()
+                    .map(|&ni| {
+                        let (c, null) = want.side.nulls[ni];
+                        let (start, v) = column(c);
+                        (null, start, v)
+                    })
+                    .collect();
+                let ops: Vec<(&OpCond, ColumnType, usize, &Values)> = br
+                    .op_may
+                    .iter()
+                    .map(|&oi| {
+                        let o = &want.side.ops[oi];
+                        let (start, v) = column(o.column);
+                        (o, table.columns[o.column].ty, start, v)
                     })
                     .collect();
                 let outs: Vec<(bool, bool, usize, &Values)> = columns
                     .iter()
                     .map(|&(c, month)| {
-                        let (start, v) = run(slot_of(c));
-                        (table.columns[c].ty.is_byte_array(), month, start, v)
+                        let (start, v) = column(c);
+                        let ty = table.columns[c].ty;
+                        (ty.is_byte_array() || ty.is_bits(), month, start, v)
                     })
+                    .collect();
+                // The columns read whose values are compared by a key other than their bytes, each
+                // its type: a bpchar's, without its trailing blanks; a jsonb's, an inet's, a
+                // tsvector's or a tsquery's, its class's; a string's under a library collation, by
+                // the collation's key.
+                let keyed: Vec<Option<ColumnType>> = columns
+                    .iter()
+                    .map(|&(c, _)| {
+                        let ty = table.columns[c].ty;
+                        matches!(ty, ColumnType::Bpchar(_) | ColumnType::Textual(_))
+                            .then_some(ty)
+                            .filter(|t| t.keyed_by_bytes() || matches!(t, ColumnType::Bpchar(_)))
+                    })
+                    .collect();
+                let collated: Vec<(ColumnType, Coll)> = columns
+                    .iter()
+                    .map(|&(c, _)| (table.columns[c].ty, orderers[c]))
+                    .collect();
+                // Which of them are numerics held as their text, each kept beside its class.
+                let classed: Vec<bool> = columns
+                    .iter()
+                    .map(|&(c, _)| matches!(table.columns[c].ty, ColumnType::NumericText(_)))
                     .collect();
                 let dicts: Vec<Dict> = outs.iter().map(|o| o.3.dict().cloned()).collect();
                 if !same(&sent, &dicts) {
                     sink.dictionaries(&dicts);
                     sent = dicts;
                 }
-                // How a row's fixed levels compare with a bound, level by level.
+                // How a row's fixed levels compare with a bound, level by level, a NULL lying on its
+                // level's side.
                 let against = |r: usize, bound: &[KeyValue]| -> Ordering {
-                    for ((l, is_text, start, v), b) in levels.iter().zip(bound) {
-                        let ord = match (is_text, b) {
-                            (true, KeyValue::Text(t)) => v.text(r - start).unwrap_or("").cmp(&**t),
-                            (_, KeyValue::Int(x)) => v
+                    for (li, ((_, ty, start, v, coll), b)) in levels.iter().zip(bound).enumerate() {
+                        let null = KeyValue::Null {
+                            first: order.nulls_first[li],
+                        };
+                        let ord = match (v.is_null(r - start), b) {
+                            (true, _) => null.cmp(b),
+                            (false, &KeyValue::Null { first }) => {
+                                if first {
+                                    Ordering::Greater
+                                } else {
+                                    Ordering::Less
+                                }
+                            }
+                            (false, KeyValue::Text(t)) => {
+                                v.text_value(r - start).map_or(Ordering::Less, |x| {
+                                    crate::strings::column_key(*ty, *coll, x.data())
+                                        .as_ref()
+                                        .cmp(t.as_bytes())
+                                })
+                            }
+                            (false, KeyValue::Bytes(t)) => {
+                                v.text_value(r - start).map_or(Ordering::Less, |x| {
+                                    crate::strings::column_key(*ty, *coll, x.data())
+                                        .as_ref()
+                                        .cmp(&**t)
+                                })
+                            }
+                            (false, KeyValue::Int(x)) => v
                                 .int(r - start)
-                                .map_or(i64::MIN, |y| key(*l, y).int())
-                                .cmp(x),
-                            _ => Ordering::Equal,
+                                .map_or(KeyValue::Int(i64::MIN), |y| level_key(order, li, y))
+                                .cmp(&KeyValue::Int(*x)),
+                            (false, KeyValue::Wide(x)) => {
+                                v.wide(r - start).unwrap_or(i128::MIN).cmp(x)
+                            }
                         };
                         if ord != Ordering::Equal {
                             return ord;
@@ -687,9 +908,15 @@ impl Snail {
                 // Where the other side's keys lead the order, the rows of the block's sorted part that
                 // hold them are found by their keys, and no other row of that part is visited.
                 let spans = match want.keys {
-                    Some(k) if lead > 0 && walk.keyed == lead => {
-                        keyed_spans(k, &outs[..lead], from, to, br.map.sorted as usize)
-                    }
+                    Some(k) if walk.keyed > 0 && lead >= walk.keyed => keyed_spans(
+                        k,
+                        &outs[..walk.keyed],
+                        &collated[..walk.keyed],
+                        &order.nulls_first[..walk.keyed],
+                        from,
+                        to,
+                        br.map.sorted as usize,
+                    ),
                     _ => vec![(from, to)],
                 };
                 for (a, b) in spans {
@@ -699,7 +926,10 @@ impl Snail {
                         && !br.interval_may
                         && rests.is_empty()
                         && texts.is_empty()
+                        && nulls.is_empty()
+                        && ops.is_empty()
                         && dead.get(d).is_none_or(|&x| x as usize >= b)
+                        && collated.iter().all(|c| c.1.is_none())
                         && sink.run(&outs, a, b)
                     {
                         self.taken.set(self.taken.get() + (b - a) as u64);
@@ -712,48 +942,101 @@ impl Snail {
                             continue;
                         }
                         if br.interval_may
-                            && (against(r, &walk.lo) == Ordering::Less
-                                || against(r, &walk.hi) == Ordering::Greater)
+                            && (walk.short_of(against(r, &walk.lo))
+                                || walk.over(against(r, &walk.hi)))
                         {
                             continue;
                         }
-                        let keep = rests.iter().all(|&(s, iv, start, v)| {
-                            let x = match (s, v.int(r - start)) {
-                                (_, None) => return false,
-                                (Shape::MonthUtc(_), Some(x)) => match month_of(x) {
-                                    Some(m) => m,
-                                    None => return false,
-                                },
-                                (_, Some(x)) => x,
+                        let keep = rests.iter().all(|&(c, start, v)| {
+                            let x = match c.shape {
+                                // An instant with no month is NULL to a condition on its month.
+                                Shape::MonthUtc(_) => {
+                                    v.int(r - start).and_then(month_of).map(i128::from)
+                                }
+                                _ => v.wide(r - start),
                             };
-                            iv.lo <= x && x <= iv.hi
+                            c.holds(x)
                         });
-                        let keep = keep
-                            && texts.iter().all(|&(t, start, v)| {
-                                v.text(r - start).is_some_and(|x| t.holds(x))
-                            });
+                        let keep =
+                            keep && texts.iter().all(|&(t, ty, start, v, coll)| {
+                                v.text_value(r - start).is_some_and(|x| {
+                                    t.holds(&crate::strings::column_key(ty, coll, x.data()))
+                                })
+                            }) && nulls
+                                .iter()
+                                .all(|&(null, start, v)| v.is_null(r - start) == null);
                         if !keep {
                             continue;
                         }
-                        let make = |&(is_text, month, start, v): &(bool, bool, usize, &Values)| {
+                        // A condition by an operator or a pattern, held as a pipeline holds it; one
+                        // it cannot hold fails the question. Every such condition is strict: a NULL
+                        // fails it.
+                        let mut kept = true;
+                        for &(o, ty, start, v) in &ops {
+                            if v.is_null(r - start) {
+                                kept = false;
+                                break;
+                            }
+                            let d = crate::values::datum_of(v, r - start, ty);
+                            let held = super::pipeline::eval_on(
+                                &o.expr,
+                                std::slice::from_ref(&o.name),
+                                &[super::fill::value_of(&d, ty)],
+                                table.release,
+                                &casings,
+                            )?;
+                            if !matches!(held, super::pipeline::Value::Bool(true)) {
+                                kept = false;
+                                break;
+                            }
+                        }
+                        if !kept {
+                            continue;
+                        }
+                        let make = |o: usize| {
+                            let (is_text, month, start, v) = outs[o];
                             let i = r - start;
-                            if let Values::Dict { codes, .. } = v {
+                            if let (ty, Some(coll)) = collated[o] {
+                                v.text_value(i).map_or(Cell::Null, |t| {
+                                    let key: Box<[u8]> =
+                                        crate::strings::column_key(ty, Some(coll), t.data()).into();
+                                    Cell::Keyed(crate::read::answer::Keyed::new(key, t))
+                                })
+                            } else if let Values::Composed(x) = v {
+                                x[i].clone().map_or(Cell::Null, Cell::Composed)
+                            } else if let Values::Dict { codes, .. } = v {
                                 codes[i].map_or(Cell::Null, Cell::Code)
+                            } else if let Some(ty) = keyed[o] {
+                                v.text_value(i).map_or(Cell::Null, |t| {
+                                    let key: Box<[u8]> =
+                                        crate::strings::key_bytes(ty, t.data()).into();
+                                    Cell::Keyed(crate::read::answer::Keyed::new(key, t))
+                                })
+                            } else if classed[o] {
+                                v.text_value(i).map_or(Cell::Null, Cell::classed)
                             } else if is_text {
                                 v.text_value(i).map_or(Cell::Null, |t| Cell::Text(Text(t)))
                             } else if month {
                                 v.int(i).and_then(month_of).map_or(Cell::Null, Cell::Int)
+                            } else if let Values::Interval(x) = v {
+                                x[i].map_or(Cell::Null, |x| {
+                                    Cell::Interval(crate::read::answer::Lapse(x))
+                                })
+                            } else if let Values::Wide(w) = v {
+                                w[i].map_or(Cell::Null, Cell::Wide)
+                            } else if let (Some(key), Some(bits)) = (v.int(i), v.bits(i)) {
+                                Cell::Float(crate::read::answer::Float { key, bits })
                             } else {
                                 v.int(i).map_or(Cell::Null, Cell::Int)
                             }
                         };
-                        for (cell, o) in cells[..lead].iter_mut().zip(&outs) {
+                        for (o, cell) in cells[..lead].iter_mut().enumerate() {
                             *cell = make(o);
                         }
                         if lead > 0 && !sink.admits(&cells[..lead]) {
                             continue;
                         }
-                        for (cell, o) in cells[lead..].iter_mut().zip(&outs[lead..]) {
+                        for (o, cell) in cells.iter_mut().enumerate().skip(lead) {
                             *cell = make(o);
                         }
                         sink.row(&cells);
@@ -772,32 +1055,33 @@ impl Snail {
 fn keyed_spans(
     keys: &KeySet,
     lead: &[(bool, bool, usize, &Values)],
+    types: &[(ColumnType, Coll)],
+    nulls_first: &[bool],
     from: usize,
     to: usize,
     sorted: usize,
 ) -> Vec<(usize, usize)> {
-    let row = |r: usize| -> Vec<i64> {
+    // A row's leading values against a key, compared in place, a NULL lying on its level's side.
+    let cmp = |r: usize, key: &[KeyValue]| -> Ordering {
         lead.iter()
-            .map(|&(_, _, start, v)| v.int(r - start).unwrap_or(i64::MIN))
-            .collect()
-    };
-    // A row's leading values against a key, compared in place.
-    let cmp = |r: usize, key: &[i64]| -> Ordering {
-        lead.iter()
+            .zip(types)
+            .zip(nulls_first)
             .zip(key)
-            .map(|(&(_, _, start, v), k)| v.int(r - start).unwrap_or(i64::MIN).cmp(k))
+            .map(|(((&(_, _, start, v), &(ty, coll)), &first), k)| {
+                against_key(ty, coll, v, r - start, first, k)
+            })
             .find(|o| *o != Ordering::Equal)
             .unwrap_or(Ordering::Equal)
     };
     let mut out = Vec::new();
     let end = to.min(sorted);
     if from < end {
-        let (first, last) = (row(from), row(end - 1));
-        let lower = |key: &[i64]| -> usize {
+        // The keys from the first the sorted rows reach to the last they reach.
+        let below = |r: usize| -> usize {
             let (mut lo, mut hi) = (0, keys.len());
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                if keys.key(mid) < key {
+                if cmp(r, keys.key(mid)) == Ordering::Greater {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -805,9 +1089,9 @@ fn keyed_spans(
             }
             lo
         };
-        let (i, z) = (lower(&first), {
-            let mut z = lower(&last);
-            while z < keys.len() && keys.key(z) <= last.as_slice() {
+        let (i, z) = (below(from), {
+            let mut z = below(end - 1);
+            while z < keys.len() && cmp(end - 1, keys.key(z)) != Ordering::Less {
                 z += 1;
             }
             z
@@ -816,7 +1100,7 @@ fn keyed_spans(
             out.push((from, end));
         } else {
             // The first row from `lo` whose leading values pass `key`, or reach it.
-            let find = |key: &[i64], mut lo: usize, past: bool| -> usize {
+            let find = |key: &[KeyValue], mut lo: usize, past: bool| -> usize {
                 let mut hi = end;
                 while lo < hi {
                     let mid = (lo + hi) / 2;
@@ -848,6 +1132,38 @@ fn keyed_spans(
     out
 }
 
+/// Row `i`'s value of a level of type `ty` against a level's key: a number by its key, a value of a
+/// string type, bytea, a bit string or a composed type by the bytes it is keyed by, under its
+/// collation where a library orders it, a NULL lying on its level's side.
+pub(super) fn against_key(
+    ty: ColumnType,
+    coll: Coll,
+    v: &Values,
+    i: usize,
+    first: bool,
+    key: &KeyValue,
+) -> Ordering {
+    if v.is_null(i) {
+        return KeyValue::Null { first }.cmp(key);
+    }
+    match key {
+        KeyValue::Null { first: true } => Ordering::Greater,
+        KeyValue::Null { first: false } => Ordering::Less,
+        KeyValue::Text(k) => v.text_value(i).map_or(Ordering::Less, |x| {
+            crate::strings::column_key(ty, coll, x.data())
+                .as_ref()
+                .cmp(k.as_bytes())
+        }),
+        KeyValue::Bytes(k) => v.text_value(i).map_or(Ordering::Less, |x| {
+            crate::strings::column_key(ty, coll, x.data())
+                .as_ref()
+                .cmp(&**k)
+        }),
+        KeyValue::Int(k) => v.wide(i).map_or(Ordering::Less, |x| x.cmp(&i128::from(*k))),
+        KeyValue::Wide(k) => v.wide(i).map_or(Ordering::Less, |x| x.cmp(k)),
+    }
+}
+
 /// What a question makes of one entry on the walk's level: none of its rows, so it is skipped; all of
 /// a count, taken from its counts; or rows the round reads under it, left open with the columns it
 /// reads. An open entry adds its columns' pages to the walk's bounds. Above the blocks the fewest are
@@ -861,9 +1177,9 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
         Status::Must
     } else {
         let (pf, pl) = (&e.first[..m], &e.last[..m]);
-        if pl < walk.lo.as_slice() || pf > walk.hi.as_slice() {
+        if walk.before(pl) || walk.past(pf) {
             Status::None
-        } else if walk.lo.as_slice() <= pf && pl <= walk.hi.as_slice() {
+        } else if !walk.before(pf) && !walk.past(pl) {
             Status::Must
         } else {
             Status::May
@@ -883,8 +1199,10 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
     let mut status = interval;
     let mut rest_may = Vec::new();
     let mut exact: Option<u64> = None;
-    for (ri, (s, iv)) in walk.rest.iter().enumerate() {
-        let (st, n) = rest_status(order.slot(s_column(*s)).unwrap(), *s, *iv, &e, &walk.head);
+    let table = want.table;
+    for (ri, c) in walk.rest.iter().enumerate() {
+        let (sum, slot) = summary_of(table, order, c, &e);
+        let (st, n) = rest_status(sum, slot, c, &e, &walk.head);
         match st {
             Status::None => status = Status::None,
             Status::May => {
@@ -894,16 +1212,63 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
             Status::Must => {}
         }
     }
+    // A test for NULL is answered by the column's NULLs the entry counts, which each of its leaves
+    // holds.
+    let mut null_may = Vec::new();
+    for &ni in &walk.nulls {
+        let (c, null) = side.nulls[ni];
+        let nulls = e.columns[order.leaf_slot(table, c).unwrap()].nulls;
+        let n = if null { nulls } else { e.rows - nulls } as u64;
+        if n == 0 {
+            status = Status::None;
+        } else if n < e.rows as u64 {
+            null_may.push(ni);
+            exact = if rest_may.len() + null_may.len() == 1 {
+                Some(n)
+            } else {
+                None
+            };
+        }
+    }
     let mut text_may = Vec::new();
     for &ti in &walk.texts {
         let t = &side.texts[ti];
-        if e.columns[order.slot(t.column).unwrap()].nulls == e.rows {
+        if e.columns[order.leaf_slot(table, t.column).unwrap()].nulls == e.rows {
             status = Status::None;
         } else {
             text_may.push(ti);
         }
     }
-    if status != Status::None && (!rest_may.is_empty() || !text_may.is_empty() || keys_may) {
+    // A condition by an operator rules the entry out where the column holds no value there, or where
+    // its span, kept on a GiST or SP-GiST strand, says no value there can hold it.
+    let mut op_may = Vec::new();
+    for (oi, o) in side.ops.iter().enumerate() {
+        let slot = order.leaf_slot(table, o.column).unwrap();
+        let span = walk
+            .head
+            .span_slots
+            .iter()
+            .position(|&s| s as usize == slot)
+            .and_then(|k| e.spans.get(k));
+        let ruled_out = e.columns[slot].nulls == e.rows
+            || match (span, &o.probe) {
+                (Some(span), Some(probe)) => !crate::spans::may_hold(
+                    &o.op,
+                    span,
+                    probe,
+                    crate::spans::is_inet(table.columns[o.column].ty),
+                ),
+                _ => false,
+            };
+        if ruled_out {
+            status = Status::None;
+        } else {
+            op_may.push(oi);
+        }
+    }
+    let may = rest_may.len() + null_may.len();
+    if status != Status::None && (may > 0 || !text_may.is_empty() || !op_may.is_empty() || keys_may)
+    {
         status = Status::May;
     }
     match status {
@@ -914,37 +1279,46 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
         Status::May => walk.statuses.1 += 1,
         Status::Must => walk.statuses.2 += 1,
     }
-    if interval == Status::Must && text_may.is_empty() && !keys_may {
+    if interval == Status::Must && text_may.is_empty() && op_may.is_empty() && !keys_may {
         match want.countable {
             Some(Countable::Total) => {
-                if rest_may.is_empty() {
+                if may == 0 {
                     walk.counted += e.rows as u64;
                     walk.rows_closed += e.rows as u64;
                     return;
                 }
-                if let (1, Some(n)) = (rest_may.len(), exact) {
+                if let (1, Some(n)) = (may, exact) {
                     walk.counted += n;
                     walk.rows_closed += n;
                     return;
                 }
             }
             Some(Countable::ByMonth(c)) => {
-                let slot = order.slot(c).unwrap();
+                let slot = order.leaf_slot(table, c).unwrap();
                 let mi = walk
                     .head
                     .month_slots
                     .iter()
                     .position(|&x| x as usize == slot);
                 let months = match rest_may.as_slice() {
+                    _ if !null_may.is_empty() => None,
                     [] => Some((1, 12)),
-                    [ri] => match walk.rest[*ri] {
-                        (Shape::MonthUtc(x), iv) if x == c && exact.is_some() => {
-                            Some((iv.lo.max(1), iv.hi.min(12)))
+                    [ri] => match &walk.rest[*ri] {
+                        Cond {
+                            shape: Shape::MonthUtc(x),
+                            kept,
+                            ..
+                        } if *x == c && exact.is_some() && walk.rest[*ri].is_range() => {
+                            Some((kept.lo.max(1) as i64, kept.hi.min(12) as i64))
                         }
                         _ => None,
                     },
                     _ => None,
                 };
+                // Every row by its month only where no instant is infinite, whose month is NULL.
+                let ends = |mi: usize| e.ends[mi].iter().map(|&n| n as u64).sum::<u64>();
+                let months = months
+                    .filter(|&(a, z)| (a, z) != (1, 12) || mi.is_some_and(|mi| ends(mi) == 0));
                 if let (Some(mi), Some((a, z)), 0) = (mi, months, e.columns[slot].nulls) {
                     for m in a..=z {
                         let n = e.months[mi][m as usize - 1] as u64;
@@ -957,11 +1331,13 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
             None => {}
         }
     }
+    // A column read is each of its leaves read.
     let mut slots: Vec<usize> = Vec::new();
     let mut need = |c: usize| {
-        let s = order.slot(c).unwrap();
-        if !slots.contains(&s) {
-            slots.push(s);
+        for s in order.slots(table, c).unwrap() {
+            if !slots.contains(&s) {
+                slots.push(s);
+            }
         }
     };
     for &c in &want.columns {
@@ -973,10 +1349,16 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
         }
     }
     for &ri in &rest_may {
-        need(s_column(walk.rest[ri].0));
+        need(s_column(walk.rest[ri].shape));
     }
     for &ti in &text_may {
         need(side.texts[ti].column);
+    }
+    for &oi in &op_may {
+        need(side.ops[oi].column);
+    }
+    for &ni in &null_may {
+        need(side.nulls[ni].0);
     }
     if let Some(k) = want.keys {
         for &c in &k.columns {
@@ -984,8 +1366,11 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
         }
     }
     let whole: u64 = slots.iter().map(|&s| e.columns[s].pages as u64).sum();
-    let read_whole =
-        interval == Status::Must && rest_may.is_empty() && text_may.is_empty() && !keys_may;
+    let read_whole = interval == Status::Must
+        && may == 0
+        && text_may.is_empty()
+        && op_may.is_empty()
+        && !keys_may;
     walk.low += if walk.level > 1 {
         if read_whole {
             whole
@@ -1007,9 +1392,9 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
     } else {
         match (
             interval,
-            text_may.is_empty(),
+            text_may.is_empty() && op_may.is_empty(),
             keys_may,
-            rest_may.len(),
+            may,
             exact,
         ) {
             (Status::Must, true, false, 1, Some(n)) => {
@@ -1024,45 +1409,133 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
         interval_may: interval == Status::May,
         rest_may,
         text_may,
+        null_may,
+        op_may,
         slots,
     });
 }
 
-/// A condition off the leading levels, against one entry's counts: whether no row, some or every
-/// row holds it, and how many hold it where the counts say exactly.
+/// What an entry keeps of the column a condition reads: its one leaf's summary, or the one its
+/// leaves' summaries make; and the slot of its first leaf.
+fn summary_of(table: &Table, order: &Order, c: &Cond, e: &Entry) -> (Summary, usize) {
+    let column = s_column(c.shape);
+    let slots = order
+        .slots(table, column)
+        .expect("an order holds the columns read along it");
+    let leaves = &e.columns[slots.clone()];
+    if let [one] = leaves {
+        return (*one, slots.start);
+    }
+    // A group's least and greatest: its leaves' least, and its leaves' greatest, each made into
+    // the column's key as its leaves' values are.
+    let ty = table.columns[column].ty;
+    let key = |pick: fn(&Summary) -> i128| {
+        let parts = leaves
+            .iter()
+            .map(|s| {
+                if s.wide {
+                    Values::Wide(vec![Some(pick(s))])
+                } else {
+                    Values::Int(vec![Some(pick(s) as i64)])
+                }
+            })
+            .collect();
+        Values::from_leaves(ty, parts).wide(0).unwrap_or(0)
+    };
+    let sum = Summary {
+        nulls: leaves[0].nulls,
+        min: key(|s| s.min),
+        max: key(|s| s.max),
+        pages: leaves.iter().map(|s| s.pages).sum(),
+        wide: false,
+    };
+    (sum, slots.start)
+}
+
+/// A condition off the leading levels, against one entry's counts, `sum` what it keeps of the
+/// column and `slot` the column's first leaf: whether no row, some or every row holds it, and how
+/// many hold it where the counts say exactly.
 fn rest_status(
+    sum: Summary,
     slot: usize,
-    s: Shape,
-    iv: Interval,
+    c: &Cond,
     b: &Entry,
     head: &Head,
 ) -> (Status, Option<u64>) {
-    let sum = b.columns[slot];
-    let present = b.rows - sum.nulls;
+    let present = (b.rows - sum.nulls) as u64;
+    let rows = b.rows as u64;
+    let status = |n: u64| {
+        if n == 0 {
+            (Status::None, Some(0))
+        } else if n == rows {
+            (Status::Must, Some(n))
+        } else {
+            (Status::May, Some(n))
+        }
+    };
+    let iv = c.kept;
+    if !c.is_range() {
+        // A test that keeps the column's NULLs takes them from the counts; `<>` passes over a value
+        // the column's least and greatest leave out, and keeps none where both are that value.
+        let nulls = if c.nulls { sum.nulls as u64 } else { 0 };
+        // An infinite instant's month is NULL too.
+        let nulls = nulls
+            + match (c.nulls, c.shape) {
+                (true, Shape::MonthUtc(_)) => head
+                    .month_slots
+                    .iter()
+                    .position(|&x| x as usize == slot)
+                    .map_or(0, |mi| b.ends[mi].iter().map(|&n| n as u64).sum()),
+                _ => 0,
+            };
+        let values = match c.shape {
+            Shape::MonthUtc(_) => head
+                .month_slots
+                .iter()
+                .position(|&x| x as usize == slot)
+                .map(|mi| {
+                    (1..=12i128)
+                        .filter(|&m| c.holds(Some(m)))
+                        .map(|m| b.months[mi][m as usize - 1] as u64)
+                        .sum::<u64>()
+                }),
+            _ if present == 0 => Some(0),
+            _ if sum.max < iv.lo || sum.min > iv.hi => Some(0),
+            _ if sum.min == sum.max => Some(if c.holds(Some(sum.min)) { present } else { 0 }),
+            _ if c.gap_holds(sum.min, sum.max) => Some(0),
+            _ if iv.lo <= sum.min
+                && sum.max <= iv.hi
+                && !c.except.iter().any(|&x| sum.min <= x && x <= sum.max)
+                && c.clear_of_gaps(sum.min, sum.max) =>
+            {
+                Some(present)
+            }
+            _ => None,
+        };
+        return match values {
+            Some(v) => status(v + nulls),
+            None if nulls == rows => (Status::Must, Some(rows)),
+            None => (Status::May, None),
+        };
+    }
     if present == 0 {
         return (Status::None, Some(0));
     }
-    match s {
+    match c.shape {
         Shape::MonthUtc(_) => match head.month_slots.iter().position(|&x| x as usize == slot) {
-            Some(mi) => {
-                let n: u64 = (iv.lo.max(1)..=iv.hi.min(12))
+            Some(mi) => status(
+                (iv.lo.max(1)..=iv.hi.min(12))
                     .map(|m| b.months[mi][m as usize - 1] as u64)
-                    .sum();
-                if n == 0 {
-                    (Status::None, Some(0))
-                } else if n == b.rows as u64 {
-                    (Status::Must, Some(n))
-                } else {
-                    (Status::May, Some(n))
-                }
-            }
+                    .sum(),
+            ),
             None => (Status::May, None),
         },
         _ => {
             if sum.max < iv.lo || sum.min > iv.hi {
                 (Status::None, Some(0))
-            } else if sum.nulls == 0 && iv.lo <= sum.min && sum.max <= iv.hi {
-                (Status::Must, Some(b.rows as u64))
+            } else if iv.lo <= sum.min && sum.max <= iv.hi {
+                // Every value passes, and the column's NULLs the counts hold are left out.
+                status(present)
             } else {
                 (Status::May, None)
             }
@@ -1073,8 +1546,10 @@ fn rest_status(
 /// The rows of the question an open block holds, estimated. The leading levels' range covers the
 /// block page by page, each page's rows taken as lying evenly across its keys; each condition off
 /// the levels covers the block by the share of its least to greatest it takes, or by its count
-/// where the counts give one; a condition on text off the levels leaves the block whole.
-fn estimate(o: &Open, map: &PageMap, walk: &Walk, order: &Order) -> f64 {
+/// where the counts give one, and a test for NULL by the NULLs counted; a condition on text off the
+/// levels leaves the block whole.
+fn estimate(o: &Open, map: &PageMap, walk: &Walk, table: &Table, nulls: &[(usize, bool)]) -> f64 {
+    let order = &table.orders[walk.order];
     let e = &o.entry;
     let mut share = 1.0;
     if o.interval_may {
@@ -1104,8 +1579,14 @@ fn estimate(o: &Open, map: &PageMap, walk: &Walk, order: &Order) -> f64 {
         }
     }
     for &ri in &o.rest_may {
-        let (s, iv) = walk.rest[ri];
-        share *= rest_share(order.slot(s_column(s)).unwrap(), s, iv, e, &walk.head);
+        let c = &walk.rest[ri];
+        let (sum, slot) = summary_of(table, order, c, e);
+        share *= rest_share(sum, slot, c, e, &walk.head);
+    }
+    for &ni in &o.null_may {
+        let (c, null) = nulls[ni];
+        let n = e.columns[order.leaf_slot(table, c).unwrap()].nulls as f64;
+        share *= if null { n } else { e.rows as f64 - n } / (e.rows as f64).max(1.0);
     }
     e.rows as f64 * share
 }
@@ -1130,19 +1611,21 @@ fn page_share(
     let Some(d) = (0..first.len()).find(|&d| first[d] != next[d]) else {
         return 1.0;
     };
-    let (KeyValue::Int(a), KeyValue::Int(z)) = (&first[d], &next[d]) else {
+    let (KeyValue::Int(a), KeyValue::Int(z), KeyValue::Int(l), KeyValue::Int(h)) =
+        (&first[d], &next[d], &lo[d], &hi[d])
+    else {
         return 0.5;
     };
     let (a, z) = (*a as f64, *z as f64 + if last { 1.0 } else { 0.0 });
     let from = match lo[..d].cmp(&first[..d]) {
         std::cmp::Ordering::Less => f64::NEG_INFINITY,
         std::cmp::Ordering::Greater => f64::INFINITY,
-        std::cmp::Ordering::Equal => lo[d].int() as f64,
+        std::cmp::Ordering::Equal => *l as f64,
     };
     let to = match hi[..d].cmp(&first[..d]) {
         std::cmp::Ordering::Greater => f64::INFINITY,
         std::cmp::Ordering::Less => f64::NEG_INFINITY,
-        std::cmp::Ordering::Equal => hi[d].int() as f64 + 1.0,
+        std::cmp::Ordering::Equal => *h as f64 + 1.0,
     };
     ((to.min(z) - from.max(a)).max(0.0) / (z - a)).clamp(0.0, 1.0)
 }
@@ -1150,19 +1633,25 @@ fn page_share(
 /// The share of an entry's rows a condition off the leading levels covers: its count where the
 /// counts give one, else the share of the column's least to greatest the condition's range takes,
 /// of the rows that hold a value.
-fn rest_share(slot: usize, s: Shape, iv: Interval, e: &Entry, head: &Head) -> f64 {
+fn rest_share(sum: Summary, slot: usize, cond: &Cond, e: &Entry, head: &Head) -> f64 {
     if e.rows == 0 {
         return 0.0;
     }
-    match rest_status(slot, s, iv, e, head) {
+    match rest_status(sum, slot, cond, e, head) {
         (Status::None, _) => 0.0,
         (_, Some(n)) => n as f64 / e.rows as f64,
         _ => {
-            let c = e.columns[slot];
+            let c = sum;
             let held = (e.rows - c.nulls) as f64 / e.rows as f64;
+            let nulls = if cond.nulls {
+                c.nulls as f64 / e.rows as f64
+            } else {
+                0.0
+            };
             let (a, z) = (c.min as f64, c.max as f64 + 1.0);
+            let iv = cond.kept;
             let (from, to) = (iv.lo as f64, iv.hi as f64 + 1.0);
-            held * ((to.min(z) - from.max(a)).max(0.0) / (z - a)).clamp(0.0, 1.0)
+            nulls + held * ((to.min(z) - from.max(a)).max(0.0) / (z - a)).clamp(0.0, 1.0)
         }
     }
 }
@@ -1171,6 +1660,7 @@ fn rest_share(slot: usize, s: Shape, iv: Interval, e: &Entry, head: &Head) -> f6
 mod tests {
     use super::*;
     use crate::directory::Summary;
+    use crate::read::question::Interval;
 
     #[test]
     fn a_pages_rows_lie_evenly_across_the_integers_its_keys_part_on() {
@@ -1220,29 +1710,129 @@ mod tests {
                     min: 1,
                     max: 100,
                     pages: 1,
+                    ..Default::default()
                 },
                 Summary::default(),
             ],
             months: vec![months],
+            ends: vec![[0, 0]],
             bytes: vec![],
+            spans: Vec::new(),
             child: Extent::default(),
         };
         let head = Head {
             month_slots: vec![1],
             ..Default::default()
         };
-        let december = Interval { lo: 12, hi: 12 };
+        let december = Cond::new(Shape::MonthUtc(1), Interval { lo: 12, hi: 12 });
         assert_eq!(
-            rest_share(1, Shape::MonthUtc(1), december, &block, &head),
+            rest_share(block.columns[1], 1, &december, &block, &head),
             21.0 / 120.0
         );
-        let ids = Interval { lo: 1, hi: 25 };
+        let ids = Cond::new(Shape::Column(0), Interval { lo: 1, hi: 25 });
         assert_eq!(
-            rest_share(0, Shape::Column(0), ids, &block, &head),
+            rest_share(block.columns[0], 0, &ids, &block, &head),
             100.0 / 120.0 * 0.25
         );
-        let none = Interval { lo: 200, hi: 300 };
-        assert_eq!(rest_share(0, Shape::Column(0), none, &block, &head), 0.0);
+        let none = Cond::new(Shape::Column(0), Interval { lo: 200, hi: 300 });
+        assert_eq!(rest_share(block.columns[0], 0, &none, &block, &head), 0.0);
+    }
+
+    #[test]
+    fn a_comparison_every_value_passes_is_counted_less_the_nulls() {
+        // 100 rows, `nulls` of them NULL, the rest from 1 to 50.
+        let block = |nulls: u32| Entry {
+            depth: 1,
+            rows: 100,
+            dead: 0,
+            first: vec![KeyValue::Int(0)],
+            last: vec![KeyValue::Int(0)],
+            columns: vec![Summary {
+                nulls,
+                min: 1,
+                max: 50,
+                pages: 1,
+                ..Default::default()
+            }],
+            months: vec![],
+            ends: vec![],
+            bytes: vec![],
+            spans: Vec::new(),
+            child: Extent::default(),
+        };
+        let head = Head::default();
+        let status = |lo: i128, hi: i128, b: &Entry| {
+            let c = Cond::new(Shape::Column(0), Interval { lo, hi });
+            rest_status(b.columns[0], 0, &c, b, &head)
+        };
+        assert_eq!(status(1, 60, &block(20)), (Status::May, Some(80)));
+        assert_eq!(status(1, 60, &block(0)), (Status::Must, Some(100)));
+        assert_eq!(status(60, 70, &block(20)), (Status::None, Some(0)));
+        // A bound among the values: the counts cannot say.
+        assert_eq!(status(10, 60, &block(20)), (Status::May, None));
+        // Every row NULL: none.
+        assert_eq!(status(1, 60, &block(100)), (Status::None, Some(0)));
+    }
+
+    #[test]
+    fn unequal_and_a_test_keeping_nulls_are_counted_where_the_counts_close() {
+        // 100 rows, 20 of them NULL, the rest from 1 to 50.
+        let block = |min: i128, max: i128, nulls: u32| Entry {
+            depth: 1,
+            rows: 100,
+            dead: 0,
+            first: vec![KeyValue::Int(0)],
+            last: vec![KeyValue::Int(0)],
+            columns: vec![Summary {
+                nulls,
+                min,
+                max,
+                pages: 1,
+                ..Default::default()
+            }],
+            months: vec![],
+            ends: vec![],
+            bytes: vec![],
+            spans: Vec::new(),
+            child: Extent::default(),
+        };
+        let head = Head::default();
+        let status = |c: &Cond, b: &Entry| rest_status(b.columns[0], 0, c, b, &head);
+        let unequal = |v: i128| {
+            let mut c = Cond::new(Shape::Column(0), Interval::ALL);
+            c.except.push(v);
+            c
+        };
+        // A value the least and greatest leave out: every value kept, no NULL.
+        assert_eq!(
+            status(&unequal(60), &block(1, 50, 20)),
+            (Status::May, Some(80))
+        );
+        assert_eq!(
+            status(&unequal(60), &block(1, 50, 0)),
+            (Status::Must, Some(100))
+        );
+        // Every value is the one left out: none kept.
+        assert_eq!(
+            status(&unequal(7), &block(7, 7, 20)),
+            (Status::None, Some(0))
+        );
+        // A value among them: the counts cannot say.
+        assert_eq!(status(&unequal(7), &block(1, 50, 0)), (Status::May, None));
+        // IS NOT TRUE: false and the NULLs.
+        let mut not_true = Cond::new(Shape::Column(0), Interval::at(0));
+        not_true.nulls = true;
+        assert_eq!(
+            status(&not_true, &block(0, 0, 20)),
+            (Status::Must, Some(100))
+        );
+        assert_eq!(status(&not_true, &block(1, 1, 20)), (Status::May, Some(20)));
+        assert_eq!(status(&not_true, &block(1, 1, 0)), (Status::None, Some(0)));
+        assert_eq!(
+            status(&not_true, &block(0, 0, 100)),
+            (Status::Must, Some(100))
+        );
+        assert_eq!(status(&not_true, &block(0, 1, 20)), (Status::May, None));
     }
 
     #[test]
@@ -1266,7 +1856,7 @@ mod tests {
         use crate::places::ints;
         let keys = KeySet::new(
             vec![0, 1],
-            &[vec![3, 1], vec![7, 2], vec![3, 9], vec![3, 1]],
+            [ints([3, 1]), ints([7, 2]), ints([3, 9]), ints([3, 1])],
         );
         assert!(keys.meets(&ints([3, 0]), &ints([3, 1])));
         assert!(keys.meets(&ints([3, 1]), &ints([3, 1])));

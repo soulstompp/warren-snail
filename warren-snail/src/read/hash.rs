@@ -51,6 +51,15 @@ impl Hasher for WordHasher {
         self.add(n as u64);
     }
 
+    /// A number in 128 bits that fits in 64 hashes as that number does.
+    #[inline]
+    fn write_i128(&mut self, n: i128) {
+        self.add(n as u64);
+        if n != n as i64 as i128 {
+            self.add((n >> 64) as u64);
+        }
+    }
+
     #[inline]
     fn write_usize(&mut self, n: usize) {
         self.add(n as u64);
@@ -89,5 +98,16 @@ mod tests {
         let mut m: WordMap<Vec<i64>, u32> = WordMap::default();
         m.insert(vec![1, 2], 7);
         assert_eq!(m.get(&[1i64, 2][..]), Some(&7));
+    }
+
+    #[test]
+    fn a_key_in_128_bits_hashes_as_its_number_where_it_fits_and_apart_where_it_does_not() {
+        assert_eq!(hash(&5i128), hash(&5i64));
+        assert_eq!(hash(&-5i128), hash(&-5i64));
+        let wide: Vec<i128> = (0..200).map(|i| (i as i128) << 64 | 7).collect();
+        let mut hashes: Vec<u64> = wide.iter().map(hash).collect();
+        hashes.sort();
+        hashes.dedup();
+        assert_eq!(hashes.len(), wide.len());
     }
 }

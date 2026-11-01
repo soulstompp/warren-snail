@@ -5,17 +5,20 @@
 //! its dead rows dropped, and cut again. Every page changed is written to a fresh page, the directory
 //! up to its top, and the commit is the root.
 
+use super::fill;
+use super::foreign::Touched;
 use super::statement::{self, Datum, Fill, Row, Source, Statement};
 use super::{Snail, Wasted};
-use crate::catalog::{Catalog, ColumnType, Level, Order, Table};
+use crate::catalog::{assignable, Catalog, ColumnType, Level, Order, Table};
 use crate::cut::ROW_GROUP_ROWS;
 use crate::directory::{
     build_from, decode_page, decode_top, encode_page, encode_top, map_child, maps_held, pack,
     read_map, Entry, Head, MapPages, PageEntry, PageMap, MAP_HEAD,
 };
-use crate::encode::{decode, descriptor, tail_pages};
+use crate::encode::{decode_leaf, tail_pages};
 use crate::file::{
-    decode_free, encode_free, Extent, Place, Root, Run, Writer, FORMAT_SEVEN, STAGED,
+    decode_free, decode_sequences, encode_free, encode_sequences, Extent, Place, Root, Run, Writer,
+    FORMAT_SEVEN, STAGED,
 };
 use crate::lock;
 
@@ -25,19 +28,20 @@ const REUSED_KEPT: usize = 64;
 /// What a transaction answers once one of its statements failed, until it ends, as PostgreSQL does.
 pub(super) const ABORTED: &str =
     "current transaction is aborted, commands ignored until end of transaction block";
-use crate::places::{key, month_utc, KeyValue};
+use crate::places::{byte_key, key, month_of, null_key, KeyValue};
 use crate::values::Values;
-use crate::write::{empty_head, head_of, laid_out, write_block, Laid, Rows};
+use crate::write::{empty_head, head_of, laid_out, leaf_descriptors, write_block, Laid, Rows};
 use crate::{Error, Result};
 use arrow::array::{
-    Array, BinaryArray, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch,
-    StringArray, TimestampMicrosecondArray,
+    Array, BinaryArray, BooleanArray, FixedSizeBinaryArray, Int16Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use parquet::data_type::ByteArray;
 use std::collections::BTreeMap;
 
 /// What a statement did.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Done {
     pub statement: &'static str,
     /// The rows it inserted, updated or deleted.
@@ -58,13 +62,14 @@ pub struct Done {
 /// How a writer takes a block's lock: waiting while another writer has it, as long as it takes,
 /// unless the writers waiting make a ring; or at once or not at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Waiting {
+pub(super) enum Waiting {
     Wait,
     Try,
 }
 
 /// One row's change on a table.
-enum Change {
+#[derive(Clone)]
+pub(super) enum Change {
     Insert(Row),
     Delete(Row),
     Replace(Row, Row),
@@ -90,10 +95,13 @@ pub(super) struct Rebased {
     head: Option<Head>,
 }
 
-/// What a statement under way had staged when it began.
+/// What a statement under way had staged when it began, and what its foreign keys had recorded.
 struct Mark {
     rebased: BTreeMap<(usize, usize), Vec<Rebased>>,
     staged: u64,
+    touched: Touched,
+    pending: Touched,
+    modes: BTreeMap<(usize, usize), bool>,
 }
 
 /// The catalog a statement or a transaction declared: the catalog it began from, its DDL now, and
@@ -102,6 +110,8 @@ pub(super) struct Declared {
     from: Extent,
     ddl: String,
     made: Vec<(String, String)>,
+    /// The sequences it made or restarted, which stand where the DDL leaves them.
+    resets: Vec<String>,
 }
 
 /// A directory page read on the way down, and the pages under it read too.
@@ -115,7 +125,7 @@ struct Node {
 
 /// The entry, among an ordered page's, whose rows a key belongs with: the last whose first key is at
 /// most the key, or the first.
-fn pick(entries: &[Entry], key: &[KeyValue]) -> usize {
+pub(super) fn pick(entries: &[Entry], key: &[KeyValue]) -> usize {
     entries
         .partition_point(|e| e.first.as_slice() <= key)
         .saturating_sub(1)
@@ -124,23 +134,60 @@ fn pick(entries: &[Entry], key: &[KeyValue]) -> usize {
 fn datum_at(v: &Values, i: usize) -> Datum {
     match v {
         Values::Int(x) => x[i].map_or(Datum::Null, Datum::Int),
+        Values::Wide(x) => x[i].map_or(Datum::Null, Datum::Wide),
+        Values::Float4(x) => x[i].map_or(Datum::Null, Datum::Float4),
+        Values::Float8(x) => x[i].map_or(Datum::Null, Datum::Float8),
+        Values::Composed(x) => x[i].clone().map_or(Datum::Null, Datum::Compound),
+        Values::Interval(x) => x[i].map_or(Datum::Null, Datum::Interval),
         _ => v
             .text(i)
             .map_or(Datum::Null, |s| Datum::Text(s.to_string())),
     }
 }
 
-/// A value of a column of type `ty`: bytea's bytes as they are, any other as `datum_at` reads it.
-fn datum_typed(v: &Values, i: usize, ty: ColumnType) -> Datum {
+/// A value of a column of type `ty`: bytea's bytes and a bit string's key as they are, any other as
+/// `datum_at` reads it.
+pub(super) fn datum_typed(v: &Values, i: usize, ty: ColumnType) -> Datum {
     match ty {
-        ColumnType::Bytes => v
+        ty if ty.held_as_bytes() => v
             .text_value(i)
             .map_or(Datum::Null, |b| Datum::Bytes(b.data().to_vec())),
         _ => datum_at(v, i),
     }
 }
 
-fn push(v: &mut Values, d: &Datum) {
+/// A value's key on a level of `column`, from the value: a number's, a string's or bytes'; a
+/// string's under a library collation, by `collator`'s key.
+fn level_key(
+    column: &crate::catalog::Column,
+    collator: Option<&crate::collations::Collator>,
+    level: Level,
+    d: &Datum,
+    null: KeyValue,
+) -> KeyValue {
+    let ty = column.ty;
+    match d {
+        // An infinite instant's month is NULL, as PostgreSQL's extract gives it.
+        Datum::Int(v) => match level {
+            Level::MonthUtc(_) if month_of(*v).is_none() => null,
+            level => key(level, *v),
+        },
+        Datum::Interval(v) => KeyValue::Wide(v.total()),
+        Datum::Text(t) => crate::places::column_byte_key(
+            column,
+            &crate::strings::column_key(ty, collator, t.as_bytes()),
+        ),
+        Datum::Bytes(b) => byte_key(ty, b),
+        Datum::Wide(k) => KeyValue::Wide(*k),
+        Datum::Float4(b) => KeyValue::Int(crate::scalars::float4_key(*b)),
+        Datum::Float8(b) => KeyValue::Int(crate::scalars::float8_key(*b)),
+        // A composed value by its key, written as text that sorts as the key does.
+        Datum::Compound(c) => KeyValue::Text(c.hex.clone()),
+        Datum::Null => null,
+    }
+}
+
+pub(super) fn push(v: &mut Values, d: &Datum) {
     match (v, d) {
         (Values::Int(x), Datum::Int(n)) => x.push(Some(*n)),
         (Values::Int(x), Datum::Null) => x.push(None),
@@ -148,32 +195,150 @@ fn push(v: &mut Values, d: &Datum) {
         (Values::Text(x), Datum::Null) => x.push(None),
         (Values::Utf8(x), Datum::Bytes(b)) => x.push(Some(ByteArray::from(b.clone()))),
         (Values::Utf8(x), Datum::Null) => x.push(None),
+        (Values::Wide(x), Datum::Wide(k)) => x.push(Some(*k)),
+        (Values::Wide(x), Datum::Null) => x.push(None),
+        (Values::Float4(x), Datum::Float4(b)) => x.push(Some(*b)),
+        (Values::Float4(x), Datum::Null) => x.push(None),
+        (Values::Float8(x), Datum::Float8(b)) => x.push(Some(*b)),
+        (Values::Float8(x), Datum::Null) => x.push(None),
+        (Values::Composed(x), Datum::Compound(c)) => x.push(Some(c.clone())),
+        (Values::Composed(x), Datum::Null) => x.push(None),
+        (Values::Interval(x), Datum::Interval(i)) => x.push(Some(*i)),
+        (Values::Interval(x), Datum::Null) => x.push(None),
         _ => panic!("a value pushed onto a column of another kind"),
     }
 }
 
-/// A row's key on an order.
-fn key_of(order: &Order, row: &Row) -> Vec<KeyValue> {
+/// A value of a table's column as each of the leaves it is held as holds it: the value itself
+/// where the column is one leaf.
+fn leaf_datums(table: &Table, column: usize, d: &Datum) -> Vec<Datum> {
+    let ty = table.columns[column].ty;
+    if !table.is_group(column) {
+        return vec![d.clone()];
+    }
+    // A composed value whole, for each of its leaves, each striped from it where it is written; a
+    // path, a polygon or a snapshot too.
+    if ty.tree().is_some() {
+        return vec![d.clone(); ty.leaf_count()];
+    }
+    let mut v = Values::new(ty);
+    push(&mut v, d);
+    v.into_leaves(ty)
+        .iter()
+        .zip(ty.leaves())
+        .map(|(l, leaf)| datum_typed(l, 0, leaf.ty))
+        .collect()
+}
+
+/// A row's key on an order of `table`.
+pub(super) fn key_of(table: &Table, order: &Order, row: &Row) -> Result<Vec<KeyValue>> {
     order
         .levels
         .iter()
-        .map(|&l| match &row[l.column()] {
-            Datum::Int(v) => key(l, *v),
-            Datum::Text(s) => KeyValue::Text(s.as_str().into()),
-            Datum::Null => unreachable!("a level holds no NULL; checked before"),
-            Datum::Bytes(_) => unreachable!("a level holds no bytea; the catalog refuses it"),
+        .enumerate()
+        .map(|(li, &l)| {
+            let column = &table.columns[l.column()];
+            Ok(level_key(
+                column,
+                column.orderer()?,
+                l,
+                &row[l.column()],
+                null_key(order, li),
+            ))
+        })
+        .collect()
+}
+
+/// The type each column a question returns takes before any row is read, as PostgreSQL types it: a
+/// column's from its table, an expression's as the pipeline types it; none where it is not known.
+fn stated_types(catalog: &Catalog, question: &str) -> Vec<Option<ColumnType>> {
+    use sqlparser::ast::{SelectItem, SetExpr, Statement as Sql, TableFactor};
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let Ok(parsed) = sqlparser::parser::Parser::parse_sql(&dialect, question) else {
+        return Vec::new();
+    };
+    let [Sql::Query(q)] = parsed.as_slice() else {
+        return Vec::new();
+    };
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return Vec::new();
+    };
+    let mut columns: Vec<super::typed::TypedColumn> = Vec::new();
+    for item in &s.from {
+        for f in std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation)) {
+            let TableFactor::Table { name, alias, .. } = f else {
+                continue;
+            };
+            let n = crate::catalog::object_name(name);
+            let Some(t) = catalog.table(&n) else {
+                continue;
+            };
+            let q = alias
+                .as_ref()
+                .map(|a| crate::catalog::ident(&a.name))
+                .unwrap_or_else(|| n.rsplit('.').next().unwrap_or(&n).to_string());
+            for c in &t.columns {
+                columns.push((Some(q.clone()), c.name.clone(), Some(c.ty)));
+            }
+        }
+    }
+    let mut typing = super::typed::Typing {
+        columns: &columns,
+        release: catalog.release,
+        types: Default::default(),
+    };
+    s.projection
+        .iter()
+        .map(|p| match p {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                typing.type_of(e).ok().flatten()
+            }
+            _ => None,
         })
         .collect()
 }
 
 /// The rows of an answer whose columns are the table's, in its order.
-fn rows_of(batch: &RecordBatch) -> Result<Vec<Row>> {
+pub(super) fn rows_of(batch: &RecordBatch) -> Result<Vec<Row>> {
     let mut rows = vec![Vec::with_capacity(batch.num_columns()); batch.num_rows()];
-    for a in batch.columns() {
+    let schema = batch.schema();
+    for (a, field) in batch.columns().iter().zip(schema.fields()) {
         let any = a.as_any();
+        let scalar = crate::scalars::field_scalar(field);
+        let bits = crate::strings::field_string(field).filter(|t| t.is_bits());
+        // A geometric value, an aclitem or a snapshot, its leaves made into the value a row holds.
+        let group = crate::strings::field_string(field).filter(|t| t.is_group() && !t.is_bits());
+        let composed = crate::composed::field_composed(field);
         for (r, row) in rows.iter_mut().enumerate() {
             row.push(if a.is_null(r) {
                 Datum::Null
+            } else if let Some(ColumnType::Interval { .. }) = scalar {
+                Datum::Interval(
+                    crate::scalars::interval_at(a.as_ref(), r).ok_or_else(|| {
+                        Error::new(format!("{} is not an interval", field.name()))
+                    })?,
+                )
+            } else if let Some(ty) = bits {
+                Datum::Bytes(crate::strings::bits_key_at(ty, a.as_ref(), r).unwrap())
+            } else if let Some(ty) = group {
+                crate::composed::group_at(ty, a.as_ref(), r)
+                    .ok_or_else(|| Error::new(format!("{} is not of its type", field.name())))?
+            } else if let Some(ty) = composed {
+                let c = crate::composed::compound_at(ty, a.as_ref(), r)
+                    .ok_or_else(|| Error::new(format!("{} is not of its type", field.name())))?;
+                match &c.item {
+                    // An enum, as its rank.
+                    crate::composed::Item::Scalar(d) => d.clone(),
+                    _ => Datum::Compound(c),
+                }
+            } else if let Some(ty) = scalar {
+                Datum::Int(
+                    crate::scalars::scalar_key_at(ty, a.as_ref(), r).ok_or_else(|| {
+                        Error::new(format!("{} is not of its type", field.name()))
+                    })?,
+                )
+            } else if let Some(x) = any.downcast_ref::<BooleanArray>() {
+                Datum::Int(x.value(r) as i64)
             } else if let Some(x) = any.downcast_ref::<Int16Array>() {
                 Datum::Int(x.value(r) as i64)
             } else if let Some(x) = any.downcast_ref::<Int32Array>() {
@@ -182,13 +347,28 @@ fn rows_of(batch: &RecordBatch) -> Result<Vec<Row>> {
                 Datum::Int(x.value(r))
             } else if let Some(x) = any.downcast_ref::<TimestampMicrosecondArray>() {
                 Datum::Int(x.value(r))
+            } else if let Some(x) = any.downcast_ref::<arrow::array::Float32Array>() {
+                Datum::Float4(x.value(r).to_bits())
+            } else if let Some(x) = any.downcast_ref::<arrow::array::Float64Array>() {
+                Datum::Float8(x.value(r).to_bits())
             } else if let Some(x) = any.downcast_ref::<StringArray>() {
                 Datum::Text(x.value(r).to_string())
-            } else if let Some(x) = any.downcast_ref::<Decimal128Array>() {
-                // A numeric column's answer is its smallest units, at the column's own scale.
-                Datum::Int(x.value(r) as i64)
+            } else if let Some((m, p, _)) = crate::numeric::decimal_at(a.as_ref(), r) {
+                // A numeric column's answer is its smallest units, at the column's own scale, NaN
+                // at its key: in 64 bits up to 18 digits, past them in 128.
+                let units = m.unwrap_or_else(|| crate::numeric::nan_units(p));
+                if p > 18 {
+                    Datum::Wide(units)
+                } else {
+                    Datum::Int(units as i64)
+                }
             } else if let Some(x) = any.downcast_ref::<BinaryArray>() {
                 Datum::Bytes(x.value(r).to_vec())
+            } else if let Some(x) = any
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .filter(|x| x.value_length() == 16)
+            {
+                Datum::Wide(crate::scalars::uuid_key(x.value(r).try_into().unwrap()))
             } else {
                 return Err(Error::new(format!(
                     "an answer of {} is not read back as a row",
@@ -200,6 +380,143 @@ fn rows_of(batch: &RecordBatch) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+/// The type of an answer's column, as the snail answers a column of that type.
+fn answer_type(dt: &arrow::datatypes::DataType) -> Result<ColumnType> {
+    use arrow::datatypes::DataType as A;
+    Ok(match dt {
+        A::Int16 => ColumnType::Int2,
+        A::Int32 => ColumnType::Int4,
+        A::Int64 => ColumnType::Int8,
+        A::Timestamp(..) => ColumnType::Timestamptz,
+        A::Utf8 | A::LargeUtf8 | A::Utf8View => ColumnType::Text(None),
+        A::Binary | A::LargeBinary | A::BinaryView => ColumnType::Bytes,
+        A::Boolean => ColumnType::Boolean,
+        A::FixedSizeBinary(16) => ColumnType::Uuid,
+        A::Float32 => ColumnType::Float4,
+        A::Float64 => ColumnType::Float8,
+        A::Decimal128(..) | A::Struct(_) if crate::numeric::decimal_type(dt).is_some() => {
+            let (p, s) = crate::numeric::decimal_type(dt).unwrap();
+            ColumnType::numeric(Some((u32::from(p), i32::from(s))))
+        }
+        other => {
+            return Err(Error::new(format!(
+                "an answer of {other} is not read back as a row"
+            )))
+        }
+    })
+}
+
+/// Rows of a table's stored columns widened to all its columns, a virtual one NULL.
+pub(super) fn widen(table: &Table, rows: Vec<Row>) -> Vec<Row> {
+    if !table.columns.iter().any(|c| c.is_virtual()) {
+        return rows;
+    }
+    rows.into_iter()
+        .map(|r| {
+            let mut given = r.into_iter();
+            table
+                .columns
+                .iter()
+                .map(|c| {
+                    if c.is_virtual() {
+                        Datum::Null
+                    } else {
+                        given.next().unwrap_or(Datum::Null)
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The sequence a column's DEFAULT draws from: its identity's, or its DEFAULT's nextval.
+fn sequence_of(catalog: &Catalog, col: &crate::catalog::Column) -> Option<String> {
+    if let Some(i) = &col.identity {
+        return Some(i.sequence.clone());
+    }
+    let mut e = col.default.as_ref()?;
+    while let sqlparser::ast::Expr::Nested(x) | sqlparser::ast::Expr::Cast { expr: x, .. } = e {
+        e = x;
+    }
+    let sqlparser::ast::Expr::Function(f) = e else {
+        return None;
+    };
+    let name = crate::catalog::object_name(&f.name).to_lowercase();
+    if name != "nextval" && name != "pg_catalog.nextval" {
+        return None;
+    }
+    let sqlparser::ast::FunctionArguments::List(l) = &f.args else {
+        return None;
+    };
+    let mut a = match l.args.first()? {
+        sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(a)) => a,
+        _ => return None,
+    };
+    while let sqlparser::ast::Expr::Nested(x) | sqlparser::ast::Expr::Cast { expr: x, .. } = a {
+        a = x;
+    }
+    let sqlparser::ast::Expr::Value(v) = a else {
+        return None;
+    };
+    let sqlparser::ast::Value::SingleQuotedString(text) = &v.value else {
+        return None;
+    };
+    crate::ddl::regclass(text)
+        .ok()
+        .filter(|n| catalog.sequence(n).is_some())
+}
+
+/// The clock a DEFAULT reads, where it reads one: now, current_timestamp, transaction_timestamp,
+/// statement_timestamp or clock_timestamp.
+fn clock_of(e: &sqlparser::ast::Expr) -> Option<String> {
+    let mut e = e;
+    while let sqlparser::ast::Expr::Nested(x) | sqlparser::ast::Expr::Cast { expr: x, .. } = e {
+        e = x;
+    }
+    let sqlparser::ast::Expr::Function(f) = e else {
+        return None;
+    };
+    let name = crate::catalog::object_name(&f.name).to_lowercase();
+    let name = name
+        .strip_prefix("pg_catalog.")
+        .unwrap_or(&name)
+        .to_string();
+    matches!(
+        name.as_str(),
+        "now"
+            | "current_timestamp"
+            | "transaction_timestamp"
+            | "statement_timestamp"
+            | "clock_timestamp"
+    )
+    .then_some(name)
+}
+
+/// A uuid a DEFAULT hands out, where it hands one out: gen_random_uuid() and uuidv4() a version 4,
+/// uuidv7() a version 7.
+fn uuid_of(e: &sqlparser::ast::Expr) -> Option<Result<i128>> {
+    let mut e = e;
+    while let sqlparser::ast::Expr::Nested(x) | sqlparser::ast::Expr::Cast { expr: x, .. } = e {
+        e = x;
+    }
+    let sqlparser::ast::Expr::Function(f) = e else {
+        return None;
+    };
+    let name = crate::catalog::object_name(&f.name).to_lowercase();
+    match name.strip_prefix("pg_catalog.").unwrap_or(&name) {
+        "gen_random_uuid" | "uuidv4" => Some(crate::scalars::uuid_v4()),
+        "uuidv7" => Some(crate::scalars::uuid_v7()),
+        _ => None,
+    }
+}
+
+/// The machine's clock now, in microseconds since 1970 UTC.
+pub(super) fn wall_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
 /// Refuses a row a table cannot hold.
 fn check(table: &Table, row: &Row) -> Result<()> {
     if row.len() != table.columns.len() {
@@ -210,13 +527,9 @@ fn check(table: &Table, row: &Row) -> Result<()> {
             table.columns.len()
         )));
     }
-    let months = table.month_columns();
-    for (c, (col, d)) in table.columns.iter().zip(row).enumerate() {
+    for (col, d) in table.columns.iter().zip(row) {
         let what = |why: String| Error::new(format!("{}.{}: {why}", table.name, col.name));
         match (col.ty, d) {
-            (_, Datum::Null) if col.not_null => {
-                return Err(what("is NOT NULL and the row holds NULL".into()))
-            }
             (_, Datum::Null) => {}
             (ColumnType::Int2, Datum::Int(v)) if i16::try_from(*v).is_err() => {
                 return Err(what(format!("{v} is out of range")))
@@ -224,28 +537,82 @@ fn check(table: &Table, row: &Row) -> Result<()> {
             (ColumnType::Int4, Datum::Int(v)) if i32::try_from(*v).is_err() => {
                 return Err(what(format!("{v} is out of range")))
             }
-            (ColumnType::Timestamptz, Datum::Int(v))
-                if (*v == i64::MAX || *v == i64::MIN) && months.contains(&c) =>
-            {
-                return Err(what(
-                    "holds an infinite instant, whose month cannot be counted".into(),
-                ))
-            }
             (ColumnType::Text(Some(n)), Datum::Text(s)) if s.chars().count() > n as usize => {
                 return Err(what(format!(
                     "is varchar({n}) and the row holds {} characters",
                     s.chars().count()
                 )))
             }
-            (ColumnType::Numeric { precision, .. }, Datum::Int(v))
-                if v.unsigned_abs() >= 10u64.pow(precision as u32) =>
-            {
-                return Err(what(format!("{v} has more digits than it holds")))
+            (ColumnType::Bpchar(Some(n)), Datum::Text(s)) if s.chars().count() != n as usize => {
+                return Err(what(format!(
+                    "is character({n}) and the row holds {} characters",
+                    s.chars().count()
+                )))
             }
-            (ColumnType::Text(_), Datum::Text(_)) | (ColumnType::Bytes, Datum::Bytes(_)) => {}
-            (ColumnType::Text(_) | ColumnType::Bytes, Datum::Int(_))
+            (ColumnType::Name, Datum::Text(s)) if s.len() > crate::strings::NAME_BYTES => {
+                return Err(what(format!("is name and the row holds {} bytes", s.len())))
+            }
+            (ColumnType::Bit(n), Datum::Bytes(k)) if crate::strings::bits_of_key(k).0 != n => {
+                return Err(what(format!(
+                    "is bit({n}) and the row holds {} bits",
+                    crate::strings::bits_of_key(k).0
+                )))
+            }
+            (ColumnType::Varbit(Some(n)), Datum::Bytes(k))
+                if crate::strings::bits_of_key(k).0 > n =>
+            {
+                return Err(what(format!(
+                    "is bit varying({n}) and the row holds {} bits",
+                    crate::strings::bits_of_key(k).0
+                )))
+            }
+            (ColumnType::Numeric { precision, .. }, Datum::Int(_) | Datum::Wide(_))
+                if d.wide().is_some_and(|u| {
+                    u != crate::numeric::nan_units(precision)
+                        && u.unsigned_abs() >= 10u128.pow(precision as u32)
+                }) =>
+            {
+                return Err(what(format!("{d:?} has more digits than it holds")))
+            }
+            (ColumnType::Numeric { precision, .. }, Datum::Wide(_)) if precision > 18 => {}
+            (ColumnType::NumericText(_), Datum::Text(s))
+                if crate::numeric::Numeric::parse(s).is_err() =>
+            {
+                return Err(what(format!("'{s}' is not a numeric")))
+            }
+            (ColumnType::Text(_) | ColumnType::Bpchar(_) | ColumnType::Name, Datum::Text(_))
+            | (ColumnType::NumericText(_), Datum::Text(_))
+            | (ColumnType::Textual(_), Datum::Text(_))
+            | (ColumnType::Geometric(_), Datum::Bytes(_))
+            | (ColumnType::Composed(_), Datum::Compound(_))
+            | (ColumnType::Bytes | ColumnType::Bit(_) | ColumnType::Varbit(_), Datum::Bytes(_)) => {
+            }
+            (ColumnType::Internal(t), Datum::Text(_) | Datum::Bytes(_))
+                if t.copied() && t.is_bytes() == matches!(d, Datum::Bytes(_)) => {}
+            (ColumnType::Uuid, Datum::Wide(_))
+            | (ColumnType::Float4, Datum::Float4(_))
+            | (ColumnType::Float8, Datum::Float8(_))
+            | (ColumnType::Interval { .. }, Datum::Interval(_)) => {}
+            (
+                ColumnType::Text(_)
+                | ColumnType::Bytes
+                | ColumnType::Bpchar(_)
+                | ColumnType::Name
+                | ColumnType::Bit(_)
+                | ColumnType::Varbit(_)
+                | ColumnType::Uuid
+                | ColumnType::Float4
+                | ColumnType::Float8
+                | ColumnType::Interval { .. },
+                Datum::Int(_),
+            )
             | (_, Datum::Text(_))
-            | (_, Datum::Bytes(_)) => {
+            | (_, Datum::Bytes(_))
+            | (_, Datum::Wide(_))
+            | (_, Datum::Float4(_))
+            | (_, Datum::Float8(_))
+            | (_, Datum::Compound(_))
+            | (_, Datum::Interval(_)) => {
                 return Err(what(format!("{d:?} is not a value of {}", col.ty.name())))
             }
             (_, Datum::Int(_)) => {}
@@ -264,6 +631,14 @@ impl Snail {
                 "this snail was opened to read; open it to write",
             ));
         }
+        // The clock now() reads is the transaction's, begun at BEGIN or with a statement alone, and
+        // so is a literal's `now` from the statement's first word.
+        let at = wall_micros();
+        self.clock.1 = at;
+        if self.begun.is_none() {
+            self.clock.0 = at;
+        }
+        let _clocked = crate::scalars::clocked(self.clock.0, self.clock.1);
         let st = statement::parse(&self.catalog, sql)?;
         // A transaction one of whose statements failed takes no statement but its end, which rolls
         // it back, as PostgreSQL does.
@@ -299,6 +674,7 @@ impl Snail {
             ..Default::default()
         };
         let changed = match st {
+            Statement::Setting { .. } => false,
             Statement::Begin => {
                 if self.begun.is_some() {
                     return Err(Error::new("a transaction is begun already"));
@@ -307,10 +683,24 @@ impl Snail {
                 false
             }
             Statement::Commit => {
-                let (_, changed) = self
-                    .begun
-                    .take()
-                    .ok_or_else(|| Error::new("no transaction is begun"))?;
+                if self.begun.is_none() {
+                    return Err(Error::new("no transaction is begun"));
+                }
+                // The foreign keys deferred to the commit are checked on the newest root; one that
+                // fails rolls the transaction back, as PostgreSQL's COMMIT does.
+                let checked = match self.pending.is_empty() {
+                    true => Ok(()),
+                    false => self
+                        .renew_in_transaction()
+                        .and_then(|_| self.keys_at_commit()),
+                };
+                if let Err(e) = checked {
+                    let (began, _) = self.begun.take().expect("a transaction begun");
+                    self.root = began;
+                    self.abandon()?;
+                    return Err(e);
+                }
+                let (_, changed) = self.begun.take().expect("a transaction begun");
                 changed
             }
             Statement::Rollback => {
@@ -323,12 +713,26 @@ impl Snail {
                 false
             }
             st => {
+                self.touched = Touched::default();
                 let mark = self.mark();
                 // The rows the statement found when it began, which it keeps to if it runs again.
                 let mut found = None;
                 loop {
                     self.stale = false;
-                    match self.write_rows(st.clone(), &mut done, &mut found) {
+                    // Its foreign keys are checked as it ends, their actions written first.
+                    let written =
+                        self.write_rows(st.clone(), &mut done, &mut found)
+                            .and_then(|changed| match self.stale {
+                                true => Ok(changed),
+                                false => self
+                                    .exclusions_checked()
+                                    .and_then(|fresh| match fresh {
+                                        true => self.keys_at_statement_end(),
+                                        false => Ok(false),
+                                    })
+                                    .map(|_| changed),
+                            });
+                    match written {
                         Ok(_) if self.stale => {
                             // A block the statement locked was written since the root it read: it
                             // runs again on the newest root, kept to the rows it found, each in its
@@ -376,20 +780,79 @@ impl Snail {
             Statement::Insert { table, source } => {
                 let rows = match (source, found.as_ref()) {
                     (_, Some(rows)) => rows.clone(),
-                    (Source::Values(rows), None) => rows,
+                    (Source::Values(rows), None) => {
+                        let given = rows
+                            .into_iter()
+                            .map(|r| r.into_iter().map(Fill::Literal).collect())
+                            .collect();
+                        self.filled(table, given)?
+                    }
+                    (Source::Filled(rows), None) => self.filled(table, rows)?,
                     (Source::Select { question, fill }, None) => {
                         let (batch, _) = self.answer(&question, None)?;
-                        rows_of(&batch)?
-                            .into_iter()
-                            .map(|a| {
-                                fill.iter()
-                                    .map(|f| match f {
-                                        Fill::Literal(d) => d.clone(),
-                                        Fill::Answer(i) => a[*i].clone(),
-                                    })
-                                    .collect()
+                        let types: Vec<ColumnType> = batch
+                            .schema()
+                            .fields()
+                            .iter()
+                            .map(|f| {
+                                match crate::composed::field_composed(f)
+                                    .or_else(|| crate::scalars::field_scalar(f))
+                                    .or_else(|| crate::strings::field_string(f))
+                                {
+                                    Some(ty) => Ok(ty),
+                                    None if crate::numeric::is_numeric_field(f)
+                                        && matches!(
+                                            f.data_type(),
+                                            arrow::datatypes::DataType::Utf8
+                                        ) =>
+                                    {
+                                        Ok(ColumnType::NumericText(None))
+                                    }
+                                    None => answer_type(f.data_type()),
+                                }
                             })
-                            .collect()
+                            .collect::<Result<_>>()?;
+                        // Each column the answer fills takes its value by PostgreSQL's assignment
+                        // casts, checked before any row is read, as PostgreSQL checks them. A column
+                        // of the answer holding no value, every column of an answer of no rows, is
+                        // given no type by its values: it takes the type its question gives it, and
+                        // where none is known fills only NULLs.
+                        let stated = stated_types(&self.catalog, &question);
+                        let t = &self.catalog.tables[table];
+                        for (col, f) in t.columns.iter().zip(&fill) {
+                            let Fill::Answer(i) = f else { continue };
+                            let typed = batch.column(*i).null_count() < batch.num_rows();
+                            let from = if typed {
+                                Some(types[*i])
+                            } else {
+                                stated.get(*i).copied().flatten()
+                            };
+                            if let Some(from) = from.filter(|&from| !assignable(from, col.ty)) {
+                                return Err(Error::new(format!(
+                                    "column \"{}\" is of type {} but expression is of type {}",
+                                    col.name,
+                                    col.ty.pg_name(),
+                                    from.pg_name().split('(').next().unwrap_or_default()
+                                )));
+                            }
+                        }
+                        let mut given = Vec::new();
+                        for a in rows_of(&batch)? {
+                            let mut row = Vec::with_capacity(fill.len());
+                            for (col, f) in t.columns.iter().zip(&fill) {
+                                row.push(match f {
+                                    Fill::Answer(i) => Fill::Literal(fill::assign(
+                                        a[*i].clone(),
+                                        types[*i],
+                                        col.ty,
+                                        &col.name,
+                                    )?),
+                                    other => other.clone(),
+                                });
+                            }
+                            given.push(row);
+                        }
+                        self.filled(table, given)?
                     }
                 };
                 *found = Some(rows.clone());
@@ -399,25 +862,17 @@ impl Snail {
                 done.rows > 0
             }
             Statement::Update { table, find, sets } => {
-                let (batch, _) = self.answer(&find, None)?;
-                let old = self.kept_to(table, rows_of(&batch)?, found);
-                done.rows = old.len() as u64;
-                let changes = old
+                let sets = sets
                     .into_iter()
-                    .map(|o| {
-                        let mut n = o.clone();
-                        for (c, d) in &sets {
-                            n[*c] = d.clone();
-                        }
-                        Change::Replace(o, n)
-                    })
+                    .map(|(c, d)| (c, Fill::Literal(d)))
                     .collect();
-                (done.rewritten, done.orders) = self.apply(table, changes)?;
-                done.rows > 0
+                self.set(table, find, sets, done, found)?
             }
+            Statement::Set { table, find, sets } => self.set(table, find, sets, done, found)?,
             Statement::Delete { table, find } => {
                 let (batch, _) = self.answer(&find, None)?;
-                let old = self.kept_to(table, rows_of(&batch)?, found);
+                let t = &self.catalog.tables[table];
+                let old = self.kept_to(table, widen(t, rows_of(&batch)?), found);
                 done.rows = old.len() as u64;
                 (done.rewritten, done.orders) =
                     self.apply(table, old.into_iter().map(Change::Delete).collect())?;
@@ -427,15 +882,306 @@ impl Snail {
                 self.declare(&ddl)?;
                 true
             }
-            Statement::Begin | Statement::Commit | Statement::Rollback => {
-                unreachable!("a transaction's own statements write no rows")
+            Statement::Constraints { names, deferred } => {
+                self.constrained(names, deferred)?;
+                false
+            }
+            Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Setting { .. } => {
+                unreachable!("a transaction's own statements and a setting write no rows")
             }
         })
     }
 
+    /// An UPDATE: each row found given its columns set, to a value or to its DEFAULT, its stored
+    /// generated columns computed again, and its CHECKs checked.
+    fn set(
+        &mut self,
+        table: usize,
+        find: String,
+        sets: Vec<(usize, Fill)>,
+        done: &mut Done,
+        found: &mut Option<Vec<Row>>,
+    ) -> Result<bool> {
+        let t = self.catalog.tables[table].clone();
+        for (c, f) in &sets {
+            let col = &t.columns[*c];
+            let always = col.identity.as_ref().is_some_and(|i| i.always);
+            if (col.generated.is_some() || always) && !matches!(f, Fill::Default) {
+                return Err(Error::new(format!(
+                    "column \"{}\" can only be updated to DEFAULT",
+                    col.name
+                )));
+            }
+        }
+        let (batch, _) = self.answer(&find, None)?;
+        let old = self.kept_to(table, widen(&t, rows_of(&batch)?), found);
+        done.rows = old.len() as u64;
+        let defaults: Vec<usize> = sets
+            .iter()
+            .filter(|(_, f)| matches!(f, Fill::Default))
+            .map(|(c, _)| *c)
+            .collect();
+        let mut drawn = self.draws(&t, defaults.iter().map(|&c| (c, old.len())))?;
+        let mut changes = Vec::with_capacity(old.len());
+        for o in old {
+            let mut n = o.clone();
+            for (c, f) in &sets {
+                n[*c] = match f {
+                    Fill::Literal(d) => d.clone(),
+                    _ => self.default_of(&t, *c, &mut drawn)?,
+                };
+            }
+            fill::generate(&t, &mut n)?;
+            fill::check_domains(&self.catalog.domains, &t, &n)?;
+            fill::check(&t, &n)?;
+            fill::without_overlaps(&t, &n)?;
+            changes.push(Change::Replace(o, n));
+        }
+        (done.rewritten, done.orders) = self.apply(table, changes)?;
+        Ok(done.rows > 0)
+    }
+
+    /// The rows an INSERT gives, each cell a value or its column's DEFAULT: the DEFAULTs filled,
+    /// a sequence's values drawn once for the statement, the stored generated columns computed and
+    /// the CHECKs checked. A value given to a generated column, or to an identity GENERATED ALWAYS,
+    /// is refused, as PostgreSQL refuses it.
+    fn filled(&mut self, table: usize, rows: Vec<Vec<Fill>>) -> Result<Vec<Row>> {
+        let t = self.catalog.tables[table].clone();
+        for r in &rows {
+            for (col, f) in t.columns.iter().zip(r) {
+                let always = col.identity.as_ref().is_some_and(|i| i.always);
+                if (col.generated.is_some() || always) && !matches!(f, Fill::Default) {
+                    return Err(Error::new(format!(
+                        "cannot insert a non-DEFAULT value into column \"{}\"",
+                        col.name
+                    )));
+                }
+            }
+        }
+        let counts = (0..t.columns.len()).map(|c| {
+            (
+                c,
+                rows.iter()
+                    .filter(|r| matches!(r[c], Fill::Default))
+                    .count(),
+            )
+        });
+        let mut drawn = self.draws(&t, counts)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut row = Vec::with_capacity(r.len());
+            for (c, f) in r.into_iter().enumerate() {
+                row.push(match f {
+                    Fill::Literal(d) => d,
+                    _ => self.default_of(&t, c, &mut drawn)?,
+                });
+            }
+            fill::generate(&t, &mut row)?;
+            fill::check_domains(&self.catalog.domains, &t, &row)?;
+            fill::check(&t, &row)?;
+            fill::without_overlaps(&t, &row)?;
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// The values each column's sequence hands out for the statement, drawn at once: `counts` the
+    /// rows that take each column's DEFAULT.
+    pub(super) fn draws(
+        &mut self,
+        t: &Table,
+        counts: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<std::collections::HashMap<String, std::collections::VecDeque<i64>>> {
+        let mut need: Vec<(String, usize)> = Vec::new();
+        for (c, n) in counts {
+            if n == 0 {
+                continue;
+            }
+            if let Some(s) = sequence_of(&self.catalog, &t.columns[c]) {
+                match need.iter_mut().find(|(x, _)| *x == s) {
+                    Some(e) => e.1 += n,
+                    None => need.push((s, n)),
+                }
+            }
+        }
+        let mut out = std::collections::HashMap::new();
+        for (s, n) in need {
+            let values = self.draw(&s, n)?;
+            out.insert(s, values.into());
+        }
+        Ok(out)
+    }
+
+    /// A column's DEFAULT for one row: its identity's or its nextval's next value drawn, the clock,
+    /// a literal, or an expression computed; NULL where it has none.
+    pub(super) fn default_of(
+        &self,
+        t: &Table,
+        c: usize,
+        drawn: &mut std::collections::HashMap<String, std::collections::VecDeque<i64>>,
+    ) -> Result<Datum> {
+        let col = &t.columns[c];
+        if col.generated.is_some() {
+            return Ok(Datum::Null);
+        }
+        if let Some(s) = sequence_of(&self.catalog, col) {
+            let v = drawn
+                .get_mut(&s)
+                .and_then(|q| q.pop_front())
+                .expect("a value drawn for each DEFAULT");
+            return fill::assign(Datum::Int(v), ColumnType::Int8, col.ty, &col.name);
+        }
+        // A column of a domain with no DEFAULT of its own takes the domain's.
+        let domain_default = col
+            .domain
+            .as_ref()
+            .and_then(|d| fill::domain_default(&self.catalog.domains, d));
+        let Some(e) = col.default.as_ref().or(domain_default) else {
+            return Ok(Datum::Null);
+        };
+        if let Some(name) = clock_of(e) {
+            let at = match name.as_str() {
+                "statement_timestamp" => self.clock.1,
+                "clock_timestamp" => wall_micros(),
+                _ => self.clock.0,
+            };
+            return fill::assign(Datum::Int(at), ColumnType::Timestamptz, col.ty, &col.name);
+        }
+        if let Some(v) = uuid_of(e) {
+            return fill::assign(Datum::Wide(v?), ColumnType::Uuid, col.ty, &col.name);
+        }
+        if statement::is_literal(e) || crate::composed::constructs(col.ty, e) {
+            return statement::datum(e, t, c);
+        }
+        fill::assign_value(
+            super::pipeline::eval_on(
+                e,
+                &[],
+                &[],
+                t.release,
+                &super::pipeline::Casings::under(t.monetary),
+            )?,
+            col.ty,
+            &col.name,
+        )
+    }
+
+    /// The values a sequence hands this writer: those its cache holds first, then a run of CACHE
+    /// values at a time drawn at the root's turn, never given back.
+    fn draw(&mut self, name: &str, n: usize) -> Result<Vec<i64>> {
+        if self
+            .declared
+            .as_ref()
+            .is_some_and(|d| d.resets.iter().any(|r| r == name))
+        {
+            return Err(Error::new(format!(
+                "{name} is declared in this transaction, and hands out values once it is committed"
+            )));
+        }
+        let s = self
+            .catalog
+            .sequence(name)
+            .cloned()
+            .ok_or_else(|| Error::new(format!("relation \"{name}\" does not exist")))?;
+        let held = self.handed.entry(name.to_string()).or_default();
+        let mut out: Vec<i64> = Vec::with_capacity(n);
+        while out.len() < n {
+            match held.pop_front() {
+                Some(v) => out.push(v),
+                None => break,
+            }
+        }
+        if out.len() < n {
+            let missing = n - out.len();
+            let cache = s.cache.max(1) as usize;
+            let chunk = missing.div_ceil(cache) * cache;
+            let fetched = self.advance(&s, chunk, missing)?;
+            out.extend_from_slice(&fetched[..missing]);
+            self.handed
+                .entry(name.to_string())
+                .or_default()
+                .extend(fetched[missing..].iter().copied());
+        }
+        Ok(out)
+    }
+
+    /// Advances a sequence by up to `chunk` values at the root's turn, a commit of its own, as
+    /// PostgreSQL's nextval is never rolled back: at least `need` of them, or refused where a
+    /// sequence that does not cycle runs out first.
+    fn advance(
+        &mut self,
+        s: &crate::catalog::Sequence,
+        chunk: usize,
+        need: usize,
+    ) -> Result<Vec<i64>> {
+        let mut w = self
+            .writer
+            .take()
+            .ok_or_else(|| Error::new("this snail was opened to read; open it to write"))?;
+        let turn = lock::take_root_turn(w.file());
+        let drawn = turn.and_then(|_| {
+            let root = self.reader.peek_root()?;
+            let mut states = if root.sequences.bytes > 0 {
+                decode_sequences(&self.reader.read_extent(root.sequences)?)?
+            } else {
+                Vec::new()
+            };
+            let (mut last, mut called) = states
+                .iter()
+                .find(|x| x.0 == s.name)
+                .map(|x| (x.1, x.2))
+                .unwrap_or((s.last_value, s.is_called));
+            let mut out = Vec::with_capacity(chunk);
+            while out.len() < chunk {
+                let next = if called {
+                    last.checked_add(s.increment)
+                        .filter(|v| *v >= s.min && *v <= s.max)
+                } else {
+                    Some(last)
+                };
+                match next {
+                    Some(v) => last = v,
+                    None if out.len() >= need => break,
+                    None if s.cycle => last = if s.increment > 0 { s.min } else { s.max },
+                    None => {
+                        let (end, bound) = if s.increment > 0 {
+                            ("maximum", s.max)
+                        } else {
+                            ("minimum", s.min)
+                        };
+                        return Err(Error::new(format!(
+                            "nextval: reached {end} value of sequence \"{}\" ({bound})",
+                            s.name.rsplit('.').next().unwrap_or(&s.name)
+                        )));
+                    }
+                }
+                called = true;
+                out.push(last);
+            }
+            states.retain(|x| x.0 != s.name);
+            states.push((s.name.clone(), last, true));
+            self.advancing = Some(states);
+            let rebased = std::mem::take(&mut self.rebased);
+            let declared = self.declared.take();
+            let committed = self.commit_with(&mut w);
+            self.rebased = rebased;
+            self.declared = declared;
+            self.advancing = None;
+            committed.map(|_| out)
+        });
+        let given = lock::give_root_turn(w.file());
+        self.writer = Some(w);
+        let out = drawn?;
+        given?;
+        Ok(out)
+    }
+
     /// The rows an UPDATE or a DELETE finds: the first time, every one, kept as `found`; run again,
-    /// only those whose key, on the table's first unique order of plain columns or else every
-    /// column, is a key it found the first time.
+    /// only those whose key, on the table's first unique order of plain NOT NULL columns or else
+    /// every column, is a key it found the first time.
     fn kept_to(&self, ti: usize, now: Vec<Row>, found: &mut Option<Vec<Row>>) -> Vec<Row> {
         let Some(first) = found.as_ref() else {
             *found = Some(now.clone());
@@ -450,8 +1196,8 @@ impl Snail {
                 o.levels
                     .iter()
                     .map(|l| match l {
-                        Level::Column(c) => Some(*c),
-                        Level::MonthUtc(_) => None,
+                        Level::Column(c) if table.columns[*c].not_null => Some(*c),
+                        _ => None,
                     })
                     .collect::<Option<Vec<usize>>>()
             })
@@ -467,12 +1213,18 @@ impl Snail {
         Mark {
             rebased: self.rebased.clone(),
             staged: self.reader.staged_mark(),
+            touched: self.touched.clone(),
+            pending: self.pending.clone(),
+            modes: self.modes.clone(),
         }
     }
 
     fn back_to(&mut self, mark: &Mark) {
         self.rebased = mark.rebased.clone();
         self.reader.staged_back_to(mark.staged);
+        self.touched = mark.touched.clone();
+        self.pending = mark.pending.clone();
+        self.modes = mark.modes.clone();
     }
 
     /// What a statement of a transaction reads: the newest root, with the transaction's own changes
@@ -484,9 +1236,16 @@ impl Snail {
             return Ok(0);
         }
         let before = self.reader.pages_read();
-        let mut root = self.reader.begin_round()?;
+        let root = self.reader.begin_round()?;
+        self.in_transaction_on(root)?;
+        Ok(self.reader.pages_read() - before)
+    }
+
+    /// What a statement of a transaction reads on `root`: the transaction's own changes in place of
+    /// the blocks it changed.
+    pub(super) fn in_transaction_on(&mut self, mut root: Root) -> Result<()> {
         if root.generation == self.root.generation {
-            return Ok(self.reader.pages_read() - before);
+            return Ok(());
         }
         self.catalog = Snail::catalog(&self.reader, &root)?;
         let mut stage = self.reader.stage();
@@ -500,7 +1259,8 @@ impl Snail {
                 .ok_or_else(|| {
                     Error::new(format!("{}: the root names no {}", table.name, order.name))
                 })?;
-            let (mut head, entries) = decode_top(&self.reader.read_extent(root.orders[at].2)?)?;
+            let (mut head, entries) =
+                crate::write::top_read(table, order, &self.reader.read_extent(root.orders[at].2)?)?;
             let mut top = Node {
                 entries,
                 height: head.height,
@@ -538,14 +1298,18 @@ impl Snail {
             root.orders[at].2 = stage.place(&bytes)?;
         }
         self.root = root;
-        Ok(self.reader.pages_read() - before)
+        Ok(())
     }
 
     /// Drops what the statement or the transaction staged, the catalog it declared among it, and
     /// lets go of the blocks it locked.
-    fn abandon(&mut self) -> Result<()> {
+    pub(super) fn abandon(&mut self) -> Result<()> {
         self.rebased.clear();
+        self.deciding = None;
         self.reader.clear_staged();
+        self.touched = Touched::default();
+        self.pending = Touched::default();
+        self.modes.clear();
         if self.declared.take().is_some() {
             self.catalog = Snail::catalog(&self.reader, &self.root)?;
         }
@@ -572,14 +1336,15 @@ impl Snail {
     /// at once; `Wait` marks that it waits, follows the writers each waiting for a block the next
     /// holds, and waits as long as it takes unless they come back to a block this writer holds: a
     /// ring, which PostgreSQL ends by failing one of its transactions, as this one fails.
-    fn lock_byte(&self, b: u64, waiting: Waiting) -> Result<bool> {
+    pub(super) fn lock_byte(&self, b: u64, waiting: Waiting) -> Result<bool> {
         let file = self.writer.as_ref().expect("a snail open to write").file();
         if !lock::lock_block(file, b, false)? {
             if waiting == Waiting::Try {
                 return Ok(false);
             }
             lock::mark_waiting(file, self.slot, b, true)?;
-            let ring = self.ring(file, b);
+            let (group, me) = self.group.as_ref().expect("a snail open to write");
+            let ring = group.ring(*me, b);
             if !matches!(ring, Ok(false)) {
                 lock::mark_waiting(file, self.slot, b, false)?;
                 ring?;
@@ -596,29 +1361,7 @@ impl Snail {
         Ok(true)
     }
 
-    /// Whether waiting for the block of lock byte `b` closes a ring: its holder waits for a block
-    /// whose holder waits, and so on, back to a block this writer holds.
-    fn ring(&self, file: &std::fs::File, b: u64) -> Result<bool> {
-        let mut at = b;
-        let mut seen = std::collections::BTreeSet::new();
-        loop {
-            if self.locks.contains(&at) {
-                return Ok(true);
-            }
-            let Some(holder) = lock::holder(file, at)? else {
-                return Ok(false);
-            };
-            if !seen.insert(holder) {
-                return Ok(false);
-            }
-            let Some(next) = lock::awaited(file, holder)? else {
-                return Ok(false);
-            };
-            at = next;
-        }
-    }
-
-    fn written(&self) -> u64 {
+    pub(super) fn written(&self) -> u64 {
         self.writer.as_ref().map_or(0, Writer::pages_written)
     }
 
@@ -645,7 +1388,49 @@ impl Snail {
 
     /// The commit, at the root's turn: it begins from the newest root.
     fn commit_with(&mut self, w: &mut Writer) -> Result<Root> {
+        // A transaction's root carries its host's tag; a sequence's advance lands at once.
+        let advance = self.advancing.is_some();
+        let mut root = self.commit_pages(w, &[])?;
+        root.host = match w.host_tag() {
+            Some(_) if advance => Some(crate::carry::AT_ONCE),
+            tag => tag,
+        };
+        // The root goes into the copy that does not hold the root it begins from.
+        w.commit_into(&mut root, 1 - self.reader.root_copy())?;
+        Ok(root)
+    }
+
+    /// The commit but its root, at the root's turn: every page written, and the root that names
+    /// them, less the decisions across snails `landed` names by their generations, whose pages it
+    /// frees. A snail whose other copy of the root waits on a transaction across snails takes no
+    /// commit until a round across them finishes it or lets it go.
+    pub(super) fn commit_pages(&mut self, w: &mut Writer, landed: &[u64]) -> Result<Root> {
         let mut root = self.reader.peek_root()?;
+        if let Some(p) = self.reader.pending_copy().and_then(|r| r.pending) {
+            return Err(Error::new(format!(
+                "this snail holds a root written for a transaction across snails, decided by the \
+                 snail that holds {} at its generation {}: open the two together to write it",
+                p.decider, p.at
+            )));
+        }
+        // A snail written through a host is written only through it; and a host's transaction
+        // commits it once, besides the advances of its sequences.
+        if !self.reader.judged() && (root.host.is_some() || self.reader.waiting_on().is_some()) {
+            return Err(Error::new(
+                "this snail is written through its host, which decides which of its roots is \
+                 taken: write it through its host",
+            ));
+        }
+        if let Some(t) = w.host_tag().filter(|&t| t != crate::carry::AT_ONCE) {
+            let lies = root.host == Some(t) || self.reader.waiting_on() == Some(t);
+            if lies && self.advancing.is_none() {
+                return Err(Error::new(format!(
+                    "the host's transaction {t} commits this snail once, and its commit lies on \
+                     the root already"
+                )));
+            }
+        }
+        root.host = None;
         w.begin_commit(&root);
         let generation = root.generation + 1;
         // The free map: its runs whose tag no older round still runs under are free now, and the
@@ -660,6 +1445,12 @@ impl Snail {
         if root.free.bytes > 0 {
             gone.push(root.free);
         }
+        for d in &root.decided {
+            if landed.contains(&d.at) && d.carried.bytes > 0 {
+                gone.push(d.carried);
+            }
+        }
+        root.decided.retain(|d| !landed.contains(&d.at));
         let mut tags: Vec<u64> = runs.iter().map(|r| r.tag).filter(|&t| t > 0).collect();
         tags.sort_unstable();
         tags.dedup();
@@ -695,6 +1486,13 @@ impl Snail {
             }
             gone.push(root.catalog);
             root.catalog = w.place(d.ddl.as_bytes())?;
+            root.monetary = crate::file::monetary_of(&self.catalog, &root.monetary);
+            if !d.resets.is_empty() && root.sequences.bytes > 0 {
+                let mut states = decode_sequences(&self.reader.read_extent(root.sequences)?)?;
+                states.retain(|s| !d.resets.contains(&s.0));
+                gone.push(root.sequences);
+                root.sequences = w.place(&encode_sequences(&states))?;
+            }
             let touched: Vec<&String> = d.made.iter().map(|(t, _)| t).collect();
             let mut orders = Vec::new();
             for (t, o, e) in std::mem::take(&mut root.orders) {
@@ -719,6 +1517,23 @@ impl Snail {
             }
             root.orders = orders;
         }
+        // The sequences a statement advanced, at the root's turn, each where it stands now.
+        if let Some(states) = self.advancing.take() {
+            if root.sequences.bytes > 0 {
+                gone.push(root.sequences);
+            }
+            root.sequences = w.place(&encode_sequences(&states))?;
+        }
+        // A transaction across snails this commit decides: the roots it writes into the others,
+        // carried.
+        if let Some((roots, bytes)) = self.deciding.take() {
+            let carried = w.place(&bytes)?;
+            root.decided.push(crate::file::Decision {
+                at: generation,
+                roots,
+                carried,
+            });
+        }
         let rebased = std::mem::take(&mut self.rebased);
         for ((ti, oi), blocks) in rebased {
             let table = &self.catalog.tables[ti];
@@ -730,7 +1545,8 @@ impl Snail {
                 .ok_or_else(|| {
                     Error::new(format!("{}: the root names no {}", table.name, order.name))
                 })?;
-            let (mut head, entries) = decode_top(&self.reader.read_extent(root.orders[at].2)?)?;
+            let (mut head, entries) =
+                crate::write::top_read(table, order, &self.reader.read_extent(root.orders[at].2)?)?;
             let mut top = Node {
                 entries,
                 height: head.height,
@@ -845,7 +1661,6 @@ impl Snail {
             root.reused_from = root.reused_from.max(g);
         }
         root.generation = generation;
-        w.commit(&mut root)?;
         Ok(root)
     }
 
@@ -1010,11 +1825,23 @@ impl Snail {
 
     /// Applies one statement's changes to every order of a table. Returns the blocks rewritten in
     /// order, and the orders written.
-    fn apply(&mut self, ti: usize, changes: Vec<Change>) -> Result<(u64, u64)> {
+    pub(super) fn apply(&mut self, ti: usize, changes: Vec<Change>) -> Result<(u64, u64)> {
         let table = self.catalog.tables[ti].clone();
         for c in &changes {
             match c {
-                Change::Insert(r) | Change::Replace(_, r) => check(&table, r)?,
+                Change::Insert(r) | Change::Replace(_, r) => {
+                    check(&table, r)?;
+                    for (ci, (col, d)) in table.columns.iter().zip(r).enumerate() {
+                        if let ColumnType::Numeric { precision, .. } = col.ty {
+                            if d.wide() == Some(crate::numeric::nan_units(precision)) {
+                                crate::file::holds_nan(self.reader.format(), &table, ci)?;
+                            }
+                        }
+                        if col.ty.is_timestamptz() && matches!(d, Datum::Int(i64::MAX | i64::MIN)) {
+                            crate::file::instant_ends(self.reader.format(), &table, ci)?;
+                        }
+                    }
+                }
                 Change::Delete(_) => {}
             }
         }
@@ -1025,6 +1852,10 @@ impl Snail {
             .into_iter()
             .flatten()
             .collect();
+        if !self.stale {
+            self.touch(ti, &changes);
+            self.touch_exclusions(ti, &changes);
+        }
         Ok((applied.iter().sum(), applied.len() as u64))
     }
 
@@ -1045,17 +1876,40 @@ impl Snail {
         let order = &table.orders[oi];
         let held =
             |r: &Row| -> Vec<Datum> { order.columns.iter().map(|&c| r[c].clone()).collect() };
+        // A partial strand takes the rows its predicate admits: a row replaced by one it does not
+        // admit leaves it, and one it did not admit comes in when its replacement passes.
+        let predicate = super::partial::Predicate::of(&self.catalog, table, order)?;
+        let admits = |r: &Row| predicate.as_ref().is_none_or(|p| p.admits(table, r));
+        let routed: Vec<Change>;
+        let changes = if predicate.is_some() {
+            routed = changes
+                .iter()
+                .filter_map(|c| match c {
+                    Change::Insert(r) | Change::Delete(r) if !admits(r) => None,
+                    Change::Replace(o, n) => match (admits(o), admits(n)) {
+                        (true, true) => Some(c.clone()),
+                        (true, false) => Some(Change::Delete(o.clone())),
+                        (false, true) => Some(Change::Insert(n.clone())),
+                        (false, false) => None,
+                    },
+                    c => Some(c.clone()),
+                })
+                .collect();
+            routed.as_slice()
+        } else {
+            changes
+        };
         let mut effects = Vec::new();
         for c in changes {
             match c {
                 Change::Insert(r) => effects.push(Effect {
-                    key: key_of(order, r),
+                    key: key_of(table, order, r)?,
                     values: held(r),
                     delete: false,
                     chain: None,
                 }),
                 Change::Delete(r) => effects.push(Effect {
-                    key: key_of(order, r),
+                    key: key_of(table, order, r)?,
                     values: held(r),
                     delete: true,
                     chain: None,
@@ -1064,9 +1918,9 @@ impl Snail {
                     if held(o) == held(n) {
                         continue;
                     }
-                    let to = key_of(order, n);
+                    let to = key_of(table, order, n)?;
                     effects.push(Effect {
-                        key: key_of(order, o),
+                        key: key_of(table, order, o)?,
                         values: held(o),
                         delete: true,
                         chain: Some(to.clone()),
@@ -1083,6 +1937,9 @@ impl Snail {
         if effects.is_empty() {
             return Ok(None);
         }
+        if effects.iter().any(|e| e.key.iter().any(KeyValue::is_null)) {
+            crate::file::keys_null(self.reader.format(), table, order)?;
+        }
         let at = self
             .root
             .orders
@@ -1091,7 +1948,11 @@ impl Snail {
             .ok_or_else(|| {
                 Error::new(format!("{}: the root names no {}", table.name, order.name))
             })?;
-        let (mut head, entries) = decode_top(&self.reader.read_extent(self.root.orders[at].2)?)?;
+        let (mut head, entries) = crate::write::top_read(
+            table,
+            order,
+            &self.reader.read_extent(self.root.orders[at].2)?,
+        )?;
         let mut top = Node {
             entries,
             height: head.height,
@@ -1130,6 +1991,10 @@ impl Snail {
             for e in effects {
                 let mut path = Vec::new();
                 self.locate(&mut top, &head, &e.key, &mut path)?;
+                // A row written is checked against the block after its own, where glibc orders it.
+                if let (false, Some(next)) = (e.delete, following(&top, &path)) {
+                    crate::write::agreed_beside(table, order, &e.key, next)?;
+                }
                 by_block.entry(path).or_default().push(e);
             }
             let blocks: Vec<Entry> = by_block.keys().map(|p| entry_at(&top, p).clone()).collect();
@@ -1158,7 +2023,7 @@ impl Snail {
     /// from, by its table, order and first key, in the order of their locks; a block the transaction
     /// staged lies under the lock of the block it began from. Returns false where a lock was not
     /// taken, under `Waiting::Try`, or where a block was written since the root the round reads.
-    fn lock_blocks(
+    pub(super) fn lock_blocks(
         &mut self,
         ti: usize,
         oi: usize,
@@ -1189,6 +2054,14 @@ impl Snail {
         }
         self.locks.extend(got);
         // Each block, under its lock, is the block the newest root names at its first key.
+        let blocks: Vec<Entry> = want.into_iter().map(|(_, e)| e).collect();
+        self.newest_names(ti, oi, &blocks)
+    }
+
+    /// Whether the newest root names each block the round reads, by its first key: a block the
+    /// transaction staged lies under the lock of the block it began from, and is its own.
+    pub(super) fn newest_names(&self, ti: usize, oi: usize, blocks: &[Entry]) -> Result<bool> {
+        let blocks: Vec<&Entry> = blocks.iter().filter(|e| e.child.start < STAGED).collect();
         let root = self.reader.peek_root()?;
         let table = &self.catalog.tables[ti];
         let order = &table.orders[oi];
@@ -1199,14 +2072,18 @@ impl Snail {
             .ok_or_else(|| {
                 Error::new(format!("{}: the root names no {}", table.name, order.name))
             })?;
-        let (head, entries) = decode_top(&self.reader.read_extent(root.orders[at].2)?)?;
+        let (head, entries) =
+            crate::write::top_read(table, order, &self.reader.read_extent(root.orders[at].2)?)?;
+        if entries.is_empty() && !blocks.is_empty() {
+            return Ok(false);
+        }
         let mut top = Node {
             entries,
             height: head.height,
             kids: BTreeMap::new(),
             at: Extent::default(),
         };
-        for (_, e) in &want {
+        for e in blocks {
             let mut path = Vec::new();
             self.locate(&mut top, &head, &e.first, &mut path)?;
             if entry_at(&top, &path).child != e.child {
@@ -1217,7 +2094,7 @@ impl Snail {
     }
 
     /// Whether an order holds no row in the newest root, or is one the newest root does not name yet.
-    fn empty_in_newest(&self, table: &Table, order: &Order) -> Result<bool> {
+    pub(super) fn empty_in_newest(&self, table: &Table, order: &Order) -> Result<bool> {
         let root = self.reader.peek_root()?;
         match root
             .orders
@@ -1287,7 +2164,11 @@ impl Snail {
                 .iter()
                 .position(|(t, o, _)| *t == table.name && *o == order.name)
                 .expect("a block read lies in an order the root names");
-            let (head, entries) = decode_top(&self.reader.read_extent(self.root.orders[at].2)?)?;
+            let (head, entries) = crate::write::top_read(
+                &table,
+                order,
+                &self.reader.read_extent(self.root.orders[at].2)?,
+            )?;
             let mut top = Node {
                 entries,
                 height: head.height,
@@ -1339,35 +2220,33 @@ impl Snail {
     ) -> Result<(Vec<Entry>, bool)> {
         let mut map = read_map(&self.reader, entry, &head.level_text)?;
         let positions = map.rows() as usize;
-        let descs = order
-            .columns
-            .iter()
-            .map(|&c| {
-                let col = &table.columns[c];
-                descriptor(&col.name, col.ty, !col.not_null)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // Every column of the block, whole.
+        let leaves = order.leaves(table);
+        let descs = leaf_descriptors(table, order)?;
+        // Every column of the block, whole: each of its leaves decoded, and the column made of them.
         let mut columns = Vec::with_capacity(order.columns.len());
-        for (s, &c) in order.columns.iter().enumerate() {
-            let cp = &map.columns[s];
-            let dictionary = cp
-                .dictionary
-                .map(|d| self.reader.read_extent(d))
-                .transpose()?;
-            let pages = cp
-                .pages
-                .iter()
-                .map(|p| self.reader.read_extent(p.at))
-                .collect::<Result<Vec<_>>>()?;
-            let slices: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
-            columns.push(decode(
-                &descs[s],
-                table.columns[c].ty,
-                dictionary.as_deref(),
-                &slices,
-                positions,
-            )?);
+        for &c in &order.columns {
+            let mut parts = Vec::new();
+            for s in order.slots(table, c).unwrap() {
+                let cp = &map.columns[s];
+                let dictionary = cp
+                    .dictionary
+                    .map(|d| self.reader.read_extent(d))
+                    .transpose()?;
+                let pages = cp
+                    .pages
+                    .iter()
+                    .map(|p| self.reader.read_extent(p.at))
+                    .collect::<Result<Vec<_>>>()?;
+                let slices: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
+                parts.push(decode_leaf(
+                    &descs[s],
+                    &leaves[s].1,
+                    dictionary.as_deref(),
+                    &slices,
+                    positions,
+                )?);
+            }
+            columns.push(Values::from_leaves(table.columns[c].ty, parts));
         }
         let mut dead: std::collections::BTreeSet<u32> = map.dead.iter().copied().collect();
         let types: Vec<ColumnType> = order.columns.iter().map(|&c| table.columns[c].ty).collect();
@@ -1450,22 +2329,38 @@ impl Snail {
         }
         // The new rows go after the block's last, into its tail: plain pages of one disk page, each
         // written afresh as rows come, the k-page pages before them left as they lie.
+        let orderers = order
+            .levels
+            .iter()
+            .map(|l| table.columns[l.column()].orderer())
+            .collect::<Result<Vec<_>>>()?;
         let key_at = |p: usize| -> Vec<KeyValue> {
             order
                 .levels
                 .iter()
                 .zip(&level_slots)
-                .map(|(&l, &s)| match datum_at(&columns[s], p) {
-                    Datum::Int(v) => key(l, v),
-                    Datum::Text(t) => KeyValue::Text(t.into_boxed_str()),
-                    Datum::Null => unreachable!("a level holds no NULL"),
-                    Datum::Bytes(_) => unreachable!("a level holds no bytea"),
+                .enumerate()
+                .map(|(li, (&l, &s))| {
+                    let column = &table.columns[l.column()];
+                    let d = datum_typed(&columns[s], p, column.ty);
+                    level_key(column, orderers[li], l, &d, null_key(order, li))
                 })
                 .collect()
         };
+        // Each row added and each row gone, its values as the order's leaves hold them.
+        let in_leaves = |values: &[Datum]| -> Vec<Datum> {
+            order
+                .columns
+                .iter()
+                .zip(values)
+                .flat_map(|(&c, d)| leaf_datums(table, c, d))
+                .collect()
+        };
+        let added_leaves: Vec<Vec<Datum>> = added.iter().map(|(_, r)| in_leaves(r)).collect();
+        let gone_leaves: Vec<Vec<Datum>> = gone.iter().map(|(_, r)| in_leaves(r)).collect();
         if !added.is_empty() {
-            for (s, &c) in order.columns.iter().enumerate() {
-                let ty = table.columns[c].ty;
+            for (s, (_, leaf)) in leaves.iter().enumerate() {
+                let ty = leaf.ty;
                 let cp = &map.columns[s];
                 let last = cp
                     .pages
@@ -1476,25 +2371,61 @@ impl Snail {
                 // order's order stays, and the tail begins after it.
                 let in_tail = last.first_row >= map.sorted;
                 let mut values = Values::new(ty);
-                if in_tail {
+                let held = if in_tail {
                     let dictionary = cp
                         .dictionary
                         .map(|d| self.reader.read_extent(d))
                         .transpose()?;
                     let bytes = self.reader.read_extent(last.at)?;
-                    let held = decode(
+                    Some(decode_leaf(
                         &descs[s],
-                        ty,
+                        leaf,
                         dictionary.as_deref(),
                         &[bytes.as_slice()],
                         last.rows as usize,
-                    )?;
-                    for i in 0..held.len() {
-                        push(&mut values, &datum_typed(&held, i, ty));
+                    )?)
+                } else {
+                    None
+                };
+                if let Some((r, index)) = leaf.nested {
+                    // A leaf of a composed column, or of a path's, a polygon's or a snapshot's
+                    // tree: the rows held, then the new rows striped onto it.
+                    let mut new = match r.def() {
+                        crate::composed::Composed::Held(held) => {
+                            let values: Vec<Datum> =
+                                added_leaves.iter().map(|row| row[s].clone()).collect();
+                            crate::composed::stripe_held(*held, &values)
+                        }
+                        _ => {
+                            let whole: Vec<Option<std::sync::Arc<crate::composed::Compound>>> =
+                                added_leaves
+                                    .iter()
+                                    .map(|row| match &row[s] {
+                                        Datum::Compound(c) => Some(c.clone()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                            crate::composed::stripe(r, &whole)
+                        }
+                    };
+                    let new = new.swap_remove(index as usize);
+                    let mut leaf_values = match held {
+                        Some(Values::Nested(n)) => *n,
+                        _ => crate::composed::Nested::empty(&new),
+                    };
+                    for row in 0..new.rows() {
+                        leaf_values.push_from(&new, row);
                     }
-                }
-                for (_, row) in &added {
-                    push(&mut values, &row[s]);
+                    values = Values::Nested(Box::new(leaf_values));
+                } else {
+                    if let Some(held) = held {
+                        for i in 0..held.len() {
+                            push(&mut values, &datum_typed(&held, i, ty));
+                        }
+                    }
+                    for row in &added_leaves {
+                        push(&mut values, &row[s]);
+                    }
                 }
                 let base = if in_tail {
                     last.first_row
@@ -1542,26 +2473,24 @@ impl Snail {
                 entry.last = key.clone();
             }
         }
-        for s in 0..order.columns.len() {
+        for s in 0..leaves.len() {
             let sum = &mut entry.columns[s];
             let mut first_value = valueless[s];
-            for (_, row) in &added {
-                match &row[s] {
-                    Datum::Null => sum.nulls += 1,
-                    Datum::Int(v) => {
-                        if first_value {
-                            sum.min = *v;
-                            sum.max = *v;
-                            first_value = false;
-                        } else {
-                            sum.min = sum.min.min(*v);
-                            sum.max = sum.max.max(*v);
-                        }
+            for row in &added_leaves {
+                if row[s] == Datum::Null {
+                    sum.nulls += 1;
+                } else if let Some(v) = row[s].wide() {
+                    if first_value {
+                        sum.min = v;
+                        sum.max = v;
+                        first_value = false;
+                    } else {
+                        sum.min = sum.min.min(v);
+                        sum.max = sum.max.max(v);
                     }
-                    Datum::Text(_) | Datum::Bytes(_) => {}
                 }
             }
-            for (_, values) in &gone {
+            for values in &gone_leaves {
                 if values[s] == Datum::Null {
                     sum.nulls -= 1;
                 }
@@ -1571,19 +2500,21 @@ impl Snail {
                 + cp.pages.iter().map(|p| p.at.pages()).sum::<u64>())
                 as u32;
             if let Some(mi) = head.month_slots.iter().position(|&x| x as usize == s) {
-                let month = |d: &Datum| match d {
-                    Datum::Int(v) => Some(month_utc(*v) as usize - 1),
-                    _ => None,
+                // A month's count, or an infinite instant's at its end.
+                let count = |d: &Datum, entry: &mut Entry, by: i64| {
+                    if let Datum::Int(v) = d {
+                        let n = match month_of(*v) {
+                            Some(m) => &mut entry.months[mi][m as usize - 1],
+                            None => &mut entry.ends[mi][(*v > 0) as usize],
+                        };
+                        *n = (*n as i64 + by) as u32;
+                    }
                 };
-                for (_, row) in &added {
-                    if let Some(m) = month(&row[s]) {
-                        entry.months[mi][m] += 1;
-                    }
+                for row in &added_leaves {
+                    count(&row[s], &mut entry, 1);
                 }
-                for (_, values) in &gone {
-                    if let Some(m) = month(&values[s]) {
-                        entry.months[mi][m] -= 1;
-                    }
+                for values in &gone_leaves {
+                    count(&values[s], &mut entry, -1);
                 }
             }
             if let Some(t) = head.text_slots.iter().position(|&x| x as usize == s) {
@@ -1592,12 +2523,19 @@ impl Snail {
                     Datum::Bytes(x) => x.len() as u32,
                     _ => 0,
                 };
-                for (_, row) in &added {
+                for row in &added_leaves {
                     entry.bytes[t] += bytes(&row[s]);
                 }
-                for (_, values) in &gone {
+                for values in &gone_leaves {
                     entry.bytes[t] -= bytes(&values[s]);
                 }
+            }
+        }
+        // A spanned column's span widens to hold each row added; a row gone leaves it as it was.
+        for (k, c) in crate::spans::columns(table, order).into_iter().enumerate() {
+            let at = order.slot(c).unwrap();
+            for (_, values) in &added {
+                crate::spans::widen(&mut entry.spans[k], table.columns[c].ty, &values[at]);
             }
         }
         entry.child = w.place(&map.encode())?;
@@ -1616,14 +2554,7 @@ impl Snail {
         let Laid {
             perm, keys, blocks, ..
         } = laid_out(table, order, rows, Some(&head.level_text))?;
-        let descs = order
-            .columns
-            .iter()
-            .map(|&c| {
-                let col = &table.columns[c];
-                descriptor(&col.name, col.ty, !col.not_null)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let descs = leaf_descriptors(table, order)?;
         let units: Vec<usize> = head.units.iter().map(|&k| k as usize).collect();
         let month_slots: Vec<usize> = head.month_slots.iter().map(|&s| s as usize).collect();
         let text_slots: Vec<usize> = head.text_slots.iter().map(|&s| s as usize).collect();
@@ -1674,12 +2605,93 @@ impl Snail {
     /// A table, an index or a table's order declared: the catalog read again with it, and each order
     /// it adds or changes empty, until rows come. A table that holds rows keeps its columns and
     /// orders as written.
+    /// Refuses a domain's NOT NULL set, or a CHECK of its added valid or validated, that a value one
+    /// of its columns holds, or a column of a domain over it, does not meet, as PostgreSQL's ALTER
+    /// DOMAIN validates them: each table in turn, each row, each of its columns, in PostgreSQL's
+    /// words. `catalog` is the catalog the DDL declares; the rows are the file's.
+    fn domains_validated(&mut self, catalog: &Catalog) -> Result<()> {
+        fn derives(domains: &[crate::catalog::Domain], name: &str, of: &str) -> bool {
+            name == of
+                || domains
+                    .iter()
+                    .find(|d| d.name == name)
+                    .is_some_and(|d| derives(domains, &d.base, of))
+        }
+        for d in &catalog.domains {
+            let was = self.catalog.domains.iter().find(|x| x.name == d.name);
+            let not_null = d.not_null && !was.is_some_and(|w| w.not_null);
+            let checks: Vec<&crate::catalog::DomainCheck> = d
+                .checks
+                .iter()
+                .filter(|k| k.valid)
+                .filter(|k| {
+                    !was.is_some_and(|w| w.checks.iter().any(|x| x.name == k.name && x.valid))
+                })
+                .collect();
+            if !not_null && checks.is_empty() {
+                continue;
+            }
+            let held: Vec<(Table, Vec<usize>)> = self
+                .catalog
+                .tables
+                .iter()
+                .filter_map(|t| {
+                    let cols: Vec<usize> = (0..t.columns.len())
+                        .filter(|&c| {
+                            t.columns[c]
+                                .domain
+                                .as_deref()
+                                .is_some_and(|n| derives(&catalog.domains, n, &d.name))
+                        })
+                        .collect();
+                    (!cols.is_empty()).then(|| (t.clone(), cols))
+                })
+                .collect();
+            for (t, cols) in held {
+                let names = cols
+                    .iter()
+                    .map(|&c| format!("\"{}\"", t.columns[c].name.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (b, _) = self.answer(&format!("SELECT {names} FROM {}", t.name), None)?;
+                let bare = t.name.rsplit('.').next().unwrap_or(&t.name);
+                for r in rows_of(&b)? {
+                    for (k, &c) in cols.iter().enumerate() {
+                        let col = &t.columns[c];
+                        if not_null && r[k] == Datum::Null {
+                            return Err(Error::new(format!(
+                                "column \"{}\" of table \"{bare}\" contains null values",
+                                col.name
+                            )));
+                        }
+                        for check in &checks {
+                            if !fill::check_holds(&check.check, col.ty, &r[k], &t)? {
+                                return Err(Error::new(format!(
+                                    "column \"{}\" of table \"{bare}\" contains values that \
+                                     violate the new constraint",
+                                    col.name
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn declare(&mut self, ddl: &str) -> Result<()> {
         let text = format!("{}\n{ddl};\n", self.catalog.ddl.trim_end());
-        let catalog = Catalog::parse(&text)?;
+        let kept = Catalog::statements_in(&self.catalog.ddl)?;
+        let mut catalog = Catalog::parse_kept(&text, kept)?;
+        super::old_names(&mut catalog, self.reader.format());
+        catalog.with_release(self.root.release)?;
+        catalog.with_monetary(&crate::file::monetary_of(&catalog, &self.root.monetary))?;
         let mut made: Vec<(String, String)> = Vec::new();
         let mut kept: Vec<(String, String)> = Vec::new();
+        crate::file::holds_catalog(self.reader.format(), &catalog)?;
         for t in &catalog.tables {
+            crate::file::holds(self.reader.format(), t)?;
             let old = self.catalog.tables.iter().find(|x| x.name == t.name);
             let columns_same = old.is_some_and(|o| {
                 o.columns.len() == t.columns.len()
@@ -1713,6 +2725,66 @@ impl Snail {
                     )));
                 }
             }
+            // A CHECK added valid, or validated, is checked against the rows the table holds.
+            if let Some(o) = old {
+                for k in t.checks.iter().filter(|k| k.valid && k.enforced) {
+                    if o.checks.iter().any(|x| x.name == k.name && x.valid) {
+                        continue;
+                    }
+                    let columns = t
+                        .columns
+                        .iter()
+                        .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let q = format!(
+                        "WITH r AS (SELECT {columns} FROM {}) SELECT count(*) AS n FROM r WHERE ({}) IS FALSE",
+                        t.name, k.expr
+                    );
+                    let (b, _) = self.answer(&q, None)?;
+                    let n = b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .map_or(0, |a| a.value(0));
+                    if n > 0 {
+                        return Err(Error::new(format!(
+                            "check constraint \"{}\" of relation \"{}\" is violated by some row",
+                            k.name,
+                            t.name.rsplit('.').next().unwrap_or(&t.name)
+                        )));
+                    }
+                }
+            }
+        }
+        self.domains_validated(&catalog)?;
+        // A foreign key added valid, or validated, on a table that holds rows is checked against
+        // every row, as the catalog declared reads it.
+        let mut validated: Vec<(usize, usize)> = Vec::new();
+        for (ci, t) in catalog.tables.iter().enumerate() {
+            let Some(o) = self.catalog.tables.iter().find(|x| x.name == t.name) else {
+                continue;
+            };
+            for (fi, k) in t.foreign_keys.iter().enumerate() {
+                let was = o.foreign_keys.iter().any(|x| x.name == k.name && x.valid);
+                if k.valid && k.enforced && !was && self.holds_rows(o)? {
+                    validated.push((ci, fi));
+                }
+            }
+        }
+        if !validated.is_empty() {
+            let before = std::mem::replace(&mut self.catalog, catalog.clone());
+            let mut checked = Ok(true);
+            for &(ci, fi) in &validated {
+                checked = self.key_validated(ci, fi);
+                if !matches!(checked, Ok(true)) {
+                    break;
+                }
+            }
+            self.catalog = before;
+            if !checked? {
+                return Ok(());
+            }
         }
         let mut stage = self.reader.stage();
         let mut orders: Vec<(String, String, Extent)> = self
@@ -1731,12 +2803,29 @@ impl Snail {
         let from = self.declared.as_ref().map_or(self.root.catalog, |d| d.from);
         self.root.catalog = stage.place(text.as_bytes())?;
         self.root.orders = orders;
+        // A sequence made or restarted stands where its DDL leaves it, whatever the file kept.
+        let resets: Vec<String> = catalog
+            .sequences
+            .iter()
+            .filter(|s| {
+                self.catalog
+                    .sequence(&s.name)
+                    .is_none_or(|o| (o.last_value, o.is_called) != (s.last_value, s.is_called))
+            })
+            .map(|s| s.name.clone())
+            .collect();
         self.catalog = catalog;
         let d = self.declared.get_or_insert(Declared {
             from,
             ddl: String::new(),
             made: Vec::new(),
+            resets: Vec::new(),
         });
+        for r in resets {
+            if !d.resets.contains(&r) {
+                d.resets.push(r);
+            }
+        }
         d.ddl = text;
         for m in made {
             if !d.made.contains(&m) {
@@ -1765,6 +2854,17 @@ fn entry_at<'a>(node: &'a Node, path: &[usize]) -> &'a Entry {
         [i] => &node.entries[*i],
         [i, rest @ ..] => entry_at(&node.kids[i], rest),
         [] => unreachable!("a path names a block"),
+    }
+}
+
+/// The first key of the block after the one a path names, where one follows: the entry beside the
+/// path's on the lowest page that has one.
+fn following<'a>(node: &'a Node, path: &[usize]) -> Option<&'a [KeyValue]> {
+    let (&i, rest) = path.split_first()?;
+    let here = node.entries.get(i + 1).map(|e| e.first.as_slice());
+    match rest {
+        [] => here,
+        _ => following(&node.kids[&i], rest).or(here),
     }
 }
 

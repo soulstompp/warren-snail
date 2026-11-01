@@ -2,7 +2,7 @@
 //! from a question, rows a question finds updated or deleted, and the statements that begin and end
 //! a transaction.
 
-use super::question::{instant, number, text_literal};
+use super::question::{instant, number, text_literal, truth_literal};
 use crate::catalog::{ident, object_name, Catalog, ColumnType, Table};
 use crate::{Error, Result};
 use sqlparser::ast::{
@@ -14,25 +14,53 @@ use sqlparser::parser::Parser;
 
 /// One value of a row.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Datum {
     Null,
     /// An integer, an instant's microseconds, or a numeric's smallest units.
     Int(i64),
     Text(String),
     Bytes(Vec<u8>),
+    /// A value keyed in 128 bits, as its key: a uuid's.
+    Wide(i128),
+    /// A real, as its own bits.
+    Float4(u32),
+    /// A double precision, as its own bits.
+    Float8(u64),
+    /// A value of a composed type, held whole.
+    Compound(std::sync::Arc<crate::composed::Compound>),
+    /// An interval, as its own fields.
+    Interval(crate::times::Interval),
+}
+
+impl Datum {
+    /// A number's value, or a wide value's or a float's key, in 128 bits.
+    pub fn wide(&self) -> Option<i128> {
+        match self {
+            Datum::Int(v) => Some(*v as i128),
+            Datum::Float4(b) => Some(crate::scalars::float4_key(*b) as i128),
+            Datum::Float8(b) => Some(crate::scalars::float8_key(*b) as i128),
+            Datum::Wide(k) => Some(*k),
+            _ => None,
+        }
+    }
 }
 
 /// A row of a table, its values in the table's column order.
 pub type Row = Vec<Datum>;
 
-/// Where an inserted row's value comes from: a literal, or a column of the question's answer.
+/// Where an inserted row's value comes from: a literal, a column of the question's answer, or
+/// the column's DEFAULT, which an identity's sequence or its DDL hands out, or else NULL.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Fill {
     Literal(Datum),
     Answer(usize),
+    Default,
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Source {
     Values(Vec<Row>),
     /// A question, and for each of the table's columns where its value comes from.
@@ -40,9 +68,12 @@ pub enum Source {
         question: String,
         fill: Vec<Fill>,
     },
+    /// Rows given as VALUES, each cell a literal or the column's DEFAULT.
+    Filled(Vec<Vec<Fill>>),
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Statement {
     Begin,
     Commit,
@@ -66,6 +97,23 @@ pub enum Statement {
         ddl: String,
         kind: &'static str,
     },
+    /// An UPDATE: the question that finds the rows, every column of the table in its order, and
+    /// each column set, to a value written out or to its DEFAULT.
+    Set {
+        table: usize,
+        find: String,
+        sets: Vec<(usize, Fill)>,
+    },
+    /// SET CONSTRAINTS: the foreign keys named, or ALL where none are, deferred to the commit or
+    /// checked at each statement's end until the transaction ends.
+    Constraints {
+        names: Option<Vec<String>>,
+        deferred: bool,
+    },
+    /// A setting set to the value the snail answers under, which changes nothing: its name.
+    Setting {
+        name: String,
+    },
 }
 
 impl Statement {
@@ -78,6 +126,9 @@ impl Statement {
             Statement::Update { .. } => "UPDATE",
             Statement::Delete { .. } => "DELETE",
             Statement::Declare { kind, .. } => kind,
+            Statement::Set { .. } => "UPDATE",
+            Statement::Constraints { .. } => "SET CONSTRAINTS",
+            Statement::Setting { .. } => "SET",
         }
     }
 }
@@ -107,6 +158,144 @@ fn column_index(table: &Table, name: &ObjectName) -> Result<usize> {
         .ok_or_else(|| Error::new(format!("{} has no column {last}", table.name)))
 }
 
+/// A geometric literal cast to another geometric type inside its cast to `to`, cast as PostgreSQL
+/// casts it, `CAST(CAST('(0,0),(1,1)' AS box) AS polygon)` a box's polygon; none where every cast
+/// names `to`. Refused where a cast names a type no geometric value is cast to.
+fn geo_cast_through(e: &Expr, to: crate::geo::GeoKind) -> Result<Option<crate::geo::Geo>> {
+    let mut kinds = Vec::new();
+    let mut x = e;
+    loop {
+        match x {
+            Expr::Nested(inner) => x = inner,
+            Expr::Cast {
+                expr, data_type, ..
+            } => {
+                let name = data_type.to_string().to_lowercase();
+                let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
+                kinds.push(crate::geo::GeoKind::of_name(name).ok_or_else(|| {
+                    Error::new(format!(
+                        "{e}: a cast to {name} is not a value of {}",
+                        to.name()
+                    ))
+                })?);
+                x = expr;
+            }
+            _ => break,
+        }
+    }
+    if kinds.iter().all(|&k| k == to) {
+        return Ok(None);
+    }
+    let mut g = crate::geo::geo_in(*kinds.last().unwrap_or(&to), &text_literal(x)?)?;
+    for &k in kinds.iter().rev().skip(1).chain(std::iter::once(&to)) {
+        g = crate::geo::geo_cast(&g, k).ok_or_else(|| {
+            Error::new(format!(
+                "cannot cast type {} to {}",
+                g.kind().name(),
+                k.name()
+            ))
+        })??;
+    }
+    Ok(Some(g))
+}
+
+/// A literal written with its casts, read as PostgreSQL reads it: by the innermost cast's type, cast
+/// outward by each in turn, then assigned to column `c` from the outermost cast's type. None where
+/// it has no cast, or where every cast names the column's own type and that type cuts nothing a
+/// cast would cut, so that the column's input reads it alike.
+fn cast_through(e: &Expr, table: &Table, c: usize) -> Result<Option<Datum>> {
+    let col = &table.columns[c];
+    let own = |dt: &sqlparser::ast::DataType| {
+        let name = dt.to_string().to_lowercase();
+        crate::catalog::held_type(dt).is_ok_and(|ty| ty.with_monetary(table.monetary) == col.ty)
+            || col.domain.as_deref() == Some(name.as_str())
+            || (matches!(col.ty, ColumnType::Composed(_)) && col.ty.pg_name() == name)
+    };
+    let mut outermost = None;
+    let mut every_own = true;
+    let mut x = e;
+    loop {
+        match x {
+            Expr::Nested(inner) => x = inner,
+            // A minus sign before a cast negates the value the cast gives.
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => {
+                every_own = false;
+                x = expr;
+            }
+            Expr::Cast {
+                expr, data_type, ..
+            } => {
+                outermost.get_or_insert(data_type);
+                every_own &= own(data_type);
+                x = expr;
+            }
+            _ => break,
+        }
+    }
+    let Some(to) = outermost else {
+        return Ok(None);
+    };
+    let cuts = matches!(
+        col.ty,
+        ColumnType::Text(Some(_))
+            | ColumnType::Bpchar(Some(_))
+            | ColumnType::Bit(_)
+            | ColumnType::Varbit(Some(_))
+    );
+    if every_own && !cuts {
+        return Ok(None);
+    }
+    let v = super::pipeline::eval_on(
+        e,
+        &[],
+        &[],
+        table.release,
+        &super::pipeline::Casings::under(table.monetary),
+    )?;
+    let held = crate::catalog::held_type(to)
+        .ok()
+        .or_else(|| crate::composed::resolve(to));
+    let Some(from) = held.map(|ty| ty.with_monetary(table.monetary)) else {
+        return super::fill::assign_value(v, col.ty, &col.name).map(Some);
+    };
+    if !crate::catalog::assignable(from, col.ty) {
+        // An array is assigned element by element, each by its element's assignment: read from its
+        // text by the column's input.
+        if elements_assignable(from, col.ty) {
+            return match v.text() {
+                Some(t) => crate::composed::scalar_in(col.ty, &t).map(Some),
+                None => Ok(Some(Datum::Null)),
+            };
+        }
+        return Err(Error::new(format!(
+            "column \"{}\" is of type {} but expression is of type {}",
+            col.name,
+            col.ty.pg_name(),
+            from.pg_name()
+        )));
+    }
+    let d = super::fill::assign_value(v, from, &col.name)?;
+    super::fill::assign(d, from, col.ty, &col.name).map(Some)
+}
+
+/// Whether two array types' elements, or theirs in turn, are assigned one to the other.
+fn elements_assignable(from: ColumnType, to: ColumnType) -> bool {
+    let element = |ty: ColumnType| match ty {
+        ColumnType::Composed(r) => match r.def() {
+            crate::composed::Composed::Array { element, .. } => Some(*element),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (element(from), element(to)) {
+        (Some(a), Some(b)) => crate::catalog::assignable(a, b) || elements_assignable(a, b),
+        _ => false,
+    }
+}
+
 /// An expression with its casts taken off.
 fn uncast(e: &Expr) -> &Expr {
     match e {
@@ -115,8 +304,13 @@ fn uncast(e: &Expr) -> &Expr {
     }
 }
 
+/// Whether an expression is the keyword DEFAULT, which takes the column's DEFAULT.
+fn is_default(e: &Expr) -> bool {
+    matches!(e, Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"))
+}
+
 /// Whether an expression is a literal, a value written out.
-fn is_literal(e: &Expr) -> bool {
+pub(crate) fn is_literal(e: &Expr) -> bool {
     match uncast(e) {
         Expr::Value(_) => true,
         Expr::UnaryOp {
@@ -127,8 +321,88 @@ fn is_literal(e: &Expr) -> bool {
     }
 }
 
+/// A number written out, a minus sign before it or not, as its text.
+pub(crate) fn number_text(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Value(v) => match &v.value {
+            Value::Number(s, _) => Some(s.clone()),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => number_text(expr).map(|s| format!("-{s}")),
+        Expr::Nested(x) => number_text(x),
+        _ => None,
+    }
+}
+
+/// A number written out as PostgreSQL types it: an integer, a bigint past an integer's range, a
+/// numeric where it has a point or an exponent or passes a bigint's range; with its value.
+pub(super) fn number_datum(e: &Expr) -> Option<(Datum, ColumnType)> {
+    let text = match e {
+        Expr::Value(v) => match &v.value {
+            Value::Number(s, _) => s.clone(),
+            _ => return None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(v) => match &v.value {
+                Value::Number(s, _) => format!("-{s}"),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        Expr::Nested(x) => return number_datum(x),
+        _ => return None,
+    };
+    if let Ok(v) = text.parse::<i64>() {
+        return Some((
+            Datum::Int(v),
+            if i32::try_from(v).is_ok() {
+                ColumnType::Int4
+            } else {
+                ColumnType::Int8
+            },
+        ));
+    }
+    let n = crate::numeric::Numeric::parse(&text).ok()?;
+    Some((Datum::Text(n.to_string()), ColumnType::NumericText(None)))
+}
+
+/// A number written out, or a quoted literal, as the text a numeric's input reads.
+pub(crate) fn numeric_literal_text(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Value(v) => match &v.value {
+            Value::Number(s, _) | Value::SingleQuotedString(s) => Some(s.clone()),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(v) => match &v.value {
+                Value::Number(s, _) => Some(format!("-{s}")),
+                _ => None,
+            },
+            _ => None,
+        },
+        Expr::Nested(x) => numeric_literal_text(x),
+        _ => None,
+    }
+}
+
 /// A literal as a value of column `c`.
 pub fn datum(e: &Expr, table: &Table, c: usize) -> Result<Datum> {
+    if let ColumnType::Geometric(k) = table.columns[c].ty {
+        if let Some(g) = geo_cast_through(e, k)? {
+            return Ok(Datum::Bytes(crate::geo::geo_bytes(&g)));
+        }
+    } else if let Some(d) = cast_through(e, table, c)? {
+        return Ok(d);
+    }
     let e = uncast(e);
     if let Expr::Value(v) = e {
         if matches!(v.value, Value::Null) {
@@ -138,8 +412,15 @@ pub fn datum(e: &Expr, table: &Table, c: usize) -> Result<Datum> {
     let col = &table.columns[c];
     let wrong = || Error::new(format!("{e} is not a value of {}.{}", table.name, col.name));
     Ok(match col.ty {
+        ty @ ColumnType::Composed(_) => crate::composed::literal(ty, e)?,
+        ColumnType::Boolean => Datum::Int(truth_literal(e).map_err(|_| wrong())?),
         ColumnType::Int2 | ColumnType::Int4 | ColumnType::Int8 => {
-            let v = number(e).ok_or_else(wrong)?;
+            // A quoted literal is read by the integer's input.
+            let quoted = text_literal(e)
+                .ok()
+                .map(|s| crate::composed::int_in(&s, col.ty.integer_bits()))
+                .transpose()?;
+            let v = quoted.or_else(|| number(e)).ok_or_else(wrong)?;
             let fits = match col.ty {
                 ColumnType::Int2 => i16::try_from(v).is_ok(),
                 ColumnType::Int4 => i32::try_from(v).is_ok(),
@@ -154,39 +435,114 @@ pub fn datum(e: &Expr, table: &Table, c: usize) -> Result<Datum> {
             Datum::Int(v)
         }
         ColumnType::Timestamptz => Datum::Int(instant(&text_literal(e).map_err(|_| wrong())?)?),
-        ColumnType::Text(_) => Datum::Text(text_literal(e).map_err(|_| wrong())?),
-        ColumnType::Bytes => Datum::Bytes(super::pipeline::hex_bytes(
+        ColumnType::TimestamptzRounded(p) => Datum::Int(crate::times::timestamptz_in(
+            &text_literal(e).map_err(|_| wrong())?,
+            Some(u32::from(p)),
+            crate::scalars::transaction_clock(),
+        )?),
+        ColumnType::Interval { range, precision } => Datum::Interval(crate::times::interval_in(
+            &text_literal(e).map_err(|_| wrong())?,
+            range,
+            precision.map(u32::from),
+        )?),
+        ColumnType::Uuid => Datum::Wide(crate::scalars::uuid_parse(
             &text_literal(e).map_err(|_| wrong())?,
         )?),
-        ColumnType::Numeric { precision, scale } => {
-            let text = match e {
-                Expr::Value(v) => match &v.value {
-                    Value::Number(s, _) => s.clone(),
-                    Value::SingleQuotedString(s) => s.clone(),
-                    _ => return Err(wrong()),
-                },
-                Expr::UnaryOp {
-                    op: UnaryOperator::Minus,
-                    expr,
-                } => match expr.as_ref() {
-                    Expr::Value(v) => match &v.value {
-                        Value::Number(s, _) => format!("-{s}"),
-                        _ => return Err(wrong()),
-                    },
-                    _ => return Err(wrong()),
-                },
-                _ => return Err(wrong()),
+        ColumnType::Float4 | ColumnType::Float8 => {
+            let wide = col.ty == ColumnType::Float8;
+            let text = match text_literal(e) {
+                Ok(s) => s,
+                Err(_) => number_text(e).ok_or_else(wrong)?,
             };
-            Datum::Int(crate::catalog::numeric_units(&text, precision, scale)?)
+            let bits = crate::scalars::float_parse(&text, wide)?;
+            if wide {
+                Datum::Float8(bits)
+            } else {
+                Datum::Float4(bits as u32)
+            }
         }
+        ty @ (ColumnType::Oid
+        | ColumnType::Reg(..)
+        | ColumnType::Oid8
+        | ColumnType::Xid
+        | ColumnType::Cid
+        | ColumnType::Xid8
+        | ColumnType::PgLsn
+        | ColumnType::Char
+        | ColumnType::Money(_)
+        | ColumnType::Macaddr
+        | ColumnType::Macaddr8
+        | ColumnType::Tid
+        | ColumnType::Date
+        | ColumnType::Time(_)
+        | ColumnType::Timetz(_)
+        | ColumnType::Timestamp(_)) => match text_literal(e) {
+            Ok(s) => Datum::Int(crate::scalars::scalar_parse(ty, &s)?),
+            Err(_) => {
+                let (d, from) = number_datum(e).ok_or_else(wrong)?;
+                super::fill::assign(d, from, ty, &col.name)?
+            }
+        },
+        // A literal is held to its column's length as PostgreSQL plans the statement, before any
+        // DEFAULT draws a value: its excess taken off where it is only spaces, else refused.
+        ColumnType::Text(n) => super::fill::assign(
+            Datum::Text(text_literal(e).map_err(|_| wrong())?),
+            ColumnType::Text(None),
+            ColumnType::Text(n),
+            &col.name,
+        )?,
+        ColumnType::Bytes => Datum::Bytes(crate::strings::bytea_in(
+            &text_literal(e).map_err(|_| wrong())?,
+        )?),
+        // A literal is read by its type's input, under the column's modifier: a bpchar padded to its
+        // length or its excess blanks taken off, a name cut to 63 bytes, a bit string held to its
+        // length.
+        ColumnType::Bpchar(n) => Datum::Text(crate::strings::bpchar_in(
+            &text_literal(e).map_err(|_| wrong())?,
+            n,
+            false,
+        )?),
+        ColumnType::Name => Datum::Text(crate::strings::name_in(
+            &text_literal(e).map_err(|_| wrong())?,
+        )),
+        ColumnType::Bit(n) => Datum::Bytes(crate::strings::bits_parse(
+            &super::question::bit_literal(e)
+                .map_or_else(|| text_literal(e), Ok)
+                .map_err(|_| wrong())?,
+            Some(n),
+            false,
+        )?),
+        ColumnType::Varbit(n) => Datum::Bytes(crate::strings::bits_parse(
+            &super::question::bit_literal(e)
+                .map_or_else(|| text_literal(e), Ok)
+                .map_err(|_| wrong())?,
+            n,
+            true,
+        )?),
+        ty @ (ColumnType::Numeric { .. } | ColumnType::NumericText(_)) => {
+            let text = numeric_literal_text(e).ok_or_else(wrong)?;
+            super::fill::numeric_datum(crate::numeric::Numeric::parse(&text)?, ty)?
+        }
+        // A literal is read by its type's input into the text the snail holds.
+        ColumnType::Textual(t) => Datum::Text(crate::textual::text_in(
+            t,
+            &text_literal(e).map_err(|_| wrong())?,
+        )?),
+        ColumnType::Internal(t) => return Err(t.refusal()),
+        ColumnType::Geometric(k) => Datum::Bytes(crate::geo::geo_bytes(&crate::geo::geo_in(
+            k,
+            &text_literal(e).map_err(|_| wrong())?,
+        )?)),
     })
 }
 
-/// The question that finds a table's rows, every column in the table's order.
+/// The question that finds a table's rows, every column it stores in the table's order.
 fn finder(table: &Table, relation: &TableWithJoins, selection: Option<&Expr>) -> String {
+    // Its stored columns: a virtual one is computed again from them.
     let columns = table
         .columns
         .iter()
+        .filter(|c| !c.is_virtual())
         .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(", ");
@@ -255,19 +611,17 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                         columns.len()
                     )));
                 }
-                let mut row = vec![Datum::Null; table.columns.len()];
+                let mut row = vec![Fill::Default; table.columns.len()];
                 for (&c, e) in columns.iter().zip(&r.content) {
-                    if matches!(uncast(e), Expr::Identifier(i) if i.value.eq_ignore_ascii_case("default"))
-                    {
-                        return Err(Error::new(
-                            "DEFAULT is not written: a row gives every value it holds",
-                        ));
-                    }
-                    row[c] = datum(e, table, c)?;
+                    row[c] = if is_default(e) {
+                        Fill::Default
+                    } else {
+                        Fill::Literal(datum(e, table, c)?)
+                    };
                 }
                 rows.push(row);
             }
-            Source::Values(rows)
+            Source::Filled(rows)
         }
         SetExpr::Select(s) => {
             if s.projection.len() != columns.len() {
@@ -277,14 +631,14 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                     columns.len()
                 )));
             }
-            let mut fill = vec![Fill::Literal(Datum::Null); table.columns.len()];
+            let mut fill = vec![Fill::Default; table.columns.len()];
             let mut kept = Vec::new();
             for (&c, item) in columns.iter().zip(&s.projection) {
                 let e = match item {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
                     _ => return Err(Error::new("name each column the INSERT's question returns")),
                 };
-                if is_literal(e) {
+                if is_literal(e) || crate::composed::constructs(table.columns[c].ty, e) {
                     fill[c] = Fill::Literal(datum(e, table, c)?);
                 } else {
                     fill[c] = Fill::Answer(kept.len());
@@ -310,7 +664,31 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
     Ok(Statement::Insert { table: ti, source })
 }
 
+/// The statements of a text, each as written, split on their semicolons by sqlparser's tokenizer.
+pub fn split(text: &str) -> Result<Vec<String>> {
+    Ok(crate::ddl::statements(text)?
+        .iter()
+        .map(|t| crate::ddl::written(t))
+        .collect())
+}
+
 pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
+    // A declaration goes to the catalog as written, where the snail reads what sqlparser does not.
+    if let Some(kind) = crate::ddl::declares(sql) {
+        let ddl = sql.trim().trim_end_matches(';').trim_end().to_string();
+        if crate::ddl::statements(&ddl)?.len() != 1 {
+            return Err(Error::new("one statement at a time"));
+        }
+        return Ok(Statement::Declare { ddl, kind });
+    }
+    let tokens = sqlparser::tokenizer::Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize()?;
+    if let Some(read) = crate::ddl::set_constraints(&tokens) {
+        let (names, deferred) = read?;
+        return Ok(Statement::Constraints { names, deferred });
+    }
+    if tokens.iter().any(|t| matches!(t, sqlparser::tokenizer::Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("overriding"))) {
+        return Err(refused("OVERRIDING SYSTEM VALUE or USER VALUE"));
+    }
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)?;
     let s = match statements.as_slice() {
         [s] => s,
@@ -344,15 +722,21 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
                     AssignmentTarget::ColumnName(n) => column_index(table, n)?,
                     AssignmentTarget::Tuple(_) => return Err(refused("an UPDATE of a tuple")),
                 };
-                if !is_literal(&a.value) {
+                if is_default(&a.value) {
+                    sets.push((c, Fill::Default));
+                    continue;
+                }
+                if !is_literal(&a.value)
+                    && !crate::composed::constructs(table.columns[c].ty, &a.value)
+                {
                     return Err(Error::new(format!(
                         "{}: an UPDATE sets a value written out",
                         a.value
                     )));
                 }
-                sets.push((c, datum(&a.value, table, c)?));
+                sets.push((c, Fill::Literal(datum(&a.value, table, c)?)));
             }
-            Ok(Statement::Update {
+            Ok(Statement::Set {
                 table: ti,
                 find: finder(table, &u.table, u.selection.as_ref()),
                 sets,
@@ -385,22 +769,102 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
         }
         Sql::Query(_) => Err(Error::new("a SELECT is a question: ask it")),
         Sql::Truncate { .. } => Err(refused("TRUNCATE")),
-        Sql::CreateTable(_) => Ok(Statement::Declare {
-            ddl: s.to_string(),
-            kind: "CREATE TABLE",
-        }),
-        Sql::CreateIndex(_) => Ok(Statement::Declare {
-            ddl: s.to_string(),
-            kind: "CREATE INDEX",
-        }),
-        Sql::AlterTable(_) => Ok(Statement::Declare {
-            ddl: s.to_string(),
-            kind: "ALTER TABLE",
-        }),
+        Sql::Set(sqlparser::ast::Set::SingleAssignment {
+            variable, values, ..
+        }) => setting(&object_name(variable), values, catalog.monetary),
+        Sql::Set(sqlparser::ast::Set::SetTimeZone { value, .. }) => {
+            setting("timezone", std::slice::from_ref(value), catalog.monetary)
+        }
         other => Err(Error::new(format!(
             "{other} is not a statement the snail writes"
         ))),
     }
+}
+
+/// The settings the snail answers under, each its name as PostgreSQL's SET takes it and its
+/// value: what PostgreSQL's side of a certificate runs under too. lc_monetary is the one the file's
+/// money was written under, C where it names no other.
+pub const SETTINGS: [(&str, &str); 9] = [
+    ("timezone", "UTC"),
+    ("datestyle", "ISO, MDY"),
+    ("intervalstyle", "postgres"),
+    ("extra_float_digits", "1"),
+    ("bytea_output", "hex"),
+    ("standard_conforming_strings", "on"),
+    ("lc_monetary", "C"),
+    ("lc_numeric", "C"),
+    ("lc_time", "C"),
+];
+
+/// A SET of `name` to `values`: taken, changing nothing, where it sets the value the snail answers
+/// under, `monetary` lc_monetary's, and refused by name where it sets another or a setting the
+/// snail does not read.
+fn setting(name: &str, values: &[Expr], monetary: crate::monetary::Monetary) -> Result<Statement> {
+    let name = name.to_lowercase();
+    let file = monetary.name();
+    let Some(&(_, fixed)) = SETTINGS.iter().find(|(n, _)| *n == name) else {
+        return Err(Error::new(format!(
+            "SET {name} is not read: the snail answers under fixed settings"
+        )));
+    };
+    // Each value as SET reads it: a word, a quoted text or a number.
+    let words: Vec<String> = values
+        .iter()
+        .map(|v| match v {
+            Expr::Value(v) => match &v.value {
+                Value::SingleQuotedString(s) | Value::Number(s, _) => s.clone(),
+                Value::Boolean(b) => b.to_string(),
+                other => other.to_string(),
+            },
+            Expr::Identifier(i) => i.value.clone(),
+            other => other.to_string(),
+        })
+        .collect();
+    let joined = words.join(", ");
+    let same = match name.as_str() {
+        "datestyle" => {
+            // Each part of a DateStyle sets its output or its order of fields, as PostgreSQL's
+            // check_datestyle reads it; the parts it does not name keep the fixed ones.
+            let (mut style, mut order) = ("iso", "mdy");
+            let mut known = true;
+            for part in joined.split(',').map(|p| p.trim().to_lowercase()) {
+                match part.as_str() {
+                    "iso" | "sql" | "postgres" | "german" => {
+                        style = if part == "iso" { "iso" } else { "other" }
+                    }
+                    "ymd" | "dmy" | "euro" | "european" => order = "other",
+                    "mdy" | "us" | "noneuro" | "noneuropean" | "default" => {}
+                    _ => known = false,
+                }
+            }
+            known && style == "iso" && order == "mdy"
+        }
+        "standard_conforming_strings" => {
+            matches!(
+                joined.to_lowercase().as_str(),
+                "on" | "true" | "yes" | "1" | "default"
+            )
+        }
+        "lc_monetary" => {
+            crate::monetary::Monetary::names_same(&joined, &file)
+                || joined.eq_ignore_ascii_case("default")
+        }
+        "lc_numeric" | "lc_time" => {
+            matches!(joined.as_str(), "C" | "POSIX") || joined.eq_ignore_ascii_case("default")
+        }
+        _ => joined.eq_ignore_ascii_case(fixed) || joined.eq_ignore_ascii_case("default"),
+    };
+    let fixed = if name == "lc_monetary" {
+        file.as_str()
+    } else {
+        fixed
+    };
+    if !same {
+        return Err(Error::new(format!(
+            "SET {name} to {joined} is refused: the snail answers under {name} {fixed}"
+        )));
+    }
+    Ok(Statement::Setting { name })
 }
 
 #[cfg(test)]
@@ -421,14 +885,18 @@ mod tests {
         match parse(&c, "INSERT INTO s.t (b, a) VALUES ('x', 1), (NULL, -2)").unwrap() {
             Statement::Insert {
                 table: 0,
-                source: Source::Values(rows),
-            } => assert_eq!(
-                rows,
-                [
-                    vec![Datum::Int(1), Datum::Text("x".into()), Datum::Null],
-                    vec![Datum::Int(-2), Datum::Null, Datum::Null],
-                ]
-            ),
+                source: Source::Filled(rows),
+            } => {
+                // A column the INSERT leaves out, or gives DEFAULT, takes its DEFAULT.
+                let shown: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
+                assert_eq!(
+                    shown,
+                    [
+                        "[Literal(Int(1)), Literal(Text(\"x\")), Default]",
+                        "[Literal(Int(-2)), Literal(Null), Default]",
+                    ]
+                );
+            }
             other => panic!("{other:?}"),
         }
         match parse(
@@ -449,10 +917,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         match parse(&c, "UPDATE s.t SET b = 'z' WHERE a = 1").unwrap() {
-            Statement::Update { table, find, sets } => {
+            Statement::Set { table, find, sets } => {
                 assert_eq!(table, 0);
                 assert_eq!(find, "SELECT \"a\", \"b\", \"at\" FROM s.t WHERE a = 1");
-                assert_eq!(sets, [(1, Datum::Text("z".into()))]);
+                assert!(matches!(&sets[..], [(1, Fill::Literal(Datum::Text(z)))] if z == "z"));
             }
             other => panic!("{other:?}"),
         }
@@ -486,7 +954,10 @@ mod tests {
                 "INSERT INTO s.t (a) VALUES (1) ON CONFLICT DO NOTHING",
                 "a row's place is its key",
             ),
-            ("INSERT INTO s.t (a) VALUES (DEFAULT)", "DEFAULT"),
+            (
+                "INSERT INTO s.t (a) OVERRIDING SYSTEM VALUE VALUES (1)",
+                "OVERRIDING",
+            ),
             ("UPDATE s.t SET b = b WHERE a = 1", "a value written out"),
             ("INSERT INTO s.u (n, a) VALUES (70000, 1)", "out of range"),
             ("TRUNCATE s.t", "TRUNCATE"),

@@ -4,6 +4,8 @@
 //! groups nothing. The expressions it reads are CASE, mod, abs, casts, comparisons, IS [NOT]
 //! DISTINCT FROM, and the aggregates count, sum, min, max, bool_and and bool_or.
 
+use crate::catalog::{Casing, ColumnType};
+use crate::numeric::Numeric;
 use crate::{Error, Result};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
@@ -14,8 +16,9 @@ use sqlparser::ast::{
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-/// One value of a row: a number whole or with its scale, text, bytes, or a truth.
+/// One value of a row: a number whole or with its scale, text, bytes, a truth, or a uuid.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Value {
     Null,
     Int(i64),
@@ -24,16 +27,68 @@ pub enum Value {
     Text(String),
     Bytes(Vec<u8>),
     Bool(bool),
+    /// A uuid, as its key.
+    Uuid(i128),
+    /// A fixed scalar keyed as a number (an oid, an xid, a pg_lsn, a `"char"`, money): its type and
+    /// its key.
+    Scalar(ColumnType, i64),
+    /// A real.
+    Real(f32),
+    /// A double precision.
+    Double(f64),
+    /// A value of a string type other than text, a bpchar's or a name's: its type and its own text.
+    Str(ColumnType, String),
+    /// A bit string: its type, bit(n) or bit varying, and its key.
+    Bits(ColumnType, Vec<u8>),
+    /// A numeric `Num` does not hold: NaN, an infinity, or one whose digits pass 128 bits.
+    Numeric(crate::numeric::Numeric),
+    /// A value of a composed type: its type, and the value held whole; an enum's is its rank.
+    Composed(ColumnType, std::sync::Arc<crate::composed::Compound>),
+    /// An interval, as its own fields.
+    Interval(crate::times::Interval),
+    /// A value of a type held as its text (json, jsonb, jsonpath, xml, inet, cidr, tsvector, tsquery,
+    /// refcursor, pg_node_tree): its type and the text the snail holds.
+    Typed(ColumnType, String),
+    /// A geometric value.
+    Geometric(crate::geo::Geo),
 }
 
 impl Value {
-    fn is_null(&self) -> bool {
-        matches!(self, Value::Null)
+    pub(super) fn is_null(&self) -> bool {
+        match self {
+            Value::Null => true,
+            // A composed column's NULL, which keeps its type.
+            Value::Composed(_, c) => c.item.is_null(),
+            _ => false,
+        }
+    }
+
+    /// A numeric as a value: `Num` where its digits fit 128 bits.
+    pub(crate) fn of_numeric(n: crate::numeric::Numeric) -> Value {
+        match n.units() {
+            Some((m, s)) => Value::Num(m, s),
+            None => Value::Numeric(n),
+        }
+    }
+
+    /// The value as a numeric, where it is an integer or a numeric.
+    pub(crate) fn to_numeric(&self) -> Option<crate::numeric::Numeric> {
+        match self {
+            Value::Int(v) => Some(crate::numeric::Numeric::of_int(*v)),
+            Value::Num(m, s) => Some(crate::numeric::Numeric::of_units(*m, *s)),
+            Value::Numeric(n) => Some(n.clone()),
+            _ => None,
+        }
     }
 
     /// A numeric's digits at a scale at least its own.
     fn at_scale(m: i128, from: u32, to: u32) -> i128 {
         m * 10i128.pow(to - from)
+    }
+
+    /// A numeric's digits at a scale at least its own, where they fit 128 bits.
+    fn at_scale_checked(m: i128, from: u32, to: u32) -> Option<i128> {
+        10i128.checked_pow(to - from)?.checked_mul(m)
     }
 
     /// The value as a numeric: its digits and scale.
@@ -47,6 +102,9 @@ impl Value {
 
     /// The value as PostgreSQL writes it as text.
     pub fn text(&self) -> Option<String> {
+        if self.is_null() {
+            return None;
+        }
         Some(match self {
             Value::Null => return None,
             Value::Int(v) => v.to_string(),
@@ -60,7 +118,28 @@ impl Value {
                 out
             }
             Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Value::Uuid(k) => crate::scalars::uuid_text(*k),
+            Value::Scalar(ty, k) => crate::scalars::scalar_text(*ty, *k),
+            Value::Real(f) => crate::scalars::float_text(u64::from(f.to_bits()), false),
+            Value::Double(d) => crate::scalars::float_text(d.to_bits(), true),
+            Value::Str(_, s) => s.clone(),
+            Value::Bits(_, k) => crate::strings::bits_text(k),
+            Value::Numeric(n) => n.to_string(),
+            Value::Composed(ty, c) => crate::composed::text_out(*ty, &c.item),
+            Value::Interval(v) => crate::times::interval_out(*v),
+            Value::Typed(ty, s) => crate::textual::text_cast(*ty, s),
+            Value::Geometric(g) => crate::geo::geo_out(g),
         })
+    }
+
+    /// The bytes a string is compared by, beside another string: text's and a name's own, a
+    /// bpchar's without its trailing blanks.
+    fn string_key(&self) -> Option<&[u8]> {
+        match self {
+            Value::Text(t) => Some(t.as_bytes()),
+            Value::Str(ty, s) => Some(crate::strings::text_of(*ty, s).as_bytes()),
+            _ => None,
+        }
     }
 }
 
@@ -77,6 +156,16 @@ pub fn numeric_text(m: i128, s: u32) -> String {
     format!("{sign}{whole}.{frac}")
 }
 
+/// Two values compared as PostgreSQL compares values of one kind, two strings under `under`; none
+/// where either is NULL.
+pub(super) fn compare_values(
+    a: &Value,
+    b: &Value,
+    under: Option<Casing>,
+) -> Result<Option<Ordering>> {
+    compare_under(under, a, b)
+}
+
 /// Two values compared as PostgreSQL compares values of one kind; none where either is NULL.
 fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>> {
     if a.is_null() || b.is_null() {
@@ -84,16 +173,131 @@ fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>> {
     }
     if let (Some((x, sx)), Some((y, sy))) = (a.numeric(), b.numeric()) {
         let s = sx.max(sy);
+        if let (Some(p), Some(q)) = (
+            Value::at_scale_checked(x, sx, s),
+            Value::at_scale_checked(y, sy, s),
+        ) {
+            return Ok(Some(p.cmp(&q)));
+        }
+    }
+    if let (Some(x), Some(y)) = (a.to_numeric(), b.to_numeric()) {
+        return Ok(Some(x.cmp(&y)));
+    }
+    // Two reals compare as reals; a float beside any other number, as doubles.
+    if let (Value::Real(x), Value::Real(y)) = (a, b) {
         return Ok(Some(
-            Value::at_scale(x, sx, s).cmp(&Value::at_scale(y, sy, s)),
+            crate::scalars::float4_key(x.to_bits()).cmp(&crate::scalars::float4_key(y.to_bits())),
         ));
     }
+    if matches!(a, Value::Real(_) | Value::Double(_))
+        || matches!(b, Value::Real(_) | Value::Double(_))
+    {
+        if let (Some(x), Some(y)) = (as_double(a), as_double(b)) {
+            return Ok(Some(
+                crate::scalars::float8_key(x.to_bits())
+                    .cmp(&crate::scalars::float8_key(y.to_bits())),
+            ));
+        }
+    }
+    if let (Some(x), Some(y)) = (a.string_key(), b.string_key()) {
+        return Ok(Some(x.cmp(y)));
+    }
+    if let Some(o) = super::clock::compare(a, b)? {
+        return Ok(Some(o));
+    }
+    // Two geometric values, equal or not by their type's `=`, where it has one.
+    if let (Value::Geometric(x), Value::Geometric(y)) = (a, b) {
+        return match crate::geo::geo_binary("=", x, y) {
+            Some(v) => Ok(Some(match v? {
+                crate::geo::GeoValue::Bool(true) => Ordering::Equal,
+                _ => Ordering::Less,
+            })),
+            None => Err(Error::new(format!(
+                "operator does not exist: {} = {}",
+                x.kind().name(),
+                y.kind().name()
+            ))),
+        };
+    }
+    // A value held as its text beside one of a type it compares with, by their classes' keys; a
+    // node tree beside text, as text.
+    match (a, b) {
+        (Value::Typed(x, s), Value::Typed(y, t)) => {
+            return crate::textual::compare(*x, s, *y, t).map(Some)
+        }
+        (Value::Typed(ColumnType::Internal(_), s), Value::Text(t)) => {
+            return Ok(Some(s.as_bytes().cmp(t.as_bytes())))
+        }
+        (Value::Text(s), Value::Typed(ColumnType::Internal(_), t)) => {
+            return Ok(Some(s.as_bytes().cmp(t.as_bytes())))
+        }
+        (Value::Typed(ty, _), other) | (other, Value::Typed(ty, _)) => {
+            return Err(Error::new(format!(
+                "operator does not exist: {} = {}",
+                ty.pg_name(),
+                kind_name(other)
+            )))
+        }
+        _ => {}
+    }
     Ok(Some(match (a, b) {
-        (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Value::Bits(_, x), Value::Bits(_, y)) => x.cmp(y),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
+        (Value::Composed(a, x), Value::Composed(b, y)) if a == b => {
+            // An array's or a composite's = asks each part's equality first; two arrays' only
+            // where they are of one shape.
+            if let Some(part) = a.unequal_part().filter(|_| asks_parts(&x.item, &y.item)) {
+                return Err(unequal(part));
+            }
+            x.key.cmp(&y.key)
+        }
+        (Value::Composed(a, _), Value::Composed(b, _)) => {
+            return Err(Error::new(format!(
+                "operator does not exist: {} = {}",
+                a.pg_name(),
+                b.pg_name()
+            )))
+        }
+        (Value::Composed(ty, _), other) | (other, Value::Composed(ty, _)) => {
+            return Err(Error::new(format!(
+                "operator does not exist: {} = {}",
+                ty.pg_name(),
+                kind_name(other)
+            )))
+        }
+        (Value::Interval(x), Value::Interval(y)) => x.total().cmp(&y.total()),
+        (Value::Scalar(a, x), Value::Scalar(b, y)) if a == b || a.is_oid() && b.is_oid() => {
+            x.cmp(y)
+        }
+        (Value::Scalar(ty, _), other) | (other, Value::Scalar(ty, _)) => {
+            return Err(Error::new(format!(
+                "operator does not exist: {} = {}",
+                ty.pg_name(),
+                kind_name(other)
+            )))
+        }
         _ => return Err(Error::new(format!("{a:?} and {b:?} are not compared"))),
     }))
+}
+
+/// How two values compare under `under`: two strings under a library collation as it compares
+/// them, any others as `compare` does.
+fn compare_under(under: Option<Casing>, a: &Value, b: &Value) -> Result<Option<Ordering>> {
+    if let (Some(Casing::Library(id)), Some(x), Some(y)) = (under, a.string_key(), b.string_key()) {
+        return Ok(Some(crate::collations::get(id).cmp(x, y)));
+    }
+    compare(a, b)
+}
+
+/// A value as `key` makes it, a string under a library collation by the collation's key, so that
+/// values a nondeterministic collation calls equal are one key.
+fn key_under(v: &Value, under: Option<Casing>) -> Key {
+    match (under, v.string_key()) {
+        (Some(Casing::Library(id)), Some(s)) => Key::Bytes(crate::collations::get(id).key(s)),
+        _ => key(v),
+    }
 }
 
 /// A value as a key that groups and partitions: equal values, at any scale, are one key.
@@ -104,6 +308,14 @@ enum Key {
     Text(String),
     Bytes(Vec<u8>),
     Bool(bool),
+    Uuid(i128),
+    Scalar(ColumnType, i64),
+    Real(i64),
+    Double(i64),
+    /// A numeric no `Num` holds, by its class's key.
+    Class(String),
+    Composed(Box<[u8]>),
+    Interval(i128),
 }
 
 fn key(v: &Value) -> Key {
@@ -117,9 +329,51 @@ fn key(v: &Value) -> Key {
             }
             Key::Num(m, s)
         }
+        Value::Numeric(n) => match n.trimmed().units() {
+            Some((m, s)) => Key::Num(m, s),
+            None => Key::Class(n.class_key()),
+        },
         Value::Text(t) => Key::Text(t.clone()),
         Value::Bytes(b) => Key::Bytes(b.clone()),
         Value::Bool(b) => Key::Bool(*b),
+        Value::Uuid(k) => Key::Uuid(*k),
+        Value::Scalar(ty, k) => Key::Scalar(*ty, *k),
+        Value::Real(f) => Key::Real(crate::scalars::float4_key(f.to_bits())),
+        Value::Double(d) => Key::Double(crate::scalars::float8_key(d.to_bits())),
+        Value::Str(..) => Key::Text(String::from_utf8_lossy(v.string_key().unwrap()).into()),
+        Value::Bits(_, k) => Key::Bytes(k.clone()),
+        // A composed NULL keeps its type, and groups as a NULL.
+        Value::Composed(_, c) if c.item.is_null() => Key::Null,
+        Value::Composed(_, c) => Key::Composed(c.key.clone()),
+        Value::Interval(v) => Key::Interval(v.total()),
+        Value::Typed(ty, s) => {
+            Key::Bytes(crate::strings::key_bytes(*ty, s.as_bytes()).into_owned())
+        }
+        // Never a key: grouping and partitioning refuse it first.
+        Value::Geometric(g) => Key::Bytes(crate::geo::geo_bytes(g)),
+    }
+}
+
+/// Why a value of a type PostgreSQL finds no equality for is compared by none.
+fn unequal(part: ColumnType) -> Error {
+    Error::new(format!(
+        "could not identify an equality operator for type {}",
+        part.pg_name()
+    ))
+}
+
+/// A value as a key that groups, refused where PostgreSQL has no equality to group it by.
+fn grouped_key(v: &Value) -> Result<Key> {
+    match v {
+        Value::Typed(ty, _) | Value::Composed(ty, _) if !ty.grouped() => Err(Error::new(format!(
+            "could not identify an equality operator for type {}",
+            ty.pg_name()
+        ))),
+        Value::Geometric(g) => Err(Error::new(format!(
+            "could not identify an equality operator for type {}",
+            g.kind().name()
+        ))),
+        v => Ok(key(v)),
     }
 }
 
@@ -143,9 +397,405 @@ pub struct Table {
 struct Frame<'a> {
     columns: Vec<(Option<String>, String)>,
     params: &'a [String],
+    /// The release whose catalog names a reg* value.
+    release: u8,
+    /// How the columns map case, by their names.
+    casings: &'a Casings,
+    /// Each expression's type, where the step resolves it.
+    types: &'a super::typed::Types,
+    /// The statement's clock, in microseconds since 1970 UTC.
+    now: i64,
+}
+
+/// How the columns a statement reads and makes map case and order text, where not as the
+/// database's default does: the collation each relation the statement makes carries on each of
+/// its columns, by its place, and the collation each of its steps' expressions takes and is called
+/// under, as PostgreSQL derives them; and the collations the DDL makes. An expression read alone (a
+/// CHECK's, a DEFAULT's) finds its table's columns by their names. Beside them, the lc_monetary the
+/// statement's money reads and prints under: the file's.
+#[derive(Clone, Debug, Default)]
+pub struct Casings {
+    columns: HashMap<String, Casing>,
+    declared: Vec<crate::catalog::Collation>,
+    /// The columns under a library collation this build opens none of, each with its collation.
+    unheld: HashMap<String, String>,
+    /// Whether a column orders its text through a library, or names a collation that would.
+    library: bool,
+    /// The file's lc_monetary.
+    monetary: crate::monetary::Monetary,
+    /// The collation each relation's columns carry, by the relation's name.
+    relations: HashMap<String, Vec<(String, super::collate::Carried)>>,
+    /// Each step expression's collation, and the one it is called under.
+    nodes: HashMap<*const Expr, (super::collate::Derived, super::collate::Derived)>,
+    /// The casing each collation the steps name maps case and orders text by, or why none.
+    resolved: HashMap<String, std::result::Result<Casing, String>>,
+}
+
+impl Casings {
+    /// The lc_monetary the statement's money reads and prints under.
+    pub(crate) fn monetary(&self) -> crate::monetary::Monetary {
+        self.monetary
+    }
+
+    /// No column's casing, and money read and printed under `monetary`: what an expression naming
+    /// no column of a table reads, a domain's CHECK or a DEFAULT.
+    pub(crate) fn under(monetary: crate::monetary::Monetary) -> Casings {
+        Casings {
+            monetary,
+            ..Casings::default()
+        }
+    }
+
+    /// The casings of a table's columns, and the collations the DDL makes.
+    pub fn of_table(
+        table: &crate::catalog::Table,
+        declared: &[crate::catalog::Collation],
+    ) -> Casings {
+        let mut c = Casings {
+            columns: HashMap::new(),
+            declared: declared.to_vec(),
+            unheld: HashMap::new(),
+            library: false,
+            monetary: table.monetary,
+            relations: HashMap::new(),
+            nodes: HashMap::new(),
+            resolved: HashMap::new(),
+        };
+        let carried = table
+            .columns
+            .iter()
+            .map(|col| {
+                let carried = match (&col.collation, col.ty) {
+                    (_, ty) if !super::collate::collatable(ty) => super::collate::Carried::None,
+                    (Some(n), _) => super::collate::Carried::Named(super::collate::named(n)),
+                    (None, ColumnType::Name) => super::collate::Carried::Named("C".into()),
+                    (None, _) => super::collate::Carried::Named(super::collate::DEFAULT.into()),
+                };
+                (col.name.clone(), carried)
+            })
+            .collect();
+        c.relations.insert(table.name.clone(), carried);
+        for col in &table.columns {
+            let named = match (&col.collation, col.ty) {
+                (Some(n), _) => match crate::catalog::collation_casing(n, declared) {
+                    Ok(k) => Some(k),
+                    Err(_) => {
+                        c.unheld.insert(col.name.clone(), n.clone());
+                        c.library = true;
+                        None
+                    }
+                },
+                (None, ColumnType::Name) => Some(Casing::Ascii),
+                _ => None,
+            };
+            if let Some(k) = named {
+                c.library |= matches!(k, Casing::Library(_));
+                c.columns.insert(col.name.clone(), k);
+            }
+        }
+        c
+    }
+
+    /// The library collation an expression's strings are compared under, where one is: as
+    /// `implicit` finds it; at once none where no column and no COLLATE names one.
+    fn ordering(&self, e: &Expr) -> Result<Option<Casing>> {
+        if !self.library && !names_collate(e) {
+            return Ok(None);
+        }
+        Ok(self
+            .implicit(e)?
+            .filter(|k| matches!(k, Casing::Library(_))))
+    }
+
+    /// How the collation named maps case, where the snail holds it.
+    fn named(&self, name: &str) -> Result<Casing> {
+        crate::catalog::collation_held(name, &self.declared)
+            .ok_or_else(|| Error::new(format!("COLLATE {name}: {}", crate::catalog::NOT_HELD)))
+    }
+
+    /// The casing a collation's name maps case and orders text by, or why this build holds none,
+    /// as `resolve` found it where a step names it.
+    fn casing_named(&self, name: &str) -> Result<Casing> {
+        match self.resolved.get(name) {
+            Some(Ok(k)) => Ok(*k),
+            Some(Err(e)) => Err(Error::new(e.clone())),
+            None => self.resolve(name),
+        }
+    }
+
+    /// The casing a collation's name maps case and orders text by, or why this build holds none:
+    /// a column's under a library collation without the feature, refused by name.
+    fn resolve(&self, name: &str) -> Result<Casing> {
+        if self
+            .unheld
+            .values()
+            .any(|n| super::collate::named(n) == name)
+        {
+            return Err(crate::collations::unbuilt(name));
+        }
+        if name == super::collate::DEFAULT {
+            return Ok(Casing::Libc);
+        }
+        crate::catalog::collation_casing(name, &self.declared)
+    }
+
+    /// The casing a call or an operator is called under, as its inputs' collation settles it;
+    /// refused in PostgreSQL's words for `what` where none is settled.
+    fn input(&self, e: &Expr, what: &str) -> Result<Option<Casing>> {
+        match self.nodes.get(&(e as *const Expr)) {
+            Some((_, input)) => input
+                .settled(what)?
+                .map(|n| self.casing_named(n))
+                .transpose(),
+            None if self.nodes.is_empty() => self.implicit(e),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the inputs of a call or an operator settle no collation.
+    fn unsettled(&self, e: &Expr) -> bool {
+        self.nodes
+            .get(&(e as *const Expr))
+            .is_some_and(|(_, input)| input.settled("").is_err())
+    }
+
+    /// The library collation a comparison is made under, where one is, as `input` settles it.
+    fn compared(&self, e: &Expr, what: &str) -> Result<Option<Casing>> {
+        if self.nodes.is_empty() {
+            return self.ordering(e);
+        }
+        Ok(self
+            .input(e, what)?
+            .filter(|k| matches!(k, Casing::Library(_))))
+    }
+
+    /// The library collation a key is compared under where a step sorts, groups or partitions by
+    /// it, where one is: its own collation.
+    fn keyed(&self, e: &Expr) -> Result<Option<Casing>> {
+        match self.nodes.get(&(e as *const Expr)) {
+            Some((out, _)) => Ok(out
+                .keyed()?
+                .map(|n| self.casing_named(n))
+                .transpose()?
+                .filter(|k| matches!(k, Casing::Library(_)))),
+            None if self.nodes.is_empty() => self.ordering(e),
+            None => Ok(None),
+        }
+    }
+
+    /// The library collation each argument of an aggregate is compared under, where one is. Where
+    /// the aggregate reads each value once, two implicit collations met in one refused at once, as
+    /// PostgreSQL's parser sorts them; otherwise none, and the words min and max refuse it in at
+    /// the first two values they compare, as PostgreSQL's comparison refuses it at the row.
+    fn folded(&self, call: &Expr, args: &[&Expr]) -> Result<(Vec<Option<Casing>>, Option<String>)> {
+        let distinct = matches!(call, Expr::Function(f) if matches!(&f.args,
+            FunctionArguments::List(l) if l.duplicate_treatment == Some(sqlparser::ast::DuplicateTreatment::Distinct)));
+        let mut refused = None;
+        let mut under = Vec::with_capacity(args.len());
+        for &x in args {
+            let unsettled = match self.nodes.get(&(x as *const Expr)) {
+                Some((out, _)) if !distinct => out.settled("string comparison").err(),
+                _ => None,
+            };
+            match unsettled {
+                Some(e) => {
+                    refused.get_or_insert(e.to_string());
+                    under.push(None);
+                }
+                None => under.push(self.keyed(x)?),
+            }
+        }
+        Ok((under, refused))
+    }
+
+    /// The library collation a column a step makes is compared under, by what it carries.
+    fn carried(&self, c: &super::collate::Carried) -> Result<Option<Casing>> {
+        Ok(match c {
+            super::collate::Carried::Named(n) => Some(self.casing_named(n)?),
+            super::collate::Carried::Unsettled => {
+                return Err(Error::new(
+                    "could not determine which collation to use for string comparison",
+                ))
+            }
+            super::collate::Carried::None => None,
+        }
+        .filter(|k| matches!(k, Casing::Library(_))))
+    }
+
+    /// The casing an expression's text takes: the collation it takes in its step, else, read alone,
+    /// where a COLLATE or a column names one, as PostgreSQL carries a collation from a column or a
+    /// COLLATE to what a function makes of it.
+    fn implicit(&self, e: &Expr) -> Result<Option<Casing>> {
+        if let Some((out, _)) = self.nodes.get(&(e as *const Expr)) {
+            return out
+                .settled("string comparison")?
+                .map(|n| self.casing_named(n))
+                .transpose();
+        }
+        if !self.nodes.is_empty() {
+            return Ok(None);
+        }
+        Ok(match e {
+            Expr::Collate { collation, .. } => {
+                Some(self.named(&crate::catalog::object_name(collation))?)
+            }
+            Expr::Nested(x) => self.implicit(x)?,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => match column_of(e) {
+                Some((_, n)) => match self.unheld.get(&n) {
+                    Some(k) => return Err(crate::collations::unbuilt(k)),
+                    None => self.columns.get(&n).copied(),
+                },
+                None => None,
+            },
+            Expr::Function(f) => match args(f).ok().and_then(|a| a.first().copied()) {
+                Some(x) => self.implicit(x)?,
+                None => None,
+            },
+            // An explicit COLLATE on either side wins over a column's own.
+            Expr::BinaryOp { left, right, .. } => {
+                let (first, then) = if names_collate(right) && !names_collate(left) {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+                match self.implicit(first)? {
+                    Some(k) => Some(k),
+                    None => self.implicit(then)?,
+                }
+            }
+            // A pattern's, a distinctness's and an IN list's operands as a comparison's.
+            Expr::Like { expr, pattern, .. }
+            | Expr::ILike { expr, pattern, .. }
+            | Expr::SimilarTo { expr, pattern, .. } => self.operands(&[expr, pattern])?,
+            Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => self.operands(&[a, b])?,
+            Expr::InList { expr, list, .. } => {
+                let xs: Vec<&Expr> = std::iter::once(&**expr).chain(list).collect();
+                self.operands(&xs)?
+            }
+            _ => None,
+        })
+    }
+
+    /// The casing an operator's operands take, read alone: an explicit COLLATE's on any of them,
+    /// else the first a column or a function of one names.
+    fn operands(&self, xs: &[&Expr]) -> Result<Option<Casing>> {
+        for x in xs.iter().filter(|x| names_collate(x)) {
+            if let Some(k) = self.implicit(x)? {
+                return Ok(Some(k));
+            }
+        }
+        for x in xs {
+            if let Some(k) = self.implicit(x)? {
+                return Ok(Some(k));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A step's collations derived before any row, over the columns its FROM reads: each of its
+    /// expressions', the relation it makes carrying each item's under the step's name; a key it
+    /// sorts, groups or partitions by, or returns once each, refused where two implicit collations
+    /// meet in it, as PostgreSQL's parser refuses one. The collation each of its columns carries.
+    fn add_step(
+        &mut self,
+        name: &str,
+        p: &Prepared,
+        columns: &[(Option<String>, String, super::collate::Carried)],
+    ) -> Result<Vec<super::collate::Carried>> {
+        let mut d = super::collate::Deriving {
+            columns,
+            types: &p.types,
+            nodes: std::mem::take(&mut self.nodes),
+        };
+        let mut carried = Vec::with_capacity(p.items.len());
+        let mut outs = Vec::with_capacity(p.items.len());
+        for (e, _) in &p.items {
+            let out = d.derive(e)?;
+            if p.distinct {
+                out.keyed()?;
+            }
+            let collatable = d
+                .types
+                .get(&(*e as *const Expr))
+                .is_none_or(|t| super::collate::collatable(*t));
+            carried.push(out.carried(collatable));
+            outs.push(out);
+        }
+        if let Some(w) = p.selection {
+            d.derive(w)?;
+        }
+        for g in &p.grouping {
+            d.derive(g)?.keyed()?;
+        }
+        // ORDER BY sorts by an item it names, keyed as the item was derived, or by an expression
+        // over the FROM's columns.
+        for &at in &p.sorted {
+            match outs.get(at) {
+                Some(out) => out.keyed()?,
+                None => d.derive(p.hidden[at - outs.len()])?.keyed()?,
+            };
+        }
+        self.nodes = d.nodes;
+        // Each collation the step names, resolved once.
+        let named: Vec<String> = self
+            .nodes
+            .values()
+            .flat_map(|(out, input)| out.names().chain(input.names()))
+            .map(str::to_string)
+            .collect();
+        for n in named {
+            if !self.resolved.contains_key(&n) {
+                let k = self.resolve(&n).map_err(|e| e.to_string());
+                self.resolved.insert(n, k);
+            }
+        }
+        self.library |= carried.iter().any(|c| {
+            matches!(c, super::collate::Carried::Named(n)
+                if matches!(self.casing_named(n), Ok(Casing::Library(_))))
+        });
+        self.relations.insert(
+            name.to_string(),
+            p.items
+                .iter()
+                .map(|(_, n)| n.clone())
+                .zip(carried.iter().cloned())
+                .collect(),
+        );
+        Ok(carried)
+    }
+}
+
+/// Whether an expression names a COLLATE where `Casings::implicit` looks for one.
+fn names_collate(e: &Expr) -> bool {
+    match e {
+        Expr::Collate { .. } => true,
+        Expr::Nested(x) => names_collate(x),
+        Expr::Function(f) => args(f)
+            .ok()
+            .and_then(|a| a.first().copied())
+            .is_some_and(names_collate),
+        Expr::BinaryOp { left, right, .. } => names_collate(left) || names_collate(right),
+        _ => false,
+    }
 }
 
 impl Frame<'_> {
+    /// The type the step resolved an expression to, where it resolved one.
+    fn type_of(&self, e: &Expr) -> Option<ColumnType> {
+        self.types.get(&(e as *const Expr)).copied()
+    }
+
+    /// An integer an operator or a function returns, held to the range of the type the step
+    /// resolved it to.
+    fn held(&self, e: &Expr, v: Value) -> Result<Value> {
+        match (v, self.type_of(e)) {
+            (Value::Int(x), Some(t @ (ColumnType::Int2 | ColumnType::Int4))) => {
+                super::calls::held_to(Some(t), i128::from(x))
+            }
+            (v, _) => Ok(v),
+        }
+    }
+
     fn find(&self, qualifier: Option<&str>, name: &str) -> Result<usize> {
         let found: Vec<usize> = self
             .columns
@@ -169,7 +819,7 @@ fn ident(i: &sqlparser::ast::Ident) -> String {
 }
 
 /// The column an expression names, where it names one.
-fn column_of(e: &Expr) -> Option<(Option<String>, String)> {
+pub(super) fn column_of(e: &Expr) -> Option<(Option<String>, String)> {
     match e {
         Expr::Identifier(i) => Some((None, ident(i))),
         Expr::CompoundIdentifier(p) if p.len() == 2 => Some((Some(ident(&p[0])), ident(&p[1]))),
@@ -183,11 +833,56 @@ fn column_of(e: &Expr) -> Option<(Option<String>, String)> {
 struct Calls<'q> {
     aggregates: Vec<&'q Expr>,
     windows: Vec<&'q Expr>,
+    /// The set-returning calls of its select list.
+    sets: Vec<&'q Expr>,
 }
 
-const AGGREGATES: [&str; 6] = ["count", "sum", "min", "max", "bool_and", "bool_or"];
+const AGGREGATES: [&str; 37] = [
+    "string_agg",
+    "array_agg",
+    "range_agg",
+    "range_intersect_agg",
+    "count",
+    "sum",
+    "min",
+    "max",
+    "avg",
+    "bool_and",
+    "bool_or",
+    "every",
+    "var_pop",
+    "var_samp",
+    "variance",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "covar_pop",
+    "covar_samp",
+    "corr",
+    "regr_count",
+    "regr_sxx",
+    "regr_syy",
+    "regr_sxy",
+    "regr_avgx",
+    "regr_avgy",
+    "regr_r2",
+    "regr_slope",
+    "regr_intercept",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "any_value",
+    "mode",
+    "percentile_cont",
+    "percentile_disc",
+];
 
-fn function_name(f: &sqlparser::ast::Function) -> String {
+/// Whether a name is an aggregate a step folds.
+pub(super) fn is_aggregate(name: &str) -> bool {
+    AGGREGATES.contains(&name) || super::json::AGGREGATES.contains(&name)
+}
+
+pub(super) fn function_name(f: &sqlparser::ast::Function) -> String {
     match f.name.0.last() {
         Some(ObjectNamePart::Identifier(i)) => ident(i),
         _ => f.name.to_string().to_lowercase(),
@@ -201,9 +896,12 @@ fn find_calls<'q>(e: &'q Expr, out: &mut Calls<'q>) {
                 out.windows.push(e);
                 return;
             }
-            if AGGREGATES.contains(&function_name(f).as_str()) {
+            if is_aggregate(&function_name(f)) || !f.within_group.is_empty() {
                 out.aggregates.push(e);
                 return;
+            }
+            if is_set_returning(&function_name(f)) {
+                out.sets.push(e);
             }
             if let FunctionArguments::List(l) = &f.args {
                 for a in &l.args {
@@ -223,7 +921,11 @@ fn find_calls<'q>(e: &'q Expr, out: &mut Calls<'q>) {
         | Expr::IsNull(expr)
         | Expr::IsNotNull(expr)
         | Expr::IsTrue(expr)
-        | Expr::IsFalse(expr) => find_calls(expr, out),
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr) => find_calls(expr, out),
         Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
             find_calls(a, out);
             find_calls(b, out);
@@ -247,6 +949,131 @@ fn find_calls<'q>(e: &'q Expr, out: &mut Calls<'q>) {
         }
         _ => {}
     }
+}
+
+/// The set-returning functions a step's select list reads.
+const SET_RETURNING: [&str; 11] = [
+    "unnest",
+    "range_minus_multi",
+    "multirange_minus_multi",
+    "generate_subscripts",
+    "aclexplode",
+    "pg_options_to_table",
+    "pg_snapshot_xip",
+    "txid_snapshot_xip",
+    "pg_get_keywords",
+    "regexp_matches",
+    "regexp_split_to_table",
+];
+
+/// Whether a name is a set-returning function a step's select list reads.
+pub(super) fn is_set_returning(name: &str) -> bool {
+    SET_RETURNING.contains(&name)
+        || super::json::SETS.contains(&name)
+        || super::tsearch::SETS.contains(&name)
+}
+
+/// The expressions an expression reads directly.
+fn parts_of(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::Function(f) => match &f.args {
+            FunctionArguments::List(l) => l
+                .args
+                .iter()
+                .filter_map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(x))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(x),
+                        ..
+                    } => Some(x),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            vec![left, right]
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr) => vec![expr],
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => operand
+            .iter()
+            .map(|o| o.as_ref())
+            .chain(conditions.iter().flat_map(|c| [&c.condition, &c.result]))
+            .chain(else_result.iter().map(|x| x.as_ref()))
+            .collect(),
+        Expr::InList { expr, list, .. } => std::iter::once(expr.as_ref()).chain(list).collect(),
+        Expr::Between {
+            expr, low, high, ..
+        } => vec![expr, low, high],
+        Expr::Array(a) => a.elem.iter().collect(),
+        Expr::Tuple(xs) => xs.iter().collect(),
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => vec![expr, pattern],
+        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => vec![left, right],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether an expression calls a set-returning function.
+fn holds_set(e: &Expr) -> bool {
+    matches!(e, Expr::Function(f) if f.over.is_none() && is_set_returning(&function_name(f)))
+        || parts_of(e).into_iter().any(holds_set)
+}
+
+/// A set-returning call where PostgreSQL's parser refuses one, refused as it refuses it: among an
+/// aggregate's or a window's arguments, in CASE or COALESCE; or where the step reads none, among
+/// another's arguments or inside an expression its set is not projected through.
+fn sets_placed(e: &Expr) -> Result<()> {
+    let refused = |what: &str| Err(Error::new(what.to_string()));
+    match e {
+        Expr::Function(f) => {
+            let name = function_name(f);
+            let inner = parts_of(e).into_iter().any(holds_set);
+            if inner && f.over.is_some() {
+                return refused(
+                    "window function calls cannot contain set-returning function calls",
+                );
+            }
+            if inner && (is_aggregate(&name) || !f.within_group.is_empty()) {
+                return refused(
+                    "aggregate function calls cannot contain set-returning function calls",
+                );
+            }
+            if inner && name == "coalesce" {
+                return refused("set-returning functions are not allowed in COALESCE");
+            }
+            if inner && is_set_returning(&name) {
+                return refused("a set-returning function among another's arguments is not read");
+            }
+        }
+        Expr::Case { .. } if parts_of(e).into_iter().any(holds_set) => {
+            return refused("set-returning functions are not allowed in CASE")
+        }
+        Expr::Array(_) | Expr::InList { .. } | Expr::AnyOp { .. } | Expr::AllOp { .. }
+            if parts_of(e).into_iter().any(holds_set) =>
+        {
+            return refused(&format!("a set-returning function inside {e} is not read"))
+        }
+        _ => {}
+    }
+    parts_of(e).into_iter().try_for_each(sets_placed)
 }
 
 /// The values a row's expressions see beyond its columns: each aggregate's and window's, by place.
@@ -276,133 +1103,1773 @@ fn is_count_star(f: &sqlparser::ast::Function) -> bool {
         if matches!(l.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]))
 }
 
+/// A number written out: an integer where it is digits alone and fits a bigint, else a numeric as
+/// `numeric_in` reads it.
 fn numeric_literal(s: &str) -> Result<Value> {
     let t = s.trim();
-    let (neg, t) = match t.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
-    };
-    let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
-    if whole.is_empty() && frac.is_empty()
-        || !whole.chars().all(|c| c.is_ascii_digit())
-        || !frac.chars().all(|c| c.is_ascii_digit())
-    {
-        return Err(Error::new(format!("'{s}' is not a number")));
+    let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
+    if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
+        if let Ok(v) = t.parse::<i64>() {
+            return Ok(Value::Int(v));
+        }
     }
-    let digits = format!("{whole}{frac}");
-    let m: i128 = digits
-        .parse()
-        .map_err(|_| Error::new(format!("'{s}' is out of range")))?;
-    let m = if neg { -m } else { m };
-    Ok(if frac.is_empty() {
-        i64::try_from(m).map(Value::Int).unwrap_or(Value::Num(m, 0))
-    } else {
-        Value::Num(m, frac.len() as u32)
-    })
+    Ok(Value::of_numeric(Numeric::parse(s)?))
 }
 
-fn cast(v: Value, to: &DataType) -> Result<Value> {
+/// A numeric's typmod, as a cast names it; none where it names none.
+fn cast_typmod(to: &DataType) -> Result<Option<(u32, i32)>> {
+    Ok(crate::catalog::held_type(to)?.numeric_typmod().flatten())
+}
+
+/// Whether an expression is a quoted literal: of unknown type, which a cast reads by the target's
+/// input.
+fn quoted(e: &Expr) -> bool {
+    match e {
+        Expr::Value(v) => matches!(v.value, SqlValue::SingleQuotedString(_)),
+        Expr::Nested(e) => quoted(e),
+        _ => false,
+    }
+}
+
+fn cast(
+    v: Value,
+    to: &DataType,
+    release: u8,
+    monetary: crate::monetary::Monetary,
+    literal: bool,
+) -> Result<Value> {
     if v.is_null() {
         return Ok(Value::Null);
     }
     let name = to.to_string().to_lowercase();
     let base = name.split('(').next().unwrap_or("").trim().to_string();
-    Ok(match base.as_str() {
-        "text" | "varchar" | "character varying" => Value::Text(v.text().unwrap()),
-        "bigint" | "int8" | "integer" | "int" | "int4" | "smallint" | "int2" => match v {
-            Value::Int(x) => Value::Int(x),
-            Value::Num(m, s) => {
-                let d = 10i128.pow(s);
-                let (q, r) = (m / d, (m % d).abs());
-                let q = if r * 2 >= d { q + m.signum() } else { q };
-                Value::Int(i64::try_from(q).map_err(|_| Error::new("out of range for an integer"))?)
-            }
-            Value::Text(t) => match numeric_literal(&t)? {
-                Value::Int(x) => Value::Int(x),
-                _ => return Err(Error::new(format!("'{t}' is not an integer"))),
+    // A geometric type by its cast from another, or by its input from text.
+    if let Some(k) = crate::geo::GeoKind::of_name(base.as_str()) {
+        return Ok(match v {
+            Value::Geometric(g) => match crate::geo::geo_cast(&g, k) {
+                Some(c) => Value::Geometric(c?),
+                None => {
+                    return Err(Error::new(format!(
+                        "cannot cast type {} to {}",
+                        g.kind().name(),
+                        k.name()
+                    )))
+                }
             },
+            Value::Text(t) => Value::Geometric(crate::geo::geo_in(k, &t)?),
+            other => {
+                return Err(Error::new(format!(
+                    "cannot cast type {} to {}",
+                    kind_name(&other),
+                    k.name()
+                )))
+            }
+        });
+    }
+    // A jsonb's number or boolean at its top, as its casts take one; a JSON null, NULL.
+    if let Value::Typed(ColumnType::Textual(crate::textual::Textual::Jsonb), s) = &v {
+        let target = match base.as_str() {
+            "smallint" | "int2" => Some("smallint"),
+            "integer" | "int" | "int4" => Some("integer"),
+            "bigint" | "int8" => Some("bigint"),
+            "numeric" | "decimal" => Some("numeric"),
+            "real" | "float4" => Some("real"),
+            "double precision" | "float8" => Some("double precision"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let Some(n) = crate::jsonb::jsonb_number(s, target)? else {
+                return Ok(Value::Null);
+            };
+            return Ok(match target {
+                "smallint" | "integer" | "bigint" => {
+                    Value::Int(n.to_integer(i64::MIN, i64::MAX, target)?)
+                }
+                "real" => Value::Real(n.to_float(false)? as f32),
+                "double precision" => Value::Double(n.to_float(true)?),
+                _ => Value::of_numeric(match cast_typmod(to)? {
+                    Some((p, s)) => n.typmod(p, s)?,
+                    None => n,
+                }),
+            });
+        }
+        if matches!(base.as_str(), "boolean" | "bool") {
+            return Ok(crate::jsonb::jsonb_bool(s)?.map_or(Value::Null, Value::Bool));
+        }
+    }
+    Ok(match base.as_str() {
+        // A bpchar's trailing blanks are taken off where it becomes text.
+        // varchar(n) cut to its n characters, as an explicit cast cuts it.
+        "text" | "varchar" | "character varying" => {
+            let t = match v {
+                Value::Str(ty, s) => crate::strings::text_of(ty, &s).to_string(),
+                v => v.text().unwrap(),
+            };
+            match crate::catalog::held_type(to) {
+                Ok(ColumnType::Text(Some(n))) => Value::Text(t.chars().take(n as usize).collect()),
+                _ => Value::Text(t),
+            }
+        }
+        "bigint" | "int8" | "integer" | "int" | "int4" | "smallint" | "int2" => match v {
+            Value::Real(f) => float_integer(f64::from(f), &base)?,
+            Value::Double(d) => float_integer(d, &base)?,
+            Value::Scalar(ty, k) => scalar_integer(ty, k, &base)?,
+            Value::Bits(_, k) if matches!(base.as_str(), "integer" | "int" | "int4") => {
+                bits_integer(&k, 32)?
+            }
+            Value::Bits(_, k) if matches!(base.as_str(), "bigint" | "int8") => {
+                bits_integer(&k, 64)?
+            }
+            // Held to the type's range, as int84, int82 and int42 refuse what passes it.
+            Value::Int(x) => {
+                let (name, lo, hi) = integer_range(&base);
+                if !(lo..=hi).contains(&x) {
+                    return Err(Error::new(format!("{name} out of range")));
+                }
+                Value::Int(x)
+            }
+            v @ (Value::Num(..) | Value::Numeric(_)) => {
+                let (name, lo, hi) = integer_range(&base);
+                Value::Int(v.to_numeric().unwrap().to_integer(lo, hi, name)?)
+            }
+            // Read by the type's input, which refuses a number past its range, and in its words
+            // anything else that is not an integer.
+            Value::Text(t) => {
+                let (name, lo, hi) = integer_range(&base);
+                let digits = t.trim().trim_start_matches(['+', '-']);
+                match numeric_literal(&t) {
+                    Ok(Value::Int(x)) if (lo..=hi).contains(&x) => Value::Int(x),
+                    Ok(_) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+                        return Err(Error::new(format!(
+                            "value \"{t}\" is out of range for type {name}"
+                        )))
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "invalid input syntax for type {name}: \"{t}\""
+                        )))
+                    }
+                }
+            }
             other => return Err(Error::new(format!("{other:?} cast to an integer"))),
         },
         "numeric" | "decimal" => {
-            let v = match v {
-                Value::Text(t) => numeric_literal(&t)?,
-                Value::Int(x) => Value::Num(x as i128, 0),
-                Value::Num(m, s) => Value::Num(m, s),
-                other => return Err(Error::new(format!("{other:?} cast to numeric"))),
-            };
-            let (m, s) = v.numeric().unwrap();
-            match to {
-                DataType::Numeric(info) | DataType::Decimal(info) => match info {
-                    sqlparser::ast::ExactNumberInfo::PrecisionAndScale(_, scale) => {
-                        let scale = *scale as u32;
-                        if scale >= s {
-                            Value::Num(Value::at_scale(m, s, scale), scale)
-                        } else {
-                            let d = 10i128.pow(s - scale);
-                            let (q, r) = (m / d, (m % d).abs());
-                            Value::Num(if r * 2 >= d { q + m.signum() } else { q }, scale)
-                        }
-                    }
-                    _ => Value::Num(m, s),
+            let n = match v {
+                Value::Text(t) => Numeric::parse(&t)?,
+                Value::Scalar(ColumnType::Money(m), k) => crate::monetary::to_numeric(k, m.conv()),
+                Value::Real(f) => Numeric::of_float(f64::from(f), false),
+                Value::Double(d) => Numeric::of_float(d, true),
+                v => match v.to_numeric() {
+                    Some(n) => n,
+                    None => return Err(Error::new(format!("{v:?} cast to numeric"))),
                 },
-                _ => Value::Num(m, s),
-            }
+            };
+            Value::of_numeric(match cast_typmod(to)? {
+                Some((p, s)) => n.typmod(p, s)?,
+                None => n,
+            })
         }
         "bytea" => match v {
             Value::Bytes(b) => Value::Bytes(b),
-            Value::Text(t) => Value::Bytes(hex_bytes(&t)?),
+            Value::Text(t) => Value::Bytes(crate::strings::bytea_in(&t)?),
+            Value::Uuid(k) => Value::Bytes(crate::scalars::uuid_bytes(k).to_vec()),
             other => return Err(Error::new(format!("{other:?} cast to bytea"))),
         },
         "boolean" | "bool" => match v {
             Value::Bool(b) => Value::Bool(b),
-            Value::Text(t) if t == "true" || t == "t" => Value::Bool(true),
-            Value::Text(t) if t == "false" || t == "f" => Value::Bool(false),
+            Value::Text(t) => boolean_of(&t)?,
             other => return Err(Error::new(format!("{other:?} cast to boolean"))),
         },
-        _ => return Err(Error::new(format!("a cast to {to} is not read"))),
+        "uuid" => match v {
+            Value::Uuid(k) => Value::Uuid(k),
+            Value::Text(t) => Value::Uuid(crate::scalars::uuid_parse(&t)?),
+            // PostgreSQL 19 casts a uuid's 16 bytes to one, and back.
+            Value::Bytes(b) => Value::Uuid(crate::scalars::uuid_key(
+                b.as_slice().try_into().map_err(|_| {
+                    Error::new(format!(
+                        "invalid input length for type uuid: expected 16 bytes, got {}",
+                        b.len()
+                    ))
+                })?,
+            )),
+            other => return Err(Error::new(format!("{other:?} cast to uuid"))),
+        },
+        _ if crate::composed::resolve(to).is_some() => {
+            let ty = crate::composed::resolve(to)
+                .unwrap()
+                .with_monetary(monetary);
+            match v {
+                Value::Composed(from, c) if from == ty => Value::Composed(from, c),
+                Value::Text(t) => composed_value(ty, &t)?,
+                // An array of one type to an array of another, each element cast, its shape kept.
+                Value::Composed(from, c)
+                    if super::typed::element_of(from).is_some()
+                        && super::typed::element_of(ty).is_some() =>
+                {
+                    let (from_element, element) = (
+                        super::typed::element_of(from).unwrap(),
+                        super::typed::element_of(ty).unwrap(),
+                    );
+                    let crate::composed::Item::Array {
+                        elements,
+                        dims,
+                        lower,
+                    } = &c.item
+                    else {
+                        return Ok(Value::Null);
+                    };
+                    let elements = elements
+                        .iter()
+                        .map(|p| {
+                            let v = cast(
+                                part_value(from_element, p),
+                                innermost(to),
+                                release,
+                                monetary,
+                                false,
+                            )?;
+                            part_of(element, v, false)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    composed(
+                        ty,
+                        crate::composed::Item::Array {
+                            elements,
+                            dims: dims.clone(),
+                            lower: lower.clone(),
+                        },
+                    )
+                }
+                other => {
+                    return Err(Error::new(format!(
+                        "cannot cast type {} to {}",
+                        kind_name(&other),
+                        ty.pg_name()
+                    )))
+                }
+            }
+        }
+        _ => match crate::catalog::held_type(to) {
+            // text to regclass is regclass(text), which reads a name alone; a literal is read by
+            // regclass's input.
+            Ok(ColumnType::Reg(crate::regs::RegKind::Class, _))
+                if !literal && matches!(v, Value::Text(_)) =>
+            {
+                let Value::Text(t) = &v else { unreachable!() };
+                let ty = ColumnType::Reg(crate::regs::RegKind::Class, release);
+                Value::Scalar(
+                    ty,
+                    crate::scalars::unsigned_key(
+                        u64::from(crate::regs::class_of_text(t, release)?),
+                        32,
+                    ),
+                )
+            }
+            Ok(ColumnType::Reg(kind, _)) => {
+                crate::regs::check_release(Some(kind), release)?;
+                scalar_cast(v, ColumnType::Reg(kind, release))?
+            }
+            Ok(ty) if super::clock::is_time(ty) => super::clock::cast(v, ty)?,
+            Ok(ty @ (ColumnType::Textual(_) | ColumnType::Internal(_))) => typed_cast(v, ty)?,
+            Ok(ty) if crate::scalars::is_scalar(ty) => scalar_cast(v, ty.with_monetary(monetary))?,
+            Ok(ty @ (ColumnType::Bpchar(_) | ColumnType::Name)) => string_cast(v, ty, true)?,
+            Ok(ty) if ty.is_bits() => bits_cast(v, ty, true)?,
+            Ok(ty @ (ColumnType::Float4 | ColumnType::Float8)) => {
+                float_cast(v, ty == ColumnType::Float8)?
+            }
+            _ => return Err(Error::new(format!("a cast to {to} is not read"))),
+        },
     })
 }
 
-/// Bytes written as PostgreSQL's hex form, `\x` and two hex digits a byte.
-pub fn hex_bytes(t: &str) -> Result<Vec<u8>> {
-    let h = t
-        .strip_prefix("\\x")
-        .ok_or_else(|| Error::new(format!("'{t}' is not bytea's hex form")))?;
-    if h.len() % 2 != 0 {
-        return Err(Error::new(format!("'{t}' has an odd count of hex digits")));
-    }
-    (0..h.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&h[i..i + 2], 16)
-                .map_err(|_| Error::new(format!("'{t}' is not bytea's hex form")))
-        })
-        .collect()
+/// A value cast to a type held as its text, as PostgreSQL's casts take each kind: a string's text
+/// read by the type's input; a value of a type it casts from (json and jsonb, inet and cidr) by
+/// that cast. A node tree and the others only a server makes are never cast to.
+pub(crate) fn typed_cast(v: Value, ty: ColumnType) -> Result<Value> {
+    let ColumnType::Textual(to) = ty else {
+        let ColumnType::Internal(t) = ty else {
+            unreachable!("a type held as its text")
+        };
+        return match v {
+            Value::Null => Ok(Value::Null),
+            Value::Typed(from, s) if from == ty => Ok(Value::Typed(from, s)),
+            _ => Err(t.refusal()),
+        };
+    };
+    Ok(match v {
+        Value::Null => Value::Null,
+        Value::Typed(ColumnType::Textual(from), s) => {
+            Value::Typed(ty, crate::textual::cast(from, to, &s)?)
+        }
+        v @ (Value::Text(_) | Value::Str(..)) => {
+            let s = match &v {
+                Value::Str(t, s) => crate::strings::text_of(*t, s).to_string(),
+                v => v.text().unwrap_or_default(),
+            };
+            Value::Typed(ty, crate::textual::text_in(to, &s)?)
+        }
+        other => {
+            return Err(Error::new(format!(
+                "cannot cast type {} to {}",
+                kind_name(&other),
+                ty.pg_name()
+            )))
+        }
+    })
 }
 
-fn numeric_op(a: &Value, b: &Value, op: fn(i128, i128) -> Option<i128>) -> Result<Value> {
+/// A value cast to bpchar or name, as PostgreSQL's casts take each kind: a string's text, a bpchar's
+/// without its trailing blanks into a name, held to the type's length, cut where `explicit`; any
+/// other value's text output, as its cast to a string type through its output takes it.
+pub(crate) fn string_cast(v: Value, ty: ColumnType, explicit: bool) -> Result<Value> {
+    let s = match &v {
+        Value::Null => return Ok(Value::Null),
+        Value::Str(from, s) if ty == ColumnType::Name => {
+            crate::strings::text_of(*from, s).to_string()
+        }
+        other => other.text().unwrap_or_default(),
+    };
+    Ok(match ty {
+        ColumnType::Bpchar(n) => Value::Str(ty, crate::strings::bpchar_in(&s, n, explicit)?),
+        _ => Value::Str(ColumnType::Name, crate::strings::name_in(&s)),
+    })
+}
+
+/// A value cast to a bit string of type `ty`, as PostgreSQL's casts take each kind: a bit string
+/// cut or padded to bit(n)'s length and cut to bit varying(n)'s where `explicit`, refused otherwise;
+/// text read by its input; an integer's bits, the rightmost n of its two's complement, into bit(n).
+pub(crate) fn bits_cast(v: Value, ty: ColumnType, explicit: bool) -> Result<Value> {
+    let (n, varying) = match ty {
+        ColumnType::Bit(n) => (Some(n), false),
+        ColumnType::Varbit(n) => (n, true),
+        _ => unreachable!("a bit string's type"),
+    };
+    Ok(match v {
+        Value::Null => Value::Null,
+        Value::Bits(_, k) => Value::Bits(ty, crate::strings::bits_cast(&k, n, varying, explicit)?),
+        Value::Text(t) => Value::Bits(ty, crate::strings::bits_parse(&t, n, varying)?),
+        Value::Int(x) if !varying && explicit => {
+            let n = n.unwrap_or(1);
+            let wide = if i32::try_from(x).is_ok() { 32 } else { 64 };
+            let mut bits = vec![0u8; (n as usize).div_ceil(8)];
+            for i in 0..n {
+                let from_right = n - 1 - i;
+                let bit = if from_right >= wide {
+                    x < 0
+                } else {
+                    (x >> from_right) & 1 == 1
+                };
+                if bit {
+                    bits[i as usize / 8] |= 0x80 >> (i % 8);
+                }
+            }
+            Value::Bits(ty, crate::strings::bits_key(n, &bits))
+        }
+        other => {
+            return Err(Error::new(format!(
+                "cannot cast type {} to {}",
+                kind_name(&other),
+                ty.pg_name()
+            )))
+        }
+    })
+}
+
+/// A bit string cast to an integer of `bits` bits, as `bittoint4` and `bittoint8` take it: its
+/// bits as an unsigned number, refused past the integer's width.
+fn bits_integer(k: &[u8], bits: u32) -> Result<Value> {
+    let (len, b) = crate::strings::bits_of_key(k);
+    if len > bits {
+        return Err(Error::new(if bits == 32 {
+            "integer out of range"
+        } else {
+            "bigint out of range"
+        }));
+    }
+    let mut v: u64 = 0;
+    for x in &b {
+        v = v << 8 | u64::from(*x);
+    }
+    v >>= b.len() as u32 * 8 - len;
+    Ok(Value::Int(if bits == 32 {
+        i64::from(v as u32 as i32)
+    } else {
+        v as i64
+    }))
+}
+
+/// The name PostgreSQL gives a value's type: an integer's by its range.
+pub(super) fn kind_name(v: &Value) -> String {
+    match v {
+        Value::Null => "unknown".into(),
+        Value::Int(x) if i32::try_from(*x).is_ok() => "integer".into(),
+        Value::Int(_) => "bigint".into(),
+        Value::Num(..) | Value::Numeric(_) => "numeric".into(),
+        Value::Text(_) => "text".into(),
+        Value::Bytes(_) => "bytea".into(),
+        Value::Bool(_) => "boolean".into(),
+        Value::Uuid(_) => "uuid".into(),
+        Value::Scalar(ty, _) => ty.pg_name(),
+        Value::Real(_) => "real".into(),
+        Value::Double(_) => "double precision".into(),
+        Value::Str(ColumnType::Name, _) => "name".into(),
+        Value::Str(..) => "character".into(),
+        Value::Bits(ColumnType::Bit(_), _) => "bit".into(),
+        Value::Bits(..) => "bit varying".into(),
+        Value::Composed(ty, _) => ty.pg_name(),
+        Value::Interval(_) => "interval".into(),
+        Value::Typed(ty, _) => ty.pg_name(),
+        Value::Geometric(g) => g.kind().name().into(),
+    }
+}
+
+/// The type a value is of, where it says: an integer's the narrowest of integer and bigint that
+/// holds it; none for NULL.
+pub(super) fn type_of_value(v: &Value) -> Option<ColumnType> {
+    Some(match v {
+        Value::Null => return None,
+        Value::Int(x) if i32::try_from(*x).is_ok() => ColumnType::Int4,
+        Value::Int(_) => ColumnType::Int8,
+        Value::Num(..) | Value::Numeric(_) => super::typed::NUMERIC,
+        Value::Text(_) => ColumnType::Text(None),
+        Value::Bytes(_) => ColumnType::Bytes,
+        Value::Bool(_) => ColumnType::Boolean,
+        Value::Uuid(_) => ColumnType::Uuid,
+        Value::Real(_) => ColumnType::Float4,
+        Value::Double(_) => ColumnType::Float8,
+        Value::Scalar(ty, _)
+        | Value::Str(ty, _)
+        | Value::Bits(ty, _)
+        | Value::Composed(ty, _)
+        | Value::Typed(ty, _) => *ty,
+        Value::Interval(_) => super::calls::full_interval(),
+        Value::Geometric(g) => ColumnType::Geometric(g.kind()),
+    })
+}
+
+/// An integer type's name, as PostgreSQL's errors write it, and its range, by the name a cast writes.
+fn integer_range(base: &str) -> (&'static str, i64, i64) {
+    match base {
+        "smallint" | "int2" => ("smallint", i64::from(i16::MIN), i64::from(i16::MAX)),
+        "integer" | "int" | "int4" => ("integer", i64::from(i32::MIN), i64::from(i32::MAX)),
+        _ => ("bigint", i64::MIN, i64::MAX),
+    }
+}
+
+/// A number rounded to whole units of `to` places from `from`, half away from zero.
+fn rounded(m: i128, from: u32, to: u32) -> i128 {
+    if to >= from {
+        return m * 10i128.pow(to - from);
+    }
+    let d = 10i128.pow(from - to);
+    let (q, r) = (m / d, (m % d).abs());
+    if r * 2 >= d {
+        q + m.signum()
+    } else {
+        q
+    }
+}
+
+/// A value cast to a fixed scalar, as PostgreSQL's casts to it take each kind: text read by the
+/// type's input; an integer to an oid with its bits, a bigint held to an oid's range; an integer or a
+/// numeric to money in cents; an integer to a `"char"` held to a byte's signed range; an xid8 to its
+/// xid.
+fn scalar_cast(v: Value, ty: ColumnType) -> Result<Value> {
+    use crate::scalars::{scalar_parse, unsigned_key, unsigned_of};
+    let no = |v: &Value| {
+        Error::new(format!(
+            "cannot cast type {} to {}",
+            kind_name(v),
+            ty.pg_name()
+        ))
+    };
+    let key = match (&v, ty) {
+        (Value::Null, _) => return Ok(Value::Null),
+        (Value::Scalar(from, k), _) if *from == ty => *k,
+        // An oid and the reg* types are binary-coercible, as are a function's two and an operator's
+        // two to each other.
+        (Value::Scalar(ColumnType::Reg(a, _), k), ColumnType::Reg(b, _))
+            if crate::regs::casts_between(*a, b) =>
+        {
+            *k
+        }
+        (Value::Scalar(ColumnType::Oid, k), ColumnType::Reg(..))
+        | (Value::Scalar(ColumnType::Reg(..), k), ColumnType::Oid) => *k,
+        (Value::Scalar(ColumnType::Oid, k), ColumnType::Oid8) => {
+            unsigned_key(unsigned_of(*k, 32), 64)
+        }
+        // int8 and oid8 are binary-coercible; a smaller integer comes through int8.
+        (Value::Int(x), ColumnType::Oid8) => unsigned_key(*x as u64, 64),
+        (
+            Value::Scalar(from @ (ColumnType::Macaddr | ColumnType::Macaddr8), k),
+            ColumnType::Macaddr | ColumnType::Macaddr8,
+        ) => crate::scalars::mac_cast(*from, ty, *k)?,
+        (Value::Scalar(ColumnType::Xid8, k), ColumnType::Xid) => {
+            unsigned_key(u64::from(unsigned_of(*k, 64) as u32), 32)
+        }
+        (Value::Text(t), _) => scalar_parse(ty, t)?,
+        (Value::Int(x), ColumnType::Oid | ColumnType::Reg(..)) => {
+            let u = match i32::try_from(*x) {
+                Ok(i) => i as u32,
+                Err(_) => u32::try_from(*x).map_err(|_| Error::new("OID out of range"))?,
+            };
+            unsigned_key(u64::from(u), 32)
+        }
+        (Value::Int(x), ColumnType::Money(m)) => crate::monetary::of_integer(*x, m.conv())?,
+        // numeric_cash: its count, as numeric_int8 rounds it.
+        (Value::Num(n, s), ColumnType::Money(m)) => {
+            crate::monetary::of_numeric(&Numeric::of_units(*n, *s), m.conv())?
+        }
+        (Value::Numeric(n), ColumnType::Money(m)) => crate::monetary::of_numeric(n, m.conv())?,
+        (Value::Int(x), ColumnType::Char) if i32::try_from(*x).is_ok() => {
+            let b = i8::try_from(*x).map_err(|_| Error::new("\"char\" out of range"))?;
+            unsigned_key(u64::from(b as u8), 8)
+        }
+        _ => return Err(no(&v)),
+    };
+    Ok(Value::Scalar(ty, key))
+}
+
+/// A fixed scalar cast to an integer type named `base`: an oid's bits as an integer, or as a
+/// bigint unsigned; a `"char"`'s byte, signed, as an integer.
+fn scalar_integer(ty: ColumnType, k: i64, base: &str) -> Result<Value> {
+    use crate::scalars::unsigned_of;
+    let int4 = matches!(base, "integer" | "int" | "int4");
+    let int8 = matches!(base, "bigint" | "int8");
+    Ok(Value::Int(match ty {
+        ty if ty.is_oid() && int4 => i64::from(unsigned_of(k, 32) as u32 as i32),
+        ty if ty.is_oid() && int8 => unsigned_of(k, 32) as i64,
+        ColumnType::Oid8 if int8 => unsigned_of(k, 64) as i64,
+        ColumnType::Char if int4 => i64::from(unsigned_of(k, 8) as u8 as i8),
+        _ => {
+            return Err(Error::new(format!(
+                "cannot cast type {} to {base}",
+                ty.pg_name()
+            )))
+        }
+    }))
+}
+
+/// An integer beside a scalar it is compared with, as PostgreSQL takes it: cast to an oid, or to an
+/// xid where it is an integer, as `xideqint4` reads one.
+fn integer_beside(scalar: &Value, n: Value) -> Result<Value> {
+    match scalar {
+        Value::Scalar(ty, _) if ty.is_oid() => scalar_cast(n, ColumnType::Oid),
+        Value::Scalar(ColumnType::Oid8, _) => scalar_cast(n, ColumnType::Oid8),
+        Value::Scalar(ColumnType::Xid, _) if matches!(n, Value::Int(x) if i32::try_from(x).is_ok()) =>
+        {
+            let Value::Int(x) = n else { unreachable!() };
+            Ok(Value::Scalar(
+                ColumnType::Xid,
+                crate::scalars::unsigned_key(u64::from(x as i32 as u32), 32),
+            ))
+        }
+        _ => Ok(n),
+    }
+}
+
+/// The comparisons a scalar's type has: xid only `=` and `<>`, cid only `=`, the rest all six.
+fn compared(op: &BinaryOperator, x: &Value, y: &Value) -> Result<()> {
+    // An array of a type with no B-tree is compared by = and <> alone: where both are values.
+    if let (Value::Composed(ty, _), _) | (_, Value::Composed(ty, _)) = (x, y) {
+        let both = !x.is_null() && !y.is_null();
+        let equal = matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq);
+        if !ty.ordered() && both && !equal {
+            return Err(Error::new(format!(
+                "could not identify a comparison function for type {}",
+                ty.pg_name()
+            )));
+        }
+        return Ok(());
+    }
+    let ty = match (x, y) {
+        (Value::Scalar(ty, _), _) | (_, Value::Scalar(ty, _)) => *ty,
+        _ => return Ok(()),
+    };
+    let ok = match ty {
+        ColumnType::Xid => matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq),
+        ColumnType::Cid => matches!(op, BinaryOperator::Eq),
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new(format!(
+            "operator does not exist: {} {op} {}",
+            kind_name(x),
+            kind_name(y)
+        )))
+    }
+}
+
+/// Whether comparing two composed values asks their parts' equality: always, but of two arrays of
+/// different shapes, their dimensions or lower bounds apart, which PostgreSQL's `array_eq` finds
+/// unequal before it asks.
+fn asks_parts(a: &crate::composed::Item, b: &crate::composed::Item) -> bool {
+    use crate::composed::Item;
+    match (a, b) {
+        (
+            Item::Array {
+                dims: d1,
+                lower: l1,
+                ..
+            },
+            Item::Array {
+                dims: d2,
+                lower: l2,
+                ..
+            },
+        ) => d1 == d2 && l1 == l2,
+        _ => true,
+    }
+}
+
+/// An operator on a fixed scalar, as PostgreSQL defines it: money added, subtracted, multiplied by
+/// an integer and divided by one; a pg_lsn less another, a numeric of bytes, and a numeric of bytes
+/// added to one. None where neither side is a scalar.
+fn scalar_arith(op: &BinaryOperator, x: &Value, y: &Value) -> Result<Option<Value>> {
+    use crate::scalars::{unsigned_key, unsigned_of};
+    use BinaryOperator as B;
+    use ColumnType::{Money, PgLsn};
+    if !matches!(x, Value::Scalar(..)) && !matches!(y, Value::Scalar(..)) {
+        return Ok(None);
+    }
+    if x.is_null() || y.is_null() {
+        return Ok(Some(Value::Null));
+    }
+    let money = |m, r: Option<i64>| {
+        r.map(|v| Value::Scalar(Money(m), v))
+            .ok_or_else(|| Error::new("money out of range"))
+    };
+    let lsn_plus = |l: i64, n: &Value, sign: i128| -> Result<Value> {
+        let (m, s) = n.numeric().unwrap();
+        let total = i128::from(unsigned_of(l, 64)) * 10i128.pow(s) + sign * m;
+        let bytes = rounded(total, s, 0);
+        let u = u64::try_from(bytes).map_err(|_| Error::new("pg_lsn out of range"))?;
+        Ok(Value::Scalar(PgLsn, unsigned_key(u, 64)))
+    };
+    Ok(Some(match (op, x, y) {
+        (B::Plus, Value::Scalar(Money(m), a), Value::Scalar(Money(_), b)) => {
+            money(*m, a.checked_add(*b))?
+        }
+        (B::Minus, Value::Scalar(Money(m), a), Value::Scalar(Money(_), b)) => {
+            money(*m, a.checked_sub(*b))?
+        }
+        (B::Multiply, Value::Scalar(Money(m), a), Value::Int(b))
+        | (B::Multiply, Value::Int(b), Value::Scalar(Money(m), a)) => money(*m, a.checked_mul(*b))?,
+        (B::Divide, Value::Scalar(Money(m), a), Value::Int(b)) => {
+            if *b == 0 {
+                return Err(Error::new("division by zero"));
+            }
+            money(*m, a.checked_div(*b))?
+        }
+        (B::BitwiseAnd | B::BitwiseOr, Value::Scalar(t, a), Value::Scalar(u, b))
+            if t == u && t.fixed_bytes().is_some() =>
+        {
+            let bits = t.unsigned_bits();
+            let (a, b) = (unsigned_of(*a, bits), unsigned_of(*b, bits));
+            let v = if matches!(op, B::BitwiseAnd) {
+                a & b
+            } else {
+                a | b
+            };
+            Value::Scalar(*t, unsigned_key(v, bits))
+        }
+        (B::Minus, Value::Scalar(PgLsn, a), Value::Scalar(PgLsn, b)) => Value::Num(
+            i128::from(unsigned_of(*a, 64)) - i128::from(unsigned_of(*b, 64)),
+            0,
+        ),
+        (B::Plus, Value::Scalar(PgLsn, l), n @ (Value::Int(_) | Value::Num(..)))
+        | (B::Plus, n @ (Value::Int(_) | Value::Num(..)), Value::Scalar(PgLsn, l)) => {
+            lsn_plus(*l, n, 1)?
+        }
+        (B::Minus, Value::Scalar(PgLsn, l), n @ (Value::Int(_) | Value::Num(..))) => {
+            lsn_plus(*l, n, -1)?
+        }
+        _ => {
+            return Err(Error::new(format!(
+                "operator does not exist: {} {op} {}",
+                kind_name(x),
+                kind_name(y)
+            )))
+        }
+    }))
+}
+
+/// A value as text where it meets text in `||`: a string's own text, a bpchar's without its
+/// trailing blanks, any other value as its type's output writes it.
+fn text_part(v: &Value) -> String {
+    match v {
+        Value::Str(ty, s) => crate::strings::text_of(*ty, s).to_string(),
+        other => other.text().unwrap_or_default(),
+    }
+}
+
+/// A geometric operator's answer as a value: a geometric value, a truth, a double precision, an
+/// integer or NULL.
+fn of_geo(v: crate::geo::GeoValue) -> Value {
+    use crate::geo::GeoValue as G;
+    match v {
+        G::Geo(g) => Value::Geometric(g),
+        G::Bool(b) => Value::Bool(b),
+        G::Float(f) => Value::Double(f),
+        G::Int(i) => Value::Int(i64::from(i)),
+        _ => Value::Null,
+    }
+}
+
+/// An operator on geometric values, as PostgreSQL defines it on their types; a quoted literal
+/// beside one read as a value of its type. None where neither side is geometric.
+fn geo_op(
+    op: &BinaryOperator,
+    x: &Value,
+    y: &Value,
+    left: &Expr,
+    right: &Expr,
+) -> Result<Option<Value>> {
+    let read = |v: &Value, e: &Expr, beside: &Value| -> Result<Value> {
+        Ok(match (v, beside) {
+            (Value::Text(t), Value::Geometric(g)) if quoted(e) => {
+                Value::Geometric(crate::geo::geo_in(g.kind(), t)?)
+            }
+            (v, _) => v.clone(),
+        })
+    };
+    let name = op.to_string();
+    if !matches!(x, Value::Geometric(_)) && !matches!(y, Value::Geometric(_)) {
+        // An operator only geometric types have, over a NULL, is NULL.
+        return Ok((matches!(
+            name.as_str(),
+            "~=" | "<^"
+                | ">^"
+                | "?||"
+                | "?-|"
+                | "?#"
+                | "##"
+                | "<->"
+                | "&<|"
+                | "|&>"
+                | "<<|"
+                | "|>>"
+                | "&<"
+                | "&>"
+        ) && (x.is_null() || y.is_null()))
+        .then_some(Value::Null));
+    }
+    let (x, y) = (read(x, left, y)?, read(y, right, x)?);
+    let refused = || {
+        Error::new(format!(
+            "operator does not exist: {} {name} {}",
+            kind_name(&x),
+            kind_name(&y)
+        ))
+    };
+    match (&x, &y) {
+        (Value::Geometric(a), Value::Geometric(b)) => match crate::geo::geo_binary(&name, a, b) {
+            Some(v) => Ok(Some(of_geo(v?))),
+            None => Err(refused()),
+        },
+        // Over a NULL, NULL: a NULL written out, where the type has the operator beside its own.
+        (Value::Geometric(g), Value::Null) | (Value::Null, Value::Geometric(g)) => {
+            let written = |e: &Expr| matches!(e, Expr::Value(v) if v.value == SqlValue::Null);
+            if !written(left) && !written(right) {
+                return Ok(Some(Value::Null));
+            }
+            match crate::geo::geo_binary(&name, g, g) {
+                Some(_) => Ok(Some(Value::Null)),
+                None => Err(refused()),
+            }
+        }
+        _ => Err(refused()),
+    }
+}
+
+/// Whether a value is of a type held as its text with a `||` of its own: jsonb, tsvector, tsquery.
+fn concat_of_own(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Typed(
+            ColumnType::Textual(
+                crate::textual::Textual::Jsonb
+                    | crate::textual::Textual::Tsvector
+                    | crate::textual::Textual::Tsquery
+            ),
+            _
+        )
+    )
+}
+
+/// An operator on a type held as its text, as PostgreSQL defines it on that type: inet's and
+/// cidr's containment, overlap, bitwise and arithmetic. A comparison of a type PostgreSQL does not
+/// order is refused, whatever stands beside it. None where neither side is such a value, or for a
+/// comparison of one that orders, which `compare` answers.
+fn typed_op(
+    op: &BinaryOperator,
+    x: &Value,
+    y: &Value,
+    left: &Expr,
+    right: &Expr,
+) -> Result<Option<Value>> {
+    use crate::textual::Textual;
+    let typed = |v: &Value| match v {
+        Value::Typed(ty, _) => Some(*ty),
+        _ => None,
+    };
+    let name = op.to_string();
+    let Some(ty) = typed(x).or_else(|| typed(y)) else {
+        // An operator only these types have, over a NULL, is NULL.
+        return Ok((matches!(
+            name.as_str(),
+            "<<="
+                | ">>="
+                | "&&"
+                | "->"
+                | "->>"
+                | "#>"
+                | "#>>"
+                | "@>"
+                | "<@"
+                | "?"
+                | "?|"
+                | "?&"
+                | "#-"
+                | "@@"
+                | "@?"
+                | "<->"
+        ) && (x.is_null() || y.is_null()))
+        .then_some(Value::Null));
+    };
+    let refused = || {
+        Error::new(format!(
+            "operator does not exist: {} {name} {}",
+            kind_name(x),
+            kind_name(y)
+        ))
+    };
+    if matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    ) {
+        let equal = matches!(op, BinaryOperator::Eq);
+        return if ty.ordered() || equal && ty == ColumnType::Textual(Textual::Aclitem) {
+            Ok(None)
+        } else {
+            Err(refused())
+        };
+    }
+    // `||` of a type with none of its own is text's, of each side's text.
+    if *op == BinaryOperator::StringConcat && !concat_of_own(x) && !concat_of_own(y) {
+        return Ok(None);
+    }
+    // A quoted literal is read as the type the operator takes on its side.
+    let read = |v: &Value, e: &Expr, as_: Textual| -> Result<Value> {
+        Ok(match v {
+            Value::Text(t) if quoted(e) => {
+                Value::Typed(ColumnType::Textual(as_), crate::textual::text_in(as_, t)?)
+            }
+            v => v.clone(),
+        })
+    };
+    let kind = |v: &Value| match v {
+        Value::Typed(ColumnType::Textual(t), _) => Some(*t),
+        _ => None,
+    };
+    let (lk, rk) = (kind(x), kind(y));
+    // json's and jsonb's: a key or an index, a path or keys as text[], a document beside a
+    // document.
+    if let Some(doc @ (Textual::Json | Textual::Jsonb)) = lk {
+        let jsonb = doc == Textual::Jsonb;
+        let Value::Typed(_, a) = x else {
+            unreachable!("a json document")
+        };
+        let texts = || -> Result<Option<Vec<Option<String>>>> {
+            match y {
+                Value::Null => Ok(None),
+                Value::Text(t) if quoted(right) || matches!(right, Expr::Array(_)) => {
+                    crate::textual::text_array_in(t).map(Some)
+                }
+                _ => Err(refused()),
+            }
+        };
+        let json_of = |s: Option<String>| {
+            s.map_or(Value::Null, |s| Value::Typed(ColumnType::Textual(doc), s))
+        };
+        let text_of = |s: Option<String>| s.map_or(Value::Null, Value::Text);
+        let doc_of = |s: String| Value::Typed(ColumnType::Textual(doc), s);
+        // A path beside a jsonb, a quoted literal read as one.
+        if jsonb && matches!(name.as_str(), "@?" | "@@") {
+            let path = match read(y, right, Textual::Jsonpath)? {
+                Value::Typed(ColumnType::Textual(Textual::Jsonpath), p) => p,
+                v if v.is_null() => return Ok(Some(Value::Null)),
+                _ => return Err(refused()),
+            };
+            let answer = if name == "@?" {
+                crate::jsonpath::jsonb_path_exists_op(a, &path)?
+            } else {
+                crate::jsonpath::jsonb_path_match_op(a, &path)?
+            };
+            return Ok(Some(answer.map_or(Value::Null, Value::Bool)));
+        }
+        use crate::jsonb as j;
+        return Ok(Some(match (name.as_str(), y) {
+            (_, Value::Null) => Value::Null,
+            ("->", Value::Text(k)) if !matches!(right, Expr::Array(_)) => json_of(if jsonb {
+                j::jsonb_field(a, k)?
+            } else {
+                j::json_field(a, k)?
+            }),
+            ("->", Value::Int(i)) => json_of(if jsonb {
+                j::jsonb_element(a, *i)?
+            } else {
+                j::json_element(a, *i)?
+            }),
+            ("->>", Value::Text(k)) if !matches!(right, Expr::Array(_)) => text_of(if jsonb {
+                j::jsonb_field_text(a, k)?
+            } else {
+                j::json_field_text(a, k)?
+            }),
+            ("->>", Value::Int(i)) => text_of(if jsonb {
+                j::jsonb_element_text(a, *i)?
+            } else {
+                j::json_element_text(a, *i)?
+            }),
+            ("#>" | "#>>", _) => {
+                let Some(path) = texts()? else {
+                    return Ok(Some(Value::Null));
+                };
+                match (name.as_str(), jsonb) {
+                    ("#>", true) => json_of(j::jsonb_path(a, &path)?),
+                    ("#>", false) => json_of(j::json_path(a, &path)?),
+                    (_, true) => text_of(j::jsonb_path_text(a, &path)?),
+                    (_, false) => text_of(j::json_path_text(a, &path)?),
+                }
+            }
+            ("?", Value::Text(k)) if jsonb && !matches!(right, Expr::Array(_)) => {
+                Value::Bool(j::jsonb_exists(a, k)?)
+            }
+            ("?|" | "?&" | "#-", _) if jsonb => {
+                let Some(keys) = texts()? else {
+                    return Ok(Some(Value::Null));
+                };
+                match name.as_str() {
+                    "?|" => Value::Bool(j::jsonb_exists_any(a, &keys)?),
+                    "?&" => Value::Bool(j::jsonb_exists_all(a, &keys)?),
+                    _ => doc_of(j::jsonb_delete_path(a, &keys)?),
+                }
+            }
+            ("-", Value::Int(i)) if jsonb => doc_of(j::jsonb_delete_index(a, *i)?),
+            ("-", Value::Text(_)) if jsonb && matches!(right, Expr::Array(_)) => {
+                doc_of(j::jsonb_delete_keys(a, &texts()?.unwrap_or_default())?)
+            }
+            ("-", Value::Text(k)) if jsonb => doc_of(j::jsonb_delete_key(a, k)?),
+            ("@>" | "<@" | "||", _) if jsonb => {
+                let b = match read(y, right, Textual::Jsonb)? {
+                    Value::Typed(ColumnType::Textual(Textual::Jsonb), b) => b,
+                    _ => return Err(refused()),
+                };
+                match name.as_str() {
+                    "@>" => Value::Bool(j::jsonb_contains(a, &b)?),
+                    "<@" => Value::Bool(j::jsonb_contains(&b, a)?),
+                    _ => doc_of(j::jsonb_concat(a, &b)?),
+                }
+            }
+            _ => return Err(refused()),
+        }));
+    }
+    // A document on the right of @>, <@ or ||, a literal on the left read as jsonb.
+    if rk == Some(Textual::Jsonb) && matches!(name.as_str(), "@>" | "<@" | "||") {
+        let (Value::Typed(_, a), Value::Typed(_, b)) = (read(x, left, Textual::Jsonb)?, y) else {
+            return if x.is_null() {
+                Ok(Some(Value::Null))
+            } else {
+                Err(refused())
+            };
+        };
+        let doc_of = |s: String| Value::Typed(ColumnType::Textual(Textual::Jsonb), s);
+        return Ok(Some(match name.as_str() {
+            "@>" => Value::Bool(crate::jsonb::jsonb_contains(&a, b)?),
+            "<@" => Value::Bool(crate::jsonb::jsonb_contains(b, &a)?),
+            _ => doc_of(crate::jsonb::jsonb_concat(&a, b)?),
+        }));
+    }
+    let net = |k: Option<Textual>| k.is_some_and(Textual::is_network);
+    // The other side's type, where it is a literal: the type the operator reads beside this one.
+    let (x, y) = match (lk, rk) {
+        (Some(Textual::Tsvector), None) if name == "@@" => {
+            (x.clone(), read(y, right, Textual::Tsquery)?)
+        }
+        (None, Some(Textual::Tsvector)) if name == "@@" => {
+            (read(x, left, Textual::Tsquery)?, y.clone())
+        }
+        (Some(Textual::Tsquery), None) if name == "@@" => {
+            (x.clone(), read(y, right, Textual::Tsvector)?)
+        }
+        (None, Some(Textual::Tsquery)) if name == "@@" => {
+            (read(x, left, Textual::Tsvector)?, y.clone())
+        }
+        (Some(k), None) if k.is_network() && name != "+" && name != "-" => {
+            (x.clone(), read(y, right, Textual::Inet)?)
+        }
+        (Some(k), None) if k.is_network() && name == "-" && quoted(right) => {
+            (x.clone(), read(y, right, Textual::Inet)?)
+        }
+        (None, Some(k)) if k.is_network() && name != "+" => {
+            (read(x, left, Textual::Inet)?, y.clone())
+        }
+        (Some(k), None) => (x.clone(), read(y, right, k)?),
+        (None, Some(k)) => (read(x, left, k)?, y.clone()),
+        _ => (x.clone(), y.clone()),
+    };
+    if x.is_null() || y.is_null() {
+        return Ok(Some(Value::Null));
+    }
+    let typed_as = |t: Textual, s: String| Value::Typed(ColumnType::Textual(t), s);
+    let (lk, rk) = (kind(&x), kind(&y));
+    let (Value::Typed(_, a) | Value::Text(a)) = &x else {
+        return match (name.as_str(), &x, &y) {
+            ("+", Value::Int(n), Value::Typed(_, b)) if net(rk) => Ok(Some(typed_as(
+                Textual::Inet,
+                crate::inet::inet_plus(b, *n)?,
+            ))),
+            _ => Err(refused()),
+        };
+    };
+    Ok(Some(match (name.as_str(), lk, rk, &y) {
+        // inet's and cidr's, each an inet's result.
+        ("<<", l, r, Value::Typed(_, b)) if net(l) && net(r) => {
+            Value::Bool(crate::inet::inet_sub(a, b))
+        }
+        ("<<=", l, r, Value::Typed(_, b)) if net(l) && net(r) => {
+            Value::Bool(crate::inet::inet_subeq(a, b))
+        }
+        (">>", l, r, Value::Typed(_, b)) if net(l) && net(r) => {
+            Value::Bool(crate::inet::inet_sup(a, b))
+        }
+        (">>=", l, r, Value::Typed(_, b)) if net(l) && net(r) => {
+            Value::Bool(crate::inet::inet_supeq(a, b))
+        }
+        ("&&", l, r, Value::Typed(_, b)) if net(l) && net(r) => {
+            Value::Bool(crate::inet::inet_overlap(a, b))
+        }
+        ("&", l, r, Value::Typed(_, b)) if net(l) && net(r) => {
+            typed_as(Textual::Inet, crate::inet::inet_and(a, b)?)
+        }
+        ("|", l, r, Value::Typed(_, b)) if net(l) && net(r) => {
+            typed_as(Textual::Inet, crate::inet::inet_or(a, b)?)
+        }
+        ("+", l, None, Value::Int(n)) if net(l) => {
+            typed_as(Textual::Inet, crate::inet::inet_plus(a, *n)?)
+        }
+        ("-", l, None, Value::Int(n)) if net(l) => {
+            typed_as(Textual::Inet, crate::inet::inet_minus_int(a, *n)?)
+        }
+        ("-", l, r, Value::Typed(_, b)) if net(l) && net(r) => {
+            Value::Int(crate::inet::inet_minus(a, b)?)
+        }
+        // tsvector's and tsquery's.
+        ("@@", Some(Textual::Tsvector), Some(Textual::Tsquery), Value::Typed(_, b)) => {
+            Value::Bool(crate::tsearch::ts_match(a, b))
+        }
+        ("@@", Some(Textual::Tsquery), Some(Textual::Tsvector), Value::Typed(_, b)) => {
+            Value::Bool(crate::tsearch::ts_match(b, a))
+        }
+        ("||", Some(Textual::Tsvector), Some(Textual::Tsvector), Value::Typed(_, b)) => {
+            typed_as(Textual::Tsvector, crate::tsearch::tsvector_concat(a, b)?)
+        }
+        ("||", Some(Textual::Tsquery), Some(Textual::Tsquery), Value::Typed(_, b)) => {
+            typed_as(Textual::Tsquery, crate::tsearch::tsquery_or(a, b)?)
+        }
+        ("&&", Some(Textual::Tsquery), Some(Textual::Tsquery), Value::Typed(_, b)) => {
+            typed_as(Textual::Tsquery, crate::tsearch::tsquery_and(a, b)?)
+        }
+        ("<->", Some(Textual::Tsquery), Some(Textual::Tsquery), Value::Typed(_, b)) => {
+            typed_as(Textual::Tsquery, crate::tsearch::tsquery_phrase(a, b)?)
+        }
+        ("@>", Some(Textual::Tsquery), Some(Textual::Tsquery), Value::Typed(_, b)) => {
+            Value::Bool(crate::tsearch::tsq_mcontains(a, b))
+        }
+        ("<@", Some(Textual::Tsquery), Some(Textual::Tsquery), Value::Typed(_, b)) => {
+            Value::Bool(crate::tsearch::tsq_mcontains(b, a))
+        }
+        _ => return Err(refused()),
+    }))
+}
+
+/// An operator on strings, bytea or bit strings, as PostgreSQL defines it: `||` of text and any
+/// other value as its text, of bytea and of bit strings; `&`, `|` and `#` of bit strings of one
+/// length, and `<<` and `>>` of one by an integer. None where neither side is one of them.
+fn string_op(op: &BinaryOperator, x: &Value, y: &Value) -> Result<Option<Value>> {
+    use crate::strings::{bits_cat, bits_each, bits_of_key, bits_shift};
+    use BinaryOperator as B;
+    let stringy = |v: &Value| {
+        matches!(
+            v,
+            Value::Text(_) | Value::Str(..) | Value::Bytes(_) | Value::Bits(..)
+        )
+    };
+    // Each of these is strict: over a NULL it is NULL, whatever the other side.
+    if (x.is_null() || y.is_null())
+        && matches!(
+            op,
+            B::StringConcat | B::PGBitwiseXor | B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight
+        )
+    {
+        return Ok(Some(Value::Null));
+    }
+    if !(stringy(x) || stringy(y))
+        || !matches!(
+            op,
+            B::StringConcat
+                | B::BitwiseAnd
+                | B::BitwiseOr
+                | B::PGBitwiseXor
+                | B::PGBitwiseShiftLeft
+                | B::PGBitwiseShiftRight
+        )
+    {
+        return Ok(None);
+    }
+    if x.is_null() || y.is_null() {
+        return Ok(Some(Value::Null));
+    }
+    // A bit string an operator makes is a bit of its own length, as PostgreSQL takes a bit varying
+    // to bit for them.
+    let bit = |k: Vec<u8>| Value::Bits(ColumnType::Bit(bits_of_key(&k).0), k);
+    Ok(Some(match (op, x, y) {
+        (B::StringConcat, Value::Bytes(a), Value::Bytes(b)) => {
+            Value::Bytes(a.iter().chain(b).copied().collect())
+        }
+        (B::StringConcat, Value::Bits(_, a), Value::Bits(_, b)) => {
+            Value::Bits(ColumnType::Varbit(None), bits_cat(a, b))
+        }
+        (B::StringConcat, a, b)
+            if matches!(a, Value::Text(_) | Value::Str(..))
+                || matches!(b, Value::Text(_) | Value::Str(..)) =>
+        {
+            Value::Text(text_part(a) + &text_part(b))
+        }
+        (B::BitwiseAnd, Value::Bits(_, a), Value::Bits(_, b)) => {
+            bit(bits_each(a, b, "AND", |p, q| p && q)?)
+        }
+        (B::BitwiseOr, Value::Bits(_, a), Value::Bits(_, b)) => {
+            bit(bits_each(a, b, "OR", |p, q| p || q)?)
+        }
+        (B::PGBitwiseXor, Value::Bits(_, a), Value::Bits(_, b)) => {
+            bit(bits_each(a, b, "XOR", |p, q| p != q)?)
+        }
+        (B::PGBitwiseShiftLeft, Value::Bits(_, a), Value::Int(n)) if i32::try_from(*n).is_ok() => {
+            bit(bits_shift(a, *n))
+        }
+        (B::PGBitwiseShiftRight, Value::Bits(_, a), Value::Int(n)) if i32::try_from(*n).is_ok() => {
+            bit(bits_shift(a, -*n))
+        }
+        _ => {
+            return Err(Error::new(format!(
+                "operator does not exist: {} {op} {}",
+                kind_name(x),
+                kind_name(y)
+            )))
+        }
+    }))
+}
+
+/// A LIKE or an ILIKE, as PostgreSQL reads one: text, a name, a bpchar's own text with its blanks,
+/// or bytea, matched by a pattern of its kind, an ILIKE's both in lower case under `casing`.
+/// `like` and `notlike` by name: LIKE with its backslash escape, under the collation `under`.
+pub(super) fn like_values(v: &Value, p: &Value, under: Option<Casing>) -> Result<bool> {
+    like_of(v, p, Some('\\'), None, under)
+}
+
+fn like_of(
+    v: &Value,
+    p: &Value,
+    escape: Option<char>,
+    ilike: Option<Casing>,
+    under: Option<Casing>,
+) -> Result<bool> {
+    let own = |v: &Value| match v {
+        Value::Str(_, s) | Value::Text(s) => Some(s.clone()),
+        _ => None,
+    };
+    match (v, p) {
+        (Value::Bytes(a), Value::Bytes(b)) if ilike.is_none() => {
+            let e = match escape {
+                None => None,
+                Some(c) => Some(u8::try_from(c).map_err(|_| Error::new("invalid escape string"))?),
+            };
+            crate::strings::like(a, b, b'%', b'_', e)
+        }
+        (a, b) if own(a).is_some() && b.string_key().is_some() => {
+            let (mut t, mut q) = (
+                own(a).unwrap(),
+                std::str::from_utf8(b.string_key().unwrap())
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            if let Some(casing) = ilike {
+                if let Casing::Library(id) = casing {
+                    if !crate::collations::get(id).spec.deterministic {
+                        return Err(Error::new(
+                            "nondeterministic collations are not supported for ILIKE",
+                        ));
+                    }
+                }
+                t = crate::strings::case(&t, false, casing)?;
+                q = crate::strings::case(&q, false, casing)?;
+            }
+            let (t, q): (Vec<char>, Vec<char>) = (t.chars().collect(), q.chars().collect());
+            if let (None, Some(Casing::Library(id))) = (ilike, under) {
+                let c = crate::collations::get(id);
+                if !c.spec.deterministic {
+                    return crate::strings::like_nondeterministic(&t, &q, escape, c);
+                }
+            }
+            crate::strings::like(&t, &q, '%', '_', escape)
+        }
+        _ => Err(Error::new(format!(
+            "operator does not exist: {} {} {}",
+            kind_name(v),
+            if ilike.is_some() { "~~*" } else { "~~" },
+            kind_name(p)
+        ))),
+    }
+}
+
+/// A value of the planner's statistics types where it meets a string or an untyped literal: its
+/// text, as PostgreSQL casts it there through its output (the step's typing lets only
+/// pg_mcv_list's, bytea's, through); beside anything else, its bytes as they are.
+fn written_beside(frame: &Frame, e: &Expr, v: Value, other: &Expr) -> Value {
+    let statistics = matches!(frame.type_of(e), Some(ColumnType::Internal(i)) if i.casts());
+    let string = frame.type_of(other).is_none_or(|t| t.is_string());
+    match v {
+        Value::Bytes(_) if statistics && string => Value::Text(v.text().unwrap_or_default()),
+        v => v,
+    }
+}
+
+/// The casing a function of strings is called under: the collation its arguments settle, else the
+/// database's default. Where they settle none, a function that maps case or searches for a
+/// substring is refused in PostgreSQL's words, but where an argument is NULL, which it never reads;
+/// any other needs none.
+fn string_casing(frame: &Frame, e: &Expr, name: &str, values: &[Value]) -> Result<Casing> {
+    let what = match name {
+        "upper" | "lower" | "initcap" | "casefold" => format!("{name}() function"),
+        "strpos" | "position" | "replace" | "split_part" | "starts_with" => {
+            "string comparison".to_string()
+        }
+        _ => String::new(),
+    };
+    if frame.casings.unsettled(e) && (what.is_empty() || values.iter().any(Value::is_null)) {
+        return Ok(Casing::Libc);
+    }
+    Ok(frame.casings.input(e, &what)?.unwrap_or(Casing::Libc))
+}
+
+/// The casing a regular expression is compiled under: the collation its text and its pattern
+/// settle, else the database's default; refused where they settle none, but where either value
+/// is NULL, which the match never reads.
+fn regex_casing(frame: &Frame, e: &Expr, values: &[&Value]) -> Result<Casing> {
+    if frame.casings.unsettled(e) && values.iter().any(|v| v.is_null()) {
+        return Ok(Casing::Libc);
+    }
+    Ok(frame
+        .casings
+        .input(e, "regular expression")?
+        .unwrap_or(Casing::Libc))
+}
+
+/// `s ~ p` and its kin, as PostgreSQL's textregexeq, nameregexeq, bpcharregexeq and their kin read
+/// them: a text, a name or a bpchar against a text pattern.
+fn regex_match(
+    s: &Value,
+    p: &Value,
+    op: &BinaryOperator,
+    icase: bool,
+    not: bool,
+    casing: Casing,
+) -> Result<Value> {
+    let string = |v: &Value| matches!(v, Value::Null | Value::Text(_) | Value::Str(..));
+    if !string(s) || !string(p) {
+        return Err(Error::new(format!(
+            "operator does not exist: {} {op} {}",
+            kind_name(s),
+            kind_name(p)
+        )));
+    }
+    super::calls::regex_op(s, p, icase, not, casing)
+}
+
+/// A number as a double precision, as PostgreSQL widens it beside a float: an integer as itself
+/// rounded, a numeric read from its text, a real exactly.
+fn as_double(v: &Value) -> Option<f64> {
+    Some(match v {
+        Value::Int(x) => *x as f64,
+        Value::Num(m, s) => numeric_text(*m, *s).parse().ok()?,
+        Value::Numeric(n) => n.to_float(true).ok()?,
+        Value::Real(f) => f64::from(*f),
+        Value::Double(d) => *d,
+        _ => return None,
+    })
+}
+
+fn out_of_range(what: &str) -> Error {
+    Error::new(format!("value out of range: {what}"))
+}
+
+/// A float's operator, as PostgreSQL's float4 and float8 operators give it: two reals in real, any
+/// float beside a double, an integer or a numeric in double precision; refused where finite
+/// numbers make an infinity, where a product or quotient of numbers not zero is zero, and where
+/// it divides by zero. Money times or divided by a float, rounded to its smallest unit, and money
+/// divided by money. None where neither side is a float.
+fn float_arith(op: &BinaryOperator, x: &Value, y: &Value) -> Result<Option<Value>> {
+    use BinaryOperator as B;
+    let float = |v: &Value| matches!(v, Value::Real(_) | Value::Double(_));
+    let money = |v: &Value| matches!(v, Value::Scalar(ColumnType::Money(_), _));
+    if !(float(x) || float(y) || (money(x) && money(y) && matches!(op, B::Divide))) {
+        return Ok(None);
+    }
+    let with_money = match (x, y) {
+        (Value::Scalar(ty @ ColumnType::Money(_), c), f) if float(f) => {
+            Some((*ty, *c, as_double(f), true))
+        }
+        (f, Value::Scalar(ty @ ColumnType::Money(_), c)) if float(f) => {
+            Some((*ty, *c, as_double(f), false))
+        }
+        _ => None,
+    };
+    if let Some((ty, c, f, money_left)) = with_money {
+        let f = f.expect("a float is a double");
+        let r = match op {
+            B::Multiply => c as f64 * f,
+            B::Divide if money_left => {
+                if f == 0.0 {
+                    return Err(Error::new("division by zero"));
+                }
+                c as f64 / f
+            }
+            _ => {
+                return Err(Error::new(format!(
+                    "operator does not exist: {} {op} {}",
+                    kind_name(x),
+                    kind_name(y)
+                )))
+            }
+        };
+        let r = r.round_ties_even();
+        if !(-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&r) {
+            return Err(Error::new("money out of range"));
+        }
+        return Ok(Some(Value::Scalar(ty, r as i64)));
+    }
+    if let (Value::Scalar(ColumnType::Money(_), a), Value::Scalar(ColumnType::Money(_), b)) = (x, y)
+    {
+        if *b == 0 {
+            return Err(Error::new("division by zero"));
+        }
+        return Ok(Some(Value::Double(*a as f64 / *b as f64)));
+    }
+    let (Some(a), Some(b)) = (as_double(x), as_double(y)) else {
+        return Err(Error::new(format!(
+            "operator does not exist: {} {op} {}",
+            kind_name(x),
+            kind_name(y)
+        )));
+    };
+    let real = matches!((x, y), (Value::Real(_), Value::Real(_)));
+    let (r, overflow, underflow) = match op {
+        B::Plus | B::Minus => {
+            let r = if real {
+                let (p, q) = (a as f32, b as f32);
+                f64::from(if matches!(op, B::Plus) { p + q } else { p - q })
+            } else if matches!(op, B::Plus) {
+                a + b
+            } else {
+                a - b
+            };
+            (
+                r,
+                r.is_infinite() && !a.is_infinite() && !b.is_infinite(),
+                false,
+            )
+        }
+        B::Multiply => {
+            let r = if real {
+                f64::from(a as f32 * b as f32)
+            } else {
+                a * b
+            };
+            (
+                r,
+                r.is_infinite() && !a.is_infinite() && !b.is_infinite(),
+                r == 0.0 && a != 0.0 && b != 0.0,
+            )
+        }
+        B::Divide => {
+            if b == 0.0 && !a.is_nan() {
+                return Err(Error::new("division by zero"));
+            }
+            let r = if real {
+                f64::from(a as f32 / b as f32)
+            } else {
+                a / b
+            };
+            (
+                r,
+                r.is_infinite() && !a.is_infinite(),
+                r == 0.0 && a != 0.0 && !b.is_infinite(),
+            )
+        }
+        _ => {
+            return Err(Error::new(format!(
+                "operator does not exist: {} {op} {}",
+                kind_name(x),
+                kind_name(y)
+            )))
+        }
+    };
+    if overflow {
+        return Err(out_of_range("overflow"));
+    }
+    if underflow {
+        return Err(out_of_range("underflow"));
+    }
+    Ok(Some(if real {
+        Value::Real(r as f32)
+    } else {
+        Value::Double(r)
+    }))
+}
+
+/// A value cast to a float, real where `wide` is not: an integer or a numeric rounded to it, text
+/// read as float4in or float8in reads it; a double to a real refused where it overflows or falls
+/// to zero.
+pub(crate) fn float_cast(v: Value, wide: bool) -> Result<Value> {
+    let bits = |t: &str| crate::scalars::float_parse(t, wide);
+    let of = |b: u64| {
+        if wide {
+            Value::Double(f64::from_bits(b))
+        } else {
+            Value::Real(f32::from_bits(b as u32))
+        }
+    };
+    Ok(match v {
+        Value::Null => Value::Null,
+        Value::Real(f) if wide => Value::Double(f64::from(f)),
+        Value::Real(f) => Value::Real(f),
+        Value::Double(d) if wide => Value::Double(d),
+        Value::Double(d) => {
+            let f = d as f32;
+            if f.is_infinite() && !d.is_infinite() {
+                return Err(out_of_range("overflow"));
+            }
+            if f == 0.0 && d != 0.0 {
+                return Err(out_of_range("underflow"));
+            }
+            Value::Real(f)
+        }
+        Value::Int(x) => {
+            if wide {
+                Value::Double(x as f64)
+            } else {
+                Value::Real(x as f32)
+            }
+        }
+        Value::Num(m, s) => of(bits(&numeric_text(m, s))?),
+        Value::Numeric(n) => {
+            let f = n.to_float(wide)?;
+            if wide {
+                Value::Double(f)
+            } else {
+                Value::Real(f as f32)
+            }
+        }
+        Value::Text(t) => of(bits(&t)?),
+        other => {
+            return Err(Error::new(format!(
+                "cannot cast type {} to {}",
+                kind_name(&other),
+                if wide { "double precision" } else { "real" }
+            )))
+        }
+    })
+}
+
+/// A float rounded to an integer type named `base`, half to even, held to its range.
+pub(crate) fn float_integer(f: f64, base: &str) -> Result<Value> {
+    let (name, lo, hi) = match base {
+        "smallint" | "int2" => ("smallint", i16::MIN as f64, -(i16::MIN as f64)),
+        "integer" | "int" | "int4" => ("integer", i32::MIN as f64, -(i32::MIN as f64)),
+        _ => ("bigint", i64::MIN as f64, -(i64::MIN as f64)),
+    };
+    let r = f.round_ties_even();
+    if r.is_nan() || r < lo || r >= hi {
+        return Err(Error::new(format!("{name} out of range")));
+    }
+    Ok(Value::Int(r as i64))
+}
+
+/// Text read as a boolean, as PostgreSQL's boolean input reads it.
+fn boolean_of(t: &str) -> Result<Value> {
+    super::question::truth(t)
+        .map(Value::Bool)
+        .ok_or_else(|| Error::new(format!("invalid input syntax for type boolean: \"{t}\"")))
+}
+
+/// An arithmetic operator on two numbers, as PostgreSQL's integer and numeric operators compute
+/// it: two integers to an integer, any numeric to a numeric, at the scales numeric.c gives a sum, a
+/// difference, a product, a quotient and a remainder.
+pub(super) fn arith(op: &BinaryOperator, a: &Value, b: &Value) -> Result<Value> {
+    use BinaryOperator as B;
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
     }
-    let (Some((x, sx)), Some((y, sy))) = (a.numeric(), b.numeric()) else {
-        return Err(Error::new(format!("{a:?} and {b:?} are not numbers")));
-    };
-    let s = sx.max(sy);
-    let r = op(Value::at_scale(x, sx, s), Value::at_scale(y, sy, s))
-        .ok_or_else(|| Error::new("a number out of range, or divided by zero"))?;
-    Ok(match (a, b) {
-        (Value::Int(_), Value::Int(_)) => {
-            Value::Int(i64::try_from(r).map_err(|_| Error::new("bigint out of range"))?)
+    if let (&Value::Int(x), &Value::Int(y)) = (a, b) {
+        if matches!(op, B::Divide | B::Modulo) && y == 0 {
+            return Err(Error::new("division by zero"));
         }
-        _ => Value::Num(r, s),
-    })
+        let r = match op {
+            B::Plus => x.checked_add(y),
+            B::Minus => x.checked_sub(y),
+            B::Multiply => x.checked_mul(y),
+            B::Divide => x.checked_div(y),
+            // As int8mod gives it, by -1 always 0.
+            _ if y == -1 => Some(0),
+            _ => x.checked_rem(y),
+        };
+        return r
+            .map(Value::Int)
+            .ok_or_else(|| Error::new("bigint out of range"));
+    }
+    if let (Some((x, sx)), Some((y, sy))) = (a.numeric(), b.numeric()) {
+        let s = sx.max(sy);
+        let aligned = || {
+            Some((
+                Value::at_scale_checked(x, sx, s)?,
+                Value::at_scale_checked(y, sy, s)?,
+            ))
+        };
+        let fast = match op {
+            B::Plus => aligned()
+                .and_then(|(p, q)| p.checked_add(q))
+                .map(|r| (r, s)),
+            B::Minus => aligned()
+                .and_then(|(p, q)| p.checked_sub(q))
+                .map(|r| (r, s)),
+            B::Modulo if y != 0 => aligned()
+                .and_then(|(p, q)| p.checked_rem(q))
+                .map(|r| (r, s)),
+            B::Multiply if sx + sy <= crate::numeric::DSCALE_MAX => {
+                x.checked_mul(y).map(|r| (r, sx + sy))
+            }
+            _ => None,
+        };
+        if let Some((r, s)) = fast {
+            return Ok(Value::Num(r, s));
+        }
+    }
+    let (Some(x), Some(y)) = (a.to_numeric(), b.to_numeric()) else {
+        return Err(Error::new(format!(
+            "operator does not exist: {} {op} {}",
+            kind_name(a),
+            kind_name(b)
+        )));
+    };
+    Ok(Value::of_numeric(match op {
+        B::Plus => x.add(&y),
+        B::Minus => x.sub(&y),
+        B::Multiply => x.mul(&y),
+        B::Divide => x.div(&y),
+        _ => x.rem(&y),
+    }?))
 }
 
 fn truth(v: &Value) -> Result<Option<bool>> {
     match v {
-        Value::Null => Ok(None),
+        v if v.is_null() => Ok(None),
         Value::Bool(b) => Ok(Some(*b)),
         other => Err(Error::new(format!("{other:?} is not a truth"))),
+    }
+}
+
+/// The type a quoted literal beside a scalar of type `ty` is read as: an oid beside a reg* type,
+/// whose comparisons are oid's; else `ty`.
+fn literal_type(ty: ColumnType) -> ColumnType {
+    if ty.is_oid() {
+        ColumnType::Oid
+    } else {
+        // A time type's literal takes its type without the column's precision.
+        super::clock::base(ty)
+    }
+}
+
+/// Whether a type is a composite or a table's row type.
+fn is_record(ty: ColumnType) -> bool {
+    matches!(ty, ColumnType::Composed(r) if matches!(r.def(), crate::composed::Composed::Record { .. }))
+}
+
+/// A composed value read from its text by its type's input.
+pub(super) fn composed_value(ty: ColumnType, t: &str) -> Result<Value> {
+    Ok(match crate::composed::scalar_in(ty, t)? {
+        crate::read::statement::Datum::Compound(c) => Value::Composed(ty, c),
+        d => super::fill::value_of(&d, ty),
+    })
+}
+
+/// A string type without its length: the type a literal beside one is read as.
+fn unbounded(ty: ColumnType) -> ColumnType {
+    match ty {
+        ColumnType::Bpchar(_) => ColumnType::Bpchar(None),
+        other => other,
+    }
+}
+
+/// Two values compared, a quoted literal beside a boolean, a uuid or a numeric read as one, as
+/// PostgreSQL gives its unknown type the other side's.
+fn beside(x: Value, y: Value, left: &Expr, right: &Expr) -> Result<(Value, Value)> {
+    let quoted = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, SqlValue::SingleQuotedString(_)));
+    Ok(match (&x, &y) {
+        (Value::Bool(_), Value::Text(t)) if quoted(right) => {
+            let t = boolean_of(t)?;
+            (x, t)
+        }
+        (Value::Text(t), Value::Bool(_)) if quoted(left) => (boolean_of(t)?, y),
+        (Value::Uuid(_), Value::Text(t)) if quoted(right) => {
+            let t = Value::Uuid(crate::scalars::uuid_parse(t)?);
+            (x, t)
+        }
+        (Value::Text(t), Value::Uuid(_)) if quoted(left) => {
+            (Value::Uuid(crate::scalars::uuid_parse(t)?), y)
+        }
+        // A quoted literal beside a numeric is read as numeric_in reads it.
+        (Value::Num(..) | Value::Numeric(_), Value::Text(t)) if quoted(right) => {
+            let t = Value::of_numeric(Numeric::parse(t)?);
+            (x, t)
+        }
+        (Value::Text(t), Value::Num(..) | Value::Numeric(_)) if quoted(left) => {
+            (Value::of_numeric(Numeric::parse(t)?), y)
+        }
+        (Value::Real(_) | Value::Double(_), Value::Text(t)) if quoted(right) => {
+            let t = float_cast(Value::Text(t.clone()), matches!(x, Value::Double(_)))?;
+            (x, t)
+        }
+        (Value::Text(t), Value::Real(_) | Value::Double(_)) if quoted(left) => (
+            float_cast(Value::Text(t.clone()), matches!(y, Value::Double(_)))?,
+            y,
+        ),
+        (Value::Composed(ty, _), Value::Text(_)) if quoted(right) && is_record(*ty) => {
+            return Err(Error::new(
+                "input of anonymous composite types is not implemented",
+            ))
+        }
+        (Value::Text(_), Value::Composed(ty, _)) if quoted(left) && is_record(*ty) => {
+            return Err(Error::new(
+                "input of anonymous composite types is not implemented",
+            ))
+        }
+        (Value::Composed(ty, _), Value::Text(t)) if quoted(right) => {
+            let t = composed_value(*ty, t)?;
+            (x, t)
+        }
+        (Value::Text(t), Value::Composed(ty, _)) if quoted(left) => (composed_value(*ty, t)?, y),
+        (Value::Scalar(ty, _), Value::Text(t)) if quoted(right) => {
+            let ty = literal_type(*ty);
+            let t = Value::Scalar(ty, crate::scalars::scalar_parse(ty, t)?);
+            (x, t)
+        }
+        (Value::Text(t), Value::Scalar(ty, _)) if quoted(left) => {
+            let ty = literal_type(*ty);
+            (Value::Scalar(ty, crate::scalars::scalar_parse(ty, t)?), y)
+        }
+        // A quoted literal beside bytea, a bpchar, a name or a bit string is read by that type's
+        // input.
+        (Value::Bytes(_), Value::Text(t)) if quoted(right) => {
+            let t = Value::Bytes(crate::strings::bytea_in(t)?);
+            (x, t)
+        }
+        (Value::Text(t), Value::Bytes(_)) if quoted(left) => {
+            (Value::Bytes(crate::strings::bytea_in(t)?), y)
+        }
+        (Value::Str(ty, _), Value::Text(t)) if quoted(right) => {
+            let t = string_cast(Value::Text(t.clone()), unbounded(*ty), false)?;
+            (x, t)
+        }
+        (Value::Text(t), Value::Str(ty, _)) if quoted(left) => (
+            string_cast(Value::Text(t.clone()), unbounded(*ty), false)?,
+            y,
+        ),
+        // Beside a geometric value, by its type's input.
+        (Value::Geometric(g), Value::Text(t)) if quoted(right) => {
+            let t = Value::Geometric(crate::geo::geo_in(g.kind(), t)?);
+            (x, t)
+        }
+        (Value::Text(t), Value::Geometric(g)) if quoted(left) => {
+            (Value::Geometric(crate::geo::geo_in(g.kind(), t)?), y)
+        }
+        // Beside a value held as its text, by its type's input; beside a node tree, as text.
+        (Value::Typed(ColumnType::Textual(ty), _), Value::Text(t)) if quoted(right) => {
+            let ty = ty.literal_type();
+            let t = Value::Typed(ColumnType::Textual(ty), crate::textual::text_in(ty, t)?);
+            (x, t)
+        }
+        (Value::Text(t), Value::Typed(ColumnType::Textual(ty), _)) if quoted(left) => (
+            Value::Typed(
+                ColumnType::Textual(ty.literal_type()),
+                crate::textual::text_in(ty.literal_type(), t)?,
+            ),
+            y,
+        ),
+        (Value::Bits(..), Value::Text(t)) if quoted(right) => {
+            let t = bits_cast(Value::Text(t.clone()), ColumnType::Varbit(None), false)?;
+            (x, t)
+        }
+        (Value::Text(t), Value::Bits(..)) if quoted(left) => (
+            bits_cast(Value::Text(t.clone()), ColumnType::Varbit(None), false)?,
+            y,
+        ),
+        // A quoted literal beside an integer is read by the integer's input.
+        (Value::Int(_), Value::Text(t)) if quoted(right) => {
+            (x.clone(), Value::Int(crate::composed::int_in(t, 64)?))
+        }
+        (Value::Text(t), Value::Int(_)) if quoted(left) => {
+            (Value::Int(crate::composed::int_in(t, 64)?), y.clone())
+        }
+        (Value::Interval(_), Value::Text(t)) if quoted(right) => {
+            let t = super::clock::cast(Value::Text(t.clone()), literal_interval())?;
+            (x, t)
+        }
+        (Value::Text(t), Value::Interval(_)) if quoted(left) => (
+            super::clock::cast(Value::Text(t.clone()), literal_interval())?,
+            y,
+        ),
+        // A date beside an integer is added to or taken from, its integer kept.
+        (Value::Scalar(..), Value::Int(_)) if super::clock::time_of(&x).is_some() => (x, y),
+        (Value::Int(_), Value::Scalar(..)) if super::clock::time_of(&y).is_some() => (x, y),
+        (Value::Scalar(..), Value::Int(_)) => {
+            let y = integer_beside(&x, y)?;
+            (x, y)
+        }
+        // xid's comparisons with an integer take it on their right only.
+        (Value::Int(_), Value::Scalar(ColumnType::Xid, _)) => {
+            return Err(Error::new("operator does not exist: integer = xid"))
+        }
+        (Value::Int(_), Value::Scalar(..)) => {
+            let x = integer_beside(&y, x)?;
+            (x, y)
+        }
+        _ => (x, y),
+    })
+}
+
+/// The interval a quoted literal beside an interval is read as.
+fn literal_interval() -> ColumnType {
+    ColumnType::Interval {
+        range: crate::times::INTERVAL_FULL_RANGE,
+        precision: None,
     }
 }
 
@@ -418,9 +2885,24 @@ fn eval(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Result<V
             row[frame.find(q.as_deref(), &n)?].clone()
         }
         Expr::Nested(x) => ev(x)?,
+        // Every collation the snail holds orders text by its bytes: a COLLATE changes no value.
+        Expr::Collate { expr, collation } => {
+            frame
+                .casings
+                .named(&crate::catalog::object_name(collation))?;
+            ev(expr)?
+        }
         Expr::Value(v) => match &v.value {
             SqlValue::Number(s, _) => numeric_literal(s)?,
-            SqlValue::SingleQuotedString(s) => Value::Text(s.clone()),
+            SqlValue::SingleQuotedString(s) | SqlValue::EscapedStringLiteral(s) => {
+                Value::Text(s.clone())
+            }
+            // A bit-string constant is a bit of its own length.
+            SqlValue::SingleQuotedByteStringLiteral(_) | SqlValue::HexStringLiteral(_) => {
+                let s = super::question::bit_literal(e).unwrap();
+                let k = crate::strings::bits_parse(&s, None, false)?;
+                Value::Bits(ColumnType::Bit(crate::strings::bits_of_key(&k).0), k)
+            }
             SqlValue::Null => Value::Null,
             SqlValue::Boolean(b) => Value::Bool(*b),
             SqlValue::Placeholder(p) => {
@@ -438,23 +2920,173 @@ fn eval(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Result<V
             }
             other => return Err(Error::new(format!("the literal {other} is not read"))),
         },
+        // An ARRAY cast to an array type takes that type, each element cast to its element type.
         Expr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
             expr,
             data_type,
             ..
-        } => cast(ev(expr)?, data_type)?,
+        } if matches!(expr.as_ref(), Expr::Array(_))
+            && crate::composed::resolve(data_type)
+                .is_some_and(|t| super::typed::element_of(t).is_some()) =>
+        {
+            let Expr::Array(a) = expr.as_ref() else {
+                unreachable!()
+            };
+            let ty = crate::composed::resolve(data_type).unwrap();
+            array_cast(a, ty, data_type, row, frame, computed)?
+        }
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type,
+            ..
+        } => cast(
+            ev(expr)?,
+            data_type,
+            frame.release,
+            frame.casings.monetary(),
+            quoted(expr),
+        )?,
+        Expr::Array(a) => {
+            let ty = frame
+                .type_of(e)
+                .ok_or_else(|| Error::new("cannot determine type of empty array"))?;
+            let values = a
+                .elem
+                .iter()
+                .map(|x| Ok((ev(x)?, quoted(x))))
+                .collect::<Result<Vec<_>>>()?;
+            array_value(ty, values, holds_arrays(a, frame))?
+        }
+        // An interval written as `interval '…'` with no fields named, read by its input.
+        Expr::Interval(i)
+            if i.leading_field.is_none()
+                && i.last_field.is_none()
+                && i.leading_precision.is_none()
+                && i.fractional_seconds_precision.is_none() =>
+        {
+            match ev(&i.value)? {
+                Value::Null => Value::Null,
+                Value::Text(s) => Value::Interval(crate::times::interval_in(
+                    &s,
+                    crate::times::INTERVAL_FULL_RANGE,
+                    None,
+                )?),
+                _ => return Err(Error::new(format!("{e} is not read"))),
+            }
+        }
+        // A constant written after its type is read as that type's input reads it.
+        Expr::TypedString(t) => match t.value.value.clone().into_string() {
+            Some(s) => cast(
+                Value::Text(s),
+                &t.data_type,
+                frame.release,
+                frame.casings.monetary(),
+                true,
+            )?,
+            None => return Err(Error::new(format!("{e} is not read"))),
+        },
+        // A number written with its minus is one constant, as PostgreSQL's grammar folds it.
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } if matches!(expr.as_ref(), Expr::Value(v) if matches!(v.value, SqlValue::Number(..))) => {
+            let Expr::Value(v) = expr.as_ref() else {
+                unreachable!()
+            };
+            let SqlValue::Number(s, _) = &v.value else {
+                unreachable!()
+            };
+            numeric_literal(&format!("-{s}"))?
+        }
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
         } => match ev(expr)? {
             Value::Null => Value::Null,
-            Value::Int(x) => Value::Int(
-                x.checked_neg()
-                    .ok_or_else(|| Error::new("bigint out of range"))?,
-            ),
+            Value::Int(x) => frame.held(
+                e,
+                Value::Int(
+                    x.checked_neg()
+                        .ok_or_else(|| Error::new("bigint out of range"))?,
+                ),
+            )?,
             Value::Num(m, s) => Value::Num(-m, s),
+            Value::Numeric(n) => Value::Numeric(n.neg()),
+            Value::Real(f) => Value::Real(-f),
+            Value::Double(d) => Value::Double(-d),
+            other @ Value::Interval(_) => super::clock::negate(&other)?.unwrap_or(Value::Null),
             other => return Err(Error::new(format!("-{other:?} is not a number"))),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::BitwiseNot,
+            expr,
+        } => match ev(expr)? {
+            Value::Null => Value::Null,
+            Value::Bits(_, k) => {
+                let k = crate::strings::bits_not(&k);
+                Value::Bits(ColumnType::Bit(crate::strings::bits_of_key(&k).0), k)
+            }
+            Value::Scalar(t, k) if t.fixed_bytes().is_some() => {
+                let bits = t.unsigned_bits();
+                let v = !crate::scalars::unsigned_of(k, bits) & (u64::MAX >> (64 - bits));
+                Value::Scalar(t, crate::scalars::unsigned_key(v, bits))
+            }
+            // An inet's or a cidr's bits inverted, an inet.
+            Value::Typed(ColumnType::Textual(t), s) if t.is_network() => Value::Typed(
+                ColumnType::Textual(crate::textual::Textual::Inet),
+                crate::inet::inet_not(&s)?,
+            ),
+            other => return Err(Error::new(format!("~{other:?} is not read"))),
+        },
+        // A geometric value's prefix operators.
+        Expr::UnaryOp {
+            op:
+                op @ (UnaryOperator::AtDashAt
+                | UnaryOperator::Hash
+                | UnaryOperator::DoubleAt
+                | UnaryOperator::QuestionDash
+                | UnaryOperator::QuestionPipe),
+            expr,
+        } => match ev(expr)? {
+            Value::Null => Value::Null,
+            Value::Geometric(g) => match crate::geo::geo_unary(&op.to_string(), &g) {
+                Some(v) => of_geo(v?),
+                None => {
+                    return Err(Error::new(format!(
+                        "operator does not exist: {op} {}",
+                        g.kind().name()
+                    )))
+                }
+            },
+            other => {
+                return Err(Error::new(format!(
+                    "operator does not exist: {op} {}",
+                    kind_name(&other)
+                )))
+            }
+        },
+        // A tsquery negated, a quoted literal read as one.
+        Expr::UnaryOp {
+            op: UnaryOperator::PGPrefixFactorial,
+            expr,
+        } => match ev(expr)? {
+            Value::Null => Value::Null,
+            Value::Typed(ColumnType::Textual(crate::textual::Textual::Tsquery), s) => Value::Typed(
+                ColumnType::Textual(crate::textual::Textual::Tsquery),
+                crate::tsearch::tsquery_not(&s)?,
+            ),
+            Value::Text(t) if quoted(expr) => Value::Typed(
+                ColumnType::Textual(crate::textual::Textual::Tsquery),
+                crate::tsearch::tsquery_not(&crate::tsearch::tsquery_in(&t)?)?,
+            ),
+            other => {
+                return Err(Error::new(format!(
+                    "operator does not exist: !! {}",
+                    kind_name(&other)
+                )))
+            }
         },
         Expr::UnaryOp {
             op: UnaryOperator::Not,
@@ -463,13 +3095,245 @@ fn eval(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Result<V
             None => Value::Null,
             Some(b) => Value::Bool(!b),
         },
-        Expr::IsNull(x) => Value::Bool(ev(x)?.is_null()),
-        Expr::IsNotNull(x) => Value::Bool(!ev(x)?.is_null()),
+        Expr::Like {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char,
+        }
+        | Expr::ILike {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char,
+        } => {
+            let escape = match escape_char {
+                None => Some('\\'),
+                Some(x) => match ev(x)? {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Text(t) => crate::strings::like_escape(&t)?,
+                    other => {
+                        return Err(Error::new(format!(
+                            "an ESCAPE of {} is not read",
+                            kind_name(&other)
+                        )))
+                    }
+                },
+            };
+            let (v, p) = (ev(expr)?, ev(pattern)?);
+            let v = written_beside(frame, expr, v, pattern);
+            if v.is_null() || p.is_null() {
+                return Ok(Value::Null);
+            }
+            // A quoted pattern beside bytea is read as bytea.
+            let p = match (&v, p) {
+                (Value::Bytes(_), Value::Text(t)) if quoted(pattern) => {
+                    Value::Bytes(crate::strings::bytea_in(&t)?)
+                }
+                (_, p) => p,
+            };
+            // Under the collation the text and the pattern settle.
+            let ilike = match e {
+                Expr::ILike { .. } => {
+                    Some(frame.casings.input(e, "ILIKE")?.unwrap_or(Casing::Libc))
+                }
+                _ => None,
+            };
+            let under = frame.casings.compared(e, "LIKE")?;
+            Value::Bool(like_of(&v, &p, escape, ilike, under)? != *negated)
+        }
+        // `a SIMILAR TO b [ESCAPE c]` is `a ~ similar_to_escape(b [, c])`, as PostgreSQL's grammar
+        // writes it; NOT SIMILAR TO, `!~`.
+        Expr::SimilarTo {
+            negated,
+            expr,
+            pattern,
+            escape_char,
+        } => {
+            let mut args = vec![ev(pattern)?];
+            if let Some(c) = escape_char {
+                args.push(ev(c)?);
+            }
+            let p = super::calls::regexps("similar_to_escape", &args, Casing::Libc)?
+                .unwrap_or(Value::Null);
+            let s = written_beside(frame, expr, ev(expr)?, pattern);
+            let casing = regex_casing(frame, e, &[&s, &p])?;
+            let op = if *negated {
+                BinaryOperator::PGRegexNotMatch
+            } else {
+                BinaryOperator::PGRegexMatch
+            };
+            regex_match(&s, &p, &op, false, *negated, casing)?
+        }
+        Expr::AnyOp {
+            left,
+            compare_op,
+            right,
+            ..
+        } => any_all(compare_op, ev(left)?, ev(right)?, left, true)?,
+        Expr::AllOp {
+            left,
+            compare_op,
+            right,
+        } => any_all(compare_op, ev(left)?, ev(right)?, left, false)?,
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            use sqlparser::ast::{AccessExpr, Subscript};
+            let mut v = ev(root)?;
+            let mut at: Vec<i64> = Vec::new();
+            // Each subscript's lower and upper where any is a slice: a lone subscript the upper,
+            // its lower 1.
+            let mut slices: Vec<(Option<i64>, Option<i64>)> = Vec::new();
+            let mut sliced = false;
+            // A subscript as an integer of 32 bits; none where it is NULL.
+            let int = |e: &Expr| -> Result<Option<i64>> {
+                match ev(e)? {
+                    Value::Int(i) if i32::try_from(i).is_ok() => Ok(Some(i)),
+                    Value::Int(_) => Err(Error::new("integer out of range")),
+                    Value::Null => Ok(None),
+                    other => Err(Error::new(format!(
+                        "array subscript must have type integer, not {}",
+                        kind_name(&other)
+                    ))),
+                }
+            };
+            for a in access_chain {
+                match a {
+                    AccessExpr::Subscript(Subscript::Index { index }) => match int(index)? {
+                        Some(i) => {
+                            at.push(i);
+                            slices.push((Some(1), Some(i)));
+                        }
+                        None => return Ok(Value::Null),
+                    },
+                    AccessExpr::Subscript(Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride,
+                    }) => {
+                        if stride.is_some() {
+                            return Err(Error::new(
+                                "an array slice's stride is not read: PostgreSQL has none",
+                            ));
+                        }
+                        let bound = |b: &Option<Expr>| -> Result<Option<Option<i64>>> {
+                            match b {
+                                None => Ok(Some(None)),
+                                Some(e) => Ok(int(e)?.map(Some)),
+                            }
+                        };
+                        let (Some(l), Some(u)) = (bound(lower_bound)?, bound(upper_bound)?) else {
+                            return Ok(Value::Null);
+                        };
+                        sliced = true;
+                        at.push(0);
+                        slices.push((l, u));
+                    }
+                    AccessExpr::Dot(Expr::Identifier(i)) if at.is_empty() => {
+                        v = match v {
+                            Value::Null => Value::Null,
+                            Value::Composed(ty, c) => {
+                                let (fty, item) = crate::composed::field(ty, &c.item, &crate::catalog::ident(i))?;
+                                part_value(fty, &item)
+                            }
+                            other => return Err(Error::new(format!("column notation .{} applied to type {}, which is not a composite type", i.value, kind_name(&other)))),
+                        };
+                    }
+                    other => return Err(Error::new(format!("{other} is not read"))),
+                }
+            }
+            if at.len() > 6 {
+                return Err(Error::new(format!(
+                    "number of array dimensions ({}) exceeds the maximum allowed (6)",
+                    at.len()
+                )));
+            }
+            if !at.is_empty() {
+                v = match v {
+                    Value::Null => Value::Null,
+                    Value::Composed(ty, c) => match ty {
+                        ColumnType::Composed(r) => match r.def() {
+                            crate::composed::Composed::Array { .. } if sliced => Value::Composed(
+                                ty,
+                                std::sync::Arc::new(crate::composed::Compound::new(
+                                    ty,
+                                    crate::composed::slice(&c.item, &slices),
+                                )),
+                            ),
+                            crate::composed::Composed::Array { element, .. } => {
+                                part_value(*element, &crate::composed::subscript(&c.item, &at))
+                            }
+                            _ => {
+                                return Err(Error::new(format!(
+                                "cannot subscript type {} because it does not support subscripting",
+                                ty.pg_name()
+                            )))
+                            }
+                        },
+                        _ => unreachable!(),
+                    },
+                    other => {
+                        return Err(Error::new(format!(
+                            "cannot subscript type {} because it does not support subscripting",
+                            kind_name(&other)
+                        )))
+                    }
+                };
+            }
+            v
+        }
+        // True where some value of the list equals it, else NULL where it or a value is NULL.
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let v = ev(expr)?;
+            if v.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut unknown = false;
+            for x in list {
+                let (a, b) = beside(written_beside(frame, expr, v.clone(), x), ev(x)?, expr, x)?;
+                // Each value compared under the collation the list settles, a NULL under none.
+                let under = match b.is_null() {
+                    true => None,
+                    false => frame.casings.compared(e, "string comparison")?,
+                };
+                match compare_under(under, &a, &b)? {
+                    Some(Ordering::Equal) => return Ok(Value::Bool(!*negated)),
+                    None => unknown = true,
+                    Some(_) => {}
+                }
+            }
+            if unknown {
+                Value::Null
+            } else {
+                Value::Bool(*negated)
+            }
+        }
+        Expr::IsNull(x) => Value::Bool(null_test(&ev(x)?, false)),
+        Expr::IsNotNull(x) => Value::Bool(null_test(&ev(x)?, true)),
+        // A truth tested is never NULL: an unknown truth is neither true nor false.
+        Expr::IsTrue(x) => Value::Bool(truth(&ev(x)?)? == Some(true)),
+        Expr::IsNotTrue(x) => Value::Bool(truth(&ev(x)?)? != Some(true)),
+        Expr::IsFalse(x) => Value::Bool(truth(&ev(x)?)? == Some(false)),
+        Expr::IsNotFalse(x) => Value::Bool(truth(&ev(x)?)? != Some(false)),
+        Expr::IsUnknown(x) => Value::Bool(truth(&ev(x)?)?.is_none()),
+        Expr::IsNotUnknown(x) => Value::Bool(truth(&ev(x)?)?.is_some()),
         Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
-            let (x, y) = (ev(a)?, ev(b)?);
+            let (x, y) = (
+                written_beside(frame, a, ev(a)?, b),
+                written_beside(frame, b, ev(b)?, a),
+            );
+            let (x, y) = beside(x, y, a, b)?;
             let same = match (x.is_null(), y.is_null()) {
                 (true, true) => true,
-                (false, false) => compare(&x, &y)? == Some(Ordering::Equal),
+                (false, false) => {
+                    compare_under(frame.casings.compared(e, "string comparison")?, &x, &y)?
+                        == Some(Ordering::Equal)
+                }
                 _ => false,
             };
             Value::Bool(same == matches!(e, Expr::IsNotDistinctFrom(..)))
@@ -486,29 +3350,141 @@ fn eval(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Result<V
                         _ => Value::Null,
                     });
                 }
+                BinaryOperator::Overlaps => {
+                    let (Expr::Tuple(a), Expr::Tuple(b)) = (left.as_ref(), right.as_ref()) else {
+                        return Err(Error::new(format!("{e}: OVERLAPS reads two pairs")));
+                    };
+                    let ([s1, e1], [s2, e2]) = (a.as_slice(), b.as_slice()) else {
+                        return Err(Error::new(format!("{e}: OVERLAPS reads two pairs")));
+                    };
+                    return super::calls::overlaps([ev(s1)?, ev(e1)?, ev(s2)?, ev(e2)?], frame.now);
+                }
+                BinaryOperator::PGRegexMatch
+                | BinaryOperator::PGRegexIMatch
+                | BinaryOperator::PGRegexNotMatch
+                | BinaryOperator::PGRegexNotIMatch => {
+                    let icase = matches!(
+                        op,
+                        BinaryOperator::PGRegexIMatch | BinaryOperator::PGRegexNotIMatch
+                    );
+                    let not = matches!(
+                        op,
+                        BinaryOperator::PGRegexNotMatch | BinaryOperator::PGRegexNotIMatch
+                    );
+                    let (s, p) = (ev(left)?, ev(right)?);
+                    let s = written_beside(frame, left, s, right);
+                    let casing = regex_casing(frame, e, &[&s, &p])?;
+                    return regex_match(&s, &p, op, icase, not, casing);
+                }
                 _ => {}
             }
-            let (x, y) = (ev(left)?, ev(right)?);
+            let x = ev(left)?;
+            // An ARRAY of values beside a json document, or a NULL, as the text of a text[].
+            let y = match right.as_ref() {
+                Expr::Array(a)
+                    if x.is_null()
+                        && matches!(op.to_string().as_str(), "#>" | "#>>" | "?|" | "?&" | "#-")
+                        || matches!(
+                            x,
+                            Value::Typed(
+                                ColumnType::Textual(
+                                    crate::textual::Textual::Json | crate::textual::Textual::Jsonb
+                                ),
+                                _
+                            )
+                        ) =>
+                {
+                    Value::Text(crate::textual::text_array_out(
+                        &a.elem
+                            .iter()
+                            .map(|e| ev(e).map(|v| v.text()))
+                            .collect::<Result<Vec<_>>>()?,
+                    ))
+                }
+                e => ev(e)?,
+            };
+            let (x, y) = (
+                written_beside(frame, left, x, right),
+                written_beside(frame, right, y, left),
+            );
+            let typed = [frame.type_of(left), frame.type_of(right)];
+            if let Some(v) = composed_op(op, &x, &y, left, right, typed)? {
+                return Ok(v);
+            }
+            if let Some(v) = geo_op(op, &x, &y, left, right)? {
+                return Ok(v);
+            }
+            // An operator on a type held as its text reads a literal beside it as the operator
+            // takes it.
+            if let Some(v) = typed_op(op, &x, &y, left, right)? {
+                return Ok(v);
+            }
+            // `||` beside a type held as its text with none of its own reads a literal as text.
+            let as_text = *op == BinaryOperator::StringConcat
+                && (matches!(x, Value::Typed(..)) || matches!(y, Value::Typed(..)));
+            let (x, y) = if as_text {
+                (x, y)
+            } else {
+                beside(x, y, left, right)?
+            };
+            if let Some(v) = string_op(op, &x, &y)? {
+                return Ok(v);
+            }
+            if matches!(
+                op,
+                BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+                    | BinaryOperator::BitwiseAnd
+                    | BinaryOperator::BitwiseOr
+            ) {
+                // Each of these operators is strict: over a NULL it is NULL.
+                if x.is_null() || y.is_null() {
+                    return Ok(Value::Null);
+                }
+                if let Some(v) = super::clock::arith(op, &x, &y)? {
+                    return Ok(v);
+                }
+                if let Some(v) = float_arith(op, &x, &y)? {
+                    return Ok(v);
+                }
+                if let Some(v) = scalar_arith(op, &x, &y)? {
+                    return Ok(v);
+                }
+            } else {
+                compared(op, &x, &y)?;
+            }
             match op {
-                BinaryOperator::Plus => numeric_op(&x, &y, i128::checked_add)?,
-                BinaryOperator::Minus => numeric_op(&x, &y, i128::checked_sub)?,
-                BinaryOperator::Modulo => numeric_op(&x, &y, i128::checked_rem)?,
+                BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo => frame.held(e, arith(op, &x, &y)?)?,
                 BinaryOperator::Eq
                 | BinaryOperator::NotEq
                 | BinaryOperator::Lt
                 | BinaryOperator::LtEq
                 | BinaryOperator::Gt
-                | BinaryOperator::GtEq => match compare(&x, &y)? {
-                    None => Value::Null,
-                    Some(o) => Value::Bool(match op {
-                        BinaryOperator::Eq => o == Ordering::Equal,
-                        BinaryOperator::NotEq => o != Ordering::Equal,
-                        BinaryOperator::Lt => o == Ordering::Less,
-                        BinaryOperator::LtEq => o != Ordering::Greater,
-                        BinaryOperator::Gt => o == Ordering::Greater,
-                        _ => o != Ordering::Less,
-                    }),
-                },
+                | BinaryOperator::GtEq => {
+                    // A NULL is compared under no collation.
+                    let under = match x.is_null() || y.is_null() {
+                        true => None,
+                        false => frame.casings.compared(e, "string comparison")?,
+                    };
+                    match compare_under(under, &x, &y)? {
+                        None => Value::Null,
+                        Some(o) => Value::Bool(match op {
+                            BinaryOperator::Eq => o == Ordering::Equal,
+                            BinaryOperator::NotEq => o != Ordering::Equal,
+                            BinaryOperator::Lt => o == Ordering::Less,
+                            BinaryOperator::LtEq => o != Ordering::Greater,
+                            BinaryOperator::Gt => o == Ordering::Greater,
+                            _ => o != Ordering::Less,
+                        }),
+                    }
+                }
                 other => return Err(Error::new(format!("the operator {other} is not read"))),
             }
         }
@@ -528,21 +3504,295 @@ fn eval(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Result<V
                 None => Value::Null,
             }
         }
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => super::clock::at_zone(ev(timestamp)?, ev(time_zone)?)?,
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            shorthand,
+            ..
+        } => {
+            // Its form as PostgreSQL resolves it by its arguments' types: a string of text from a
+            // text is substring(text, text), by a POSIX pattern, and with a text for its end too
+            // substring(text, text, text), by a SIMILAR one; else a form of integers, a quoted
+            // literal read as an integer. `SUBSTRING(s FOR e)` is substring(s, 1, e::int4) (gram.y,
+            // substr_list), and SUBSTR a function of integers alone.
+            let string = ev(expr)?;
+            let parts: Vec<(Value, &Expr)> = [substring_from, substring_for]
+                .into_iter()
+                .flatten()
+                .map(|x| Ok((ev(x)?, x.as_ref())))
+                .collect::<Result<_>>()?;
+            let texty = |v: &Value| matches!(v, Value::Text(_) | Value::Str(..));
+            let named = |v: &Value, x: &Expr| {
+                if quoted(x) {
+                    "unknown".to_string()
+                } else {
+                    kind_name(v)
+                }
+            };
+            let missing = || {
+                let types: Vec<String> = std::iter::once(named(&string, expr))
+                    .chain(parts.iter().map(|(v, x)| named(v, x)))
+                    .collect();
+                Error::new(format!(
+                    "function {}({}) does not exist",
+                    if *shorthand {
+                        "substr"
+                    } else {
+                        "pg_catalog.substring"
+                    },
+                    types.join(", ")
+                ))
+            };
+            let of_text = matches!(string, Value::Text(_) | Value::Str(..) | Value::Null);
+            let integral = |v: &Value| matches!(v, Value::Int(x) if i32::try_from(*x).is_ok());
+            let by_pattern = !*shorthand
+                && of_text
+                && substring_from.is_some()
+                && parts.iter().all(|(v, _)| texty(v) || v.is_null())
+                && parts.iter().any(|(v, _)| texty(v));
+            if !by_pattern {
+                let held = matches!(
+                    string,
+                    Value::Text(_)
+                        | Value::Str(..)
+                        | Value::Null
+                        | Value::Bytes(_)
+                        | Value::Bits(..)
+                );
+                if !held || (matches!(string, Value::Bits(..)) && *shorthand) {
+                    return Err(missing());
+                }
+                // Each argument as an integer: a quoted literal read as int4 reads it, and FOR
+                // alone cast to int4.
+                let alone = substring_from.is_none();
+                let mut args = vec![string.clone()];
+                if alone {
+                    args.push(Value::Int(1));
+                }
+                for (v, x) in &parts {
+                    args.push(match v {
+                        Value::Null => Value::Null,
+                        v if integral(v) => v.clone(),
+                        Value::Text(t) | Value::Str(_, t) if quoted(x) || alone => {
+                            Value::Int(crate::composed::int_in(t, 32)?)
+                        }
+                        Value::Bool(b) if alone => Value::Int(i64::from(*b)),
+                        v if alone => cast(
+                            v.clone(),
+                            &sqlparser::ast::DataType::Int4(None),
+                            frame.release,
+                            frame.casings.monetary(),
+                            false,
+                        )?,
+                        _ => return Err(missing()),
+                    });
+                }
+                // A bit string's, as bitsubstr takes it.
+                let given: Vec<_> = args.iter().map(|v| (v.clone(), false, None)).collect();
+                if let Some(v) = super::rest::call("substring", &given)? {
+                    return Ok(v);
+                }
+                return super::calls::strings("substr", &args, Casing::Libc)?.ok_or_else(missing);
+            }
+            // A pattern alone is a regular expression, under the collation the text and the pattern
+            // settle; with its escape it is SQL's, which PostgreSQL's function of SQL reads under
+            // the database's default whatever its arguments' collations.
+            let casing = match parts.get(1) {
+                Some(_) => Casing::Libc,
+                None => regex_casing(frame, e, &[&string, &parts[0].0])?,
+            };
+            super::calls::substring_by_pattern(
+                &string,
+                &parts[0].0,
+                parts.get(1).map(|(v, _)| v),
+                casing,
+            )?
+        }
+        Expr::Position { expr, r#in } => {
+            let bits = [(ev(r#in)?, false, None), (ev(expr)?, false, None)];
+            if let Some(v) = super::rest::call("position", &bits)? {
+                return Ok(v);
+            }
+            // Under the collation the string and the substring settle.
+            let values = [bits[0].0.clone(), bits[1].0.clone()];
+            let casing = string_casing(frame, e, "position", &values)?;
+            super::calls::substring_search("position", casing)?;
+            let [(s, ..), (sub, ..)] = bits;
+            super::calls::position(s, sub)?
+        }
+        Expr::Trim {
+            expr,
+            trim_where,
+            trim_what,
+            trim_characters,
+        } => {
+            let name = match trim_where {
+                Some(sqlparser::ast::TrimWhereField::Leading) => "ltrim",
+                Some(sqlparser::ast::TrimWhereField::Trailing) => "rtrim",
+                _ => "btrim",
+            };
+            let mut args = vec![ev(expr)?];
+            match (trim_what, trim_characters.as_deref()) {
+                (Some(w), _) => args.push(ev(w)?),
+                (None, Some([c])) => args.push(ev(c)?),
+                (None, None) => {}
+                _ => return Err(Error::new(format!("{e} is not read"))),
+            }
+            super::calls::strings(name, &args, Casing::Libc)?
+                .ok_or_else(|| Error::new(format!("{e} is not read")))?
+        }
+        Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            let (s, t, from) = (ev(expr)?, ev(overlay_what)?, ev(overlay_from)?);
+            let count = overlay_for.as_deref().map(&ev).transpose()?;
+            let given: Vec<_> = [&s, &t, &from]
+                .into_iter()
+                .chain(count.as_ref())
+                .map(|v| (v.clone(), false, None))
+                .collect();
+            if let Some(v) = super::rest::call("overlay", &given)? {
+                return Ok(v);
+            }
+            super::calls::overlay(s, t, from, count)?
+        }
+        Expr::Extract { field, expr, .. } => {
+            let unit = super::calls::field_unit(field);
+            super::calls::extract(&unit, &ev(expr)?)?
+                .ok_or_else(|| Error::new(format!("{e} is not read")))?
+        }
+        Expr::Ceil {
+            expr,
+            field:
+                sqlparser::ast::CeilFloorKind::DateTimeField(sqlparser::ast::DateTimeField::NoDateTime),
+        }
+        | Expr::Floor {
+            expr,
+            field:
+                sqlparser::ast::CeilFloorKind::DateTimeField(sqlparser::ast::DateTimeField::NoDateTime),
+        } => {
+            let name = if matches!(e, Expr::Ceil { .. }) {
+                "ceil"
+            } else {
+                "floor"
+            };
+            super::calls::numbers(name, &[ev(expr)?], &[frame.type_of(expr)], frame.type_of(e))?
+                .ok_or_else(|| Error::new(format!("{e} is not read")))?
+        }
         Expr::Function(f) => {
             let name = function_name(f);
+            if name == "make_interval" {
+                let values = super::calls::named_interval(f, |x| ev(x))?;
+                return Ok(
+                    super::calls::time(&name, &values, frame.type_of(e), frame.now)?
+                        .unwrap_or(Value::Null),
+                );
+            }
             let a = args(f)?;
             match (name.as_str(), a.as_slice()) {
-                ("mod", [x, y]) => numeric_op(&ev(x)?, &ev(y)?, i128::checked_rem)?,
-                ("abs", [x]) => match ev(x)? {
-                    Value::Null => Value::Null,
-                    Value::Int(v) => Value::Int(
-                        v.checked_abs()
-                            .ok_or_else(|| Error::new("bigint out of range"))?,
-                    ),
-                    Value::Num(m, s) => Value::Num(m.abs(), s),
-                    other => return Err(Error::new(format!("abs of {other:?}"))),
-                },
-                _ => return Err(Error::new(format!("{e} is not read"))),
+                // Under the collation its argument carries, the database's default where none.
+                ("upper" | "lower", [x]) => {
+                    match ev(x)? {
+                        Value::Null => Value::Null,
+                        v @ (Value::Text(_) | Value::Str(..)) => Value::Text(crate::strings::case(
+                            std::str::from_utf8(v.string_key().unwrap()).unwrap_or_default(),
+                            name == "upper",
+                            frame
+                                .casings
+                                .input(e, &format!("{name}() function"))?
+                                .unwrap_or(Casing::Libc),
+                        )?),
+                        // A range's or a multirange's bound.
+                        v @ Value::Composed(..) => {
+                            match super::ranges::ranges(&name, &[(v.clone(), false)])? {
+                                Some(b) => b,
+                                None => {
+                                    return Err(Error::new(format!(
+                                        "function {name}({}) does not exist",
+                                        kind_name(&v)
+                                    )))
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(Error::new(format!(
+                                "function {name}({}) does not exist",
+                                kind_name(&other)
+                            )))
+                        }
+                    }
+                }
+                ("timezone", [zone, x]) => super::clock::at_zone(ev(x)?, ev(zone)?)?,
+                _ => {
+                    let values = a.iter().map(|x| ev(x)).collect::<Result<Vec<_>>>()?;
+                    let types: Vec<Option<ColumnType>> =
+                        a.iter().map(|x| frame.type_of(x)).collect();
+                    let given: Vec<(Value, bool)> = values
+                        .iter()
+                        .cloned()
+                        .zip(a.iter().map(|x| quoted(x)))
+                        .collect();
+                    let resolved: Vec<_> = given
+                        .iter()
+                        .cloned()
+                        .zip(&types)
+                        .map(|((v, q), t)| (v, q, *t))
+                        .collect();
+                    if let Some(v) = super::rest::call(&name, &resolved)? {
+                        return Ok(v);
+                    }
+                    if let Some(v) = super::ranges::ranges(&name, &given)? {
+                        return Ok(v);
+                    }
+                    if let Some(v) = super::tsearch::call(&name, &given)? {
+                        return Ok(v);
+                    }
+                    if let Some(v) = super::arrays::arrays(&name, &given, &types)? {
+                        return Ok(v);
+                    }
+                    if let Some(v) = super::json::call(&name, &given)? {
+                        return Ok(v);
+                    }
+                    if let Some(v) =
+                        super::calls::numbers(&name, &values, &types, frame.type_of(e))?
+                    {
+                        return Ok(v);
+                    }
+                    if let Some(v) =
+                        super::calls::time(&name, &values, frame.type_of(e), frame.now)?
+                    {
+                        return Ok(v);
+                    }
+                    // Under the collation its arguments settle.
+                    let casing = string_casing(frame, e, &name, &values)?;
+                    if let Some(v) = super::calls::strings(&name, &values, casing)? {
+                        return Ok(v);
+                    }
+                    if super::calls::is_regexp_function(&name) {
+                        let casing = regex_casing(frame, e, &values.iter().collect::<Vec<_>>())?;
+                        if let Some(v) = super::calls::regexps(&name, &values, casing)? {
+                            return Ok(v);
+                        }
+                    }
+                    if let Some(v) = super::calls::formatting(
+                        &name,
+                        &values,
+                        &types,
+                        frame.casings.monetary().conv(),
+                    )? {
+                        return Ok(v);
+                    }
+                    crate::functions::refuse_server(&name, frame.release)?;
+                    return Err(Error::new(format!("{e} is not read")));
+                }
             }
         }
         other => return Err(Error::new(format!("{other} is not read"))),
@@ -564,6 +3814,109 @@ fn relation<'a>(
     Err(Error::new(format!(
         "{name} is neither a step of the WITH nor the table"
     )))
+}
+
+/// The columns a FROM reads, each under its alias, with their types where known: each relation's
+/// by its name in `typed`.
+fn typed_from(
+    items: &[TableWithJoins],
+    typed: &HashMap<String, (Vec<String>, Vec<Option<ColumnType>>)>,
+    table: &str,
+) -> Vec<super::typed::TypedColumn> {
+    let mut out = Vec::new();
+    for item in items {
+        for t in std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation)) {
+            let TableFactor::Table { name, alias, .. } = t else {
+                continue;
+            };
+            let n = crate::catalog::object_name(name);
+            let of = typed.get(&n).or_else(|| {
+                (table == n || table.rsplit('.').next() == Some(n.as_str()))
+                    .then(|| typed.get(table))
+                    .flatten()
+            });
+            let Some((names, types)) = of else {
+                continue;
+            };
+            let q = alias
+                .as_ref()
+                .map(|a| ident(&a.name))
+                .unwrap_or_else(|| n.rsplit('.').next().unwrap_or(&n).to_string());
+            for (c, t) in names.iter().zip(types) {
+                out.push((Some(q.clone()), c.clone(), *t));
+            }
+        }
+    }
+    out
+}
+
+/// The names a FROM reads the table under: each alias it gives the table, or the table's own.
+fn base_qualifiers(
+    items: &[TableWithJoins],
+    typed: &HashMap<String, (Vec<String>, Vec<Option<ColumnType>>)>,
+    table: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        for t in std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation)) {
+            let TableFactor::Table { name, alias, .. } = t else {
+                continue;
+            };
+            let n = crate::catalog::object_name(name);
+            let base = !typed.contains_key(&n) || n == table;
+            if base && (table == n || table.rsplit('.').next() == Some(n.as_str())) {
+                out.push(
+                    alias
+                        .as_ref()
+                        .map(|a| ident(&a.name))
+                        .unwrap_or_else(|| n.rsplit('.').next().unwrap_or(&n).to_string()),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The columns a FROM reads, each under its alias, with the collation it carries: a step's by its
+/// place among the step's columns, the table's by its name among the table's.
+fn carried_from(
+    items: &[TableWithJoins],
+    typed: &HashMap<String, (Vec<String>, Vec<Option<ColumnType>>)>,
+    relations: &HashMap<String, Vec<(String, super::collate::Carried)>>,
+    table: &str,
+) -> Vec<(Option<String>, String, super::collate::Carried)> {
+    let mut out = Vec::new();
+    for item in items {
+        for t in std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation)) {
+            let TableFactor::Table { name, alias, .. } = t else {
+                continue;
+            };
+            let n = crate::catalog::object_name(name);
+            let key = if typed.contains_key(&n) {
+                n.clone()
+            } else if table == n || table.rsplit('.').next() == Some(n.as_str()) {
+                table.to_string()
+            } else {
+                continue;
+            };
+            let (Some((names, _)), Some(carried)) = (typed.get(&key), relations.get(&key)) else {
+                continue;
+            };
+            let q = alias
+                .as_ref()
+                .map(|a| ident(&a.name))
+                .unwrap_or_else(|| n.rsplit('.').next().unwrap_or(&n).to_string());
+            for (i, c) in names.iter().enumerate() {
+                let found = match carried.len() == names.len() {
+                    true => carried.get(i),
+                    false => carried.iter().find(|(m, _)| m == c),
+                };
+                let collation = found.map_or(super::collate::Carried::None, |(_, k)| k.clone());
+                out.push((Some(q.clone()), c.clone(), collation));
+            }
+        }
+    }
+    out
 }
 
 /// Columns by their qualifier and name.
@@ -655,11 +4008,13 @@ fn windows(
         })?;
         match spec.order_by.as_slice() {
             [o] if !matches!(o.options.sort, Some(OrderBySort::Desc))
+                && o.options.nulls_first != Some(true)
                 && column_of(&o.expr)
                     .is_some_and(|(q, n)| frame.find(q.as_deref(), &n).ok() == Some(order)) => {}
             _ => {
                 return Err(Error::new(format!(
-                    "{call}: a window is read only along the table's order, ascending"
+                    "{call}: a window is read only along the table's order, ascending, its \
+                     NULLs last"
                 )))
             }
         }
@@ -686,11 +4041,17 @@ fn windows(
             _q: std::marker::PhantomData,
         };
         let running = state.entry(call as *const Expr).or_default();
+        let parted_under = spec
+            .partition_by
+            .iter()
+            .map(|p| frame.casings.keyed(p))
+            .collect::<Result<Vec<_>>>()?;
         for (r, row) in rel.rows.iter().enumerate() {
             let part: Vec<Key> = spec
                 .partition_by
                 .iter()
-                .map(|p| eval(p, row, frame, &none).map(|v| key(&v)))
+                .zip(&parted_under)
+                .map(|(p, &u)| eval(p, row, frame, &none).map(|v| key_under(&v, u)))
                 .collect::<Result<_>>()?;
             let state = running.entry(part).or_insert(Value::Null);
             let value = match (name.as_str(), a.as_slice()) {
@@ -703,8 +4064,12 @@ fn windows(
                     if !v.is_null() {
                         *state = if state.is_null() {
                             v
+                        } else if let Some(s) = float_arith(&BinaryOperator::Plus, state, &v)? {
+                            s
+                        } else if let Some(s) = scalar_arith(&BinaryOperator::Plus, state, &v)? {
+                            s
                         } else {
-                            numeric_op(state, &v, i128::checked_add)?
+                            arith(&BinaryOperator::Plus, state, &v)?
                         };
                     }
                     state.clone()
@@ -725,6 +4090,289 @@ fn windows(
     Ok(out)
 }
 
+/// Whether a window call folds as the rows come: lag of one argument, sum, count(*) and row_number,
+/// along the order, over the rows from the partition's first to the current.
+fn streams(call: &Expr) -> bool {
+    let Expr::Function(f) = call else {
+        return false;
+    };
+    let Some(WindowType::WindowSpec(spec)) = &f.over else {
+        return false;
+    };
+    let to_current = spec.window_frame.as_ref().is_none_or(|fr| {
+        matches!(fr.start_bound, WindowFrameBound::Preceding(None))
+            && matches!(fr.end_bound, None | Some(WindowFrameBound::CurrentRow))
+    });
+    let name = function_name(f);
+    !spec.order_by.is_empty()
+        && to_current
+        && f.filter.is_none()
+        && f.null_treatment.is_none()
+        && (is_count_star(f)
+            || matches!(
+                (name.as_str(), args(f).map(|a| a.len())),
+                ("lag", Ok(1)) | ("sum", Ok(1)) | ("row_number", Ok(0))
+            ))
+}
+
+/// Each window call's value on each row of a relation read whole, the rows in the table's order:
+/// each partition's rows known before any of its values, so a window reads its rows ahead too.
+fn windows_whole(
+    calls: &[&Expr],
+    rel: &Relation,
+    frame: &Frame,
+) -> Result<Vec<HashMap<*const Expr, Value>>> {
+    let mut out: Vec<HashMap<*const Expr, Value>> = vec![HashMap::new(); rel.rows.len()];
+    let none = computed_none();
+    let at = |e: &Expr, r: usize| eval(e, &rel.rows[r], frame, &none);
+    for &call in calls {
+        let Expr::Function(f) = call else {
+            unreachable!()
+        };
+        let spec = match &f.over {
+            Some(WindowType::WindowSpec(s)) => s,
+            _ => return Err(Error::new(format!("{call}: a named window is not read"))),
+        };
+        if matches!(
+            f.null_treatment,
+            Some(sqlparser::ast::NullTreatment::IgnoreNulls)
+        ) {
+            return Err(Error::new(format!("{call}: IGNORE NULLS is not read")));
+        }
+        // Its rows in the table's order, or in no order: then every row of a partition its peer.
+        let ordered = match spec.order_by.as_slice() {
+            [] => false,
+            [o] if !matches!(o.options.sort, Some(OrderBySort::Desc))
+                && o.options.nulls_first != Some(true)
+                && rel.order.is_some_and(|order| {
+                    column_of(&o.expr)
+                        .is_some_and(|(q, n)| frame.find(q.as_deref(), &n).ok() == Some(order))
+                }) =>
+            {
+                true
+            }
+            _ => {
+                return Err(Error::new(format!(
+                    "{call}: a window is read only along the table's order, ascending, its \
+                     NULLs last"
+                )))
+            }
+        };
+        // Its frame: from the partition's first row to the current, or to its last.
+        let whole = match &spec.window_frame {
+            None => !ordered,
+            Some(fr) => {
+                if !matches!(fr.start_bound, WindowFrameBound::Preceding(None)) {
+                    return Err(Error::new(format!(
+                        "{call}: only a frame from the partition's first row is read"
+                    )));
+                }
+                match fr.end_bound {
+                    None | Some(WindowFrameBound::CurrentRow) => {
+                        !ordered && matches!(fr.units, WindowFrameUnits::Range)
+                    }
+                    Some(WindowFrameBound::Following(None)) => true,
+                    _ => {
+                        return Err(Error::new(format!(
+                            "{call}: only a frame to the current row or the partition's last is \
+                             read"
+                        )))
+                    }
+                }
+            }
+        };
+        let name = function_name(f);
+        let a = if is_count_star(f) {
+            Vec::new()
+        } else {
+            args(f)?
+        };
+        // The partitions, each its rows in order.
+        let mut parts: Vec<Vec<usize>> = Vec::new();
+        let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
+        let parted_under = spec
+            .partition_by
+            .iter()
+            .map(|p| frame.casings.keyed(p))
+            .collect::<Result<Vec<_>>>()?;
+        for r in 0..rel.rows.len() {
+            let k: Vec<Key> = spec
+                .partition_by
+                .iter()
+                .zip(&parted_under)
+                .map(|(p, &u)| at(p, r).map(|v| key_under(&v, u)))
+                .collect::<Result<_>>()?;
+            let i = *index.entry(k).or_insert_with(|| {
+                parts.push(Vec::new());
+                parts.len() - 1
+            });
+            parts[i].push(r);
+        }
+        let aggregate = AGGREGATES.contains(&name.as_str()) || is_count_star(f);
+        if aggregate {
+            if let FunctionArguments::List(l) = &f.args {
+                if l.duplicate_treatment.is_some() {
+                    return Err(Error::new(
+                        "DISTINCT is not implemented for window functions",
+                    ));
+                }
+            }
+        }
+        for ix in &parts {
+            let n = ix.len();
+            // An aggregate over the frame: folded a row at a time, or once over the partition.
+            let mut acc = if aggregate {
+                let (acc, folds) = Acc::of(call, frame.types)?;
+                let (under, refused) = frame.casings.folded(call, &folds.args)?;
+                Some((acc, folds, under, refused))
+            } else {
+                None
+            };
+            let mut folded = 0;
+            let mut ntile: Option<(i64, i64, i64, i64)> = None;
+            for (i, &r) in ix.iter().enumerate() {
+                let to = if whole { n - 1 } else { i };
+                let value = match (name.as_str(), a.as_slice()) {
+                    _ if aggregate => {
+                        let (acc, folds, under, refused) = acc.as_mut().unwrap();
+                        while folded <= to {
+                            let row = ix[folded];
+                            folded += 1;
+                            if let Some(w) = folds.filter {
+                                if truth(&at(w, row)?)? != Some(true) {
+                                    continue;
+                                }
+                            }
+                            let values: Vec<Value> = folds
+                                .args
+                                .iter()
+                                .map(|x| at(x, row))
+                                .collect::<Result<_>>()?;
+                            if let Some(e) = refused.as_ref().filter(|_| acc.compares(&values)) {
+                                return Err(Error::new(e.clone()));
+                            }
+                            acc.add_row(values, under)?;
+                        }
+                        acc.value()?
+                    }
+                    ("row_number", []) => Value::Int(i as i64 + 1),
+                    ("rank" | "dense_rank", []) => {
+                        Value::Int(if ordered { i as i64 + 1 } else { 1 })
+                    }
+                    ("percent_rank", []) => Value::Double(if ordered && n > 1 {
+                        i as f64 / (n - 1) as f64
+                    } else {
+                        0.0
+                    }),
+                    ("cume_dist", []) => Value::Double(if ordered {
+                        (i + 1) as f64 / n as f64
+                    } else {
+                        1.0
+                    }),
+                    ("ntile", [k]) => {
+                        if ntile.is_none() {
+                            match at(k, r)? {
+                                Value::Null => {
+                                    out[r].insert(call as *const Expr, Value::Null);
+                                    continue;
+                                }
+                                Value::Int(b) if b <= 0 => {
+                                    return Err(Error::new(
+                                        "argument of ntile must be greater than zero",
+                                    ))
+                                }
+                                Value::Int(b) => {
+                                    let total = n as i64;
+                                    let mut boundary = total / b;
+                                    let mut remainder = 0;
+                                    if boundary <= 0 {
+                                        boundary = 1;
+                                    } else {
+                                        remainder = total % b;
+                                        if remainder != 0 {
+                                            boundary += 1;
+                                        }
+                                    }
+                                    ntile = Some((1, 0, boundary, remainder));
+                                }
+                                other => {
+                                    return Err(Error::new(format!(
+                                        "function ntile({}) does not exist",
+                                        kind_name(&other)
+                                    )))
+                                }
+                            }
+                        }
+                        let (tile, per, boundary, remainder) = ntile.as_mut().unwrap();
+                        *per += 1;
+                        if *boundary < *per {
+                            if *remainder != 0 && *tile == *remainder {
+                                *remainder = 0;
+                                *boundary -= 1;
+                            }
+                            *tile += 1;
+                            *per = 1;
+                        }
+                        Value::Int(*tile)
+                    }
+                    ("lag" | "lead", [x, rest @ ..]) if rest.len() <= 2 => {
+                        let offset = match rest.first() {
+                            None => 1,
+                            Some(k) => match at(k, r)? {
+                                Value::Null => {
+                                    out[r].insert(call as *const Expr, Value::Null);
+                                    continue;
+                                }
+                                Value::Int(k) => k,
+                                other => {
+                                    return Err(Error::new(format!(
+                                        "function {name}(…, {}) does not exist",
+                                        kind_name(&other)
+                                    )))
+                                }
+                            },
+                        };
+                        let target = if name == "lag" {
+                            i as i64 - offset
+                        } else {
+                            i as i64 + offset
+                        };
+                        if (0..n as i64).contains(&target) {
+                            at(x, ix[target as usize])?
+                        } else {
+                            match rest.get(1) {
+                                Some(d) => at(d, r)?,
+                                None => Value::Null,
+                            }
+                        }
+                    }
+                    ("first_value", [x]) => at(x, ix[0])?,
+                    ("last_value", [x]) => at(x, ix[to])?,
+                    ("nth_value", [x, k]) => match at(k, r)? {
+                        Value::Null => Value::Null,
+                        Value::Int(k) if k <= 0 => {
+                            return Err(Error::new(
+                                "argument of nth_value must be greater than zero",
+                            ))
+                        }
+                        Value::Int(k) if (k - 1) as usize <= to => at(x, ix[(k - 1) as usize])?,
+                        Value::Int(_) => Value::Null,
+                        other => {
+                            return Err(Error::new(format!(
+                                "function nth_value(…, {}) does not exist",
+                                kind_name(&other)
+                            )))
+                        }
+                    },
+                    _ => return Err(Error::new(format!("the window {call} is not read"))),
+                };
+                out[r].insert(call as *const Expr, value);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The output name PostgreSQL gives an item it is not told.
 fn default_name(e: &Expr) -> String {
     match e {
@@ -739,6 +4387,7 @@ fn default_name(e: &Expr) -> String {
 }
 
 /// One aggregate, folded a row at a time.
+#[derive(Clone, Debug)]
 enum Acc {
     Count(i64),
     Sum(Value),
@@ -746,36 +4395,241 @@ enum Acc {
     Greatest(Option<Value>),
     All(Option<bool>),
     Any(Option<bool>),
+    /// avg of a float: its rows, their sum and their sum of squared deviations, as
+    /// PostgreSQL's float8_accum folds them.
+    Avg(f64, f64, f64),
+    /// avg of an integer or a numeric, its sum and rows as numeric_avg_accum folds them.
+    NumAvg(crate::numeric::Sum),
+    /// sum, or avg where `avg`, of an interval, as PostgreSQL's interval_avg_accum folds it; of a
+    /// time through its cast to an interval.
+    Intervals(crate::times::IntervalAccum, bool),
+    /// An aggregate past those the types carry.
+    More(Box<super::aggregates::Agg>),
+    /// An aggregate of each value once: the values seen, each a row of its arguments, folded in
+    /// their order at the end, as PostgreSQL sorts a DISTINCT aggregate's input, each argument
+    /// compared under its collation.
+    Distinct {
+        seen: std::collections::HashSet<Vec<Key>>,
+        values: Vec<Vec<Value>>,
+        under: Vec<Option<Casing>>,
+        of: Box<Acc>,
+    },
+    /// An aggregate whose rows come in the order its ORDER BY gives: each row's arguments, then
+    /// the values it is ordered by, folded in that order at the end; the arguments' collations.
+    Ordered {
+        by: Vec<super::aggregates::Direction>,
+        args: usize,
+        rows: Vec<Vec<Value>>,
+        under: Vec<Option<Casing>>,
+        of: Box<Acc>,
+    },
+}
+
+/// What an aggregate call folds from each row: the expressions it folds, the FILTER that admits a
+/// row, and an ordered-set aggregate's direct arguments.
+struct Folds<'q> {
+    args: Vec<&'q Expr>,
+    filter: Option<&'q Expr>,
+    direct: Vec<&'q Expr>,
 }
 
 impl Acc {
-    /// The aggregate a call folds, and the expression it folds: none for count(*).
-    fn of(call: &Expr) -> Result<(Acc, Option<&Expr>)> {
+    /// The aggregate a call folds, and what it folds from each row: no expression for count(*).
+    fn of<'e>(call: &'e Expr, types: &super::typed::Types) -> Result<(Acc, Folds<'e>)> {
         let Expr::Function(f) = call else {
             unreachable!()
         };
         let name = function_name(f);
+        let filter = f.filter.as_deref();
         if name == "count" && is_count_star(f) {
-            return Ok((Acc::Count(0), None));
+            let folds = Folds {
+                args: Vec::new(),
+                filter,
+                direct: Vec::new(),
+            };
+            return Ok((Acc::Count(0), folds));
+        }
+        let mut by: Vec<&sqlparser::ast::OrderByExpr> = Vec::new();
+        let distinct = match &f.args {
+            FunctionArguments::List(l) => {
+                for c in &l.clauses {
+                    match c {
+                        sqlparser::ast::FunctionArgumentClause::OrderBy(o) => by.extend(o),
+                        _ => {
+                            return Err(Error::new(format!(
+                                "{call}: a clause among an aggregate's arguments is not read"
+                            )))
+                        }
+                    }
+                }
+                matches!(
+                    l.duplicate_treatment,
+                    Some(sqlparser::ast::DuplicateTreatment::Distinct)
+                )
+            }
+            _ => false,
+        };
+        if distinct && !by.is_empty() {
+            return Err(Error::new(format!(
+                "{call}: an ORDER BY beside DISTINCT among an aggregate's arguments is not read"
+            )));
         }
         let a = args(f)?;
-        let [x] = a.as_slice() else {
-            return Err(Error::new(format!("{call} is not read")));
-        };
-        let acc = match name.as_str() {
-            "count" => Acc::Count(0),
-            "sum" => Acc::Sum(Value::Null),
-            "min" => Acc::Least(None),
-            "max" => Acc::Greatest(None),
-            "bool_and" => Acc::All(None),
-            "bool_or" => Acc::Any(None),
+        if !f.within_group.is_empty() {
+            let by = f
+                .within_group
+                .iter()
+                .map(|o| {
+                    let desc = matches!(o.options.sort, Some(OrderBySort::Desc));
+                    super::aggregates::Direction {
+                        desc,
+                        nulls_first: o.options.nulls_first.unwrap_or(desc),
+                        under: None,
+                    }
+                })
+                .collect();
+            let agg = super::aggregates::Agg::sorted(&name, by)
+                .ok_or_else(|| Error::new(format!("{call} is not read")))?;
+            let folds = Folds {
+                args: f.within_group.iter().map(|o| &o.expr).collect(),
+                filter,
+                direct: a,
+            };
+            return Ok((Acc::More(Box::new(agg)), folds));
+        }
+        let acc = match (name.as_str(), a.as_slice()) {
+            ("count", [_]) => Acc::Count(0),
+            ("sum", [_]) => Acc::Sum(Value::Null),
+            ("min", [_]) => Acc::Least(None),
+            ("max", [_]) => Acc::Greatest(None),
+            ("bool_and" | "every", [_]) => Acc::All(None),
+            ("bool_or", [_]) => Acc::Any(None),
+            ("avg", [_]) => Acc::Avg(0.0, 0.0, 0.0),
+            ("array_agg", [x]) => Acc::More(Box::new(super::aggregates::Agg::Collect {
+                ty: types.get(&(call as *const Expr)).copied(),
+                arrays: types
+                    .get(&(*x as *const Expr))
+                    .is_some_and(|t| super::typed::element_of(*t).is_some()),
+                values: Vec::new(),
+            })),
+            (n, [_] | [_, _]) => match super::aggregates::Agg::of(n) {
+                Some(agg) => Acc::More(Box::new(agg)),
+                None => return Err(Error::new(format!("{call} is not read"))),
+            },
             _ => return Err(Error::new(format!("{call} is not read"))),
         };
-        Ok((acc, Some(*x)))
+        let acc = if distinct {
+            Acc::Distinct {
+                seen: Default::default(),
+                values: Vec::new(),
+                under: Vec::new(),
+                of: Box::new(acc),
+            }
+        } else if !by.is_empty() {
+            Acc::Ordered {
+                by: by
+                    .iter()
+                    .map(|o| {
+                        let desc = matches!(o.options.sort, Some(OrderBySort::Desc));
+                        super::aggregates::Direction {
+                            desc,
+                            nulls_first: o.options.nulls_first.unwrap_or(desc),
+                            under: None,
+                        }
+                    })
+                    .collect(),
+                args: a.len(),
+                rows: Vec::new(),
+                under: Vec::new(),
+                of: Box::new(acc),
+            }
+        } else {
+            acc
+        };
+        let mut args = a;
+        args.extend(by.iter().map(|o| &o.expr));
+        let folds = Folds {
+            args,
+            filter,
+            direct: Vec::new(),
+        };
+        Ok((acc, folds))
     }
 
-    /// Folds in one row: its value, or none for count(*). A NULL is passed over.
-    fn add(&mut self, v: Option<Value>) -> Result<()> {
+    /// Whether folding in a row's arguments compares its value with one folded before: min's or
+    /// max's second value that is not NULL, in the order an ORDER BY gives them or not.
+    fn compares(&self, values: &[Value]) -> bool {
+        if values.first().is_none_or(Value::is_null) {
+            return false;
+        }
+        match self {
+            Acc::Least(Some(_)) | Acc::Greatest(Some(_)) => true,
+            Acc::Ordered { of, rows, .. } => {
+                matches!(**of, Acc::Least(_) | Acc::Greatest(_))
+                    && rows.iter().any(|r| r.first().is_some_and(|v| !v.is_null()))
+            }
+            _ => false,
+        }
+    }
+
+    /// Folds in one row's arguments, none for count(*), each compared under the collation `under`
+    /// gives it.
+    fn add_row(&mut self, values: Vec<Value>, under: &[Option<Casing>]) -> Result<()> {
+        match self {
+            Acc::More(agg) => agg.add(&values, under),
+            Acc::Ordered {
+                by,
+                args,
+                rows,
+                under: kept,
+                ..
+            } => {
+                let (of_args, of_by) = under.split_at((*args).min(under.len()));
+                kept.clear();
+                kept.extend_from_slice(of_args);
+                for (d, u) in by.iter_mut().zip(of_by) {
+                    d.under = *u;
+                }
+                rows.push(values);
+                Ok(())
+            }
+            Acc::Distinct {
+                seen,
+                values: kept,
+                under: kept_under,
+                of,
+            } => {
+                if values.iter().any(Value::is_null)
+                    && !matches!(&**of, Acc::More(a) if a.keeps_nulls())
+                {
+                    return Ok(());
+                }
+                kept_under.clear();
+                kept_under.extend_from_slice(under);
+                let k = values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| key_under(v, under.get(i).copied().flatten()))
+                    .collect();
+                if seen.insert(k) {
+                    kept.push(values);
+                }
+                Ok(())
+            }
+            _ => self.add(values.into_iter().next(), under.first().copied().flatten()),
+        }
+    }
+
+    /// An ordered-set aggregate's direct arguments, the first time they are given.
+    fn direct(&mut self, values: Vec<Value>) {
+        if let Acc::More(agg) = self {
+            agg.direct(values);
+        }
+    }
+
+    /// Folds in one row: its value, or none for count(*). A NULL is passed over. min and max compare
+    /// strings under `under`.
+    fn add(&mut self, v: Option<Value>, under: Option<Casing>) -> Result<()> {
         let v = match v {
             None => {
                 if let Acc::Count(n) = self {
@@ -786,6 +4640,166 @@ impl Acc {
             Some(v) if v.is_null() => return Ok(()),
             Some(v) => v,
         };
+        // PostgreSQL has no sum, min or max of a boolean, a uuid or a bit string, and no sum of a
+        // string or bytea.
+        if matches!(
+            (&v, &self),
+            (
+                Value::Bool(_) | Value::Uuid(_) | Value::Bits(..),
+                Acc::Sum(_) | Acc::Least(_) | Acc::Greatest(_),
+            ) | (
+                Value::Text(_) | Value::Str(..) | Value::Bytes(_),
+                Acc::Sum(_)
+            )
+        ) {
+            let name = match self {
+                Acc::Sum(_) => "sum",
+                Acc::Least(_) => "min",
+                _ => "max",
+            };
+            return Err(Error::new(format!(
+                "function {name}({}) does not exist",
+                kind_name(&v)
+            )));
+        }
+        // No composed type has a sum; a range and a multirange have no min or max.
+        if let Value::Composed(ty, _) = &v {
+            let ranged = matches!(ty, ColumnType::Composed(r) if matches!(r.def(), crate::composed::Composed::Range { .. } | crate::composed::Composed::Multirange { .. }));
+            let name = match self {
+                Acc::Sum(_) => Some("sum"),
+                Acc::Least(_) if ranged => Some("min"),
+                Acc::Greatest(_) if ranged => Some("max"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                return Err(Error::new(format!(
+                    "function {name}({}) does not exist",
+                    ty.pg_name()
+                )));
+            }
+            // Of a type with no B-tree, refused where a second value meets the first, as
+            // PostgreSQL's array_smaller and array_larger are first called on two.
+            if !ty.ordered()
+                && !v.is_null()
+                && matches!(self, Acc::Least(Some(_)) | Acc::Greatest(Some(_)))
+            {
+                return Err(Error::new(format!(
+                    "could not identify a comparison function for type {}",
+                    ty.pg_name()
+                )));
+            }
+        }
+        // Of the scalars, sum is money's alone; min and max are an oid's, an xid8's, a pg_lsn's,
+        // money's, a tid's and a time type's, and a `"char"`'s through its text.
+        let v = match (&v, &self) {
+            (Value::Scalar(ColumnType::Char, _), Acc::Least(_) | Acc::Greatest(_)) => {
+                Value::Text(v.text().unwrap_or_default())
+            }
+            // Of the types held as their text only inet has min and max, which take a cidr as an
+            // inet; none has a sum.
+            (Value::Typed(ty, s), Acc::Least(_) | Acc::Greatest(_)) if matches!(ty, ColumnType::Textual(t) if t.is_network()) => {
+                Value::Typed(
+                    ColumnType::Textual(crate::textual::Textual::Inet),
+                    crate::textual::cast(
+                        match ty {
+                            ColumnType::Textual(t) => *t,
+                            _ => unreachable!(),
+                        },
+                        crate::textual::Textual::Inet,
+                        s,
+                    )?,
+                )
+            }
+            (Value::Typed(ty, _), Acc::Sum(_) | Acc::Least(_) | Acc::Greatest(_)) => {
+                let name = match self {
+                    Acc::Sum(_) => "sum",
+                    Acc::Least(_) => "min",
+                    _ => "max",
+                };
+                return Err(Error::new(format!(
+                    "function {name}({}) does not exist",
+                    ty.pg_name()
+                )));
+            }
+            (Value::Typed(..), Acc::All(_) | Acc::Any(_)) => {
+                return Err(Error::new(format!("{v:?} is not a truth")))
+            }
+            // No geometric type has min, max or sum.
+            (Value::Geometric(g), Acc::Sum(_) | Acc::Least(_) | Acc::Greatest(_)) => {
+                let name = match self {
+                    Acc::Sum(_) => "sum",
+                    Acc::Least(_) => "min",
+                    _ => "max",
+                };
+                return Err(Error::new(format!(
+                    "function {name}({}) does not exist",
+                    g.kind().name()
+                )));
+            }
+            // A name's min and max are text's, as PostgreSQL reads a name through text.
+            (Value::Str(ColumnType::Name, s), Acc::Least(_) | Acc::Greatest(_)) => {
+                Value::Text(s.clone())
+            }
+            // A reg* type's min and max are oid's, an oid.
+            (Value::Scalar(ColumnType::Reg(..), k), Acc::Least(_) | Acc::Greatest(_)) => {
+                Value::Scalar(ColumnType::Oid, *k)
+            }
+            (Value::Scalar(ty, _), Acc::Sum(_) | Acc::Least(_) | Acc::Greatest(_))
+                if !(matches!(self, Acc::Sum(_))
+                    && matches!(ty, ColumnType::Money(_) | ColumnType::Time(_))
+                    || !matches!(self, Acc::Sum(_))
+                        && matches!(
+                            ty,
+                            ColumnType::Oid
+                                | ColumnType::Oid8
+                                | ColumnType::Xid8
+                                | ColumnType::PgLsn
+                                | ColumnType::Money(_)
+                                | ColumnType::Tid
+                                | ColumnType::Date
+                                | ColumnType::Time(_)
+                                | ColumnType::Timetz(_)
+                                | ColumnType::Timestamp(_)
+                                | ColumnType::Timestamptz
+                        )) =>
+            {
+                let name = match self {
+                    Acc::Sum(_) => "sum",
+                    Acc::Least(_) => "min",
+                    _ => "max",
+                };
+                return Err(Error::new(format!(
+                    "function {name}({}) does not exist",
+                    ty.pg_name()
+                )));
+            }
+            (Value::Scalar(..), Acc::All(_) | Acc::Any(_)) => {
+                return Err(Error::new(format!("{v:?} is not a truth")))
+            }
+            _ => v,
+        };
+        // An interval's sum or average, and a time's through its cast to an interval.
+        let lapse = match &v {
+            Value::Interval(x) => Some(*x),
+            Value::Scalar(ColumnType::Time(_), t) => Some(crate::times::time_interval(*t)),
+            _ => None,
+        };
+        if let Some(x) = lapse {
+            match self {
+                Acc::Sum(Value::Null) => *self = Acc::Intervals(Default::default(), false),
+                Acc::Avg(n, ..) if *n == 0.0 => *self = Acc::Intervals(Default::default(), true),
+                _ => {}
+            }
+            if let Acc::Intervals(s, avg) = self {
+                s.add(x)?;
+                if *avg {
+                    s.avg()?;
+                } else {
+                    s.sum()?;
+                }
+                return Ok(());
+            }
+        }
         match self {
             Acc::Count(n) => *n += 1,
             // The sum of whole numbers is a numeric of scale 0, as PostgreSQL writes it.
@@ -795,28 +4809,52 @@ impl Acc {
                         Value::Int(x) => Value::Num(x as i128, 0),
                         other => other,
                     }
+                } else if let Some(s) = float_arith(&BinaryOperator::Plus, acc, &v)? {
+                    s
+                } else if let Some(s) = scalar_arith(&BinaryOperator::Plus, acc, &v)? {
+                    s
                 } else {
-                    numeric_op(acc, &v, i128::checked_add)?
+                    arith(&BinaryOperator::Plus, acc, &v)?
                 };
             }
+            // Of two numerics equal, numeric_smaller and numeric_larger keep the later.
             Acc::Least(best) => {
+                let later = v.to_numeric().is_some();
                 let better = match best {
                     None => true,
-                    Some(b) => compare(&v, b)? == Some(Ordering::Less),
+                    Some(b) => match compare_under(under, &v, b)? {
+                        Some(Ordering::Less) => true,
+                        Some(Ordering::Equal) => later,
+                        _ => false,
+                    },
                 };
                 if better {
                     *best = Some(v);
                 }
             }
             Acc::Greatest(best) => {
+                let later = v.to_numeric().is_some();
                 let better = match best {
                     None => true,
-                    Some(b) => compare(&v, b)? == Some(Ordering::Greater),
+                    Some(b) => match compare_under(under, &v, b)? {
+                        Some(Ordering::Greater) => true,
+                        Some(Ordering::Equal) => later,
+                        _ => false,
+                    },
                 };
                 if better {
                     *best = Some(v);
                 }
             }
+            Acc::Avg(n, ..) if *n == 0.0 && v.to_numeric().is_some() => {
+                let mut s = crate::numeric::Sum::default();
+                s.add(&v.to_numeric().unwrap());
+                *self = Acc::NumAvg(s);
+            }
+            Acc::NumAvg(s) => match v.to_numeric() {
+                Some(n) => s.add(&n),
+                None => return Err(Error::new(format!("avg of {} is not read", kind_name(&v)))),
+            },
             Acc::All(a) => {
                 let t = truth(&v)?.unwrap_or(true);
                 *a = Some(a.map_or(t, |x| x && t));
@@ -825,17 +4863,123 @@ impl Acc {
                 let t = truth(&v)?.unwrap_or(false);
                 *a = Some(a.map_or(t, |x| x || t));
             }
+            Acc::More(agg) => agg.add(&[v], &[under])?,
+            Acc::Distinct { .. } | Acc::Ordered { .. } => self.add_row(vec![v], &[under])?,
+            // Reached only by a value no interval is: the first was one.
+            Acc::Intervals(..) => {
+                return Err(Error::new(format!(
+                    "{} beside an interval is not summed",
+                    kind_name(&v)
+                )))
+            }
+            Acc::Avg(n, sx, sxx) => {
+                let x = match v {
+                    Value::Real(f) => f64::from(f),
+                    Value::Double(d) => d,
+                    other => {
+                        return Err(Error::new(format!(
+                            "avg of {} is not read",
+                            kind_name(&other)
+                        )))
+                    }
+                };
+                let (n0, sx0, sxx0) = (*n, *sx, *sxx);
+                *n = n0 + 1.0;
+                *sx = sx0 + x;
+                if n0 > 0.0 {
+                    let t = x * *n - *sx;
+                    *sxx = sxx0 + t * t / (*n * n0);
+                    if sx.is_infinite() || sxx.is_infinite() {
+                        if !sx0.is_infinite() && !x.is_infinite() {
+                            return Err(out_of_range("overflow"));
+                        }
+                        *sxx = f64::NAN;
+                    }
+                } else if x.is_nan() || x.is_infinite() {
+                    *sxx = f64::NAN;
+                }
+            }
         }
         Ok(())
     }
 
-    fn value(&self) -> Value {
-        match self {
+    fn value(&self) -> Result<Value> {
+        Ok(match self {
             Acc::Count(n) => Value::Int(*n),
             Acc::Sum(v) => v.clone(),
             Acc::Least(b) | Acc::Greatest(b) => b.clone().unwrap_or(Value::Null),
             Acc::All(a) | Acc::Any(a) => a.map_or(Value::Null, Value::Bool),
-        }
+            Acc::Avg(n, sx, _) if *n > 0.0 => Value::Double(sx / n),
+            Acc::Avg(..) => Value::Null,
+            Acc::NumAvg(s) => match s.avg() {
+                Some(a) => Value::of_numeric(a?),
+                None => Value::Null,
+            },
+            Acc::Intervals(s, avg) => {
+                (if *avg { s.avg()? } else { s.sum()? }).map_or(Value::Null, Value::Interval)
+            }
+            Acc::More(agg) => agg.value()?,
+            Acc::Ordered {
+                by,
+                args,
+                rows,
+                under,
+                of,
+            } => {
+                let mut rows = rows.clone();
+                let mut failed = None;
+                rows.sort_by(|a, b| {
+                    super::aggregates::compare_rows(&a[*args..], &b[*args..], by).unwrap_or_else(
+                        |e| {
+                            failed.get_or_insert(e);
+                            Ordering::Equal
+                        },
+                    )
+                });
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                let mut acc = (**of).clone();
+                for mut r in rows {
+                    r.truncate(*args);
+                    acc.add_row(r, under)?;
+                }
+                acc.value()?
+            }
+            Acc::Distinct {
+                values, under, of, ..
+            } => {
+                let mut values = values.clone();
+                let mut failed = None;
+                values.sort_by(|a, b| {
+                    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                        // A NULL, which an aggregate that keeps NULLs sees, sorts last.
+                        match (x.is_null(), y.is_null()) {
+                            (true, true) => continue,
+                            (true, false) => return Ordering::Greater,
+                            (false, true) => return Ordering::Less,
+                            _ => {}
+                        }
+                        match compare_under(under.get(i).copied().flatten(), x, y) {
+                            Ok(Some(Ordering::Equal)) | Ok(None) => {}
+                            Ok(Some(o)) => return o,
+                            Err(e) => {
+                                failed.get_or_insert(e);
+                            }
+                        }
+                    }
+                    Ordering::Equal
+                });
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                let mut acc = (**of).clone();
+                for v in values {
+                    acc.add_row(v, under)?;
+                }
+                acc.value()?
+            }
+        })
     }
 }
 
@@ -848,22 +4992,469 @@ struct Prepared<'q> {
     from: &'q [TableWithJoins],
     selection: Option<&'q Expr>,
     order_by: Option<&'q sqlparser::ast::OrderBy>,
+    /// The place, in each row it makes, of the value each ORDER BY item sorts by: a column it
+    /// returns, or after them each expression of `hidden`, made beside them until they are sorted.
+    sorted: Vec<usize>,
+    hidden: Vec<&'q Expr>,
     items: Vec<(&'q Expr, String)>,
     calls: Calls<'q>,
-    grouping: &'q [Expr],
+    grouping: Vec<&'q Expr>,
     grouped: bool,
+    /// Whether it returns each row once (SELECT DISTINCT).
+    distinct: bool,
+    /// The rows it returns of those it makes, where it says.
+    limit: Option<Limit<'q>>,
+    /// Whether a window reads its partition whole: the step then holds its rows until they have
+    /// all come.
+    whole_windows: bool,
+    /// Each expression's type, where the step resolves it, and the type of each column it returns.
+    types: super::typed::Types,
+    returns: Vec<Option<ColumnType>>,
+    /// The collation each column it returns carries.
+    carried: Vec<super::collate::Carried>,
+    /// The clock its statement reads.
+    now: i64,
 }
 
-fn prepare(q: &Query) -> Result<Prepared<'_>> {
+impl Prepared<'_> {
+    /// The rows its select list makes of one row, each with its ORDER BY's expressions after them:
+    /// one, or, where it calls set-returning functions, one for each value of the longest set they
+    /// give, a shorter set NULL past its end, and none where every set is empty, as PostgreSQL's
+    /// ProjectSet makes them.
+    fn project(&self, row: &[Value], frame: &Frame, computed: Computed) -> Result<Vec<Vec<Value>>> {
+        let one = |c: &Computed| {
+            self.items
+                .iter()
+                .map(|(e, _)| *e)
+                .chain(self.hidden.iter().copied())
+                .map(|e| eval(e, row, frame, c))
+                .collect::<Result<Vec<_>>>()
+        };
+        if self.calls.sets.is_empty() {
+            return Ok(vec![one(&computed)?]);
+        }
+        let sets = self
+            .calls
+            .sets
+            .iter()
+            .map(|&c| {
+                let Expr::Function(f) = c else { unreachable!() };
+                let values = args(f)?
+                    .into_iter()
+                    .map(|x| Ok((eval(x, row, frame, &computed)?, quoted(x))))
+                    .collect::<Result<Vec<_>>>()?;
+                // Under the collation its arguments settle; a regular expression's refused where
+                // they settle none.
+                let name = function_name(f);
+                let casing = match super::calls::is_regexp_function(&name) {
+                    true => {
+                        regex_casing(frame, c, &values.iter().map(|(v, _)| v).collect::<Vec<_>>())?
+                    }
+                    false => string_casing(frame, c, &name, &[])?,
+                };
+                super::sets::values(&name, values, frame.type_of(c), casing)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let n = sets.iter().map(Vec::len).max().unwrap_or(0);
+        let mut computed = computed;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            for (&c, s) in self.calls.sets.iter().zip(&sets) {
+                computed
+                    .calls
+                    .insert(c as *const Expr, s.get(i).cloned().unwrap_or(Value::Null));
+            }
+            out.push(one(&computed)?);
+        }
+        Ok(out)
+    }
+}
+
+/// The position in the select list a GROUP BY or ORDER BY item names, counted from 0, as
+/// PostgreSQL's parser reads one: an integer constant, written with its minus or in parentheses,
+/// names the item at that place, and any other constant is refused. None where it is an
+/// expression.
+fn ordinal(e: &Expr, clause: &str, items: usize) -> Result<Option<usize>> {
+    let text = match e {
+        Expr::Nested(x) => return ordinal(x, clause, items),
+        Expr::Value(v) => match &v.value {
+            SqlValue::Placeholder(_) => return Ok(None),
+            SqlValue::Number(s, _) => s.clone(),
+            _ => String::new(),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(v) => match &v.value {
+                SqlValue::Number(s, _) => format!("-{s}"),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let Ok(n) = text.parse::<i32>() else {
+        return Err(Error::new(format!("non-integer constant in {clause}")));
+    };
+    match usize::try_from(n) {
+        Ok(at) if (1..=items).contains(&at) => Ok(Some(at - 1)),
+        _ => Err(Error::new(format!(
+            "{clause} position {n} is not in select list"
+        ))),
+    }
+}
+
+/// What a GROUP BY item groups by, as PostgreSQL's parser reads it: an ordinal the select list's
+/// item at that place, where it holds no aggregate; a bare name no column of the FROM bears the
+/// select list's item of that name; any other an expression over the FROM's columns.
+fn grouped_by<'q>(
+    g: &'q Expr,
+    items: &[(&'q Expr, String)],
+    columns: &[super::typed::TypedColumn],
+) -> Result<&'q Expr> {
+    let named = match ordinal(g, "GROUP BY", items.len())? {
+        Some(at) => Some(items[at].0),
+        None => match g {
+            Expr::Identifier(i) if !columns.iter().any(|(_, n, _)| *n == ident(i)) => {
+                let name = ident(i);
+                let mut found = items.iter().filter(|(_, n)| *n == name).map(|(e, _)| *e);
+                let first = found.next();
+                if let Some(e) = first {
+                    if found.any(|other| other != e) {
+                        return Err(Error::new(format!("GROUP BY \"{name}\" is ambiguous")));
+                    }
+                }
+                first
+            }
+            _ => None,
+        },
+    };
+    let Some(e) = named else {
+        return Ok(g);
+    };
+    let mut calls = Calls::default();
+    find_calls(e, &mut calls);
+    if !calls.aggregates.is_empty() {
+        return Err(Error::new(
+            "aggregate functions are not allowed in GROUP BY",
+        ));
+    }
+    if !calls.windows.is_empty() {
+        return Err(Error::new("window functions are not allowed in GROUP BY"));
+    }
+    Ok(e)
+}
+
+/// The place in the select list an ORDER BY item names, as PostgreSQL's parser reads one: an
+/// ordinal's place; a bare name's item of that name, two different ones refused; an expression the
+/// select list writes as it is. None where it is an expression over the FROM's columns.
+fn sorted_by(e: &Expr, items: &[(&Expr, String)]) -> Result<Option<usize>> {
+    if let Some(at) = ordinal(e, "ORDER BY", items.len())? {
+        return Ok(Some(at));
+    }
+    let mut bare = e;
+    while let Expr::Nested(x) = bare {
+        bare = x;
+    }
+    if let Expr::Identifier(i) = bare {
+        let name = ident(i);
+        let mut found = items.iter().enumerate().filter(|(_, (_, n))| *n == name);
+        if let Some((at, (first, _))) = found.next() {
+            if found.any(|(_, (other, _))| other != first) {
+                return Err(Error::new(format!("ORDER BY \"{name}\" is ambiguous")));
+            }
+            return Ok(Some(at));
+        }
+    }
+    Ok(items.iter().position(|(x, _)| *x == e))
+}
+
+/// The column of the FROM a reference names, where it names one.
+fn resolved<'c>(
+    e: &Expr,
+    columns: &'c [super::typed::TypedColumn],
+) -> Option<&'c super::typed::TypedColumn> {
+    let (q, n) = column_of(e)?;
+    let mut found = columns
+        .iter()
+        .filter(|(cq, cn, _)| *cn == n && (q.is_none() || cq.as_deref() == q.as_deref()));
+    match (found.next(), found.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+/// The first column an expression of a grouped step reads that is neither grouped by, nor read
+/// inside an aggregate, nor of a table read under a name whose primary key is grouped by: by its
+/// relation's name and its own.
+fn ungrouped(
+    e: &Expr,
+    grouping: &[&Expr],
+    columns: &[super::typed::TypedColumn],
+    decided: &[&str],
+) -> Option<(String, String)> {
+    let same = |g: &Expr| {
+        g == e
+            || matches!((resolved(g, columns), resolved(e, columns)),
+                (Some(a), Some(b)) if std::ptr::eq(a, b))
+    };
+    if grouping.iter().any(|g| same(g)) {
+        return None;
+    }
+    match e {
+        Expr::Function(f)
+            if f.over.is_none()
+                && (is_aggregate(&function_name(f)) || !f.within_group.is_empty()) =>
+        {
+            None
+        }
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let (q, n, _) = resolved(e, columns)?;
+            let q = q.clone().unwrap_or_default();
+            (!decided.contains(&q.as_str())).then(|| (q, n.clone()))
+        }
+        _ => {
+            let mut parts = parts_of(e);
+            if parts.is_empty() {
+                parts = super::collate::children(e);
+            }
+            parts
+                .into_iter()
+                .find_map(|x| ungrouped(x, grouping, columns, decided))
+        }
+    }
+}
+
+/// The rows a step returns of those it makes: its LIMIT's or FETCH FIRST's count, its OFFSET, and
+/// whether the rows that tie by its ORDER BY with the last it returns come too (WITH TIES).
+struct Limit<'q> {
+    count: Count<'q>,
+    offset: Option<&'q Expr>,
+    ties: bool,
+}
+
+/// How many rows a step returns at most: all, one (a FETCH FIRST that gives no count), or as many
+/// as an expression says.
+enum Count<'q> {
+    All,
+    One,
+    Of(&'q Expr),
+}
+
+impl<'q> Limit<'q> {
+    /// A step's LIMIT, FETCH FIRST and OFFSET, as PostgreSQL's grammar reads them; none where it
+    /// has neither a count nor an offset.
+    fn of(q: &'q Query) -> Result<Option<Limit<'q>>> {
+        let (count, offset) = match &q.limit_clause {
+            None => (Count::All, None),
+            Some(sqlparser::ast::LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            }) => {
+                if !limit_by.is_empty() {
+                    return Err(Error::new("syntax error at or near \"BY\""));
+                }
+                (
+                    limit.as_ref().map_or(Count::All, Count::Of),
+                    offset.as_ref().map(|o| &o.value),
+                )
+            }
+            Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. }) => {
+                return Err(Error::new("LIMIT #,# syntax is not supported"))
+            }
+        };
+        let (count, ties) = match &q.fetch {
+            None => (count, false),
+            Some(_) if !matches!(count, Count::All) => {
+                return Err(Error::new("syntax error at or near \"FETCH\""))
+            }
+            Some(f) if f.percent => return Err(Error::new("syntax error at or near \"PERCENT\"")),
+            Some(f) => {
+                if f.with_ties && q.order_by.is_none() {
+                    return Err(Error::new(
+                        "WITH TIES cannot be specified without ORDER BY clause",
+                    ));
+                }
+                if f.with_ties
+                    && matches!(&f.quantity, Some(Expr::Value(v)) if matches!(v.value, SqlValue::Null))
+                {
+                    return Err(Error::new(
+                        "row count cannot be null in FETCH FIRST ... WITH TIES clause",
+                    ));
+                }
+                (
+                    f.quantity.as_ref().map_or(Count::One, Count::Of),
+                    f.with_ties,
+                )
+            }
+        };
+        if matches!(count, Count::All) && offset.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Limit {
+            count,
+            offset,
+            ties,
+        }))
+    }
+
+    /// Its expressions, each with the clause PostgreSQL names it by.
+    fn exprs(&self) -> impl Iterator<Item = (&'q Expr, &'static str)> {
+        let count = match self.count {
+            Count::Of(e) => Some((e, "LIMIT")),
+            _ => None,
+        };
+        self.offset.map(|e| (e, "OFFSET")).into_iter().chain(count)
+    }
+
+    /// Each of its expressions refused as PostgreSQL's parser refuses one: an aggregate, a window
+    /// or a function returning a set in it; a type no assignment casts to bigint; a column.
+    fn check(&self, typing: &mut super::typed::Typing) -> Result<()> {
+        for (e, what) in self.exprs() {
+            let mut calls = Calls::default();
+            find_calls(e, &mut calls);
+            if !calls.aggregates.is_empty() {
+                return Err(Error::new(format!(
+                    "aggregate functions are not allowed in {what}"
+                )));
+            }
+            if !calls.windows.is_empty() {
+                return Err(Error::new(format!(
+                    "window functions are not allowed in {what}"
+                )));
+            }
+            if holds_set(e) {
+                return Err(Error::new(format!(
+                    "set-returning functions are not allowed in {what}"
+                )));
+            }
+            match typing.type_of(e)? {
+                None
+                | Some(
+                    ColumnType::Int2
+                    | ColumnType::Int4
+                    | ColumnType::Int8
+                    | ColumnType::Numeric { .. }
+                    | ColumnType::NumericText(_)
+                    | ColumnType::Float4
+                    | ColumnType::Float8
+                    | ColumnType::Oid,
+                ) => {}
+                Some(t) => {
+                    return Err(Error::new(format!(
+                        "argument of {what} must be type bigint, not type {}",
+                        t.pg_name()
+                    )))
+                }
+            }
+            if reads_a_column(e) {
+                return Err(Error::new(format!(
+                    "argument of {what} must not contain variables"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows it keeps of rows made and sorted, `keys` the values each was sorted by: past its
+    /// OFFSET, as many as its count, and where it keeps ties, each after them that sorts with the
+    /// last. Its OFFSET read first, then its count, each cast to bigint; a NULL no offset, or no
+    /// count.
+    fn cut(&self, rows: &mut Vec<Vec<Value>>, keys: &[Vec<Value>], frame: &Frame) -> Result<()> {
+        let read = |e: &Expr| -> Result<Option<i64>> {
+            let v = eval(e, &[], frame, &computed_none())?;
+            match cast(
+                v,
+                &DataType::BigInt(None),
+                frame.release,
+                frame.casings.monetary(),
+                quoted(e),
+            )? {
+                Value::Int(n) => Ok(Some(n)),
+                _ => Ok(None),
+            }
+        };
+        let offset = match self.offset.map(read).transpose()?.flatten() {
+            Some(n) if n < 0 => return Err(Error::new("OFFSET must not be negative")),
+            n => n.unwrap_or(0),
+        };
+        let count = match self.count {
+            Count::All => None,
+            Count::One => Some(1),
+            Count::Of(e) => match read(e)? {
+                Some(n) if n < 0 => return Err(Error::new("LIMIT must not be negative")),
+                n => n,
+            },
+        };
+        let from = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(rows.len());
+        let mut to = match count {
+            None => rows.len(),
+            Some(n) => from
+                .saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
+                .min(rows.len()),
+        };
+        if self.ties && to > from {
+            while to < rows.len()
+                && keys
+                    .get(to)
+                    .zip(keys.get(to - 1))
+                    .is_some_and(|(a, b)| tie(a, b))
+            {
+                to += 1;
+            }
+        }
+        rows.truncate(to);
+        rows.drain(..from);
+        Ok(())
+    }
+}
+
+/// Whether two rows' sort keys tie: each pair NULL alike or equal.
+fn tie(a: &[Value], b: &[Value]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        if x.is_null() || y.is_null() {
+            x.is_null() == y.is_null()
+        } else {
+            matches!(compare(x, y), Ok(Some(Ordering::Equal)))
+        }
+    })
+}
+
+/// Whether an expression reads a column.
+fn reads_a_column(e: &Expr) -> bool {
+    if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+        return true;
+    }
+    let mut parts = parts_of(e);
+    if parts.is_empty() {
+        parts = super::collate::children(e);
+    }
+    parts.into_iter().any(reads_a_column)
+}
+
+/// A step read before any row: its parts, each expression typed over the columns its FROM reads.
+fn prepare<'q>(
+    q: &'q Query,
+    columns: &[super::typed::TypedColumn],
+    keyed: &[(String, Vec<String>)],
+    release: u8,
+    now: i64,
+) -> Result<Prepared<'q>> {
     let s = match q.body.as_ref() {
         SetExpr::Select(s) => s,
         _ => return Err(Error::new("a step is a SELECT")),
     };
-    if s.distinct.is_some() || s.having.is_some() || q.limit_clause.is_some() {
-        return Err(Error::new(
-            "DISTINCT, HAVING and LIMIT are not read in a step",
-        ));
+    if matches!(s.distinct, Some(sqlparser::ast::Distinct::On(_))) {
+        return Err(Error::new("DISTINCT ON is not read in a step"));
     }
+    if s.having.is_some() {
+        return Err(Error::new("HAVING is not read in a step"));
+    }
+    let limit = Limit::of(q)?;
     let items: Vec<(&Expr, String)> = s
         .projection
         .iter()
@@ -873,27 +5464,141 @@ fn prepare(q: &Query) -> Result<Prepared<'_>> {
             _ => Err(Error::new("name each column a step returns")),
         })
         .collect::<Result<_>>()?;
+    // ORDER BY sorts by the select list's column an item names by its place or its bare name, or
+    // that it writes as it is; any other is an expression over the FROM's columns, whose values the
+    // step makes beside its own until they are sorted.
+    let mut sorted = Vec::new();
+    let mut hidden: Vec<&Expr> = Vec::new();
+    if let Some(OrderByKind::Expressions(os)) = q.order_by.as_ref().map(|o| &o.kind) {
+        for o in os {
+            sorted.push(match sorted_by(&o.expr, &items)? {
+                Some(at) => at,
+                None if s.distinct.is_some() => {
+                    return Err(Error::new(
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                    ))
+                }
+                None => {
+                    hidden.push(&o.expr);
+                    items.len() + hidden.len() - 1
+                }
+            });
+        }
+    }
     let mut calls = Calls::default();
-    for (e, _) in &items {
+    for e in items.iter().map(|(e, _)| *e).chain(hidden.iter().copied()) {
+        sets_placed(e)?;
         find_calls(e, &mut calls);
+    }
+    if s.selection.as_ref().is_some_and(holds_set) {
+        return Err(Error::new(
+            "set-returning functions are not allowed in WHERE",
+        ));
     }
     let grouping = match &s.group_by {
         GroupByExpr::Expressions(g, m) if m.is_empty() => g.as_slice(),
         _ => return Err(Error::new("GROUP BY ALL is not read")),
     };
+    let grouping = grouping
+        .iter()
+        .map(|g| grouped_by(g, &items, columns))
+        .collect::<Result<Vec<&Expr>>>()?;
+    if grouping.iter().any(|g| holds_set(g)) {
+        return Err(Error::new(
+            "a set-returning function in GROUP BY is not read",
+        ));
+    }
     let grouped = !grouping.is_empty() || !calls.aggregates.is_empty();
+    let calls_windows_whole = calls.windows.iter().any(|w| !streams(w));
     if grouped && !calls.windows.is_empty() {
         return Err(Error::new("a window over groups is not read"));
+    }
+    // Where it groups, a column read outside an aggregate is one it groups by, or one its group by
+    // the table's primary key decides, as PostgreSQL's parser holds it.
+    if grouped {
+        let decided: Vec<&str> = keyed
+            .iter()
+            .filter(|(q, key)| {
+                !key.is_empty()
+                    && key.iter().all(|k| {
+                        grouping.iter().any(|g| {
+                            resolved(g, columns).is_some_and(|(cq, cn, _)| {
+                                cq.as_deref() == Some(q.as_str()) && cn == k
+                            })
+                        })
+                    })
+            })
+            .map(|(q, _)| q.as_str())
+            .collect();
+        for e in items.iter().map(|(e, _)| *e).chain(hidden.iter().copied()) {
+            if let Some((q, n)) = ungrouped(e, &grouping, columns, &decided) {
+                return Err(Error::new(format!(
+                    "column \"{q}.{n}\" must appear in the GROUP BY clause or be used in an \
+                     aggregate function"
+                )));
+            }
+        }
+    }
+    let mut typing = super::typed::Typing {
+        columns,
+        release,
+        types: super::typed::Types::new(),
+    };
+    let returns = items
+        .iter()
+        .map(|(e, _)| typing.type_of(e))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(w) = s.selection.as_ref() {
+        typing.type_of(w)?;
+    }
+    for g in &grouping {
+        typing.type_of(g)?;
+    }
+    for e in &hidden {
+        typing.type_of(e)?;
+    }
+    if let Some(l) = &limit {
+        l.check(&mut typing)?;
     }
     Ok(Prepared {
         from: &s.from,
         selection: s.selection.as_ref(),
         order_by: q.order_by.as_ref(),
+        sorted,
+        hidden,
         items,
         calls,
         grouping,
         grouped,
+        whole_windows: calls_windows_whole,
+        distinct: s.distinct.is_some(),
+        limit,
+        types: typing.types,
+        returns,
+        carried: Vec::new(),
+        now,
     })
+}
+
+/// An expression on one row whose columns the names give, read alone: a CHECK's, a generated
+/// column's, or a DEFAULT's on no row.
+pub(crate) fn eval_on(
+    e: &Expr,
+    names: &[String],
+    row: &[Value],
+    release: u8,
+    casings: &Casings,
+) -> Result<Value> {
+    let types = super::typed::Types::new();
+    let frame = Frame {
+        columns: names.iter().map(|n| (None, n.clone())).collect(),
+        params: &[],
+        release,
+        casings,
+        types: &types,
+        now: crate::scalars::transaction_clock(),
+    };
+    eval(e, row, &frame, &computed_none())
 }
 
 /// The values of a row's aggregates and windows: none.
@@ -914,6 +5619,11 @@ struct StepRun<'q> {
     groups: Vec<(Vec<Value>, Vec<Acc>)>,
     /// The rows held for an ORDER BY.
     rows: Vec<Vec<Value>>,
+    /// The rows its FROM gives, held for a window that reads its partition whole, and the column
+    /// holding the table's order among them.
+    held: Relation,
+    /// The rows a DISTINCT step has returned, by their keys.
+    seen: std::collections::HashSet<Vec<Key>>,
     /// The columns the step's FROM reads, as the last chunk gave them.
     columns: Columns,
 }
@@ -926,8 +5636,20 @@ impl<'q> StepRun<'q> {
             at: HashMap::new(),
             groups: Vec::new(),
             rows: Vec::new(),
+            held: Relation::default(),
+            seen: Default::default(),
             columns: Vec::new(),
         }
+    }
+
+    /// A DISTINCT step's rows, each the first time it comes; any other step's as they are.
+    fn once(&mut self, rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+        if !self.p.distinct {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|r| self.seen.insert(r.iter().map(key).collect()))
+            .collect()
     }
 
     fn names(&self) -> Vec<String> {
@@ -939,7 +5661,7 @@ impl<'q> StepRun<'q> {
             .calls
             .aggregates
             .iter()
-            .map(|&c| Acc::of(c).map(|(a, _)| a))
+            .map(|&c| Acc::of(c, &self.p.types).map(|(a, _)| a))
             .collect()
     }
 
@@ -950,8 +5672,17 @@ impl<'q> StepRun<'q> {
         mut rel: Relation,
         columns: Columns,
         params: &[String],
+        release: u8,
+        casings: &Casings,
     ) -> Result<Option<Relation>> {
-        let frame = Frame { columns, params };
+        let frame = Frame {
+            columns,
+            params,
+            release,
+            casings,
+            types: &self.p.types,
+            now: self.p.now,
+        };
         let none = computed_none();
         if let Some(w) = self.p.selection {
             let mut kept = Vec::with_capacity(rel.rows.len());
@@ -963,19 +5694,39 @@ impl<'q> StepRun<'q> {
             rel.rows = kept;
         }
         if self.p.grouped {
-            let folded: Vec<Option<&Expr>> = self
+            let folded: Vec<Folds> = self
                 .p
                 .calls
                 .aggregates
                 .iter()
-                .map(|&c| Acc::of(c).map(|(_, x)| x))
+                .map(|&c| Acc::of(c, &self.p.types).map(|(_, f)| f))
                 .collect::<Result<_>>()?;
+            let grouped_under = self
+                .p
+                .grouping
+                .iter()
+                .map(|g| frame.casings.keyed(g))
+                .collect::<Result<Vec<_>>>()?;
+            let folded_under = self
+                .p
+                .calls
+                .aggregates
+                .iter()
+                .zip(&folded)
+                .map(|(&c, f)| frame.casings.folded(c, &f.args))
+                .collect::<Result<Vec<_>>>()?;
             for row in rel.rows {
                 let k: Vec<Key> = self
                     .p
                     .grouping
                     .iter()
-                    .map(|g| eval(g, &row, &frame, &none).map(|v| key(&v)))
+                    .zip(&grouped_under)
+                    .map(|(g, &u)| {
+                        eval(g, &row, &frame, &none).and_then(|v| {
+                            grouped_key(&v)?;
+                            Ok(key_under(&v, u))
+                        })
+                    })
                     .collect::<Result<_>>()?;
                 let i = match self.at.get(&k) {
                     Some(&i) => i,
@@ -986,10 +5737,39 @@ impl<'q> StepRun<'q> {
                         self.groups.len() - 1
                     }
                 };
-                for (acc, x) in self.groups[i].1.iter_mut().zip(&folded) {
-                    acc.add(x.map(|x| eval(x, &row, &frame, &none)).transpose()?)?;
+                for ((acc, f), (u, refused)) in
+                    self.groups[i].1.iter_mut().zip(&folded).zip(&folded_under)
+                {
+                    if let Some(w) = f.filter {
+                        if truth(&eval(w, &row, &frame, &none)?)? != Some(true) {
+                            continue;
+                        }
+                    }
+                    if !f.direct.is_empty() {
+                        acc.direct(
+                            f.direct
+                                .iter()
+                                .map(|x| eval(x, &row, &frame, &none))
+                                .collect::<Result<_>>()?,
+                        );
+                    }
+                    let values: Vec<Value> = f
+                        .args
+                        .iter()
+                        .map(|x| eval(x, &row, &frame, &none))
+                        .collect::<Result<_>>()?;
+                    if let Some(e) = refused.as_ref().filter(|_| acc.compares(&values)) {
+                        return Err(Error::new(e.clone()));
+                    }
+                    acc.add_row(values, u)?;
                 }
             }
+            self.columns = frame.columns;
+            return Ok(None);
+        }
+        if self.p.whole_windows {
+            self.held.order = self.held.order.or(rel.order);
+            self.held.rows.extend(rel.rows);
             self.columns = frame.columns;
             return Ok(None);
         }
@@ -1004,22 +5784,24 @@ impl<'q> StepRun<'q> {
                 calls: w,
                 _q: std::marker::PhantomData,
             };
-            out.rows.push(
-                self.p
-                    .items
-                    .iter()
-                    .map(|(e, _)| eval(e, row, &frame, &computed))
-                    .collect::<Result<_>>()?,
-            );
+            out.rows.extend(self.p.project(row, &frame, computed)?);
         }
-        // The order holds where an item is the column that held it.
-        out.order = rel.order.and_then(|o| {
-            self.p.items.iter().position(|(e, _)| {
-                column_of(e).is_some_and(|(q, n)| frame.find(q.as_deref(), &n).ok() == Some(o))
-            })
-        });
+        if self.p.distinct {
+            let seen = &mut self.seen;
+            out.rows
+                .retain(|r| seen.insert(r.iter().map(key).collect()));
+        }
+        // The order holds where an item is the column that held it, and no set repeats a row.
+        out.order = rel
+            .order
+            .filter(|_| self.p.calls.sets.is_empty())
+            .and_then(|o| {
+                self.p.items.iter().position(|(e, _)| {
+                    column_of(e).is_some_and(|(q, n)| frame.find(q.as_deref(), &n).ok() == Some(o))
+                })
+            });
         self.columns = frame.columns;
-        if self.p.order_by.is_some() {
+        if self.p.order_by.is_some() || self.p.limit.is_some() {
             self.rows.extend(out.rows);
             return Ok(None);
         }
@@ -1027,7 +5809,7 @@ impl<'q> StepRun<'q> {
     }
 
     /// The rows a step that groups or sorts returns, once every chunk is read.
-    fn finish(mut self, params: &[String]) -> Result<Relation> {
+    fn finish(mut self, params: &[String], release: u8, casings: &Casings) -> Result<Relation> {
         let mut out = Relation {
             names: self.names(),
             rows: std::mem::take(&mut self.rows),
@@ -1042,6 +5824,10 @@ impl<'q> StepRun<'q> {
             let frame = Frame {
                 columns: std::mem::take(&mut self.columns),
                 params,
+                release,
+                casings,
+                types: &self.p.types,
+                now: self.p.now,
             };
             for (first, accs) in &self.groups {
                 let computed = Computed {
@@ -1051,48 +5837,133 @@ impl<'q> StepRun<'q> {
                         .aggregates
                         .iter()
                         .zip(accs)
-                        .map(|(&c, a)| (c as *const Expr, a.value()))
-                        .collect(),
+                        .map(|(&c, a)| {
+                            // A direct argument is read once a group, from no row where none came.
+                            let (_, f) = Acc::of(c, &self.p.types)?;
+                            if f.direct.is_empty() {
+                                return Ok((c as *const Expr, a.value()?));
+                            }
+                            let mut a = a.clone();
+                            a.direct(
+                                f.direct
+                                    .iter()
+                                    .map(|x| eval(x, first, &frame, &computed_none()))
+                                    .collect::<Result<_>>()?,
+                            );
+                            Ok((c as *const Expr, a.value()?))
+                        })
+                        .collect::<Result<_>>()?,
                     _q: std::marker::PhantomData,
                 };
-                out.rows.push(
-                    self.p
-                        .items
-                        .iter()
-                        .map(|(e, _)| eval(e, first, &frame, &computed))
-                        .collect::<Result<_>>()?,
-                );
+                out.rows.extend(self.p.project(first, &frame, computed)?);
             }
         }
-        if let Some(ob) = self.p.order_by {
-            sort(&mut out, ob, params)?;
+        if self.p.whole_windows {
+            let frame = Frame {
+                columns: std::mem::take(&mut self.columns),
+                params,
+                release,
+                casings,
+                types: &self.p.types,
+                now: self.p.now,
+            };
+            let held = std::mem::take(&mut self.held);
+            let per_row = windows_whole(&self.p.calls.windows, &held, &frame)?;
+            for (row, w) in held.rows.iter().zip(per_row) {
+                let computed = Computed {
+                    calls: w,
+                    _q: std::marker::PhantomData,
+                };
+                out.rows.extend(self.p.project(row, &frame, computed)?);
+            }
+            out.order = held
+                .order
+                .filter(|_| self.p.calls.sets.is_empty())
+                .and_then(|o| {
+                    self.p.items.iter().position(|(e, _)| {
+                        column_of(e)
+                            .is_some_and(|(q, n)| frame.find(q.as_deref(), &n).ok() == Some(o))
+                    })
+                });
+        }
+        if self.p.grouped || self.p.whole_windows {
+            out.rows = self.once(std::mem::take(&mut out.rows));
+        }
+        let keys = match self.p.order_by {
+            Some(ob) => sort(&mut out, ob, &self.p, casings)?,
+            None => Vec::new(),
+        };
+        if let Some(l) = &self.p.limit {
+            let frame = Frame {
+                columns: Vec::new(),
+                params,
+                release,
+                casings,
+                types: &self.p.types,
+                now: self.p.now,
+            };
+            l.cut(&mut out.rows, &keys, &frame)?;
+        }
+        // The ORDER BY's own expressions go once the rows are sorted and cut.
+        for r in &mut out.rows {
+            r.truncate(self.p.items.len());
         }
         Ok(out)
     }
 }
 
-/// A step's rows sorted as its ORDER BY says, on the step's own columns.
-fn sort(out: &mut Relation, ob: &sqlparser::ast::OrderBy, params: &[String]) -> Result<()> {
+/// A step's rows sorted as its ORDER BY says, by the values `Prepared::sorted` places: its own
+/// columns, each carrying its collation, and the expressions it makes beside them. The values
+/// each row was sorted by, in their order.
+fn sort(
+    out: &mut Relation,
+    ob: &sqlparser::ast::OrderBy,
+    p: &Prepared,
+    casings: &Casings,
+) -> Result<Vec<Vec<Value>>> {
     let exprs = match &ob.kind {
         OrderByKind::Expressions(e) => e,
         _ => return Err(Error::new("ORDER BY ALL is not read")),
     };
-    let named = Frame {
-        columns: out.names.iter().map(|n| (None, n.clone())).collect(),
-        params,
-    };
-    let none = computed_none();
+    // A string sorted under a library collation is sorted by the collation's key: a column's by
+    // the collation it carries, an expression's by its own.
+    let under = p
+        .sorted
+        .iter()
+        .map(|&at| match p.carried.get(at) {
+            Some(c) => casings.carried(c),
+            None => casings.keyed(p.hidden[at - p.items.len()]),
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = std::mem::take(&mut out.rows)
         .into_iter()
         .map(|row| {
-            let k = exprs
+            let k = p
+                .sorted
                 .iter()
-                .map(|o| {
-                    let e = match column_of(&o.expr) {
-                        Some((_, n)) => Expr::Identifier(sqlparser::ast::Ident::new(n)),
-                        None => o.expr.clone(),
-                    };
-                    eval(&e, &row, &named, &none)
+                .enumerate()
+                .map(|(i, &at)| {
+                    let v = row[at].clone();
+                    match v {
+                        Value::Scalar(ty, _) | Value::Composed(ty, _) | Value::Typed(ty, _)
+                            if !ty.ordered() =>
+                        {
+                            Err(Error::new(format!(
+                                "could not identify an ordering operator for type {}",
+                                ty.pg_name()
+                            )))
+                        }
+                        Value::Geometric(g) => Err(Error::new(format!(
+                            "could not identify an ordering operator for type {}",
+                            g.kind().name()
+                        ))),
+                        v => Ok(match (under[i], v.string_key()) {
+                            (Some(Casing::Library(id)), Some(s)) => {
+                                Value::Bytes(crate::collations::get(id).key(s))
+                            }
+                            _ => v,
+                        }),
+                    }
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok((k, row))
@@ -1143,19 +6014,21 @@ fn sort(out: &mut Relation, ob: &sqlparser::ast::OrderBy, params: &[String]) -> 
     if let Some(e) = failed {
         return Err(e);
     }
-    out.rows = keyed.into_iter().map(|(_, r)| r).collect();
+    let (keys, rows) = keyed.into_iter().unzip();
+    out.rows = rows;
     out.order = None;
-    Ok(())
+    Ok(keys)
 }
 
 /// One SELECT read whole, over the steps before it and the table.
 fn select(
-    q: &Query,
+    p: Prepared<'_>,
     steps: &HashMap<String, Relation>,
     table: &Table,
     params: &[String],
+    release: u8,
+    casings: &Casings,
 ) -> Result<Relation> {
-    let p = prepare(q)?;
     let (rel, columns) = if p.from.is_empty() {
         (
             Relation {
@@ -1169,9 +6042,9 @@ fn select(
         from(p.from, steps, table)?
     };
     let mut run = StepRun::new(p);
-    match run.feed(rel, columns, params)? {
+    match run.feed(rel, columns, params, release, casings)? {
         Some(out) => Ok(out),
-        None => run.finish(params),
+        None => run.finish(params, release, casings),
     }
 }
 
@@ -1213,9 +6086,14 @@ enum Kind {
 pub struct Stream<'q> {
     table: Table,
     params: Vec<String>,
+    /// The release whose catalog names a reg* value.
+    release: u8,
+    casings: Casings,
     /// Each step, and last the question itself under no name.
     steps: Vec<(String, &'q Query, Kind)>,
     runs: Vec<Option<StepRun<'q>>>,
+    /// Each step read once every row has come, prepared.
+    later: Vec<Option<Prepared<'q>>>,
     /// The steps read whole, then each streamed step's chunk as it is read.
     view: HashMap<String, Relation>,
     /// The streamed relations a step read after the rows have come reads, gathered.
@@ -1226,14 +6104,19 @@ pub struct Stream<'q> {
 }
 
 impl<'q> Stream<'q> {
-    /// `names` are the table's columns, and `order` the one holding its order's key, where the
-    /// windows can read along it.
+    /// `names` are the table's columns, `types` their types, `order` the one holding its order's
+    /// key, where the windows can read along it, and `primary` its primary key's columns.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         q: &'q Query,
         table: &str,
         names: Vec<String>,
+        types: Vec<Option<ColumnType>>,
         order: Option<usize>,
+        primary: &[String],
         params: &[String],
+        release: u8,
+        casings: Casings,
     ) -> Result<Stream<'q>> {
         let mut s = Stream {
             table: Table {
@@ -1245,8 +6128,11 @@ impl<'q> Stream<'q> {
                 },
             },
             params: params.to_vec(),
+            release,
+            casings,
             steps: Vec::new(),
             runs: Vec::new(),
+            later: Vec::new(),
             view: HashMap::new(),
             kept: HashMap::new(),
             fed: false,
@@ -1262,6 +6148,13 @@ impl<'q> Stream<'q> {
             }
         }
         queries.push((String::new(), q));
+        // One clock the whole statement reads: its transaction's.
+        let now = crate::scalars::transaction_clock();
+        let mut typed: HashMap<String, (Vec<String>, Vec<Option<ColumnType>>)> = HashMap::new();
+        typed.insert(
+            s.table.name.clone(),
+            (s.table.relation.names.clone(), types),
+        );
         for (name, query) in queries {
             let mut streamed = Vec::new();
             let mut after = false;
@@ -1278,7 +6171,33 @@ impl<'q> Stream<'q> {
                     }
                 }
             }
-            let p = prepare(query)?;
+            let columns = match query.body.as_ref() {
+                SetExpr::Select(sel) => typed_from(&sel.from, &typed, &s.table.name),
+                _ => Vec::new(),
+            };
+            // The table read under each name its FROM gives it, with its primary key.
+            let keyed: Vec<(String, Vec<String>)> = match query.body.as_ref() {
+                SetExpr::Select(sel) => base_qualifiers(&sel.from, &typed, &s.table.name)
+                    .into_iter()
+                    .map(|q| (q, primary.to_vec()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let mut p = prepare(query, &columns, &keyed, release, now)?;
+            typed.insert(
+                name.clone(),
+                (
+                    p.items.iter().map(|(_, n)| n.clone()).collect(),
+                    p.returns.clone(),
+                ),
+            );
+            let carried = match query.body.as_ref() {
+                SetExpr::Select(sel) => {
+                    carried_from(&sel.from, &typed, &s.casings.relations, &s.table.name)
+                }
+                _ => Vec::new(),
+            };
+            p.carried = s.casings.add_step(&name, &p, &carried)?;
             let kind = if after {
                 for n in streamed {
                     s.kept.entry(n).or_insert_with(|| Relation {
@@ -1289,7 +6208,7 @@ impl<'q> Stream<'q> {
                 }
                 Kind::After
             } else if !streamed.is_empty() {
-                if p.grouped || p.order_by.is_some() {
+                if p.grouped || p.order_by.is_some() || p.whole_windows || p.limit.is_some() {
                     Kind::Folded
                 } else {
                     Kind::Streamed
@@ -1297,14 +6216,23 @@ impl<'q> Stream<'q> {
             } else {
                 Kind::Fixed
             };
+            let mut p = Some(p);
             if kind == Kind::Fixed {
-                let r = select(query, &s.view, &s.table, params)?;
+                let r = select(
+                    p.take().unwrap(),
+                    &s.view,
+                    &s.table,
+                    params,
+                    release,
+                    &s.casings,
+                )?;
                 s.view.insert(name.clone(), r);
             }
             s.runs.push(match kind {
-                Kind::Streamed | Kind::Folded => Some(StepRun::new(p)),
+                Kind::Streamed | Kind::Folded => p.take().map(StepRun::new),
                 _ => None,
             });
+            s.later.push(p.filter(|_| kind == Kind::After));
             s.steps.push((name, query, kind));
         }
         // The question's own rows are gathered where they stream.
@@ -1347,7 +6275,7 @@ impl<'q> Stream<'q> {
             }
             let run = self.runs[i].as_mut().unwrap();
             let (rel, columns) = from(run.p.from, &self.view, &table)?;
-            if let Some(out) = run.feed(rel, columns, &self.params)? {
+            if let Some(out) = run.feed(rel, columns, &self.params, self.release, &self.casings)? {
                 if let Some(k) = self.kept.get_mut(name) {
                     gather(k, &out);
                 }
@@ -1400,15 +6328,26 @@ impl<'q> Stream<'q> {
             }),
         };
         let steps = std::mem::take(&mut self.steps);
-        for (i, (name, query, kind)) in steps.into_iter().enumerate() {
+        for (i, (name, _, kind)) in steps.into_iter().enumerate() {
             let r = match kind {
                 Kind::Fixed => continue,
                 Kind::Streamed => match self.kept.remove(&name) {
                     Some(k) => k,
                     None => continue,
                 },
-                Kind::Folded => self.runs[i].take().unwrap().finish(&self.params)?,
-                Kind::After => select(query, &whole, &table, &self.params)?,
+                Kind::Folded => self.runs[i].take().unwrap().finish(
+                    &self.params,
+                    self.release,
+                    &self.casings,
+                )?,
+                Kind::After => select(
+                    self.later[i].take().unwrap(),
+                    &whole,
+                    &table,
+                    &self.params,
+                    self.release,
+                    &self.casings,
+                )?,
             };
             whole.insert(name, r);
         }
@@ -1435,14 +6374,191 @@ pub fn run(q: &Query, table: &Table, params: &[String]) -> Result<Relation> {
         q,
         &table.name,
         table.relation.names.clone(),
+        vec![None; table.relation.names.len()],
         table.relation.order,
+        &[],
         params,
+        crate::regs::LATEST,
+        Casings::default(),
     )?;
     s.feed(table.relation.clone())?;
     s.finish()
 }
 
+/// Whether a question on one table the question path does not read is handed to the pipeline: it
+/// returns each row once, or some of its rows (LIMIT, OFFSET, FETCH), or calls a function, an aggregate over each value once, filtered or
+/// ordered, or an operator on numbers, the question path does not read.
+pub fn hands_over(q: &Query) -> bool {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return false;
+    };
+    if q.with.is_some() || s.from.len() != 1 || !s.from[0].joins.is_empty() {
+        return false;
+    }
+    if s.distinct.is_some() || q.limit_clause.is_some() || q.fetch.is_some() {
+        return true;
+    }
+    let mut exprs: Vec<&Expr> = s
+        .projection
+        .iter()
+        .filter_map(|i| match i {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+            _ => None,
+        })
+        .collect();
+    exprs.extend(s.selection.iter());
+    if let GroupByExpr::Expressions(g, _) = &s.group_by {
+        exprs.extend(g.iter());
+    }
+    if let Some(OrderByKind::Expressions(o)) = q.order_by.as_ref().map(|o| &o.kind) {
+        exprs.extend(o.iter().map(|x| &x.expr));
+    }
+    exprs.into_iter().any(calls_beyond_the_question)
+}
+
+/// Whether an expression calls a function, or an operator on numbers, the question path does not
+/// read: its aggregates and the functions a DDL names are its own.
+fn calls_beyond_the_question(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => {
+            let own = f.name.0.len() > 1
+                || matches!(
+                    function_name(f).as_str(),
+                    "count" | "sum" | "min" | "max" | "avg"
+                );
+            // An aggregate of its own but over each value once, filtered or ordered, is not.
+            let plain = f.filter.is_none()
+                && f.within_group.is_empty()
+                && match &f.args {
+                    FunctionArguments::List(l) => {
+                        l.duplicate_treatment.is_none() && l.clauses.is_empty()
+                    }
+                    _ => true,
+                };
+            !(own && plain) || args(f).is_ok_and(|a| a.into_iter().any(calls_beyond_the_question))
+        }
+        Expr::Ceil { .. }
+        | Expr::Floor { .. }
+        | Expr::Extract { .. }
+        | Expr::SimilarTo { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::Between { .. }
+        | Expr::Substring { .. } => true,
+        Expr::BinaryOp { left, op, right } => {
+            matches!(
+                op,
+                BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+                    | BinaryOperator::Overlaps
+                    | BinaryOperator::PGRegexMatch
+                    | BinaryOperator::PGRegexIMatch
+                    | BinaryOperator::PGRegexNotMatch
+                    | BinaryOperator::PGRegexNotIMatch
+            ) || calls_beyond_the_question(left)
+                || calls_beyond_the_question(right)
+        }
+        Expr::Nested(x)
+        | Expr::UnaryOp { expr: x, .. }
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull(x)
+        | Expr::IsNotNull(x) => calls_beyond_the_question(x),
+        _ => false,
+    }
+}
+
 /// Whether a question is read as a pipeline: a WITH, or a window in what it returns.
+/// Whether a question over one table compares or computes in its WHERE a column PostgreSQL compares
+/// a row at a time, which only the pipeline reads: the question path keys no geometric value, nor
+/// an array whose elements' type has no equality; or takes min or max of an array or a composite
+/// whose parts have no order, which PostgreSQL refuses only where a second value meets the first.
+pub fn reads_per_row(catalog: &crate::catalog::Catalog, q: &Query) -> bool {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return false;
+    };
+    let [from] = s.from.as_slice() else {
+        return false;
+    };
+    let TableFactor::Table { name, .. } = &from.relation else {
+        return false;
+    };
+    let name = crate::catalog::object_name(name);
+    let Some(table) = catalog
+        .tables
+        .iter()
+        .find(|t| t.name == name || t.name.rsplit('.').next() == Some(name.as_str()))
+    else {
+        return false;
+    };
+    let by_rows: Vec<&str> = table
+        .columns
+        .iter()
+        .filter(|c| c.ty.compared_by_rows())
+        .map(|c| c.name.as_str())
+        .collect();
+    fn names(e: &Expr, by_rows: &[&str]) -> bool {
+        match e {
+            Expr::Identifier(i) => by_rows.contains(&crate::catalog::ident(i).as_str()),
+            Expr::CompoundIdentifier(parts) => parts
+                .last()
+                .is_some_and(|i| by_rows.contains(&crate::catalog::ident(i).as_str())),
+            Expr::Nested(e) | Expr::Cast { expr: e, .. } | Expr::UnaryOp { expr: e, .. } => {
+                names(e, by_rows)
+            }
+            Expr::BinaryOp { left, right, .. } => names(left, by_rows) || names(right, by_rows),
+            _ => false,
+        }
+    }
+    fn operated(e: &Expr, by_rows: &[&str]) -> bool {
+        match e {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And | BinaryOperator::Or,
+                right,
+            } => operated(left, by_rows) || operated(right, by_rows),
+            Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => operated(e, by_rows),
+            Expr::BinaryOp { .. } => names(e, by_rows),
+            _ => false,
+        }
+    }
+    let unordered: Vec<&str> = table
+        .columns
+        .iter()
+        .filter(|c| c.ty.is_nested() && !c.ty.ordered())
+        .map(|c| c.name.as_str())
+        .collect();
+    fn called(e: &Expr) -> Option<&sqlparser::ast::Function> {
+        match e {
+            Expr::Function(f) => Some(f),
+            Expr::Nested(e) | Expr::Cast { expr: e, .. } => called(e),
+            _ => None,
+        }
+    }
+    let extreme = s.projection.iter().any(|i| {
+        let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = i else {
+            return false;
+        };
+        let Some(f) = called(e) else {
+            return false;
+        };
+        let called = crate::catalog::object_name(&f.name).to_lowercase();
+        let FunctionArguments::List(list) = &f.args else {
+            return false;
+        };
+        matches!(called.as_str(), "min" | "max")
+            && list.args.iter().any(|a| {
+                matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if names(e, &unordered))
+            })
+    });
+    extreme
+        || s.selection
+            .as_ref()
+            .is_some_and(|w| !by_rows.is_empty() && operated(w, &by_rows))
+}
+
 pub fn is_pipeline(q: &Query) -> bool {
     if q.with.is_some() {
         return true;
@@ -1464,16 +6580,111 @@ pub fn is_pipeline(q: &Query) -> bool {
 /// An answer's rows as values: integers, numerics with their scale, text, bytes and truths.
 pub fn relation_of(batch: &arrow::array::RecordBatch) -> Result<Relation> {
     use arrow::array::{
-        Array, BinaryArray, BooleanArray, Decimal128Array, Int16Array, Int32Array, Int64Array,
-        StringArray, TimestampMicrosecondArray,
+        Array, BinaryArray, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Int16Array,
+        Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
     };
     use arrow::datatypes::DataType as A;
     let mut rows = vec![Vec::with_capacity(batch.num_columns()); batch.num_rows()];
-    for a in batch.columns() {
+    let schema = batch.schema();
+    for (a, field) in batch.columns().iter().zip(schema.fields()) {
         let any = a.as_any();
+        let scalar = crate::scalars::field_scalar(field);
+        let string = crate::strings::field_string(field);
+        let numeric = crate::numeric::is_numeric_field(field);
+        let composed = crate::composed::field_composed(field);
         for (r, row) in rows.iter_mut().enumerate() {
             row.push(if a.is_null(r) {
-                Value::Null
+                match composed {
+                    // A composed column's NULL keeps its type, which its operators read.
+                    Some(ty) if ty.is_nested() => Value::Composed(
+                        ty,
+                        std::sync::Arc::new(crate::composed::Compound::new(
+                            ty,
+                            crate::composed::Item::Null,
+                        )),
+                    ),
+                    _ => Value::Null,
+                }
+            } else if let Some(ty) = composed {
+                Value::Composed(
+                    ty,
+                    crate::composed::compound_at(ty, a.as_ref(), r).ok_or_else(|| {
+                        Error::new(format!("{} is not of its type", field.name()))
+                    })?,
+                )
+            } else if let Some(ty) = string.filter(|t| t.is_bits()) {
+                Value::Bits(
+                    ty,
+                    crate::strings::bits_key_at(ty, a.as_ref(), r).ok_or_else(|| {
+                        Error::new(format!("{} is not of its type", field.name()))
+                    })?,
+                )
+            } else if let Some(ty) = string.filter(|t| t.is_held_tree()) {
+                // A path, a polygon or a snapshot, its tree made into the value a row holds.
+                let held = crate::composed::group_at(ty, a.as_ref(), r)
+                    .ok_or_else(|| Error::new(format!("{} is not of its type", field.name())))?;
+                super::fill::value_of(&held, ty)
+            } else if let Some(ColumnType::Geometric(k)) = string {
+                let s = any
+                    .downcast_ref::<arrow::array::StructArray>()
+                    .ok_or_else(|| Error::new(format!("{} is not of its type", field.name())))?;
+                let leaves: Vec<f64> = s
+                    .columns()
+                    .iter()
+                    .map(|l| {
+                        l.as_any()
+                            .downcast_ref::<arrow::array::Float64Array>()
+                            .map(|f| f.value(r))
+                    })
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| Error::new(format!("{} is not of its type", field.name())))?;
+                Value::Geometric(crate::geo::geo_from_leaves(k, &leaves, false)?)
+            } else if let Some(ty) =
+                string.filter(|t| matches!(t, ColumnType::Textual(_) | ColumnType::Internal(_)))
+            {
+                let wrong = || Error::new(format!("{} is not of its type", field.name()));
+                if ty == ColumnType::Textual(crate::textual::Textual::Aclitem) {
+                    Value::Typed(
+                        ty,
+                        crate::strings::aclitem_at(a.as_ref(), r).ok_or_else(wrong)?,
+                    )
+                } else if ty.held_as_bytes() {
+                    Value::Bytes(
+                        any.downcast_ref::<BinaryArray>()
+                            .ok_or_else(wrong)?
+                            .value(r)
+                            .to_vec(),
+                    )
+                } else {
+                    Value::Typed(
+                        ty,
+                        any.downcast_ref::<StringArray>()
+                            .ok_or_else(wrong)?
+                            .value(r)
+                            .to_string(),
+                    )
+                }
+            } else if let Some(ty) = string {
+                Value::Str(
+                    ty,
+                    any.downcast_ref::<StringArray>()
+                        .ok_or_else(|| Error::new(format!("{} is not of its type", field.name())))?
+                        .value(r)
+                        .to_string(),
+                )
+            } else if let Some(ColumnType::Interval { .. }) = scalar {
+                Value::Interval(
+                    crate::scalars::interval_at(a.as_ref(), r).ok_or_else(|| {
+                        Error::new(format!("{} is not of its type", field.name()))
+                    })?,
+                )
+            } else if let Some(ty) = scalar {
+                Value::Scalar(
+                    ty,
+                    crate::scalars::scalar_key_at(ty, a.as_ref(), r).ok_or_else(|| {
+                        Error::new(format!("{} is not of its type", field.name()))
+                    })?,
+                )
             } else {
                 match a.data_type() {
                     A::Int16 => {
@@ -1483,7 +6694,13 @@ pub fn relation_of(batch: &arrow::array::RecordBatch) -> Result<Relation> {
                         Value::Int(any.downcast_ref::<Int32Array>().unwrap().value(r) as i64)
                     }
                     A::Int64 => Value::Int(any.downcast_ref::<Int64Array>().unwrap().value(r)),
-                    A::Timestamp(..) => Value::Int(
+                    // An instant, and a timestamp of no zone, as the scalars they are.
+                    A::Timestamp(_, zone) => Value::Scalar(
+                        if zone.is_some() {
+                            ColumnType::Timestamptz
+                        } else {
+                            ColumnType::Timestamp(None)
+                        },
                         any.downcast_ref::<TimestampMicrosecondArray>()
                             .unwrap()
                             .value(r),
@@ -1492,6 +6709,17 @@ pub fn relation_of(batch: &arrow::array::RecordBatch) -> Result<Relation> {
                         any.downcast_ref::<Decimal128Array>().unwrap().value(r),
                         *s as u32,
                     ),
+                    // A numeric(p, s), its decimal and whether it is NaN.
+                    A::Struct(_) if numeric => match crate::numeric::decimal_at(a.as_ref(), r) {
+                        Some((Some(m), _, s)) => Value::Num(m, s as u32),
+                        Some((None, _, _)) => Value::Numeric(Numeric::NAN),
+                        None => {
+                            return Err(Error::new(format!("{} is not of its type", field.name())))
+                        }
+                    },
+                    A::Utf8 if numeric => Value::of_numeric(Numeric::parse(
+                        any.downcast_ref::<StringArray>().unwrap().value(r),
+                    )?),
                     A::Utf8 => Value::Text(
                         any.downcast_ref::<StringArray>()
                             .unwrap()
@@ -1502,6 +6730,23 @@ pub fn relation_of(batch: &arrow::array::RecordBatch) -> Result<Relation> {
                         Value::Bytes(any.downcast_ref::<BinaryArray>().unwrap().value(r).to_vec())
                     }
                     A::Boolean => Value::Bool(any.downcast_ref::<BooleanArray>().unwrap().value(r)),
+                    A::Float32 => Value::Real(
+                        any.downcast_ref::<arrow::array::Float32Array>()
+                            .unwrap()
+                            .value(r),
+                    ),
+                    A::Float64 => Value::Double(
+                        any.downcast_ref::<arrow::array::Float64Array>()
+                            .unwrap()
+                            .value(r),
+                    ),
+                    A::FixedSizeBinary(16) => Value::Uuid(crate::scalars::uuid_key(
+                        any.downcast_ref::<FixedSizeBinaryArray>()
+                            .unwrap()
+                            .value(r)
+                            .try_into()
+                            .unwrap(),
+                    )),
                     other => return Err(Error::new(format!("a column of {other} is not read"))),
                 }
             });
@@ -1523,8 +6768,8 @@ pub fn relation_of(batch: &arrow::array::RecordBatch) -> Result<Relation> {
 /// scale among them.
 pub fn batch_of(rel: &Relation) -> Result<arrow::array::RecordBatch> {
     use arrow::array::{
-        ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Int64Array, RecordBatch,
-        RecordBatchOptions, StringArray,
+        ArrayRef, BinaryArray, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Int64Array,
+        RecordBatch, RecordBatchOptions, StringArray,
     };
     use arrow::datatypes::{Field, Schema};
     use std::sync::Arc;
@@ -1539,6 +6784,139 @@ pub fn batch_of(rel: &Relation) -> Result<arrow::array::RecordBatch> {
             })
             .max();
         let first = col().find(|v| !v.is_null());
+        // A column of geometric values: its type's leaves, a group of float8s or a path's or a
+        // polygon's tree, where every value is of one type; otherwise each value's text, named for
+        // the first one's type.
+        if let Some(Value::Geometric(g)) = first {
+            let k = g.kind();
+            let one = col().all(|v| !matches!(v, Value::Geometric(h) if h.kind() != k));
+            if one {
+                let ty = ColumnType::Geometric(k);
+                let bytes: Vec<Option<Vec<u8>>> = col()
+                    .map(|v| match v {
+                        Value::Geometric(g) => Some(crate::geo::geo_bytes(g)),
+                        _ => None,
+                    })
+                    .collect();
+                arrays.push(crate::strings::string_array(
+                    ty,
+                    bytes.iter().map(Option::as_deref),
+                ));
+                fields.push(crate::strings::string_field(name, ty, true));
+            } else {
+                arrays.push(Arc::new(
+                    col()
+                        .map(|v| match v {
+                            Value::Geometric(g) => Some(crate::geo::geo_out(g)),
+                            _ => None,
+                        })
+                        .collect::<StringArray>(),
+                ));
+                fields.push(
+                    Field::new(name, arrow::datatypes::DataType::Utf8, true).with_metadata(
+                        [(crate::scalars::PG_TYPE.to_string(), k.name().to_string())].into(),
+                    ),
+                );
+            }
+            continue;
+        }
+        // A column of a type held as its text, named for it; of inet and cidr together, inet.
+        if let Some(Value::Typed(ty, _)) = first {
+            let ty = match *ty {
+                ty if col().all(|v| !matches!(v, Value::Typed(t, _) if *t != ty)) => ty,
+                _ => ColumnType::Textual(crate::textual::Textual::Inet),
+            };
+            arrays.push(crate::strings::string_array(
+                ty,
+                col().map(|v| match v {
+                    Value::Typed(_, s) => Some(s.as_bytes()),
+                    _ => None,
+                }),
+            ));
+            fields.push(crate::strings::string_field(name, ty, true));
+            continue;
+        }
+        if let Some(Value::Str(ty, _) | Value::Bits(ty, _)) = first {
+            // A column of bit strings of more than one type is bit varying.
+            let ty = match *ty {
+                ty if col().all(|v| match v {
+                    Value::Str(t, _) | Value::Bits(t, _) => *t == ty,
+                    _ => true,
+                }) =>
+                {
+                    ty
+                }
+                ty if ty.is_bits() => ColumnType::Varbit(None),
+                _ => ColumnType::Bpchar(None),
+            };
+            arrays.push(crate::strings::string_array(
+                ty,
+                col().map(|v| match v {
+                    Value::Str(_, s) => Some(s.as_bytes()),
+                    Value::Bits(_, k) => Some(k.as_slice()),
+                    _ => None,
+                }),
+            ));
+            fields.push(crate::strings::string_field(name, ty, true));
+            continue;
+        }
+        if let Some(Value::Interval(_)) = first {
+            arrays.push(crate::scalars::interval_array(col().map(|v| match v {
+                Value::Interval(x) => Some(*x),
+                _ => None,
+            })));
+            fields.push(crate::scalars::scalar_field(
+                name,
+                ColumnType::Interval {
+                    range: crate::times::INTERVAL_FULL_RANGE,
+                    precision: None,
+                },
+                true,
+            ));
+            continue;
+        }
+        if let Some(Value::Scalar(ty, _)) = first {
+            let ty = *ty;
+            arrays.push(crate::scalars::scalar_array(
+                ty,
+                col().map(|v| match v {
+                    Value::Scalar(_, k) => Some(*k),
+                    _ => None,
+                }),
+            ));
+            fields.push(crate::scalars::scalar_field(name, ty, true));
+            continue;
+        }
+        // A numeric column whose values print at more than one scale, or one holding a value no
+        // Decimal128 of 38 digits holds, is written as each value's text, named a numeric.
+        let texted = |s: u32| {
+            col().any(|v| match v {
+                Value::Numeric(_) => true,
+                Value::Int(x) => s > 0 || x.unsigned_abs() >= 10u64.pow(18),
+                Value::Num(m, from) => *from != s || m.unsigned_abs() >= 10u128.pow(38),
+                _ => false,
+            })
+        };
+        if matches!(first, Some(Value::Numeric(_)))
+            || (matches!(first, Some(Value::Int(_) | Value::Num(..)))
+                && (scale.is_some_and(texted) || col().any(|v| matches!(v, Value::Numeric(_)))))
+        {
+            arrays.push(Arc::new(col().map(|v| v.text()).collect::<StringArray>()));
+            fields.push(crate::numeric::text_field(name, true));
+            continue;
+        }
+        if let Some(Value::Composed(ty, _)) = first {
+            let ty = *ty;
+            arrays.push(crate::composed::arrow_array(
+                ty,
+                col().map(|v| match v {
+                    Value::Composed(_, c) => Some(&**c),
+                    _ => None,
+                }),
+            )?);
+            fields.push(crate::composed::arrow_field(name, ty, true));
+            continue;
+        }
         let a: ArrayRef = match (first, scale) {
             (Some(Value::Int(_)) | Some(Value::Num(..)), Some(s)) => Arc::new(
                 col()
@@ -1570,6 +6948,31 @@ pub fn batch_of(rel: &Relation) -> Result<arrow::array::RecordBatch> {
                     })
                     .collect::<BooleanArray>(),
             ),
+            (Some(Value::Real(_)), _) => Arc::new(
+                col()
+                    .map(|v| match v {
+                        Value::Real(f) => Some(*f),
+                        _ => None,
+                    })
+                    .collect::<arrow::array::Float32Array>(),
+            ),
+            (Some(Value::Double(_)), _) => Arc::new(
+                col()
+                    .map(|v| match v {
+                        Value::Double(d) => Some(*d),
+                        _ => None,
+                    })
+                    .collect::<arrow::array::Float64Array>(),
+            ),
+            (Some(Value::Uuid(_)), _) => {
+                Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    col().map(|v| match v {
+                        Value::Uuid(k) => Some(crate::scalars::uuid_bytes(*k)),
+                        _ => None,
+                    }),
+                    16,
+                )?)
+            }
             _ => Arc::new(col().map(|v| v.text()).collect::<StringArray>()),
         };
         fields.push(Field::new(name, a.data_type().clone(), true));
@@ -1582,13 +6985,14 @@ pub fn batch_of(rel: &Relation) -> Result<arrow::array::RecordBatch> {
     )?)
 }
 
-/// Sorts a relation's rows on one of its columns, ascending, so they lie in the table's order.
+/// Sorts a relation's rows on one of its columns, ascending, its NULLs last, so they lie in the
+/// table's order.
 pub fn in_order(rel: &mut Relation, column: usize) -> Result<()> {
     let mut failed = None;
     rel.rows
         .sort_by(|a, b| match compare(&a[column], &b[column]) {
             Ok(Some(o)) => o,
-            Ok(None) => Ordering::Equal,
+            Ok(None) => a[column].is_null().cmp(&b[column].is_null()),
             Err(e) => {
                 failed.get_or_insert(e);
                 Ordering::Equal
@@ -1653,7 +7057,7 @@ mod tests {
             Value::Int(100000)
         ));
         assert_eq!(Value::Bytes(vec![0xc1, 0x01]).text().unwrap(), "\\xc101");
-        assert_eq!(hex_bytes("\\xc101").unwrap(), [0xc1, 0x01]);
+        assert_eq!(crate::strings::bytea_in("\\xc101").unwrap(), [0xc1, 0x01]);
     }
 
     fn query(sql: &str) -> Query {
@@ -1746,8 +7150,12 @@ mod tests {
                 &q,
                 "t",
                 t.relation.names.clone(),
+                vec![None; t.relation.names.len()],
                 t.relation.order,
                 &[],
+                &[],
+                crate::regs::LATEST,
+                Casings::default(),
             )
             .unwrap();
             for part in [&t.relation.rows[..2], &t.relation.rows[2..]] {
@@ -1777,5 +7185,534 @@ mod tests {
             let e = run(&query(sql), &table(), &[]).unwrap_err().to_string();
             assert!(e.contains(why), "{sql}: {e}");
         }
+    }
+}
+
+/// A part of a composed value as a value of its own type.
+pub(super) fn part_value(ty: ColumnType, item: &crate::composed::Item) -> Value {
+    super::fill::value_of(&crate::composed::datum_of(ty, item), ty)
+}
+
+/// A value as a part of a composed value of type `ty`: a quoted literal read by the type's input,
+/// any other value assigned to it.
+pub(super) fn part_of(ty: ColumnType, v: Value, quoted: bool) -> Result<crate::composed::Item> {
+    use crate::composed::Item;
+    use crate::read::statement::Datum;
+    let d = match v {
+        Value::Null => return Ok(Item::Null),
+        v if v.is_null() => return Ok(Item::Null),
+        Value::Text(s) if quoted => crate::composed::scalar_in(ty, &s)?,
+        v => super::fill::assign_value(v, ty, "")?,
+    };
+    Ok(match d {
+        Datum::Null => Item::Null,
+        Datum::Compound(c) => c.item.clone(),
+        d => Item::Scalar(d),
+    })
+}
+
+/// A composed value of a type from its parts.
+pub(super) fn composed(ty: ColumnType, item: crate::composed::Item) -> Value {
+    Value::Composed(
+        ty,
+        std::sync::Arc::new(crate::composed::Compound::new(ty, item)),
+    )
+}
+
+/// The element type an array's type names, past every dimension.
+fn innermost(dt: &DataType) -> &DataType {
+    use sqlparser::ast::ArrayElemTypeDef as A;
+    match dt {
+        DataType::Array(A::SquareBracket(inner, _) | A::AngleBracket(inner)) => innermost(inner),
+        dt => dt,
+    }
+}
+
+/// An ARRAY cast to the array type `ty`: each element cast to `element`, an ARRAY among them cast
+/// so too, as PostgreSQL's parser hands the cast's type down to the elements.
+fn array_cast(
+    a: &sqlparser::ast::Array,
+    ty: ColumnType,
+    whole: &DataType,
+    row: &[Value],
+    frame: &Frame,
+    computed: &Computed,
+) -> Result<Value> {
+    let mut values = Vec::with_capacity(a.elem.len());
+    for x in &a.elem {
+        values.push(match x {
+            Expr::Array(inner) => (array_cast(inner, ty, whole, row, frame, computed)?, false),
+            x => (
+                cast(
+                    eval(x, row, frame, computed)?,
+                    match frame.type_of(x) {
+                        Some(t) if super::typed::element_of(t).is_some() => whole,
+                        _ => innermost(whole),
+                    },
+                    frame.release,
+                    frame.casings.monetary(),
+                    quoted(x),
+                )?,
+                false,
+            ),
+        });
+    }
+    array_value(ty, values, holds_arrays(a, frame))
+}
+
+/// Whether an ARRAY's elements are arrays, each a dimension of it.
+fn holds_arrays(a: &sqlparser::ast::Array, frame: &Frame) -> bool {
+    a.elem.iter().any(|x| {
+        matches!(x, Expr::Array(_))
+            || frame
+                .type_of(x)
+                .is_some_and(|t| super::typed::element_of(t).is_some())
+    })
+}
+
+/// An ARRAY of the array type `ty` from its elements' values, each with whether it is a quoted
+/// literal: one dimension of the elements, or, where they are arrays, one dimension more than
+/// theirs, a NULL or empty array among them passed over where every one is, as ExecEvalArrayExpr
+/// makes it.
+fn array_value(ty: ColumnType, values: Vec<(Value, bool)>, nested: bool) -> Result<Value> {
+    use crate::composed::Item;
+    let element = super::typed::element_of(ty)
+        .ok_or_else(|| Error::new(format!("{} is no array type", ty.pg_name())))?;
+    if !nested {
+        let n = values.len() as i32;
+        let elements = values
+            .into_iter()
+            .map(|(v, q)| part_of(element, v, q))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(composed(
+            ty,
+            Item::Array {
+                elements,
+                dims: vec![n],
+                lower: vec![1],
+            },
+        ));
+    }
+    let mismatch = || {
+        Error::new("multidimensional arrays must have array expressions with matching dimensions")
+    };
+    let mut shape: Option<(Vec<i32>, Vec<i32>)> = None;
+    let mut empty = false;
+    let mut outer = 0;
+    let mut elements = Vec::new();
+    for (v, _) in values {
+        let Value::Composed(from, c) = v else {
+            if v.is_null() {
+                empty = true;
+                continue;
+            }
+            return Err(Error::new(format!(
+                "ARRAY types {} and {} cannot be matched",
+                ty.pg_name(),
+                kind_name(&v)
+            )));
+        };
+        let Item::Array {
+            elements: parts,
+            dims,
+            lower,
+        } = &c.item
+        else {
+            empty = true;
+            continue;
+        };
+        if dims.is_empty() {
+            empty = true;
+            continue;
+        }
+        if dims.len() + 1 > 6 {
+            return Err(Error::new(format!(
+                "number of array dimensions ({}) exceeds the maximum allowed (6)",
+                dims.len() + 1
+            )));
+        }
+        match &shape {
+            None => shape = Some((dims.clone(), lower.clone())),
+            Some((d, l)) if d == dims && l == lower => {}
+            Some(_) => return Err(mismatch()),
+        }
+        let from_element = super::typed::element_of(from).unwrap_or(element);
+        for p in parts {
+            elements.push(if from_element == element {
+                p.clone()
+            } else {
+                part_of(element, part_value(from_element, p), false)?
+            });
+        }
+        outer += 1;
+    }
+    let Some((d, l)) = shape else {
+        return Ok(composed(
+            ty,
+            Item::Array {
+                elements: Vec::new(),
+                dims: Vec::new(),
+                lower: Vec::new(),
+            },
+        ));
+    };
+    if empty {
+        return Err(mismatch());
+    }
+    Ok(composed(
+        ty,
+        Item::Array {
+            elements,
+            dims: std::iter::once(outer).chain(d).collect(),
+            lower: std::iter::once(1).chain(l).collect(),
+        },
+    ))
+}
+
+/// The composed type a value is, or a quoted literal beside it is read as: a multirange's where
+/// either side is one.
+fn composed_beside(x: &Value, y: &Value) -> Option<ColumnType> {
+    let multi = |ty: &ColumnType| matches!(ty, ColumnType::Composed(r) if matches!(r.def(), crate::composed::Composed::Multirange { .. }));
+    match (x, y) {
+        (Value::Composed(ty, _), _) | (_, Value::Composed(ty, _)) if multi(ty) => Some(*ty),
+        (Value::Composed(ty, _), _) | (_, Value::Composed(ty, _)) if ty.is_nested() => Some(*ty),
+        _ => None,
+    }
+}
+
+/// An operator of the composed types, where either side is one: an array's `||`, `@>`, `<@` and
+/// `&&`; a range's `@>`, `<@`, `&&`, `<<`, `>>`, `&<`, `&>`, `-|-`, `+`, `*` and `-`, beside a
+/// range or, for `@>` and `<@`, an element of its subtype; a multirange's, beside a multirange, a
+/// range or an element, `+`, `*` and `-` beside a multirange. None where neither side is composed.
+fn composed_op(
+    op: &BinaryOperator,
+    x: &Value,
+    y: &Value,
+    left: &Expr,
+    right: &Expr,
+    typed: [Option<ColumnType>; 2],
+) -> Result<Option<Value>> {
+    // A NULL the step typed as a value other than an array is an element.
+    let element_null = |v: &Value, t: Option<ColumnType>| {
+        v.is_null() && t.is_some_and(|t| super::typed::element_of(t).is_none())
+    };
+    use crate::composed::{Composed, Item};
+    let Some(ty) = composed_beside(x, y) else {
+        return Ok(None);
+    };
+    let name = match op {
+        BinaryOperator::StringConcat => "||",
+        BinaryOperator::AtArrow => "@>",
+        BinaryOperator::ArrowAt => "<@",
+        BinaryOperator::PGOverlap => "&&",
+        BinaryOperator::PGBitwiseShiftLeft => "<<",
+        BinaryOperator::PGBitwiseShiftRight => ">>",
+        BinaryOperator::AndLt => "&<",
+        BinaryOperator::AndGt => "&>",
+        BinaryOperator::Custom(s) if s == "-|-" => "-|-",
+        BinaryOperator::Plus => "+",
+        BinaryOperator::Multiply => "*",
+        BinaryOperator::Minus => "-",
+        _ => return Ok(None),
+    };
+    let quoted = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, SqlValue::SingleQuotedString(_)));
+    let ColumnType::Composed(r) = ty else {
+        return Ok(None);
+    };
+    // A value as the composed type, a quoted literal read by its input; or as an element of it.
+    let whole = |v: &Value, e: &Expr| -> Result<Option<Item>> {
+        Ok(match v {
+            Value::Composed(t, c) if *t == ty => Some(c.item.clone()),
+            Value::Text(t) if quoted(e) => match crate::composed::scalar_in(ty, t)? {
+                crate::read::statement::Datum::Compound(c) => Some(c.item.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let element_of = |et: ColumnType, v: &Value| -> Result<Item> {
+        let d = super::fill::assign_value(v.clone(), et, "")?;
+        Ok(match d {
+            crate::read::statement::Datum::Null => Item::Null,
+            crate::read::statement::Datum::Compound(c) => c.item.clone(),
+            d => Item::Scalar(d),
+        })
+    };
+    let out = |item: Item| {
+        Value::Composed(
+            ty,
+            std::sync::Arc::new(crate::composed::Compound::new(ty, item)),
+        )
+    };
+    let no = || {
+        Error::new(format!(
+            "operator does not exist: {} {name} {}",
+            kind_name(x),
+            kind_name(y)
+        ))
+    };
+    match r.def() {
+        // An aclitem array's own operators, beside an aclitem: `@>` as aclcontains, `+` and `-`,
+        // which PostgreSQL no longer takes.
+        Composed::Array { element, .. }
+            if *element == ColumnType::Textual(crate::textual::Textual::Aclitem)
+                && matches!(x, Value::Composed(..))
+                && !matches!(y, Value::Composed(..))
+                && matches!(name, "@>" | "+" | "-") =>
+        {
+            if x.is_null() || y.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let item = match y {
+                Value::Typed(ColumnType::Textual(crate::textual::Textual::Aclitem), s) => s.clone(),
+                Value::Text(t) if quoted(right) => {
+                    crate::textual::text_in(crate::textual::Textual::Aclitem, t)?
+                }
+                _ => return Err(no()),
+            };
+            match name {
+                "+" => Err(Error::new("aclinsert is no longer supported")),
+                "-" => Err(Error::new("aclremove is no longer supported")),
+                _ => {
+                    let Some(Item::Array { elements, dims, .. }) = whole(x, left)? else {
+                        return Err(no());
+                    };
+                    Ok(Some(Value::Bool(crate::textual::aclcontains(
+                        &elements,
+                        dims.len(),
+                        &item,
+                    )?)))
+                }
+            }
+        }
+        Composed::Array { element, .. } => {
+            let (a, b) = (whole(x, left)?, whole(y, right)?);
+            if name == "||" {
+                let first = matches!(y, Value::Composed(..))
+                    && a.is_none()
+                    && (!x.is_null() || element_null(x, typed[0]))
+                    && !quoted(left);
+                let last = matches!(x, Value::Composed(..))
+                    && b.is_none()
+                    && (!y.is_null() || element_null(y, typed[1]))
+                    && !quoted(right);
+                if first {
+                    let e = element_of(*element, x)?;
+                    return Ok(Some(out(crate::composed::concat(
+                        ty,
+                        Some(&e),
+                        b.as_ref(),
+                        true,
+                        false,
+                    )?)));
+                }
+                if last {
+                    let e = element_of(*element, y)?;
+                    return Ok(Some(out(crate::composed::concat(
+                        ty,
+                        a.as_ref(),
+                        Some(&e),
+                        false,
+                        true,
+                    )?)));
+                }
+                if a.is_none() && b.is_none() {
+                    return Ok(Some(Value::Null));
+                }
+                return Ok(Some(out(crate::composed::concat(
+                    ty,
+                    a.as_ref(),
+                    b.as_ref(),
+                    false,
+                    false,
+                )?)));
+            }
+            if !matches!(name, "@>" | "<@" | "&&") {
+                return Err(no());
+            }
+            if x.is_null() || y.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(no());
+            };
+            if let Some(part) = ty.unequal_part() {
+                return Err(unequal(part));
+            }
+            Ok(Some(Value::Bool(crate::composed::array_op(
+                ty, name, &a, &b,
+            )?)))
+        }
+        Composed::Range { subtype, .. } => {
+            if x.is_null() || y.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let (a, b) = (whole(x, left)?, whole(y, right)?);
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    Ok(Some(match crate::composed::range_op(ty, name, &a, &b)? {
+                        crate::composed::RangeAnswer::Truth(t) => Value::Bool(t),
+                        crate::composed::RangeAnswer::Range(i) => out(i),
+                    }))
+                }
+                (Some(a), None) if name == "@>" => Ok(Some(Value::Bool(
+                    crate::composed::range_holds(ty, &a, &element_of(*subtype, y)?)?,
+                ))),
+                (None, Some(b)) if name == "<@" => Ok(Some(Value::Bool(
+                    crate::composed::range_holds(ty, &b, &element_of(*subtype, x)?)?,
+                ))),
+                _ => Err(no()),
+            }
+        }
+        Composed::Multirange { range, .. } => {
+            use crate::composed::Spanned;
+            if x.is_null() || y.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            // A side as a multirange, a quoted literal read by its input, or as a range of its
+            // ranges' type.
+            let side = |v: &Value, e: &Expr| -> Result<Option<Spanned>> {
+                Ok(match v {
+                    Value::Composed(t, c) if *t == *range => Some(Spanned::Range(c.item.clone())),
+                    _ => match whole(v, e)? {
+                        Some(Item::Multirange(rs)) => Some(Spanned::Ranges(rs)),
+                        _ => None,
+                    },
+                })
+            };
+            let subtype = crate::composed::range_of(ty).map_or(ColumnType::Int4, |r| r.0);
+            let (a, b) = match (side(x, left)?, side(y, right)?) {
+                (Some(a), Some(b)) => (a, b),
+                (Some(a), None) if name == "@>" => (a, Spanned::Element(element_of(subtype, y)?)),
+                (None, Some(b)) if name == "<@" => (Spanned::Element(element_of(subtype, x)?), b),
+                _ => return Err(no()),
+            };
+            Ok(Some(
+                match crate::composed::multirange_op(ty, name, &a, &b)? {
+                    crate::composed::RangeAnswer::Truth(t) => Value::Bool(t),
+                    crate::composed::RangeAnswer::Range(i) => out(i),
+                },
+            ))
+        }
+        _ => Err(no()),
+    }
+}
+
+/// `x op ANY (array)` or `x op ALL (array)`: each element compared with `x`, true where one (or
+/// each) holds, NULL where none (or not every one) holds and one compared NULL.
+fn any_all(op: &BinaryOperator, x: Value, arr: Value, left: &Expr, any: bool) -> Result<Value> {
+    use crate::composed::{Composed, Item};
+    let (ty, c) = match arr {
+        Value::Null => return Ok(Value::Null),
+        Value::Composed(ty, c) => (ty, c),
+        other => {
+            return Err(Error::new(format!(
+                "op ANY/ALL (array) requires array on right side, not {}",
+                kind_name(&other)
+            )))
+        }
+    };
+    let ColumnType::Composed(r) = ty else {
+        unreachable!()
+    };
+    let Composed::Array { element, .. } = r.def() else {
+        return Err(Error::new(
+            "op ANY/ALL (array) requires array on right side",
+        ));
+    };
+    let Item::Array { elements, .. } = &c.item else {
+        return Ok(Value::Null);
+    };
+    let mut unknown = false;
+    for e in elements {
+        let v = part_value(*element, e);
+        let (a, b) = beside(x.clone(), v, left, &Expr::value(SqlValue::Null))?;
+        let t = match compare(&a, &b)? {
+            None => None,
+            Some(o) => Some(match op {
+                BinaryOperator::Eq => o == Ordering::Equal,
+                BinaryOperator::NotEq => o != Ordering::Equal,
+                BinaryOperator::Lt => o == Ordering::Less,
+                BinaryOperator::LtEq => o != Ordering::Greater,
+                BinaryOperator::Gt => o == Ordering::Greater,
+                BinaryOperator::GtEq => o != Ordering::Less,
+                other => return Err(Error::new(format!("the operator {other} is not read"))),
+            }),
+        };
+        match t {
+            Some(true) if any => return Ok(Value::Bool(true)),
+            Some(false) if !any => return Ok(Value::Bool(false)),
+            None => unknown = true,
+            _ => {}
+        }
+    }
+    Ok(if unknown {
+        Value::Null
+    } else {
+        Value::Bool(!any)
+    })
+}
+
+/// Whether a question tests a composite column for NULL, which PostgreSQL answers by its fields: a
+/// pipeline reads it, a row at a time.
+pub fn tests_composite_null(catalog: &crate::catalog::Catalog, q: &Query) -> bool {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return false;
+    };
+    let Some(w) = &s.selection else {
+        return false;
+    };
+    let tables: Vec<&crate::catalog::Table> = s
+        .from
+        .iter()
+        .filter_map(|f| match &f.relation {
+            sqlparser::ast::TableFactor::Table { name, .. } => {
+                let n = crate::catalog::object_name(name);
+                catalog.tables.iter().find(|t| t.name == n)
+            }
+            _ => None,
+        })
+        .collect();
+    let composite = |e: &Expr| {
+        column_of(e).is_some_and(|(_, n)| {
+            tables.iter().any(|t| {
+                t.column(&n).is_some_and(|c| {
+                    matches!(t.columns[c].ty, ColumnType::Composed(r) if matches!(r.def(), crate::composed::Composed::Record { .. }))
+                })
+            })
+        })
+    };
+    let mut found = false;
+    let mut stack = vec![w];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::IsNull(x) | Expr::IsNotNull(x) => found |= composite(x),
+            Expr::BinaryOp { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::Nested(x) | Expr::UnaryOp { expr: x, .. } => stack.push(x),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// A value tested for NULL as PostgreSQL tests it: a composite by its fields, NULL where every one
+/// is, and NOT NULL only where none is.
+fn null_test(v: &Value, not: bool) -> bool {
+    if let Value::Composed(_, c) = v {
+        if let crate::composed::Item::Record(fields) = &c.item {
+            return if not {
+                fields.iter().all(|f| !f.is_null())
+            } else {
+                fields.iter().all(|f| f.is_null())
+            };
+        }
+    }
+    if not {
+        !v.is_null()
+    } else {
+        v.is_null()
     }
 }

@@ -1,28 +1,52 @@
 //! A question in PostgreSQL's SQL, read off a snail: for each table it reads, the orders that serve it,
 //! each one's pages predicted from the directory before any column page is read, then the read.
 //!
-//! Two tables joined on keys are read one after the other: the table its own conditions narrow first,
-//! the table named first where both or neither are narrowed. The other is then kept to the keys the
-//! first holds.
+//! Several tables joined are read one after another, from the question's scopes, each kept to the
+//! keys the tables read before it hold (`join`).
 
+mod across;
+mod aggregates;
 mod answer;
+mod arrays;
+mod calls;
 mod change;
+mod clock;
+mod collate;
+pub(crate) mod fill;
+pub(crate) mod foreign;
 mod hash;
+mod join;
+mod json;
+mod level;
 mod out;
+pub(crate) mod partial;
 mod pipeline;
+mod point;
+mod prefix;
 mod question;
+mod ranges;
+mod rest;
+mod sets;
+mod spelled;
 pub mod statement;
+mod together;
+mod tsearch;
+mod typed;
 mod walk;
 
+pub use across::{Snails, StopAcross};
 pub use change::Done;
-pub use out::{TableOut, DDL_KEY};
+pub use level::{LevelCounts, PlaceRows};
+pub use out::{TableOut, DDL_KEY, MONETARY_KEY, RELEASE_KEY};
 pub use pipeline::{numeric_text, Value};
+pub use point::Point;
+pub use together::{answer_together, at_one_moment, price_together, Priced, TablePrice};
 
 /// An answer's rows as values, as a pipeline reads them.
 pub fn pipeline_rows(batch: &RecordBatch) -> Result<Vec<Vec<Value>>> {
     Ok(pipeline::relation_of(batch)?.rows)
 }
-pub use question::instant;
+pub use question::{instant, truth};
 
 use crate::catalog::{Catalog, Table};
 use crate::cut::PAGE;
@@ -30,134 +54,171 @@ use crate::directory::{decode_page, maps_held, read_map, PageMap};
 use crate::file::{Extent, Reader, Root, Writer};
 use crate::places::{shown, Sublevels};
 use crate::{Error, Result};
-use answer::{as_text, Answer, Cell, Dict};
+use answer::{Answer, Cell, Dict};
 use arrow::array::RecordBatch;
-use hash::WordMap;
 use question::{Key, Question};
 use std::path::Path;
-use walk::{condition_columns, next_down, ruled_out, KeySet, Plan, Sink, Want};
+use walk::{condition_columns, next_down, ruled_out, Plan, Sink, Want};
 
 /// What an open snail holds between rounds unless told otherwise: PostgreSQL's default
 /// `shared_buffers`.
 pub const HELD_BYTES: usize = 128 << 20;
 
-/// What the first side of a join holds of one key: how many of its rows hold it, and their cells
-/// where it gives answer inputs of its own.
-#[derive(Default)]
-struct Kept {
-    rows: u64,
-    cells: Vec<Vec<Cell>>,
-}
-
-/// The first side of a join as its rows arrive: how many rows hold each key, and their cells as text
-/// where the side gives answer inputs of its own.
-struct First<'h> {
-    held: &'h mut WordMap<Vec<i64>, Kept>,
-    key: Vec<i64>,
-    j: usize,
-    inputs: bool,
-    dicts: Vec<Dict>,
-}
-
-impl Sink for First<'_> {
-    fn dictionaries(&mut self, dicts: &[Dict]) {
-        self.dicts = dicts.to_vec();
+/// A catalog as a snail of `format` holds its tables: their columns as the format's leaves, and
+/// their orders as it names them: 0.1.x, formats 7 and 8, named a primary key's order for its
+/// table, whatever its constraint was named.
+pub(crate) fn old_names(catalog: &mut Catalog, format: u32) {
+    for t in &mut catalog.tables {
+        t.format = format;
     }
-
-    fn row(&mut self, cells: &[Cell]) {
-        self.key.clear();
-        for c in &cells[..self.j] {
-            match c {
-                Cell::Int(v) => self.key.push(*v),
-                _ => return,
+    if format >= 9 {
+        return;
+    }
+    for t in &mut catalog.tables {
+        let bare = t.name.rsplit('.').next().unwrap_or(&t.name).to_string();
+        for o in &mut t.orders {
+            if o.constraint.as_ref().is_some_and(|k| k.primary) {
+                o.name = format!("{bare}_pkey");
             }
         }
-        let kept = match self.held.get_mut(self.key.as_slice()) {
-            Some(k) => k,
-            None => self.held.entry(self.key.clone()).or_default(),
-        };
-        kept.rows += 1;
-        if self.inputs {
-            let none = None;
-            let text = cells[self.j..]
-                .iter()
-                .enumerate()
-                .map(|(i, c)| as_text(c, self.dicts.get(self.j + i).unwrap_or(&none)))
-                .collect();
-            kept.cells.push(text);
+    }
+}
+
+/// Calls `f` on each table a query's FROMs name, in its steps and in its body.
+fn each_table(q: &mut sqlparser::ast::Query, f: &mut dyn FnMut(&mut sqlparser::ast::TableFactor)) {
+    use sqlparser::ast::SetExpr;
+    if let Some(with) = q.with.as_mut() {
+        for cte in &mut with.cte_tables {
+            each_table(&mut cte.query, f);
+        }
+    }
+    if let SetExpr::Select(s) = q.body.as_mut() {
+        for item in &mut s.from {
+            f(&mut item.relation);
+            for j in &mut item.joins {
+                f(&mut j.relation);
+            }
         }
     }
 }
 
-/// The second side of a join as its rows arrive, each met with the first side's rows of its key.
-struct Second<'a> {
-    held: &'a WordMap<Vec<i64>, Kept>,
-    answer: &'a mut Answer,
-    /// Where each of the answer's inputs comes from: (side, its place among that side's inputs).
-    from: &'a [(usize, usize)],
-    first: usize,
-    j: usize,
-    inputs: bool,
-    probe: Vec<i64>,
-    /// The first side's rows of the key the row admitted last.
-    found: Option<&'a Kept>,
-    cells: Vec<Cell>,
-}
-
-impl Sink for Second<'_> {
-    fn dictionaries(&mut self, dicts: &[Dict]) {
-        let mine: Vec<Dict> = self
-            .from
-            .iter()
-            .map(|&(side, at)| {
-                if side == self.first {
-                    None
-                } else {
-                    dicts[self.j + at].clone()
+/// A question that reads a table's virtual columns, read through a first step that computes them
+/// from the columns the table stores; none where it reads no such column.
+fn computed(catalog: &Catalog, q: &sqlparser::ast::Query) -> Result<Option<sqlparser::ast::Query>> {
+    use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, TableAlias, TableFactor};
+    let mut read: Vec<usize> = Vec::new();
+    let mut q = q.clone();
+    each_table(&mut q, &mut |t| {
+        if let TableFactor::Table { name, .. } = t {
+            let n = crate::catalog::object_name(name);
+            if let Some(i) = catalog.tables.iter().position(|x| x.name == n) {
+                if !read.contains(&i) {
+                    read.push(i);
                 }
+            }
+        }
+    });
+    let text = q.to_string();
+    let words: Vec<String> =
+        sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, &text)
+            .tokenize()?
+            .into_iter()
+            .filter_map(|t| match t {
+                sqlparser::tokenizer::Token::Word(w) => Some(if w.quote_style.is_some() {
+                    w.value
+                } else {
+                    w.value.to_lowercase()
+                }),
+                _ => None,
             })
             .collect();
-        self.answer.dictionaries(&mine);
+    let wildcard = text.contains(".*") || {
+        let mut any = false;
+        if let sqlparser::ast::SetExpr::Select(s) = q.body.as_ref() {
+            any = s.projection.iter().any(|p| {
+                matches!(
+                    p,
+                    sqlparser::ast::SelectItem::Wildcard(_)
+                        | sqlparser::ast::SelectItem::QualifiedWildcard(..)
+                )
+            });
+        }
+        any
+    };
+    let mut steps = Vec::new();
+    for &i in &read {
+        let t = &catalog.tables[i];
+        let reads = t
+            .columns
+            .iter()
+            .any(|c| c.is_virtual() && (wildcard || words.contains(&c.name)));
+        if !reads {
+            continue;
+        }
+        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let items: Vec<String> = t
+            .columns
+            .iter()
+            .map(|c| match &c.generated {
+                Some(g) if !g.stored => format!("({}) AS {}", g.expr, quote(&c.name)),
+                _ => quote(&c.name),
+            })
+            .collect();
+        let step = format!("snail_computed_{i}");
+        steps.push((
+            i,
+            step.clone(),
+            format!("{step} AS (SELECT {} FROM {})", items.join(", "), t.name),
+        ));
     }
-
-    fn lead(&self) -> usize {
-        self.j
+    if steps.is_empty() {
+        return Ok(None);
     }
-
-    fn admits(&mut self, lead: &[Cell]) -> bool {
-        self.probe.clear();
-        for c in lead {
-            match c {
-                Cell::Int(v) => self.probe.push(*v),
-                _ => {
-                    self.found = None;
-                    return false;
+    each_table(&mut q, &mut |f| {
+        if let TableFactor::Table { name, alias, .. } = f {
+            let n = crate::catalog::object_name(name);
+            if let Some((i, step, _)) = steps.iter().find(|(i, _, _)| catalog.tables[*i].name == n)
+            {
+                let bare = catalog.tables[*i]
+                    .name
+                    .rsplit('.')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                *name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(step.clone()))]);
+                if alias.is_none() {
+                    *alias = Some(TableAlias {
+                        explicit: true,
+                        name: Ident::new(bare),
+                        columns: vec![],
+                        at: None,
+                    });
                 }
             }
         }
-        self.found = self.held.get(self.probe.as_slice());
-        self.found.is_some()
-    }
-
-    fn row(&mut self, row: &[Cell]) {
-        let Some(kept) = self.found else { return };
-        if !self.inputs {
-            for (cell, &(_, at)) in self.cells.iter_mut().zip(self.from) {
-                *cell = row[self.j + at].clone();
-            }
-            self.answer.add_times(&self.cells, kept.rows);
-            return;
+    });
+    let with: Vec<String> = steps.into_iter().map(|(_, _, s)| s).collect();
+    let rest = match &q.with {
+        Some(w) => {
+            let mut q2 = q.clone();
+            q2.with = None;
+            format!(
+                "WITH {}, {} {q2}",
+                with.join(", "),
+                w.cte_tables
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         }
-        for m in &kept.cells {
-            for (cell, &(side, at)) in self.cells.iter_mut().zip(self.from) {
-                *cell = if side == self.first {
-                    m[at].clone()
-                } else {
-                    row[self.j + at].clone()
-                };
-            }
-            self.answer.add(&self.cells);
-        }
+        None => format!("WITH {} {q}", with.join(", ")),
+    };
+    match sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &rest)?
+        .as_slice()
+    {
+        [sqlparser::ast::Statement::Query(q)] => Ok(Some((**q).clone())),
+        _ => Err(Error::new("a question with virtual columns is not read")),
     }
 }
 
@@ -198,6 +259,26 @@ pub struct Snail {
     /// The rows the scans have walked one by one, and taken in runs at once.
     walked: std::cell::Cell<u64>,
     taken: std::cell::Cell<u64>,
+    /// The statement's clock, in microseconds since 1970 UTC: where the transaction began, or
+    /// the statement where it stands alone; and where the statement began.
+    clock: (i64, i64),
+    /// The values each sequence has handed this writer and it has not used, as PostgreSQL's
+    /// sequences cache them a session.
+    handed: std::collections::HashMap<String, std::collections::VecDeque<i64>>,
+    /// The sequences' states a commit at the root's turn writes.
+    advancing: Option<Vec<crate::file::SequenceState>>,
+    /// Where the snail is open to write, what its writer shares among the snails it writes, and
+    /// the snail's place among them.
+    group: Option<(std::rc::Rc<across::Group>, usize)>,
+    /// The transaction across snails the next commit decides: the root it writes into each other
+    /// snail, and their bytes, which the commit carries.
+    deciding: Option<(Vec<crate::file::Written>, Vec<u8>)>,
+    /// What the statement under way changed that its foreign keys check as it ends; what the
+    /// transaction changed that they check at the commit; and the keys SET CONSTRAINTS defers, or
+    /// makes immediate, until it ends.
+    touched: foreign::Touched,
+    pending: foreign::Touched,
+    modes: std::collections::BTreeMap<(usize, usize), bool>,
 }
 
 /// A block a round found a page or more of waste in: its table and order, its first key, and its
@@ -212,6 +293,7 @@ struct Wasted {
 /// An order a round consulted: the column pages its directory priced the round at, and the exact
 /// prediction from its page maps unless it was left unread.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Consulted {
     pub order: String,
     /// The directory pages read for this order: its directory, and its page maps when predicted.
@@ -225,6 +307,7 @@ pub struct Consulted {
 
 /// What a round read, and what the directory said it would read before it did.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Round {
     /// The order read, or for a join the order read of each table, the first table read first.
     pub order: String,
@@ -267,6 +350,34 @@ pub struct Round {
     /// The rows the scan walked one by one, and those it handed on in runs at once.
     pub rows_walked: u64,
     pub rows_taken: u64,
+    /// For a round across several snails, each snail's part of it, in the order they were opened:
+    /// the root pages it read as the round began, and what it read of each of its tables.
+    pub snails: Vec<Round>,
+}
+
+impl Round {
+    /// Adds one table's reading, along its order `name`, to a round of several.
+    pub(crate) fn add_table(&mut self, table: &Round, name: &str) {
+        self.order = match self.order.is_empty() {
+            true => name.to_string(),
+            false => format!("{}+{name}", self.order),
+        };
+        self.consulted.extend(table.consulted.iter().cloned());
+        self.directory_pages += table.directory_pages;
+        self.directory_pages_held += table.directory_pages_held;
+        self.column_pages_top_low += table.column_pages_top_low;
+        self.column_pages_top_high += table.column_pages_top_high;
+        self.column_pages_low += table.column_pages_low;
+        self.column_pages_high += table.column_pages_high;
+        self.column_pages_predicted += table.column_pages_predicted;
+        self.column_pages_held += table.column_pages_held;
+        self.column_pages_read += table.column_pages_read;
+        self.entries += table.entries;
+        self.entries_none += table.entries_none;
+        self.entries_may += table.entries_may;
+        self.entries_must += table.entries_must;
+        self.blocks_read += table.blocks_read;
+    }
 }
 
 /// One table's part of a round: the plan read, the orders that served it, and what each said; and
@@ -297,8 +408,9 @@ pub struct Price {
     /// the two: each page's rows taken as lying evenly across its keys, and an entry's across its least
     /// to greatest.
     pub rows_estimate: u64,
-    /// The columns whose conditions the order read holds no key for: text off its levels, or a range on
-    /// text. The estimate takes the blocks they open whole.
+    /// The columns whose conditions the order read holds no key for: text off its levels, or one on a
+    /// text level that keeps more than a run, as `<>` does. The estimate takes the blocks they open
+    /// whole.
     pub keyless: Vec<String>,
     /// The directory pages the pricing read, page maps among them, and the column pages a round
     /// along the order reads, exactly.
@@ -367,6 +479,14 @@ impl Snail {
             stale: false,
             reused: 0,
             declared: None,
+            clock: (0, 0),
+            handed: Default::default(),
+            advancing: None,
+            group: None,
+            deciding: None,
+            touched: Default::default(),
+            pending: Default::default(),
+            modes: Default::default(),
         })
     }
 
@@ -379,6 +499,7 @@ impl Snail {
             let (writer, _) = Writer::open(path)?;
             let mut snail = Snail::open(path)?;
             snail.slot = crate::lock::take_slot(writer.file())?;
+            snail.group = Some((std::rc::Rc::new(across::Group::alone(path, snail.slot)?), 0));
             snail.writer = Some(writer);
             Ok(snail)
         }
@@ -392,10 +513,54 @@ impl Snail {
         }
     }
 
+    /// Hands each commit from now on to the host before its root is written, which waits for the host
+    /// to return (`carry`).
+    pub fn carried_by(&mut self, host: Box<dyn crate::carry::Host>) -> Result<()> {
+        match self.writer.as_mut() {
+            Some(w) => {
+                w.carried_by(host);
+                Ok(())
+            }
+            None => Err(Error::new(
+                "this snail was opened to read; open it to write",
+            )),
+        }
+    }
+
+    /// Opens a snail whose roots a host may have tagged, taking each only where `judge` says its
+    /// host's transaction committed, as the round asking sees it. It holds no pages between rounds.
+    pub fn open_judged(path: &Path, judge: std::rc::Rc<dyn crate::carry::Judge>) -> Result<Snail> {
+        let reader = Reader::open(path)?;
+        reader.judged_by(judge);
+        Snail::opened(reader)
+    }
+
+    /// Opens a snail to write inside a host, as its one writer: every commit carried by `host`, a
+    /// transaction's root tagged as the host tags it, and every root a host tagged taken only where
+    /// `judge` says its transaction committed. Built with or without `standalone`, as inside
+    /// PostgreSQL, whose commit is then the snail's: it holds no pages between rounds.
+    pub fn open_carried(
+        path: &Path,
+        host: Box<dyn crate::carry::Host>,
+        judge: std::rc::Rc<dyn crate::carry::Judge>,
+    ) -> Result<Snail> {
+        let (mut writer, _) = Writer::open(path)?;
+        let mut snail = Snail::open_judged(path, judge)?;
+        snail.slot = crate::lock::take_slot(writer.file())?;
+        snail.group = Some((std::rc::Rc::new(across::Group::alone(path, snail.slot)?), 0));
+        writer.carried_by(host);
+        snail.writer = Some(writer);
+        Ok(snail)
+    }
+
     fn catalog(reader: &Reader, root: &Root) -> Result<Catalog> {
         let ddl = String::from_utf8(reader.read_extent(root.catalog)?)
             .map_err(|_| Error::new("the catalog is not UTF-8"))?;
-        Catalog::parse(&ddl)
+        let mut catalog = Catalog::parse_kept(&ddl, usize::MAX)?;
+        old_names(&mut catalog, reader.format());
+        catalog.with_release(root.release)?;
+        catalog.with_monetary(&root.monetary)?;
+        Ok(catalog)
     }
 
     /// Begins a round after the first: the root read afresh, and the catalog read again if the file
@@ -413,6 +578,54 @@ impl Snail {
     /// The generation of the root the snail reads.
     pub fn generation(&self) -> u64 {
         self.root.generation
+    }
+
+    /// The tag of a transaction whose commit the root the snail reads holds and which its judge's
+    /// round does not see, where there is one: the generation that round sees is no longer in the
+    /// file.
+    pub fn unseen(&self) -> Option<u64> {
+        self.reader.unseen()
+    }
+
+    /// The PostgreSQL release the file's OIDs came from, whose catalog names its reg* values.
+    pub fn release(&self) -> u8 {
+        self.root.release
+    }
+
+    /// Each money column's `lc_monetary`, as the file records it: its table, its column and the
+    /// locale.
+    pub fn monetary(&self) -> &[(String, String, String)] {
+        &self.root.monetary
+    }
+
+    /// The transactions across snails whose commit this snail's root wrote, each naming the root it
+    /// wrote into each other snail: kept until a writer of them all finds every one written. Rows
+    /// such a transaction wrote here may stand on the null side of a join with another snail until
+    /// its root is written.
+    pub fn decided(&self) -> &[crate::file::Decision] {
+        &self.root.decided
+    }
+
+    /// Where each sequence stands, as the file holds it: its last value and whether it was handed
+    /// out; where the file holds none, where its DDL leaves it.
+    pub fn sequences(&self) -> Result<Vec<crate::file::SequenceState>> {
+        let held = if self.root.sequences.bytes > 0 {
+            crate::file::decode_sequences(&self.reader.read_extent(self.root.sequences)?)?
+        } else {
+            Vec::new()
+        };
+        Ok(self
+            .catalog
+            .sequences
+            .iter()
+            .map(|s| {
+                held.iter().find(|h| h.0 == s.name).cloned().unwrap_or((
+                    s.name.clone(),
+                    s.last_value,
+                    s.is_called,
+                ))
+            })
+            .collect())
     }
 
     /// The pages read from the file.
@@ -440,9 +653,22 @@ impl Snail {
         if let Some(k) = want.keys {
             needed.extend(k.columns.iter().copied());
         }
-        let served: Vec<usize> = (0..table.orders.len())
-            .filter(|&o| needed.iter().all(|&c| table.orders[o].slot(c).is_some()))
-            .collect();
+        // A partial strand holds only the rows its predicate admits, so it serves a question whose
+        // conditions imply the predicate.
+        let implied = |o: usize| -> Result<bool> {
+            Ok(
+                match partial::Predicate::of(&self.catalog, table, &table.orders[o])? {
+                    Some(p) => p.implied_by(want.side),
+                    None => true,
+                },
+            )
+        };
+        let mut served = Vec::new();
+        for o in 0..table.orders.len() {
+            if needed.iter().all(|&c| table.orders[o].slot(c).is_some()) && implied(o)? {
+                served.push(o);
+            }
+        }
         if served.is_empty() {
             return Err(Error::new(format!(
                 "no order of {} holds every column the question reads",
@@ -456,6 +682,13 @@ impl Snail {
                     .iter()
                     .position(|x| x.name == n)
                     .ok_or_else(|| Error::new(format!("{} has no order {n}", table.name)))?;
+                if !implied(o)? {
+                    return Err(Error::new(format!(
+                        "{n} holds only the rows its predicate admits, WHERE {}, which the \
+                         question does not imply",
+                        table.orders[o].predicate.as_deref().unwrap_or_default()
+                    )));
+                }
                 if !served.contains(&o) {
                     return Err(Error::new(format!(
                         "{n} does not hold every column the question reads"
@@ -666,7 +899,7 @@ impl Snail {
             self.walked.get(),
             self.taken.get(),
         );
-        let mut answer = Answer::new(&scan.q.select);
+        let mut answer = Answer::new(&scan.q.select).typed(&[table]);
         let range = if scan.whole {
             scan.next..blocks
         } else {
@@ -700,6 +933,7 @@ impl Snail {
         each: &mut dyn FnMut(RecordBatch) -> Result<()>,
     ) -> Result<Round> {
         let pages_at_start = self.begin_round()?;
+        let _clocked = crate::scalars::clocked(self.clock.0, self.clock.1);
         let mut scan = self.scan(sql, order)?;
         while let Some(batch) = self.next_block(&mut scan)? {
             each(batch)?;
@@ -723,6 +957,12 @@ impl Snail {
             0
         };
         self.rounds += 1;
+        // Its clock is its transaction's, begun at BEGIN or with the round alone.
+        let at = change::wall_micros();
+        self.clock.1 = at;
+        if self.begun.is_none() {
+            self.clock.0 = at;
+        }
         Ok(pages_at_start)
     }
 
@@ -770,6 +1010,7 @@ impl Snail {
         params: &[String],
     ) -> Result<(RecordBatch, Round)> {
         let pages_at_start = self.begin_round()?;
+        let _clocked = crate::scalars::clocked(self.clock.0, self.clock.1);
         self.wasted.borrow_mut().clear();
         let (batch, mut round) = self.answer_with(sql, order, params)?;
         round.pages_at_start = pages_at_start;
@@ -791,10 +1032,29 @@ impl Snail {
         order: Option<&str>,
         params: &[String],
     ) -> Result<(RecordBatch, Round)> {
+        let sql = &*spelled::spelled(sql)?;
         let parsed =
             sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)?;
         if let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() {
-            if pipeline::is_pipeline(q) {
+            if let Some(r) = computed(&self.catalog, q)? {
+                if order.is_some() {
+                    return Err(Error::new(
+                        "a question that reads a virtual column reads its table along its own order",
+                    ));
+                }
+                return self.ask_pipeline(&r, params);
+            }
+            if pipeline::is_pipeline(q)
+                || pipeline::tests_composite_null(&self.catalog, q)
+                || pipeline::reads_per_row(&self.catalog, q)
+            {
+                if order.is_some() && pipeline::is_pipeline(q) {
+                    return Err(Error::new("a pipeline reads its table along its own order"));
+                }
+                return self.ask_pipeline(q, params);
+            }
+            // What the question path does not read, a pipeline reads.
+            if pipeline::hands_over(q) && question::parse(&self.catalog, sql).is_err() {
                 if order.is_some() {
                     return Err(Error::new("a pipeline reads its table along its own order"));
                 }
@@ -818,6 +1078,7 @@ impl Snail {
         q: &sqlparser::ast::Query,
         params: &[String],
     ) -> Result<(RecordBatch, Round)> {
+        let q = &spelled::between_written(q);
         let name = pipeline::table_named(q)?;
         let table = self
             .catalog
@@ -830,23 +1091,57 @@ impl Snail {
             .iter()
             .find(|o| o.table_order)
             .ok_or_else(|| Error::new(format!("{} has no order of its own", table.name)))?;
-        let columns = table
-            .columns
+        // The columns it stores: a step computes a virtual one from them.
+        let stored: Vec<usize> = (0..table.columns.len())
+            .filter(|&c| !table.columns[c].is_virtual())
+            .collect();
+        let columns = stored
             .iter()
-            .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
+            .map(|&c| format!("\"{}\"", table.columns[c].name.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(", ");
         let base = question::parse(
             &self.catalog,
             &format!("SELECT {columns} FROM {}", table.name),
         )?;
-        // The table's order carries its windows where it is one level, unique: its key's column.
+        // The table's order carries its windows where it is one level, unique, every row its own
+        // peer: its key's column, NOT NULL, or holding at most one NULL, last.
         let along = match (order.unique, order.levels.as_slice()) {
-            (true, [crate::catalog::Level::Column(c)]) => Some(*c),
+            (true, [crate::catalog::Level::Column(c)])
+                if table.columns[*c].not_null
+                    || (!order.nulls_first[0] && !order.nulls_distinct) =>
+            {
+                stored.iter().position(|x| x == c)
+            }
             _ => None,
         };
-        let names = table.columns.iter().map(|c| c.name.clone()).collect();
-        let mut stream = pipeline::Stream::new(q, &table.name, names, along, params)?;
+        let names = stored
+            .iter()
+            .map(|&c| table.columns[c].name.clone())
+            .collect();
+        let types = stored.iter().map(|&c| Some(table.columns[c].ty)).collect();
+        let primary: Vec<String> = table
+            .orders
+            .iter()
+            .find(|o| o.constraint.as_ref().is_some_and(|k| k.primary))
+            .map(|o| {
+                o.levels
+                    .iter()
+                    .map(|l| table.columns[l.column()].name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut stream = pipeline::Stream::new(
+            q,
+            &table.name,
+            names,
+            types,
+            along,
+            &primary,
+            params,
+            table.release,
+            pipeline::Casings::of_table(table, &self.catalog.collations),
+        )?;
         // Each block's rows go to the pipeline as the scan reads them, in the order.
         let mut blocks = Blocks {
             table,
@@ -871,7 +1166,7 @@ impl Snail {
 
     fn ask_one(&self, q: &Question, order: Option<&str>) -> Result<(RecordBatch, Round)> {
         let table = &self.catalog.tables[q.sides[0].table];
-        let mut answer = Answer::new(&q.select);
+        let mut answer = Answer::new(&q.select).typed(&[table]);
         let (mut round, counted, months) = self.scan_one(q, order, &mut answer)?;
         answer.counted(counted, &months, q.select.countable());
         let batch = answer.finish(&[table], &q.select, &q.order)?;
@@ -935,144 +1230,9 @@ impl Snail {
             rows_held: 0,
             rows_walked: self.walked.get() - walked,
             rows_taken: self.taken.get() - taken,
+            snails: Vec::new(),
         };
         Ok((round, w.counted, w.counted_months))
-    }
-
-    fn ask_join(&self, q: &Question) -> Result<(RecordBatch, Round)> {
-        let (walked, taken) = (self.walked.get(), self.taken.get());
-        let first = if q.sides[1].conditioned() && !q.sides[0].conditioned() {
-            1
-        } else {
-            0
-        };
-        let second = 1 - first;
-        let join_columns = |side: usize| -> Vec<usize> {
-            q.join
-                .iter()
-                .map(|&(a, b)| if side == 0 { a } else { b })
-                .collect()
-        };
-        let tables: Vec<&Table> = q
-            .sides
-            .iter()
-            .map(|s| &self.catalog.tables[s.table])
-            .collect();
-        let inputs = q.select.inputs();
-        // Each side's scan returns the join's columns, then the answer's inputs it holds.
-        let scan_columns = |side: usize| -> Vec<(usize, bool)> {
-            join_columns(side)
-                .into_iter()
-                .map(|c| (c, false))
-                .chain(
-                    inputs
-                        .iter()
-                        .filter(|k| k.col().side == side)
-                        .map(|k| (k.col().column, matches!(k, Key::Month(_)))),
-                )
-                .collect()
-        };
-        let j = q.join.len();
-
-        let a_columns = scan_columns(first);
-        let a_want = Want {
-            table: tables[first],
-            side: &q.sides[first],
-            columns: a_columns.iter().map(|c| c.0).collect(),
-            countable: None,
-            keys: None,
-        };
-        let (before, held_before) = (self.touched(), self.pages_held());
-        let a = self.part(&a_want, None)?;
-        let mut directory_pages = self.touched() - before;
-        let mut directory_pages_held = self.pages_held() - held_before;
-        let mut column_pages_held = self.reader.keep_for_round(a.plan.disk_pages());
-        let mid = self.reader.pages_read();
-        // Each key the first side holds: how many rows hold it, and their cells where the first side
-        // gives the answer inputs of its own.
-        let a_inputs = a_columns.len() > j;
-        let mut held: WordMap<Vec<i64>, Kept> = WordMap::default();
-        let mut sink = First {
-            held: &mut held,
-            key: Vec::with_capacity(j),
-            j,
-            inputs: a_inputs,
-            dicts: Vec::new(),
-        };
-        self.read_plan(&a.plan, &a_want, &a_columns, &mut sink)?;
-        let mut column_pages_read = self.reader.pages_read() - mid;
-
-        let keys = KeySet::new(join_columns(second), held.keys());
-        let b_columns = scan_columns(second);
-        let b_want = Want {
-            table: tables[second],
-            side: &q.sides[second],
-            columns: b_columns.iter().map(|c| c.0).collect(),
-            countable: None,
-            keys: Some(&keys),
-        };
-        let (before, held_before) = (self.touched(), self.pages_held());
-        let b = self.part(&b_want, None)?;
-        directory_pages += self.touched() - before;
-        directory_pages_held += self.pages_held() - held_before;
-        column_pages_held += self.reader.keep_for_round(b.plan.disk_pages());
-
-        // Where each of the answer's inputs comes from: (side, its place among that side's cells).
-        let mut from = Vec::with_capacity(inputs.len());
-        let mut seen = [0usize; 2];
-        for k in &inputs {
-            let side = k.col().side;
-            from.push((side, seen[side]));
-            seen[side] += 1;
-        }
-        let mut answer = Answer::new(&q.select);
-        let mid = self.reader.pages_read();
-        let mut sink = Second {
-            held: &held,
-            answer: &mut answer,
-            from: &from,
-            first,
-            j,
-            inputs: a_inputs,
-            probe: Vec::with_capacity(j),
-            found: None,
-            cells: vec![Cell::Null; inputs.len()],
-        };
-        self.read_plan(&b.plan, &b_want, &b_columns, &mut sink)?;
-        column_pages_read += self.reader.pages_read() - mid;
-        let batch = answer.finish(&tables, &q.select, &q.order)?;
-        let (wa, wb) = (&a.plan.walk, &b.plan.walk);
-        let entries = |w: &walk::Walk| w.statuses.0 + w.statuses.1 + w.statuses.2;
-        let round = Round {
-            order: format!(
-                "{}+{}",
-                tables[first].orders[wa.order].name, tables[second].orders[wb.order].name
-            ),
-            served: Vec::new(),
-            consulted: a.consulted.iter().chain(&b.consulted).cloned().collect(),
-            pages_at_start: 0,
-            directory_pages,
-            directory_pages_held,
-            column_pages_top_low: wa.top.0 + wb.top.0,
-            column_pages_top_high: wa.top.1 + wb.top.1,
-            column_pages_low: wa.low + wb.low,
-            column_pages_high: wa.high + wb.high,
-            column_pages_predicted: a.plan.column_pages + b.plan.column_pages,
-            column_pages_held,
-            column_pages_read,
-            entries: entries(wa) + entries(wb),
-            entries_none: wa.statuses.0 + wb.statuses.0,
-            entries_may: wa.statuses.1 + wb.statuses.1,
-            entries_must: wa.statuses.2 + wb.statuses.2,
-            blocks_read: a.plan.blocks_read() + b.plan.blocks_read(),
-            rows: batch.num_rows() as u64,
-            blocks_pruned: 0,
-            pages_written: 0,
-            rows_held: 0,
-            rows_walked: self.walked.get() - walked,
-            rows_taken: self.taken.get() - taken,
-        };
-        Ok((batch, round))
     }
 
     /// Every block of every order: what the directory holds of it, column by column.
@@ -1093,6 +1253,16 @@ impl Snail {
             Ok(())
         };
         mark(self.root.catalog, 1)?;
+        // Where the sequences stand, once one has handed out a value.
+        if self.root.sequences.bytes > 0 {
+            mark(self.root.sequences, 1)?;
+        }
+        // The roots each decision across snails carries.
+        for d in &self.root.decided {
+            if d.carried.bytes > 0 {
+                mark(d.carried, 1)?;
+            }
+        }
         // Each page of packed page maps: how many maps it holds, and how many entries name one.
         let mut shared: std::collections::BTreeMap<u64, (u32, u32)> = Default::default();
         for table in &self.catalog.tables {
@@ -1209,7 +1379,7 @@ impl Snail {
                         .collect();
                     let map = read_map(&self.reader, b, &head.level_text)?;
                     let (map_run, _) = b.map_run();
-                    for (s, &c) in order.columns.iter().enumerate() {
+                    for (s, (c, leaf)) in order.leaves(table).iter().enumerate() {
                         let cp = &map.columns[s];
                         out.push(BlockRow {
                             table: table.name.clone(),
@@ -1221,7 +1391,7 @@ impl Snail {
                             last: shown(&b.last),
                             rows: b.rows as u64,
                             map_pages: map_run.pages(),
-                            column: table.columns[c].name.clone(),
+                            column: leaf.name(&table.columns[*c].name),
                             k: head.units[s] as u64,
                             dictionary_pages: cp.dictionary.map_or(0, Extent::pages),
                             data_pages: cp.pages.len() as u64,
@@ -1278,7 +1448,10 @@ impl<F: FnMut(RecordBatch) -> Result<()>> Sink for Blocks<'_, F> {
 
     fn block_end(&mut self) -> Result<()> {
         // The scan sends each block's own dictionaries before the block's first row.
-        let done = std::mem::replace(&mut self.answer, Answer::new(&self.q.select));
+        let done = std::mem::replace(
+            &mut self.answer,
+            Answer::new(&self.q.select).typed(&[self.table]),
+        );
         let batch = done.finish(&[self.table], &self.q.select, &self.q.order)?;
         (self.feed)(batch)
     }
@@ -1294,6 +1467,7 @@ pub struct Census {
 
 /// One block's column, as the directory holds it.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct BlockRow {
     pub table: String,
     pub order: String,

@@ -33,14 +33,17 @@ fn the_wind_is_read_run_by_run_along_the_log_s_order() {
             Some(warren_snail::read::numeric_text(tenths as i128, 1))
         ]]
     );
-    let e = snail
+    // A condition on bytea is read by bytea's input, and compares the bytes.
+    let (c, round) = snail
         .ask(
             "SELECT count(*) FROM weather.wind w WHERE w.station = '\\xff'",
             None,
         )
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("a condition on bytea"), "{e}");
+        .unwrap();
+    exact("bytea's condition", &round);
+    let ff = rows.iter().filter(|r| r.1 == [0xff]).count();
+    assert!(ff > 0);
+    assert_eq!(one(&c), ff as i64);
 }
 
 #[test]
@@ -131,7 +134,7 @@ fn a_table_declared_in_a_file_that_holds_others_takes_rows_and_reads_its_runs() 
         .execute("INSERT INTO weather.wind (seq, station, turn) VALUES (1, '\\x00', 12345.6)")
         .unwrap_err()
         .to_string();
-    assert!(e.contains("more digits"), "{e}");
+    assert!(e.contains("numeric field overflow"), "{e}");
     let want = turned_as_asked(&rows);
     // Each insert cut the block it grew at the commit where one of its parts would fill a page: as
     // many blocks as the same lines written afresh.
@@ -248,4 +251,269 @@ fn a_row_of_bytes_and_a_numeric_is_updated_and_deleted() {
     want.sort();
     assert_eq!(got.len(), 399);
     assert_eq!(got, want);
+}
+
+#[test]
+fn a_step_s_ordinal_names_the_select_list_s_column() {
+    let s = sample(5_000);
+    let path = snail("pipeline-ordinal", &s);
+    let mut snail = Snail::open(&path).unwrap();
+    let step = "WITH f AS (SELECT r.feed AS feed, r.station_no AS n FROM weather.readings r)";
+    let (plain, _) = snail
+        .ask(
+            "SELECT r.feed, count(*) FROM weather.readings r GROUP BY r.feed",
+            None,
+        )
+        .unwrap();
+    assert_eq!(plain.num_rows(), FEEDS.len());
+    for q in [
+        "SELECT feed, count(*) FROM f GROUP BY 1",
+        "SELECT feed, count(*) FROM f GROUP BY (1)",
+        "SELECT feed AS g, count(*) FROM f GROUP BY g",
+    ] {
+        let (b, _) = snail.ask(&format!("{step} {q}"), None).unwrap();
+        assert_eq!(bag(&b), bag(&plain), "{q}");
+    }
+    let (by_name, _) = snail
+        .ask(
+            &format!("{step} SELECT feed, n FROM f ORDER BY feed DESC, n"),
+            None,
+        )
+        .unwrap();
+    let (by_place, _) = snail
+        .ask(
+            &format!("{step} SELECT feed, n FROM f ORDER BY 1 DESC, 2"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(by_place, by_name);
+    for (q, refused) in [
+        (
+            "SELECT feed, count(*) FROM f GROUP BY 2",
+            "aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT feed, count(*) FROM f GROUP BY 0",
+            "GROUP BY position 0 is not in select list",
+        ),
+        (
+            "SELECT feed, count(*) FROM f GROUP BY 'a'",
+            "non-integer constant in GROUP BY",
+        ),
+        (
+            "SELECT feed, n FROM f ORDER BY 3",
+            "ORDER BY position 3 is not in select list",
+        ),
+        (
+            "SELECT feed, n FROM f ORDER BY -1",
+            "ORDER BY position -1 is not in select list",
+        ),
+        (
+            "SELECT feed, n FROM f ORDER BY 1.5",
+            "non-integer constant in ORDER BY",
+        ),
+    ] {
+        let e = snail.ask(&format!("{step} {q}"), None).unwrap_err();
+        assert_eq!(e.to_string(), refused, "{q}");
+    }
+}
+
+#[test]
+fn a_step_groups_and_sorts_its_columns_as_postgresql_s_parser_reads_them() {
+    let s = sample(5_000);
+    let path = snail("pipeline-grouped", &s);
+    let mut snail = Snail::open(&path).unwrap();
+    let step = "WITH f AS (SELECT r.reading_id AS id, r.feed AS feed, r.station_no AS n \
+                FROM weather.readings r)";
+    // Each refusal as PostgreSQL 19 RC1 gave it (28819, 2026-11-01): a column read outside an
+    // aggregate that the step does not group by, in what it returns or in its ORDER BY.
+    for q in [
+        "SELECT feed, n FROM f GROUP BY feed",
+        "SELECT feed, count(*) AS k FROM f GROUP BY feed ORDER BY n",
+        "SELECT feed, n + count(*) AS k FROM f GROUP BY feed",
+    ] {
+        let e = snail.ask(&format!("{step} {q}"), None).unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("column \"f.n\" must appear in the GROUP BY clause"),
+            "{q}: {e}"
+        );
+    }
+    assert_eq!(
+        snail
+            .ask(
+                &format!("{step} SELECT DISTINCT feed FROM f ORDER BY n"),
+                None
+            )
+            .unwrap_err()
+            .to_string(),
+        "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+    );
+    // An expression grouped by stands, and a column the table's primary key decides.
+    for q in [
+        "SELECT n % 2 AS h, count(*) AS k FROM f GROUP BY n % 2",
+        "SELECT (n % 2) + 1 AS h FROM f GROUP BY n % 2",
+    ] {
+        assert!(snail.ask(&format!("{step} {q}"), None).is_ok(), "{q}");
+    }
+    assert!(snail
+        .ask(
+            "WITH f AS (SELECT r.reading_id, r.feed FROM weather.readings r GROUP BY r.reading_id) \
+             SELECT reading_id, feed FROM f",
+            None
+        )
+        .is_ok());
+    // An ORDER BY expression reads the FROM's column, though a column the step returns bears its
+    // name; a bare name, and an ordinal, the column the step returns.
+    let mut ordered = |q: &str| -> Vec<Vec<Option<String>>> {
+        let (b, _) = snail.ask(&format!("{step} {q}"), None).unwrap();
+        (0..b.num_rows())
+            .map(|r| {
+                (0..b.num_columns())
+                    .map(|c| cell(b.column(c).as_ref(), r))
+                    .collect()
+            })
+            .collect()
+    };
+    let by_input = ordered("SELECT id, -n AS n FROM f ORDER BY n + 0, id");
+    let by_output = ordered("SELECT id, -n AS n FROM f ORDER BY n, id");
+    let by_place = ordered("SELECT id, -n AS n FROM f ORDER BY 2, 1");
+    assert_eq!(by_output, by_place);
+    let mut reversed = by_input.clone();
+    reversed.sort_by_key(|r| {
+        (
+            r[1].as_ref().map(|v| -v.parse::<i64>().unwrap()),
+            r[0].as_ref().map(|v| v.parse::<i64>().unwrap()),
+        )
+    });
+    assert_eq!(by_input, reversed);
+    assert_ne!(by_input, by_output);
+    assert_eq!(
+        ordered("SELECT id FROM f ORDER BY n DESC, id").len(),
+        by_input.len()
+    );
+}
+
+#[test]
+fn a_step_returns_the_rows_its_limit_offset_and_fetch_say_as_postgresql_reads_them() {
+    let s = sample(5_000);
+    let path = snail("pipeline-limited", &s);
+    let mut snail = Snail::open(&path).unwrap();
+    let step = "WITH f AS (SELECT r.reading_id AS id, r.station_no AS n FROM weather.readings r)";
+    let mut rows = |q: &str| -> Vec<Vec<Option<String>>> {
+        let (b, _) = snail.ask(q, None).unwrap();
+        (0..b.num_rows())
+            .map(|r| {
+                (0..b.num_columns())
+                    .map(|c| cell(b.column(c).as_ref(), r))
+                    .collect()
+            })
+            .collect()
+    };
+    let all = rows(&format!("{step} SELECT n, id FROM f ORDER BY n, id"));
+    assert!(all.len() > 10);
+    // Past the OFFSET, as many as the count, however the clauses are written; a NULL count all,
+    // a NULL offset none; a FETCH FIRST with no count one.
+    for (q, from, to) in [
+        ("FETCH FIRST 3 ROWS ONLY", 0, 3),
+        ("FETCH NEXT ROW ONLY", 0, 1),
+        ("LIMIT 2 OFFSET 3", 3, 5),
+        ("OFFSET 3 ROWS LIMIT 2", 3, 5),
+        ("OFFSET 3 ROWS FETCH FIRST 2 ROWS ONLY", 3, 5),
+        ("FETCH FIRST 2 ROWS ONLY OFFSET 3", 3, 5),
+        ("LIMIT 2.5", 0, 3),
+        ("LIMIT 2.5::float8", 0, 2),
+        ("LIMIT '2'", 0, 2),
+        ("LIMIT 0", 0, 0),
+        ("LIMIT NULL OFFSET NULL", 0, all.len()),
+        ("LIMIT ALL OFFSET 1.5", 2, all.len()),
+    ] {
+        assert_eq!(
+            rows(&format!("{step} SELECT n, id FROM f ORDER BY n, id {q}")),
+            all[from..to],
+            "{q}"
+        );
+    }
+    // WITH TIES: each row after the last that sorts with it.
+    let ties = all.iter().filter(|r| r[0] == all[2][0]).count()
+        + all.iter().take_while(|r| r[0] != all[2][0]).count();
+    assert_eq!(
+        rows(&format!(
+            "{step} SELECT n, id FROM f ORDER BY n FETCH FIRST 3 ROWS WITH TIES"
+        ))
+        .len(),
+        ties
+    );
+    // In a step before the last, over groups, and on a question the question path hands over.
+    assert_eq!(
+        rows(&format!("{step}, g AS (SELECT n, id FROM f ORDER BY n, id LIMIT 4) SELECT n, id FROM g ORDER BY n, id")),
+        all[..4]
+    );
+    assert_eq!(
+        rows(&format!("{step}, g AS (SELECT n, count(*) AS k FROM f GROUP BY n ORDER BY n LIMIT 2) SELECT count(*) AS k FROM g"))[0][0]
+            .as_deref(),
+        Some("2")
+    );
+    // A step with no ORDER BY returns as many of the rows it reads.
+    assert_eq!(
+        rows(&format!(
+            "{step}, g AS (SELECT id FROM f LIMIT 7) SELECT count(*) AS k FROM g"
+        ))[0][0]
+            .as_deref(),
+        Some("7")
+    );
+    let ids = rows(&format!("{step} SELECT id FROM f ORDER BY id"));
+    assert_eq!(
+        rows("SELECT r.reading_id FROM weather.readings r ORDER BY r.reading_id DESC FETCH FIRST 2 ROWS ONLY"),
+        ids.iter().rev().take(2).cloned().collect::<Vec<_>>()
+    );
+    // Each refusal as PostgreSQL 19 RC1 gave it (28819, 2026-11-01).
+    for (q, refused) in [
+        ("LIMIT -1", "LIMIT must not be negative"),
+        ("OFFSET -1 LIMIT -1", "OFFSET must not be negative"),
+        (
+            "LIMIT 'x'::text",
+            "argument of LIMIT must be type bigint, not type text",
+        ),
+        (
+            "OFFSET true",
+            "argument of OFFSET must be type bigint, not type boolean",
+        ),
+        (
+            "LIMIT '2.5'",
+            "invalid input syntax for type bigint: \"2.5\"",
+        ),
+        ("LIMIT 1e20", "bigint out of range"),
+        ("LIMIT n", "argument of LIMIT must not contain variables"),
+        (
+            "LIMIT count(*)",
+            "aggregate functions are not allowed in LIMIT",
+        ),
+        (
+            "FETCH FIRST NULL ROWS WITH TIES",
+            "row count cannot be null in FETCH FIRST ... WITH TIES clause",
+        ),
+        (
+            "LIMIT 1 FETCH FIRST 1 ROW ONLY",
+            "syntax error at or near \"FETCH\"",
+        ),
+    ] {
+        let e = snail
+            .ask(
+                &format!("{step} SELECT n, id FROM f ORDER BY n, id {q}"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(e.to_string(), refused, "{q}");
+    }
+    assert_eq!(
+        snail
+            .ask(
+                &format!("{step} SELECT n FROM f FETCH FIRST 1 ROW WITH TIES"),
+                None
+            )
+            .unwrap_err()
+            .to_string(),
+        "WITH TIES cannot be specified without ORDER BY clause"
+    );
 }
