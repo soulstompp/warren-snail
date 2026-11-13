@@ -38,7 +38,7 @@ fn snail_of(name: &str, ddl: &str, statements: &[&str]) -> Snail {
 }
 
 #[cfg(feature = "standalone")]
-const DDL: &str = "CREATE TABLE s.t (id integer NOT NULL, a integer, b smallint, c bigint, \
+const DDL: &str = "CREATE SCHEMA s; CREATE TABLE s.t (id integer NOT NULL, a integer, b smallint, c bigint, \
                    d double precision, n numeric, ok boolean, PRIMARY KEY (id));";
 
 #[cfg(feature = "standalone")]
@@ -79,6 +79,15 @@ fn refused(snail: &mut Snail, expr: &str) -> String {
         Ok(v) => panic!("{expr} gave {v:?}, where PostgreSQL refuses it"),
         Err(e) => e.to_string(),
     }
+}
+
+/// PostgreSQL's words for a call no form of a function takes, with their HINT.
+#[cfg(feature = "standalone")]
+fn no_function(call: &str) -> String {
+    format!(
+        "function {call} does not exist\nHINT:  No function matches the given name and argument \
+         types. You might need to add explicit type casts."
+    )
 }
 
 #[test]
@@ -219,11 +228,11 @@ fn the_numbers_functions_take_the_form_postgresql_resolves() {
     assert_eq!(one(&mut snail, "a NOT IN (1, NULL)").unwrap(), None);
     assert_eq!(
         refused(&mut snail, "gcd(1::int2, 1::int2)"),
-        "function gcd(smallint, smallint) is not unique"
+        weather::hinted("function gcd(smallint, smallint) is not unique")
     );
     assert_eq!(
         refused(&mut snail, "round(d, 1)"),
-        "function round(double precision, integer) does not exist"
+        no_function("round(double precision, integer)")
     );
     assert_eq!(
         refused(&mut snail, "sqrt(-d)"),
@@ -240,11 +249,11 @@ fn the_numbers_functions_take_the_form_postgresql_resolves() {
 fn an_aggregate_with_no_form_for_its_type_is_refused_over_no_rows_too() {
     let mut snail = numbers("no-rows");
     for (agg, want) in [
-        ("pg_backend_pid()", "pg_backend_pid is the server's own (sessions): a snail answers only what its file holds"),
-        ("sum(ok)", "function sum(boolean) does not exist"),
-        ("min(ok)", "function min(boolean) does not exist"),
-        ("avg(ok)", "function avg(boolean) does not exist"),
-        ("bool_and(a)", "function bool_and(integer) does not exist"),
+        ("pg_backend_pid()", "pg_backend_pid is the server's own (sessions): a snail answers only what its file holds".to_string()),
+        ("sum(ok)", no_function("sum(boolean)")),
+        ("min(ok)", no_function("min(boolean)")),
+        ("avg(ok)", no_function("avg(boolean)")),
+        ("bool_and(a)", no_function("bool_and(integer)")),
     ] {
         let e = snail
             .ask(
@@ -282,7 +291,7 @@ fn a_question_the_question_path_does_not_read_is_handed_to_the_pipeline() {
 }
 
 #[cfg(feature = "standalone")]
-const TIMES: &str = "CREATE TABLE s.t (id integer NOT NULL, d date, tm time, ts timestamp, \
+const TIMES: &str = "CREATE SCHEMA s; CREATE TABLE s.t (id integer NOT NULL, d date, tm time, ts timestamp, \
                      tstz timestamptz, iv interval, PRIMARY KEY (id));";
 
 #[cfg(feature = "standalone")]
@@ -358,15 +367,17 @@ fn the_functions_of_time_answer_as_postgresql_s_under_utc() {
         at(&mut snail, "date_trunc('day', '2020-01-01 10:00')")
             .unwrap_err()
             .to_string(),
-        "function date_trunc(unknown, unknown) is not unique"
+        weather::hinted("function date_trunc(unknown, unknown) is not unique")
     );
     // An untyped NULL beside ends of two types leaves PostgreSQL more than one form.
     assert_eq!(
         at(&mut snail, "(d, ts) OVERLAPS (ts, NULL)")
             .unwrap_err()
             .to_string(),
-        "function pg_catalog.overlaps(date, timestamp without time zone, timestamp without time \
-         zone, unknown) is not unique"
+        weather::hinted(
+            "function pg_catalog.overlaps(date, timestamp without time zone, timestamp without \
+             time zone, unknown) is not unique"
+        )
     );
     let e = at(&mut snail, "age('5'::xid)").unwrap_err().to_string();
     assert!(e.contains("is the server's own (sessions)"), "{e}");
@@ -409,7 +420,7 @@ fn the_least_bigint_is_one_constant_with_its_minus() {
 
 #[cfg(feature = "standalone")]
 const FOLDS: &str =
-    "CREATE TABLE s.t (id integer NOT NULL, g integer, a integer, d double precision, \
+    "CREATE SCHEMA s; CREATE TABLE s.t (id integer NOT NULL, g integer, a integer, d double precision, \
                      n numeric, b boolean, PRIMARY KEY (id));";
 
 #[cfg(feature = "standalone")]
@@ -484,7 +495,7 @@ fn the_aggregates_past_those_the_types_carry_fold_as_postgresql_s() {
             None,
         )
         .unwrap_err();
-    assert_eq!(e.to_string(), "function var_pop(boolean) does not exist");
+    assert_eq!(e.to_string(), no_function("var_pop(boolean)"));
     // Over no rows a hypothetical row ranks first.
     assert_eq!(
         rows_of(
@@ -671,7 +682,7 @@ fn cased_under(name: &str, want: &[(&str, &str, [&str; 7])]) {
     let insert = format!("INSERT INTO s.t VALUES {}", values.join(", "));
     let mut snail = snail_of(
         name,
-        "CREATE TABLE s.t (id integer NOT NULL, v text, PRIMARY KEY (id));",
+        "CREATE SCHEMA s; CREATE TABLE s.t (id integer NOT NULL, v text, PRIMARY KEY (id));",
         &[&insert],
     );
     for (collation, f, rows) in want {
@@ -947,7 +958,7 @@ fn initcap_and_casefold_map_case_under_each_library_collation() {
 fn a_substring_search_under_a_nondeterministic_collation_is_refused() {
     let mut snail = snail_of(
         "nondeterministic",
-        "CREATE COLLATION s.ci (provider = icu, locale = 'und-u-ks-level2', \
+        "CREATE SCHEMA s; CREATE COLLATION s.ci (provider = icu, locale = 'und-u-ks-level2', \
          deterministic = false); \
          CREATE TABLE s.t (id integer NOT NULL, v text COLLATE s.ci, PRIMARY KEY (id));",
         &["INSERT INTO s.t VALUES (1, 'xABC')"],
@@ -992,7 +1003,7 @@ fn a_substring_search_under_a_nondeterministic_collation_is_refused() {
 fn the_aggregates_and_windows_compare_strings_under_their_collation() {
     let mut snail = snail_of(
         "collated-folds",
-        "CREATE COLLATION s.ci (provider = icu, locale = 'und-u-ks-level2', \
+        "CREATE SCHEMA s; CREATE COLLATION s.ci (provider = icu, locale = 'und-u-ks-level2', \
          deterministic = false); \
          CREATE TABLE s.t (id integer NOT NULL, v text COLLATE s.ci, w text COLLATE \"en-x-icu\", \
          PRIMARY KEY (id));",

@@ -13,7 +13,9 @@ pub(super) fn values(
     ty: Option<ColumnType>,
     casing: crate::catalog::Casing,
 ) -> Result<Vec<Value>> {
-    let _ = ty;
+    if name == "generate_series" {
+        return super::series::values(given, ty);
+    }
     if let Some(v) = regexps(name, &given, casing)? {
         return Ok(v);
     }
@@ -27,14 +29,11 @@ pub(super) fn values(
     if let Some(v) = super::rest::set(name, &resolved)? {
         return Ok(v);
     }
-    if let Some(rows) = super::rest::rows(name, &resolved)? {
-        let ty = crate::composed::type_of(crate::composed::Composed::Record {
-            name: "record".into(),
-            fields: super::rest::KEYWORD_COLUMNS
-                .iter()
-                .map(|(n, t)| crate::composed::Field::new(n, *t))
-                .collect(),
-        });
+    if let Some(rows) = super::prepared::rows(name, given.len(), ty)? {
+        return Ok(rows);
+    }
+    if let Some(rows) = super::rest::rows(name, &resolved, super::handed::release_held())? {
+        let ty = super::rest::keyword_record();
         return rows
             .into_iter()
             .map(|r| {

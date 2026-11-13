@@ -195,7 +195,7 @@ fn a_unique_order_refuses_two_rows_with_one_key() {
     let path = tmp("unique.snail");
     let catalog = Catalog::parse(DDL).unwrap();
     let e = write(&path, &catalog, &tables(&s)).unwrap_err().to_string();
-    assert!(e.contains("readings_pkey, which is unique"), "{e}");
+    assert!(e.contains("violates unique constraint \"readings_pkey\""), "{e}");
 }
 
 #[test]
@@ -714,8 +714,7 @@ fn a_join_keeps_each_side_to_the_keys_the_other_holds() {
     // What a join does not read is refused with its reason.
     for (q, why) in [
         ("SELECT count(*) FROM weather.readings r JOIN weather.stations s ON s.name = r.observed_at", "through a cast"),
-        ("SELECT count(*) FROM weather.readings r LEFT JOIN weather.stations s USING (network_id)", "USING"),
-        ("SELECT network_id FROM weather.readings r JOIN weather.stations s ON s.network_id = r.network_id", "qualify it"),
+        ("SELECT network_id FROM weather.readings r JOIN weather.stations s ON s.network_id = r.network_id", "column reference \"network_id\" is ambiguous"),
         ("SELECT count(*) FROM weather.readings r JOIN weather.stations s ON r.station_no = 3", "joined on no key"),
     ] {
         let e = snail.ask(q, None).unwrap_err().to_string();
@@ -784,7 +783,7 @@ fn an_infinite_instant_is_carried_on_a_level_and_counted_at_its_end_beside_the_m
     assert_eq!(total, 3000);
     // Keyed on an instant, the infinities are places at the ends of the level.
     let keyed =
-        Catalog::parse("CREATE TABLE s.t (at timestamptz NOT NULL, PRIMARY KEY (at));").unwrap();
+        Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (at timestamptz NOT NULL, PRIMARY KEY (at));").unwrap();
     let _ = std::fs::remove_file(&path);
     let rows = Rows {
         columns: vec![Values::Int(vec![
@@ -848,16 +847,17 @@ fn text_keys_an_index_and_an_equality_on_it_reads_only_its_place() {
     }
     let (_, round) = snail.ask(&q, None).unwrap();
     assert_eq!(round.order, "s_name", "{round:?}");
-    // The index is cut on the name's bytes past the first: some place's second sublevel is a byte of
-    // a name, where a cut on the first byte alone goes on to the network's bits.
-    let second: Vec<i64> = snail
+    // The index is cut on the name's bits past its first byte: some place reaches a bit of the second,
+    // its ninth sublevel, each a bit of the name.
+    let places: Vec<Vec<i64>> = snail
         .blocks()
         .unwrap()
         .iter()
         .filter(|b| b.order == "s_name" && b.column == "name")
-        .filter_map(|b| numbers(&b.place).get(1).copied())
+        .map(|b| numbers(&b.place))
         .collect();
-    assert!(second.iter().any(|&b| b >= b'-' as i64), "{second:?}");
+    assert!(places.iter().any(|p| p.len() > 8), "{places:?}");
+    assert!(places.iter().flatten().all(|&b| b == 0 || b == 1), "{places:?}");
 
     // A name no station has reads no column page.
     let q = "SELECT s.network_id FROM weather.stations s WHERE s.name = 'no such station'";

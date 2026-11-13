@@ -11,7 +11,7 @@
 //! and those that hold one locked. A block written since the root the round reads runs the
 //! statement again, as a block it writes does.
 
-use super::change::{datum_typed, key_of, pick, rows_of, widen, Change, Waiting};
+use super::change::{datum_typed, found_rows, key_of, pick, rows_of, Change, Waiting};
 use super::fill;
 use super::statement::{Datum, Row};
 use super::Snail;
@@ -38,6 +38,24 @@ pub(super) struct Touched {
 impl Touched {
     pub(super) fn is_empty(&self) -> bool {
         self.written.values().all(Vec::is_empty) && self.taken.values().all(Vec::is_empty)
+    }
+
+    /// Each key and each order moved to its place in a catalog declared since, as `key` and `order`
+    /// place them; what was recorded of one no longer declared let go.
+    pub(super) fn renumbered(
+        self,
+        key: &dyn Fn((usize, usize)) -> Option<(usize, usize)>,
+        order: &dyn Fn((usize, usize)) -> Option<(usize, usize)>,
+    ) -> Touched {
+        Touched {
+            written: self.written.into_iter().filter_map(|(k, v)| Some((key(k)?, v))).collect(),
+            taken: self.taken.into_iter().filter_map(|(k, v)| Some((key(k)?, v))).collect(),
+            excluded: self
+                .excluded
+                .into_iter()
+                .filter_map(|(o, v)| Some((order(o)?, v)))
+                .collect(),
+        }
     }
 }
 
@@ -118,7 +136,8 @@ fn literal(d: &Datum, ty: ColumnType) -> String {
     }
 }
 
-/// A key's columns and values as PostgreSQL's DETAIL writes them: `(a, b)=(1, 2)`.
+/// A key's columns and values as PostgreSQL's DETAIL writes them, each value by its type's output
+/// function: `(a, b)=(1, t)`, a NULL as `null`.
 pub(crate) fn shown(t: &Table, columns: &[usize], key: &[Datum]) -> String {
     let names: Vec<&str> = columns
         .iter()
@@ -127,7 +146,10 @@ pub(crate) fn shown(t: &Table, columns: &[usize], key: &[Datum]) -> String {
     let values: Vec<String> = columns
         .iter()
         .zip(key)
-        .map(|(&c, d)| fill::text_of(d, t.columns[c].ty).unwrap_or_else(|| "null".into()))
+        .map(|(&c, d)| match d {
+            Datum::Null => "null".into(),
+            d => crate::composed::scalar_out(t.columns[c].ty, d),
+        })
         .collect();
     format!("({})=({})", names.join(", "), values.join(", "))
 }
@@ -215,7 +237,11 @@ pub(super) fn named<'c, 'n>(catalog: &'c Catalog, n: &'n str) -> Result<(&'n str
 impl Snail {
     /// The foreign keys a table's changes touch, each change recorded where the key reads it: a row
     /// written into a child, and a key taken from a parent, the parent's row holding no NULL in it.
+    /// Under `session_replication_role` replica a change is recorded nowhere, as PostgreSQL fires
+    /// none of a key's triggers then; a row it deletes or replaces is still let go from what the
+    /// round had recorded, since a check finding its row gone checks nothing.
     pub(super) fn touch(&mut self, ti: usize, changes: &[Change]) {
+        let replica = self.replica_role();
         let name = &self.catalog.tables[ti].name;
         for (ci, child) in self.catalog.tables.iter().enumerate() {
             for (fi, k) in child.foreign_keys.iter().enumerate() {
@@ -226,6 +252,7 @@ impl Snail {
                 if ci == ti {
                     for c in changes {
                         match c {
+                            Change::Insert(_) if replica => {}
                             Change::Insert(r) => {
                                 self.touched.written.entry(at).or_default().push(r.clone())
                             }
@@ -239,14 +266,14 @@ impl Snail {
                                 // whose reference did not change is not checked again.
                                 let ours = forget(&mut self.touched, at, o)
                                     || forget(&mut self.pending, at, o);
-                                if ours || !same_reference(child, k, o, n) {
+                                if !replica && (ours || !same_reference(child, k, o, n)) {
                                     self.touched.written.entry(at).or_default().push(n.clone());
                                 }
                             }
                         }
                     }
                 }
-                if k.parent == *name {
+                if k.parent == *name && !replica {
                     let keyed = |r: &Row| k.parent_columns.iter().all(|&p| r[p] != Datum::Null);
                     for c in changes {
                         match c {
@@ -271,6 +298,16 @@ impl Snail {
                 }
             }
         }
+    }
+
+    /// Whether the session's `session_replication_role` is replica, under which no foreign key
+    /// checks or acts; origin and local fire them alike.
+    fn replica_role(&self) -> bool {
+        self.session
+            .settings
+            .all()
+            .get("session_replication_role")
+            .is_some_and(|v| v == "replica")
     }
 
     /// Whether a key is checked at the commit: deferrable and deferred, by its DDL or by SET
@@ -350,11 +387,14 @@ impl Snail {
                 return Ok(());
             }
             self.stale = false;
+            if self.held {
+                return Err(super::beside::concurrent_update());
+            }
             self.renew_in_transaction()?;
             if self.root.generation == generation {
                 return Err(Error::new(
-                    "a block a foreign key reads was written by another writer, and the \
-                     transaction, which declared, reads the file as it began",
+                    "a block a foreign key reads was written by another writer, and the newest \
+                     root does not hold it",
                 ));
             }
         }
@@ -521,7 +561,7 @@ impl Snail {
     /// Checks the changes given: each row written has its parent, unless its reference holds a
     /// NULL; each key taken is held again, under NO ACTION and SET DEFAULT, or no row references
     /// it. Returns false where the round must run again.
-    fn keys_checked(&mut self, t: &Touched) -> Result<bool> {
+    pub(super) fn keys_checked(&mut self, t: &Touched) -> Result<bool> {
         for (&(ci, fi), rows) in &t.written {
             let k = self.catalog.tables[ci].foreign_keys[fi].clone();
             let child = &self.catalog.tables[ci];
@@ -629,6 +669,11 @@ impl Snail {
             .iter()
             .position(|t| t.name == k.parent)
             .expect("a foreign key's parent is in the file");
+        // The check reads its parent as PostgreSQL's FOR KEY SHARE does, holding its table in ROW SHARE.
+        self.lock_table(pi, super::tablelock::Mode::RowShare, false)?;
+        if self.held {
+            return self.holds_key_beside(pi, k, key).map(Some);
+        }
         let p = &self.catalog.tables[pi];
         let oi = p
             .orders
@@ -656,6 +701,43 @@ impl Snail {
         Ok(Some(true))
     }
 
+    /// Whether the parent holds a key, at REPEATABLE READ or SERIALIZABLE: as the transaction's snapshot
+    /// reads it, its rows held against a writer that would take it; and refused where another took it
+    /// since.
+    fn holds_key_beside(&mut self, pi: usize, k: &ForeignKey, key: &[Datum]) -> Result<bool> {
+        let rows = self.rows_where(pi, &k.parent_columns, key, false)?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let name = &self.catalog.tables[pi].name;
+        let own = self.own.get(name);
+        if rows.iter().any(|r| own.is_some_and(|o| o.holds(r))) {
+            return Ok(true);
+        }
+        self.key_shared(pi, &rows)?;
+        let held = self.on_newest(|s| s.count_where(pi, &k.parent_columns, key))?;
+        if held == 0 {
+            return Err(super::beside::concurrent_update());
+        }
+        Ok(true)
+    }
+
+    /// Whether a child's row references a key, at REPEATABLE READ or SERIALIZABLE: as the transaction's
+    /// snapshot reads it; and refused where another wrote one since, as PostgreSQL's check finds a row
+    /// its snapshot does not see.
+    fn referenced_beside(&mut self, ci: usize, k: &ForeignKey, key: &[Datum]) -> Result<bool> {
+        if !self.rows_where(ci, &k.columns, key, false)?.is_empty() {
+            return Ok(true);
+        }
+        let since = self.on_newest(|s| s.rows_where(ci, &k.columns, key, false))?;
+        let own = self.own.get(&self.catalog.tables[ci].name);
+        let taken: Vec<&Row> = own.map_or(Vec::new(), |o| o.taken().collect());
+        if since.iter().any(|r| !taken.contains(&r)) {
+            return Err(super::beside::concurrent_update());
+        }
+        Ok(false)
+    }
+
     /// Whether the blocks of an order the round reads are the newest root's: where the round reads
     /// none, whether the order holds none in the newest root, or is one the round itself emptied.
     fn fresh(&self, ti: usize, oi: usize, blocks: &[Entry]) -> Result<bool> {
@@ -673,6 +755,9 @@ impl Snail {
     /// reads it once no writer can add or take one it does not see. None where the round must run
     /// again.
     fn referenced(&mut self, ci: usize, k: &ForeignKey, key: &[Datum]) -> Result<Option<bool>> {
+        if self.held {
+            return self.referenced_beside(ci, k, key).map(Some);
+        }
         let t = &self.catalog.tables[ci];
         if let Some(oi) = t.order_led_by(&k.columns) {
             let (lo, hi) = self.run_of(ci, oi, k, key)?;
@@ -682,6 +767,7 @@ impl Snail {
                 return Ok(None);
             }
             let n = self.count_where(ci, &k.columns, key)?;
+            self.lock_table(ci, super::tablelock::Mode::RowShare, false)?;
             if n > 0 && !self.lock_blocks(ci, oi, blocks, Waiting::Wait)? {
                 self.stale = true;
                 return Ok(None);
@@ -697,6 +783,10 @@ impl Snail {
     /// the round's root; the blocks that hold one locked. Under a PERIOD, the rows whose PERIOD
     /// meets the key's, along an order its other columns lead. None where the round must run again.
     fn children(&mut self, ci: usize, k: &ForeignKey, key: &[Datum]) -> Result<Option<Vec<Row>>> {
+        // At one snapshot, those it reads; another's written since meets its commit's check.
+        if self.held {
+            return self.rows_where(ci, &k.columns, key, k.period).map(Some);
+        }
         let t = &self.catalog.tables[ci];
         let (oi, blocks) = match t.order_led_by(k.equal_columns()) {
             Some(oi) => {
@@ -727,6 +817,7 @@ impl Snail {
             Some(b) => b,
             None => self.blocks_holding(ci, oi, &rows)?,
         };
+        self.lock_table(ci, super::tablelock::Mode::RowShare, false)?;
         if !self.lock_blocks(ci, oi, blocks, Waiting::Wait)? {
             self.stale = true;
             return Ok(None);
@@ -828,6 +919,7 @@ impl Snail {
     /// rows of its other columns lie still the newest root's. None where the round must run again.
     fn holds_period(&mut self, k: &ForeignKey, key: &[Datum]) -> Result<Option<bool>> {
         let (pi, oi) = self.referenced_order(k);
+        self.lock_table(pi, super::tablelock::Mode::RowShare, false)?;
         let (rows, periods, fresh) = self.periods_meeting(k, key)?;
         let ty = self.catalog.tables[pi].columns[k.parent_columns[key.len() - 1]].ty;
         let Some(period) = period_of(&key[key.len() - 1]) else {
@@ -866,6 +958,7 @@ impl Snail {
             return Ok(Some(false));
         }
         let (pi, oi) = self.referenced_order(k);
+        self.lock_table(pi, super::tablelock::Mode::RowShare, false)?;
         let (parents, periods, fresh) = self.periods_meeting(k, key)?;
         let n = key.len() - 1;
         let ty = self.catalog.tables[ci].columns[k.columns[n]].ty;
@@ -933,7 +1026,7 @@ impl Snail {
         let (a, b) = (pick(&entries, lo), pick(&entries, hi));
         for e in &entries[a..=b] {
             if height > 1 {
-                let below = decode_page(&self.reader.read_extent(e.child)?, head)?;
+                let below = decode_page(&self.reader.read_extent(e.child)?, head, e.bound())?;
                 self.covering_below(head, below, height - 1, lo, hi, out)?;
             } else {
                 out.push(e.clone());
@@ -1008,7 +1101,7 @@ impl Snail {
             )
         };
         let (b, _) = self.answer(&sql, None)?;
-        Ok(widen(t, rows_of(&b)?))
+        found_rows(t, &b)
     }
 
     /// Checks every row of a child against a foreign key made valid on a table that holds rows:
@@ -1050,18 +1143,20 @@ impl Snail {
             if rows.is_empty() {
                 continue;
             }
-            let b = crate::lock::block_byte_of(ti, oi, &[]);
+            let b = crate::lock::block_byte_of(self.lock_key(ti), oi, &[]);
             if !self.locks.contains(&b) {
                 self.lock_byte(b, Waiting::Wait)?;
                 self.locks.insert(b);
                 // Another writer of the strand committed while it waited: run again on the newest root.
-                if self.root.generation != self.reader.peek_root()?.generation {
+                if !self.held && self.root.generation != self.reader.peek_root()?.generation {
                     self.stale = true;
                     return Ok(false);
                 }
             }
             for r in rows {
-                if !self.excluded_row(ti, oi, r)? {
+                if self.held {
+                    self.excluded_beside(ti, oi, r)?;
+                } else if !self.excluded_row(ti, oi, r)? {
                     return Ok(false);
                 }
             }
@@ -1069,33 +1164,31 @@ impl Snail {
         Ok(true)
     }
 
-    /// One row held against an EXCLUDE's strand: none conflicting, a row holding a NULL in one of
-    /// its levels, or one its predicate does not admit, conflicting with none. Under a UNIQUE NULLS
-    /// NOT DISTINCT WITHOUT OVERLAPS, a NULL conflicts with a NULL in its level.
-    fn excluded_row(&mut self, ti: usize, oi: usize, r: &Row) -> Result<bool> {
+    /// Whether a row is held against an EXCLUDE's strand at all: a row holding a NULL in one of its
+    /// levels, or one its predicate does not admit, conflicts with none. Under a UNIQUE NULLS NOT
+    /// DISTINCT WITHOUT OVERLAPS, a NULL conflicts with a NULL in its level.
+    fn excludes(&self, ti: usize, oi: usize, r: &Row) -> Result<bool> {
         let t = &self.catalog.tables[ti];
         let o = &t.orders[oi];
-        let operators = o.exclusion.as_ref().unwrap().operators.clone();
-        let columns: Vec<usize> = o.levels.iter().map(|l| l.column()).collect();
-        if o.nulls_distinct && columns.iter().any(|&c| r[c] == Datum::Null) {
-            return Ok(true);
+        if o.nulls_distinct && o.levels.iter().any(|l| r[l.column()] == Datum::Null) {
+            return Ok(false);
         }
         if let Some(p) = super::partial::Predicate::of(&self.catalog, t, o)? {
             if !p.admits(t, r) {
-                return Ok(true);
+                return Ok(false);
             }
         }
-        let blocks = self.spanning(ti, oi, r, &operators)?;
-        // Locked as a statement locks the blocks it changes: those the round staged lie under the
-        // locks of the blocks they began from.
-        if !self.lock_blocks(ti, oi, blocks, Waiting::Wait)? {
-            self.stale = true;
-            return Ok(false);
-        }
+        Ok(true)
+    }
+
+    /// The question that finds the rows conflicting with a row on an EXCLUDE's strand, and the
+    /// columns it returns, which tell a row from another: the table's key, or every column the strand
+    /// holds where the table's order is no unique key.
+    fn exclusion_asked(&self, ti: usize, oi: usize, r: &Row) -> (String, Vec<usize>) {
         let t = &self.catalog.tables[ti];
         let o = &t.orders[oi];
-        // A row is told from another by the table's key, or by every column the strand holds where
-        // the table's order is no unique key.
+        let operators = &o.exclusion.as_ref().unwrap().operators;
+        let columns: Vec<usize> = o.levels.iter().map(|l| l.column()).collect();
         let own = t.orders.iter().find(|x| x.table_order).unwrap();
         let key: Vec<usize> = if own.unique {
             own.levels.iter().map(|l| l.column()).collect()
@@ -1105,7 +1198,7 @@ impl Snail {
         let column = |c: usize| format!("r.\"{}\"", t.columns[c].name.replace('"', "\"\""));
         let conditions = columns
             .iter()
-            .zip(&operators)
+            .zip(operators)
             .map(|(&c, op)| match &r[c] {
                 Datum::Null => format!("{} IS NULL", column(c)),
                 d => format!("{} {op} {}", column(c), literal(d, t.columns[c].ty)),
@@ -1125,6 +1218,29 @@ impl Snail {
                 .join(", "),
             quoted(&t.name)
         );
+        (sql, key)
+    }
+
+    /// One row held against an EXCLUDE's strand.
+    fn excluded_row(&mut self, ti: usize, oi: usize, r: &Row) -> Result<bool> {
+        if !self.excludes(ti, oi, r)? {
+            return Ok(true);
+        }
+        let operators = self.catalog.tables[ti].orders[oi]
+            .exclusion
+            .as_ref()
+            .unwrap()
+            .operators
+            .clone();
+        let blocks = self.spanning(ti, oi, r, &operators)?;
+        // Locked as a statement locks the blocks it changes: those the round staged lie under the
+        // locks of the blocks they began from.
+        if !self.lock_blocks(ti, oi, blocks, Waiting::Wait)? {
+            self.stale = true;
+            return Ok(false);
+        }
+        let (sql, key) = self.exclusion_asked(ti, oi, r);
+        let o = &self.catalog.tables[ti].orders[oi];
         let (b, _) = self.answer(&sql, Some(&o.name))?;
         let mine: Vec<Datum> = key.iter().map(|&c| r[c].clone()).collect();
         let mut held = rows_of(&b)?;
@@ -1138,6 +1254,32 @@ impl Snail {
             )));
         }
         Ok(true)
+    }
+
+    /// One row held against an EXCLUDE's strand, at REPEATABLE READ or SERIALIZABLE, as PostgreSQL's
+    /// check sees what is committed whatever the snapshot: the rows the newest root holds that the
+    /// transaction did not take, and the rows it wrote.
+    fn excluded_beside(&mut self, ti: usize, oi: usize, r: &Row) -> Result<()> {
+        if !self.excludes(ti, oi, r)? {
+            return Ok(());
+        }
+        let (sql, key) = self.exclusion_asked(ti, oi, r);
+        let name = self.catalog.tables[ti].orders[oi].name.clone();
+        let newest = self.on_newest(|s| rows_of(&s.answer(&sql, Some(&name))?.0))?;
+        let seen = rows_of(&self.answer(&sql, Some(&name))?.0)?;
+        let keyed = |x: &Row| -> Vec<Datum> { key.iter().map(|&c| x[c].clone()).collect() };
+        let mine = keyed(r);
+        let own = self.own.get(&self.catalog.tables[ti].name);
+        let taken: Vec<Vec<Datum>> = own.map_or(Vec::new(), |o| o.taken().map(keyed).collect());
+        let wrote: Vec<Vec<Datum>> = own.map_or(Vec::new(), |o| o.wrote().map(keyed).collect());
+        let met = newest.iter().any(|k| *k != mine && !taken.contains(k))
+            || seen.iter().any(|k| *k != mine && wrote.contains(k));
+        if met {
+            return Err(Error::new(format!(
+                "conflicting key value violates exclusion constraint \"{name}\""
+            )));
+        }
+        Ok(())
     }
 
     /// The blocks of an EXCLUDE's strand whose rows may conflict with a row: each spanned level's
@@ -1166,15 +1308,19 @@ impl Snail {
                 let c = l.column();
                 let slot = order.leaf_slot(table, c)?;
                 let k = head.span_slots.iter().position(|&s| s as usize == slot)?;
-                let probe = match crate::spans::bounds(table.columns[c].ty, &r[c])? {
-                    None => crate::spans::Probe::Empty,
-                    Some((lo, hi)) => crate::spans::Probe::Span(lo, hi),
-                };
+                let probe = crate::spans::probe_of(table.columns[c].ty, &r[c])?;
                 Some((k, probe, crate::spans::is_inet(table.columns[c].ty)))
             })
             .collect();
         let meets = |e: &Entry| {
-            let first = operators[0] != "=" || (e.first[..1] <= at[..1] && at[..1] <= e.last[..1]);
+            let (lo, hi, open) = super::walk::narrowed(e, order, table);
+            let first = operators[0] != "="
+                || (lo[..1] <= at[..1]
+                    && if open && crate::directory::kept_len(&hi) <= 1 {
+                        at[..1] < hi[..1]
+                    } else {
+                        at[..1] <= hi[..1]
+                    });
             first
                 && probes.iter().zip(operators).all(|(p, op)| match p {
                     Some((k, probe, inet)) => {
@@ -1189,7 +1335,7 @@ impl Snail {
             for e in entries.into_iter().filter(|e| meets(e)) {
                 if height > 1 {
                     level.push((
-                        decode_page(&self.reader.read_extent(e.child)?, &head)?,
+                        decode_page(&self.reader.read_extent(e.child)?, &head, e.bound())?,
                         height - 1,
                     ));
                 } else {

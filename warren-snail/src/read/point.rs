@@ -51,12 +51,27 @@ fn fixed_levels(order: &Order, table: &Table, side: &Side, given: &[usize]) -> u
         let shape = match l {
             Level::Column(c) => Shape::Column(c),
             Level::MonthUtc(c) => Shape::MonthUtc(c),
+            Level::Scaled(c, k) => Shape::Scaled(c, k),
         };
         side.conds
             .iter()
             .any(|x| x.shape == shape && x.is_range() && x.kept.lo == x.kept.hi)
     };
     order.levels.iter().take_while(|&&l| equal(l)).count()
+}
+
+/// The entry among `held` the middle of their rows lies under; where they count none, the first.
+fn middle_entry<'a>(held: impl Iterator<Item = &'a Entry>) -> Option<&'a Entry> {
+    let held: Vec<&Entry> = held.collect();
+    let rows: u64 = held.iter().map(|e| e.rows as u64).sum();
+    let mut seen = 0;
+    held.iter()
+        .copied()
+        .find(|e| {
+            seen += e.rows as u64;
+            seen * 2 > rows
+        })
+        .or(held.first().copied())
 }
 
 /// The keys the question's own equalities give the first `own` levels of `order`, as the order keys
@@ -79,6 +94,7 @@ fn own_keys(order: &Order, table: &Table, side: &Side, own: usize) -> Vec<KeyVal
             let shape = match l {
                 Level::Column(c) => Shape::Column(c),
                 Level::MonthUtc(c) => Shape::MonthUtc(c),
+                Level::Scaled(c, k) => Shape::Scaled(c, k),
             };
             let v = side
                 .conds
@@ -143,7 +159,7 @@ impl Snail {
                     .columns
                     .iter()
                     .position(|c| c.name == *n)
-                    .ok_or_else(|| Error::new(format!("{} has no column {n}", table.name)))
+                    .ok_or_else(|| Error::new(format!("column \"{n}\" does not exist")))
             })
             .collect::<Result<_>>()?;
         self.point_of(&want, &given)
@@ -157,7 +173,7 @@ impl Snail {
         read.extend(want.columns.iter().copied());
         read.extend(given.iter().copied());
         let served: Vec<usize> = (0..table.orders.len())
-            .filter(|&o| read.iter().all(|&c| table.orders[o].slot(c).is_some()))
+            .filter(|&o| read.iter().all(|&c| table.orders[o].holds(c)))
             .collect();
         if served.is_empty() {
             return Err(Error::new(format!(
@@ -180,18 +196,29 @@ impl Snail {
         };
         let order = &table.orders[o];
         let keys = own_keys(order, table, want.side, own);
-        let holds = |e: &Entry| e.first[..own] <= keys[..] && keys[..] <= e.last[..own];
-        // Down the order to its middle block among those holding the question's own values.
+        let holds = |e: &Entry| {
+            let (first, last, open) = super::walk::narrowed(e, order, table);
+            first[..own] <= keys[..]
+                && if open && crate::directory::kept_len(&last) <= own {
+                    keys[..] < last[..own]
+                } else {
+                    keys[..] <= last[..own]
+                }
+        };
+        // Down the order to its middle block among those holding the question's own values: the one
+        // their middle row lies in, as each entry counts the rows under it.
         let (head, mut entries, _) = self.top(table, o)?;
         for _ in 1..head.height {
-            let held: Vec<&Entry> = entries.iter().filter(|e| holds(e)).collect();
-            let Some(middle) = held.get(held.len() / 2) else {
+            let Some(middle) = middle_entry(entries.iter().filter(|e| holds(e))) else {
                 return Ok(None);
             };
-            entries = decode_page(&self.reader.read_extent(middle.child)?, &head)?;
+            entries = decode_page(
+                &self.reader.read_extent(middle.child)?,
+                &head,
+                middle.bound(),
+            )?;
         }
-        let held: Vec<&Entry> = entries.iter().filter(|e| holds(e)).collect();
-        let Some(block) = held.get(held.len() / 2) else {
+        let Some(block) = middle_entry(entries.iter().filter(|e| holds(e))) else {
             return Ok(None);
         };
         let map = read_map(&self.reader, block, &head.level_text)?;
@@ -234,7 +261,7 @@ impl Snail {
             order: table.orders[part.plan.walk.order].name.clone(),
             levels,
             unique: order.unique && levels == order.levels.len(),
-            directory_pages: self.touched() - before,
+            directory_pages: self.touched() - before + part.plan.map_pages,
             column_pages: part.plan.column_pages,
             rows_low: part.rows.0,
             rows_high: part.rows.1,

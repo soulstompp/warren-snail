@@ -16,6 +16,7 @@ use crate::geo::{GeoArg, GeoKind, GeoValue};
 use crate::read::statement::Datum;
 use crate::regs::RegKind;
 use crate::textual::Textual;
+use crate::error::FUNCTION_NOT_UNIQUE;
 use crate::{Error, Result};
 
 /// A parameter of a form: a type; a bit string, bit or bit varying; any enum, one type across the
@@ -168,13 +169,16 @@ const FORMS: &[Form] = &[
         R::T(ColumnType::Text(None)),
     ),
     ("error_on_null", &[P::Element], R::First),
+    (super::settings::VALUE, &[TEXT, TEXT, P::Element], R::First),
     ("format_type", &[OID, I4], R::T(ColumnType::Text(None))),
+    ("nameconcatoid", &[P::T(ColumnType::Name), OID], R::T(ColumnType::Name)),
     (
         "makeaclitem",
         &[OID, OID, TEXT, BOOL],
         R::T(ColumnType::Textual(Textual::Aclitem)),
     ),
     ("pg_basetype", &[REGTYPE], R::T(ty(REGTYPE))),
+    ("pg_collation_for", &[P::Any], R::T(ColumnType::Text(None))),
     ("pg_get_keywords", &[], R::Rows),
     ("pg_snapshot_xip", &[SNAPSHOT], R::T(ColumnType::Xid8)),
     ("pg_snapshot_xmax", &[SNAPSHOT], R::T(ColumnType::Xid8)),
@@ -257,6 +261,7 @@ fn takes_null(name: &str) -> bool {
             | "error_on_null"
             | "format_type"
             | "set_config"
+            | super::settings::VALUE
     )
 }
 
@@ -418,7 +423,7 @@ fn resolve(name: &str, types: &[Option<ColumnType>], open: bool) -> Result<Found
         [f] => Ok(Found::Form(f)),
         _ if open => Ok(Found::Open),
         _ => Err(Error::new(format!(
-            "function {name}({}) is not unique",
+            "function {name}({}) is not unique{FUNCTION_NOT_UNIQUE}",
             args()
         ))),
     }
@@ -438,8 +443,19 @@ fn returns(form: &Form, types: &[Option<ColumnType>]) -> Option<ColumnType> {
         R::Bit => Some(ColumnType::Bit(0)),
         R::First => first(),
         R::ArrayOfFirst => first().map(super::typed::array_of),
-        R::Rows => None,
+        R::Rows => Some(keyword_record()),
     }
+}
+
+/// The record of a row of `pg_get_keywords()`, its OUT parameters' names and types.
+pub(super) fn keyword_record() -> ColumnType {
+    crate::composed::type_of(crate::composed::Composed::Record {
+        name: "record".into(),
+        fields: KEYWORD_COLUMNS
+            .iter()
+            .map(|(n, t)| crate::composed::Field::new(n, *t))
+            .collect(),
+    })
 }
 
 /// The type a function of this module's returns over its arguments' types, or PostgreSQL's
@@ -592,11 +608,12 @@ pub(super) const KEYWORD_COLUMNS: [(&str, ColumnType); 5] = [
     ("baredesc", ColumnType::Text(None)),
 ];
 
-/// The rows of `pg_get_keywords()`, a keyword a row in the order of PostgreSQL 19's list, each its
+/// The rows of `pg_get_keywords()`, a keyword a row in the order of the release's list, each its
 /// values in `KEYWORD_COLUMNS`' order; none where `name` is no function of rows of this module's.
 pub(super) fn rows(
     name: &str,
     args: &[(Value, bool, Option<ColumnType>)],
+    release: u8,
 ) -> Result<Option<Vec<Vec<Value>>>> {
     if name != "pg_get_keywords" {
         return Ok(None);
@@ -607,7 +624,7 @@ pub(super) fn rows(
         return Ok(None);
     }
     let mut out = Vec::with_capacity(500);
-    for line in include_str!("../kwlist.txt").lines() {
+    for line in super::spelled::keyword_list(release).lines() {
         let mut f = line.split('\t');
         let (word, cat, bare) = (
             f.next().unwrap_or_default(),
@@ -1098,8 +1115,36 @@ fn text_of(v: &Value) -> Option<String> {
     }
 }
 
-/// current_setting and set_config of the fixed settings; none where it is neither.
+/// current_setting and set_config of the fixed settings, and a value of pg_settings read; none
+/// where it is none of them.
 fn settings(name: &str, values: &[Value]) -> Result<Option<Value>> {
+    // A writer's session hands its own settings to the statement.
+    match name {
+        super::settings::VALUE => {
+            if let (Some(n), Some(c)) = (text_of(&values[0]), text_of(&values[1])) {
+                super::settings::value_read(&n, &c)?;
+            }
+            return Ok(Some(values[2].clone()));
+        }
+        "current_setting" => {
+            let n = text_of(&values[0]).unwrap_or_default();
+            let missing_ok = matches!(values.get(1), Some(Value::Bool(true)));
+            if let Some(got) = super::settings::current_setting(&n, missing_ok) {
+                return Ok(Some(got?.map_or(Value::Null, Value::Text)));
+            }
+        }
+        "set_config" => {
+            let Some(n) = text_of(&values[0]) else {
+                return Err(Error::new("SET requires parameter name"));
+            };
+            let local = matches!(values.get(2), Some(Value::Bool(true)));
+            if let Some(got) = super::settings::set_config(&n, text_of(&values[1]).as_deref(), local)
+            {
+                return Ok(Some(Value::Text(got?)));
+            }
+        }
+        _ => {}
+    }
     Ok(Some(match name {
         "current_setting" => {
             let n = text_of(&values[0]).unwrap_or_default();
@@ -1385,6 +1430,19 @@ fn the_rest(name: &str, types: &[Option<ColumnType>], values: &[Value]) -> Resul
             return Err(Error::new("null value not allowed"))
         }
         "error_on_null" => values[0].clone(),
+        // The name, cut at a character so that it and `_` and the OID fit in a name's 63 bytes.
+        "nameconcatoid" => match (&values[0], oid_of(&values[1])) {
+            (Value::Null, _) | (_, None) => Value::Null,
+            (v, Some(oid)) => {
+                let name = v.text().unwrap_or_default();
+                let suffix = format!("_{oid}");
+                let mut cut = name.len().min(63 - suffix.len());
+                while !name.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                Value::Str(ColumnType::Name, format!("{}{suffix}", &name[..cut]))
+            }
+        },
         "format_type" => match oid_of(&values[0]) {
             None => Value::Null,
             Some(oid) => {
@@ -1506,9 +1564,16 @@ mod tests {
 
     #[test]
     fn the_keywords_are_postgresql_19_s_in_its_order() {
-        // PostgreSQL 19: 499 rows; abort U t, array R f, authorization T t, between C t.
-        let all = rows("pg_get_keywords", &[]).unwrap().unwrap();
+        // PostgreSQL 19: 499 rows; abort U t, array R f, authorization T t, between C t. 18.6: 494,
+        // ignore, lsn, repack, respect and wait none of them.
+        let all = rows("pg_get_keywords", &[], 19).unwrap().unwrap();
         assert_eq!(all.len(), 499);
+        let eighteen = rows("pg_get_keywords", &[], 18).unwrap().unwrap();
+        assert_eq!(eighteen.len(), 494);
+        let named = |r: &[Value], w: &str| matches!(&r[0], Value::Text(t) if t == w);
+        for w in ["ignore", "lsn", "repack", "respect", "wait"] {
+            assert!(all.iter().any(|r| named(r, w)) && !eighteen.iter().any(|r| named(r, w)), "{w}");
+        }
         let text = |r: &[Value]| {
             r.iter()
                 .map(|v| v.text().unwrap())
@@ -1531,6 +1596,6 @@ mod tests {
             find("between"),
             "between|C|true|unreserved (cannot be function or type name)|can be bare label"
         );
-        assert!(rows("pg_get_keywords", &[(Value::Int(1), false, None)]).is_err());
+        assert!(rows("pg_get_keywords", &[(Value::Int(1), false, None)], 19).is_err());
     }
 }

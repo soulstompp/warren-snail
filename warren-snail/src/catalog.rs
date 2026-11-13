@@ -7,8 +7,9 @@
 
 use crate::{Error, Result};
 use sqlparser::ast::{
-    CastKind, CharacterLength, DataType, DateTimeField, ExactNumberInfo, Expr, FunctionArg,
-    FunctionArgExpr, FunctionArguments, ObjectName, ObjectNamePart, TimezoneInfo, Value,
+    BinaryOperator, CastKind, CeilFloorKind, CharacterLength, DataType, DateTimeField,
+    ExactNumberInfo, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName,
+    ObjectNamePart, TimezoneInfo, Value,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,8 +27,7 @@ pub enum ColumnType {
     /// A numeric of at most 38 digits, `scale` of them after the point, held as the integer of its
     /// smallest unit: in 64 bits up to 18 digits, past them in 128, as Parquet's decimal in the
     /// fewest bytes that hold them. Keyed with NaN one past its greatest integer, and held in the
-    /// file as a group of two leaves, its decimal and beside it whether it is NaN; as its decimal
-    /// alone in formats 7 and 8, which hold no NaN.
+    /// file as a group of two leaves, its decimal and beside it whether it is NaN.
     Numeric {
         precision: u8,
         scale: u8,
@@ -95,8 +95,8 @@ pub enum ColumnType {
     /// A timestamp: microseconds since 1970-01-01 on a clock of no zone, its infinities the ends
     /// of 64 bits.
     Timestamp(Option<u8>),
-    /// An interval: months, days and microseconds, a group of three leaves, compared by its total
-    /// of 30-day months and 24-hour days; `range` its fields as PostgreSQL's typmod masks them.
+    /// An interval: months, days and microseconds, held as one leaf of its 16 bytes, compared by its
+    /// total of 30-day months and 24-hour days; `range` its fields as PostgreSQL's typmod masks them.
     Interval {
         range: u16,
         precision: Option<u8>,
@@ -258,15 +258,19 @@ impl ColumnType {
 
     /// Whether PostgreSQL decides its comparisons a row at a time, so that only the pipeline reads
     /// them: a geometric value's, an array's whose elements' type has no equality, which `=`
-    /// refuses only where the two arrays are of one shape, and the planner's statistics' and their
-    /// kin's, which compare as text or bytea by what they meet.
+    /// refuses only where the two arrays are of one shape, a composite's holding a field of no
+    /// B-tree, and the planner's statistics' and their kin's, which compare as text or bytea by what
+    /// they meet.
     pub fn compared_by_rows(self) -> bool {
         match self {
             ColumnType::Geometric(_) => true,
             ColumnType::Internal(t) => t.is_bytes(),
-            ColumnType::Composed(r) => {
-                matches!(r.def(), crate::composed::Composed::Array { element, .. } if !element.grouped())
-            }
+            ColumnType::Composed(r) => match r.def() {
+                crate::composed::Composed::Array { element, .. } => !element.grouped(),
+                // record_cmp is refused only where two values reach a field of no B-tree.
+                crate::composed::Composed::Record { .. } => !self.ordered(),
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -309,19 +313,6 @@ impl ColumnType {
             }
             t => ColumnType::NumericText(t.map(|(p, s)| (p as u16, s as i16))),
         }
-    }
-
-    /// Whether 0.1.x held it, so that a snail of format 7 or 8 can.
-    pub fn held_by_0_1(self) -> bool {
-        matches!(
-            self,
-            ColumnType::Int2
-                | ColumnType::Int4
-                | ColumnType::Int8
-                | ColumnType::Timestamptz
-                | ColumnType::Text(_)
-                | ColumnType::Bytes
-        ) || matches!(self, ColumnType::Numeric { precision, .. } if precision <= 18)
     }
 
     /// The bits a value takes where the type is narrower than 4 bytes, so that the cut passes over
@@ -443,6 +434,55 @@ impl ColumnType {
             },
             _ => false,
         }
+    }
+
+    /// The type under the release a file's OIDs came from: its reg* values, and those its parts hold,
+    /// named by that release's catalog, a row type of the catalog with the fields it defines. Refused
+    /// where the release has no such type.
+    pub fn at_release(self, release: u8) -> Result<ColumnType> {
+        use crate::composed::Composed;
+        let ColumnType::Composed(r) = self else {
+            if let ColumnType::Reg(kind, _) = self {
+                crate::regs::check_release(Some(kind), release)?;
+                return Ok(ColumnType::Reg(kind, release));
+            }
+            return Ok(self);
+        };
+        Ok(crate::composed::type_of(match r.def() {
+            Composed::Record { name, .. } if crate::rowtypes::is_row_type(name) => {
+                return crate::rowtypes::row_type_at(name, release)
+            }
+            Composed::Array { element, domain } => Composed::Array {
+                element: element.at_release(release)?,
+                domain: domain.clone(),
+            },
+            Composed::Record { name, fields } => Composed::Record {
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|f| {
+                        Ok(crate::composed::Field {
+                            ty: f.ty.at_release(release)?,
+                            ..f.clone()
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            },
+            Composed::Range {
+                name,
+                subtype,
+                discrete,
+            } => Composed::Range {
+                name: name.clone(),
+                subtype: subtype.at_release(release)?,
+                discrete: *discrete,
+            },
+            Composed::Multirange { name, range } => Composed::Multirange {
+                name: name.clone(),
+                range: range.at_release(release)?,
+            },
+            _ => return Ok(self),
+        }))
     }
 
     /// The type with its money, and the money its parts hold, read and printed under `m`.
@@ -602,6 +642,7 @@ impl ColumnType {
                 use crate::composed::Composed;
                 let parts = match r.def() {
                     Composed::Array { element, .. } => element.hash_opclass().is_some(),
+                    Composed::Vector { .. } => true,
                     Composed::Record { fields, .. } => {
                         fields.iter().all(|f| f.ty.hash_opclass().is_some())
                     }
@@ -690,11 +731,6 @@ impl ColumnType {
             ColumnType::Timetz(_) => &[
                 ("time", ColumnType::Time(None), 0),
                 ("zone", ColumnType::Int4, 0),
-            ],
-            ColumnType::Interval { .. } => &[
-                ("months", ColumnType::Int4, 0),
-                ("days", ColumnType::Int4, 0),
-                ("micros", ColumnType::Int8, 0),
             ],
             _ => &[],
         }
@@ -906,7 +942,15 @@ pub fn assignable(from: ColumnType, to: ColumnType) -> bool {
         (NumericText(_), t) => assignable(ColumnType::numeric(Some((9, 2))), t),
         (f, NumericText(_)) => assignable(f, ColumnType::numeric(Some((9, 2)))),
         (Reg(a, _), Reg(b, _)) => a == b || crate::regs::casts_between(a, b),
-        (Composed(a), Composed(b)) => a == b,
+        // An array or a vector to an array, as its elements are; nothing but itself to a vector.
+        (Composed(a), Composed(b)) => {
+            a == b
+                || (!crate::composed::is_vector(to)
+                    && match (crate::read::element_type(from), crate::read::element_type(to)) {
+                        (Some(x), Some(y)) => assignable(x, y),
+                        _ => false,
+                    })
+        }
         // text to regclass is regclass(text), an implicit cast; to any other reg* only explicit.
         (Text(_), Reg(crate::regs::RegKind::Class, _)) => true,
         (Textual(a), Textual(b)) => crate::textual::assignable(a, b),
@@ -952,6 +996,79 @@ pub struct Column {
     /// The collation its COLLATE names, where that one calls a library, ICU or glibc, to order
     /// text.
     pub library: Option<crate::collations::Spec>,
+    /// The array dimensions its DDL writes, `[]` by `[]`, as PostgreSQL keeps them: none for an
+    /// array named by its array type's own name, `_int4`, or by a domain.
+    pub dims: i16,
+}
+
+/// The place a question reads a table's `ctid` at among its columns: past any of its own. A ctid is
+/// the row's address in the generation its statement reads: the block's ordinal along the table's
+/// order, and the row's place in it from 1.
+pub const CTID: usize = usize::MAX;
+
+/// The place a question reads a table's `tableoid` at: the OID the file gave the table.
+pub const TABLEOID: usize = usize::MAX - 1;
+
+/// A system column's place, by its name: those a snail reads; xmin, xmax, cmin and cmax name a
+/// heap tuple's version, which a snail has none of, and are refused by name.
+pub fn system_column(name: &str) -> Result<Option<usize>> {
+    match name {
+        "ctid" => Ok(Some(CTID)),
+        "tableoid" => Ok(Some(TABLEOID)),
+        "xmin" | "xmax" | "cmin" | "cmax" => Err(Error::new(format!(
+            "the system column {name} names a heap tuple's version, and a snail has no heap: it \
+             is not read"
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// Whether a place is a system column's.
+pub fn is_system(c: usize) -> bool {
+    c == CTID || c == TABLEOID
+}
+
+fn system_columns() -> &'static [Column; 2] {
+    static SYSTEM: std::sync::OnceLock<[Column; 2]> = std::sync::OnceLock::new();
+    SYSTEM.get_or_init(|| {
+        let column = |name: &str, ty| Column {
+            name: name.to_string(),
+            ty,
+            not_null: true,
+            default: None,
+            generated: None,
+            identity: None,
+            collation: None,
+            domain: None,
+            library: None,
+            dims: 0,
+        };
+        [column("ctid", ColumnType::Tid), column("tableoid", ColumnType::Oid)]
+    })
+}
+
+/// The fields of a composite, inside its arrays and its composites, whose text its key orders under
+/// a library collation: each field's path and the collation's number.
+fn fields_collated(ty: ColumnType, path: &str, out: &mut Vec<(String, u16)>) {
+    let ColumnType::Composed(r) = ty else {
+        return;
+    };
+    match r.def() {
+        crate::composed::Composed::Record { fields, .. } => {
+            for f in fields {
+                let p = match path {
+                    "" => f.name.clone(),
+                    _ => format!("{path}.{}", f.name),
+                };
+                if let Some(id) = f.collation {
+                    out.push((p.clone(), id));
+                }
+                fields_collated(f.ty, &p, out);
+            }
+        }
+        crate::composed::Composed::Array { element, .. } => fields_collated(*element, path, out),
+        _ => {}
+    }
 }
 
 impl Column {
@@ -971,12 +1088,31 @@ impl Column {
     }
 
     /// What an order with a level on it records the level was cut under: its collation and the
-    /// version its library gives, where `collated`; nothing otherwise.
+    /// version its library gives, where `collated`; for a composite, each of its fields' text keyed
+    /// under a library collation, by the field's path, as its key orders it; nothing otherwise.
     pub fn cut_under(&self) -> Result<String> {
         match (self.orderer()?, &self.library) {
             (Some(c), Some(spec)) => Ok(spec.cut_under(c.version())),
-            _ => Ok(String::new()),
+            _ => {
+                let mut fields = Vec::new();
+                fields_collated(self.ty, "", &mut fields);
+                Ok(fields
+                    .iter()
+                    .map(|(path, id)| {
+                        let c = crate::collations::get(*id);
+                        format!("field {path} {}", c.spec.cut_under(c.version()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "))
+            }
         }
+    }
+
+    /// Whether an order on it is keyed under a library collation: its text, or a composite's field.
+    pub fn keyed_under_a_library(&self) -> bool {
+        let mut fields = Vec::new();
+        fields_collated(self.ty, "", &mut fields);
+        self.collated() || !fields.is_empty()
     }
 
     /// The collator its text is ordered by and its case mapped by, where its collation calls a
@@ -998,7 +1134,33 @@ impl Column {
     pub fn is_virtual(&self) -> bool {
         self.generated.as_ref().is_some_and(|g| !g.stored)
     }
+
+    /// Whether it is the number a table with no column of a B-tree is laid out along: stored, read
+    /// by its name, and no column of the table its DDL declares.
+    pub fn is_arrival(&self) -> bool {
+        self.name == ARRIVAL
+    }
+
+    /// The number a table with no column of a B-tree is laid out along, as each row lands: its
+    /// last's plus one. It has no DEFAULT and no NOT NULL, so that it takes no OID.
+    pub fn arrival() -> Column {
+        Column {
+            name: ARRIVAL.to_string(),
+            ty: ColumnType::Int8,
+            not_null: false,
+            default: None,
+            generated: None,
+            identity: None,
+            collation: None,
+            domain: None,
+            library: None,
+            dims: 0,
+        }
+    }
 }
+
+/// The name of the number a table with no column of a B-tree is laid out along: no DDL writes it.
+pub const ARRIVAL: &str = "\u{1}arrival";
 
 /// One level of an order: a column, or the month of a timestamptz column on the UTC clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1006,13 +1168,16 @@ impl Column {
 pub enum Level {
     Column(usize),
     MonthUtc(usize),
+    /// A double precision column times 10 to the power given, floored: a count of its places' units,
+    /// as a DBA's `floor(latitude * 1000)` keys thousandths of a degree.
+    Scaled(usize, u32),
 }
 
 impl Level {
     /// The table column the level is read from.
     pub fn column(self) -> usize {
         match self {
-            Level::Column(c) | Level::MonthUtc(c) => c,
+            Level::Column(c) | Level::MonthUtc(c) | Level::Scaled(c, _) => c,
         }
     }
 }
@@ -1116,6 +1281,8 @@ pub struct Order {
     pub keys: Vec<String>,
     /// For each level, its B-tree operator class: the one its index names, or its type's default.
     pub opclasses: Vec<String>,
+    /// Each level's operator class's parameters, as written.
+    pub params: Vec<Option<String>>,
     /// The columns its INCLUDE names.
     pub include: Vec<usize>,
     /// The storage parameters its index sets, as written: read, and nothing in a snail.
@@ -1130,6 +1297,30 @@ pub struct Order {
     pub exclusion: Option<Exclusion>,
 }
 
+/// A key of an index held as an element strand, a GIN index's or a GiST index's on a tsvector or a
+/// tsquery: a table of the catalog holds the strand, a row per element and row.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ElementKey {
+    pub index: String,
+    pub method: Method,
+    pub column: usize,
+    pub opclass: String,
+    /// Its operator class's parameters, as written.
+    pub params: Option<String>,
+    /// The columns its INCLUDE names: read, and carried by no strand.
+    pub include: Vec<usize>,
+    /// The storage parameters its index sets, as written: read, and nothing in a snail.
+    pub options: Vec<(String, String)>,
+    /// A partial index's predicate, as written: the strand holds only the elements of the rows it
+    /// admits.
+    pub predicate: Option<String>,
+    /// The name of the table holding its strand.
+    pub strand: String,
+    /// Its place among its index's keys.
+    pub key: usize,
+}
+
 /// An EXCLUDE constraint: no two rows whose values each level's operator finds conflicting, a row
 /// holding a NULL in one conflicting with none.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1141,11 +1332,39 @@ pub struct Exclusion {
     pub deferrable: bool,
 }
 
+/// The name of the order a table is given where its DDL names none: no DDL writes it, so it is no
+/// index's, and it names no relation.
+pub const GIVEN: &str = "\u{1}given";
+
+/// An order's name as `write` and EXPLAIN print it: the order a table is given, in words.
+pub fn order_shown(name: &str) -> &str {
+    if name == GIVEN {
+        "(every column it orders)"
+    } else {
+        name
+    }
+}
+
 impl Order {
+    /// Whether it is the order a table is given where its DDL names none: its own, and no index.
+    pub fn given(&self) -> bool {
+        self.name == GIVEN
+    }
+
     /// Whether it stands for a PRIMARY KEY or UNIQUE `WITHOUT OVERLAPS`: an EXCLUDE on GiST, `=` on
     /// each key but its last, `&&` on its last, a range or a multirange.
     pub fn without_overlaps(&self) -> bool {
         self.constraint.is_some() && self.exclusion.is_some()
+    }
+
+    /// Whether a read along it gives a column: one it holds; the table's OID along any order; a
+    /// row's ctid only along the table's own order, whose blocks the address counts.
+    pub fn holds(&self, column: usize) -> bool {
+        match column {
+            TABLEOID => true,
+            CTID => self.table_order,
+            c => self.slot(c).is_some(),
+        }
     }
 
     /// Where a table column sits among the columns this order holds.
@@ -1177,6 +1396,24 @@ impl Order {
     pub fn leaf_slot(&self, table: &Table, column: usize) -> Option<usize> {
         self.slots(table, column).map(|s| s.start)
     }
+}
+
+/// A BRIN index: no strand, each block of the table's order keeping a summary of each of its keys.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Brin {
+    pub name: String,
+    pub levels: Vec<Level>,
+    /// Each key as the index writes it.
+    pub keys: Vec<String>,
+    /// Each key's operator class.
+    pub opclasses: Vec<String>,
+    /// Each key's operator class's parameters, as written.
+    pub params: Vec<Option<String>>,
+    /// The storage parameters its index sets, as written: read, and nothing in a snail.
+    pub options: Vec<(String, String)>,
+    /// A partial index's predicate, as written: every row is summed all the same.
+    pub predicate: Option<String>,
 }
 
 /// A CHECK on a table's row.
@@ -1272,11 +1509,70 @@ pub struct Table {
     pub foreign_keys: Vec<ForeignKey>,
     /// The lc_monetary its money reads and prints under: the file's.
     pub monetary: crate::monetary::Monetary,
-    /// The format of the file it lies in, whose leaves its columns are held as.
-    pub format: u32,
+    /// Its BRIN indexes, which no order stands for.
+    pub brins: Vec<Brin>,
+    /// The configuration a call naming none reads: the file's.
+    pub text_search: crate::tsearch::TextSearch,
+    /// The keys of its indexes held as element strands, each index's keys in turn.
+    pub element_keys: Vec<ElementKey>,
+    /// Whose element strand it is, where it is one: the table an index names.
+    pub elements_of: Option<String>,
 }
 
 impl Table {
+    /// Whether it is a table a DDL names, rather than an index's element strand.
+    pub fn declared(&self) -> bool {
+        self.elements_of.is_none()
+    }
+
+    /// The columns its DDL declares: every one but the number a table with no column of a B-tree
+    /// is laid out along, which lies past them.
+    pub fn own_columns(&self) -> &[Column] {
+        match self.columns.last() {
+            Some(c) if c.is_arrival() => &self.columns[..self.columns.len() - 1],
+            _ => &self.columns,
+        }
+    }
+
+    /// The place of the number it is laid out along as rows land, where its DDL gives it no column
+    /// of a B-tree.
+    pub fn arrival(&self) -> Option<usize> {
+        self.columns
+            .last()
+            .filter(|c| c.is_arrival())
+            .map(|_| self.columns.len() - 1)
+    }
+
+    /// The column at a place: one of its own, or, past them, a system column a question reads
+    /// beside them (`CTID`, `TABLEOID`).
+    pub fn column_at(&self, c: usize) -> &Column {
+        match c {
+            CTID => &system_columns()[0],
+            TABLEOID => &system_columns()[1],
+            _ => &self.columns[c],
+        }
+    }
+
+    /// Whether another reading of the table holds the same columns and orders: a row written for one
+    /// is written the same for the other.
+    pub(crate) fn same_shape(&self, other: &Table) -> bool {
+        self.columns.len() == other.columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(&other.columns)
+                .all(|(a, b)| a.name == b.name && a.ty == b.ty && a.not_null == b.not_null)
+            && self.brins == other.brins
+            && self.orders.len() == other.orders.len()
+            && self.orders.iter().zip(&other.orders).all(|(a, b)| {
+                a.name == b.name
+                    && a.levels == b.levels
+                    && a.columns == b.columns
+                    && a.unique == b.unique
+                    && a.table_order == b.table_order
+            })
+    }
+
     /// The leaves of its columns, in its columns' order, each with its column.
     pub fn leaves(&self) -> Vec<(usize, Leaf)> {
         (0..self.columns.len())
@@ -1284,37 +1580,24 @@ impl Table {
             .collect()
     }
 
-    /// Whether a column may hold NaN: a numeric(p, s) in a file of format 9; formats 7 and 8 hold
-    /// none.
+    /// Whether a column may hold NaN: a numeric(p, s).
     pub fn may_hold_nan(&self, column: usize) -> bool {
         matches!(self.columns[column].ty, ColumnType::Numeric { .. })
-            && self.format >= crate::file::FORMAT
     }
 
-    /// The leaves a column is held as: its type's, a numeric(p, s) that may hold no NaN its decimal
-    /// alone.
+    /// The leaves a column is held as: its type's.
     pub fn column_leaves(&self, column: usize) -> Vec<Leaf> {
-        let ty = self.columns[column].ty;
-        match ty {
-            ColumnType::Numeric { .. } if !self.may_hold_nan(column) => vec![Leaf::whole(ty)],
-            _ => ty.leaves(),
-        }
+        self.columns[column].ty.leaves()
     }
 
     /// How many leaves a column is held as.
     pub fn leaf_count(&self, column: usize) -> usize {
-        match self.columns[column].ty {
-            ColumnType::Numeric { .. } if !self.may_hold_nan(column) => 1,
-            ty => ty.leaf_count(),
-        }
+        self.columns[column].ty.leaf_count()
     }
 
     /// Whether a column's values are held as a tree of leaves rather than as one.
     pub fn is_group(&self, column: usize) -> bool {
-        match self.columns[column].ty {
-            ColumnType::Numeric { .. } if !self.may_hold_nan(column) => false,
-            ty => ty.is_group(),
-        }
+        self.columns[column].ty.is_group()
     }
 
     /// A column's values as the leaves it is held as hold them, one `Values` a leaf.
@@ -1369,24 +1652,44 @@ impl Table {
     }
 
     /// What `write` says of a table laid out on a key handed out as rows arrive, where it is: the
-    /// DDL names no other order for it.
+    /// DDL names no other order for it. A table whose DDL names no key is laid out along every
+    /// column it orders, and said to be, its first column's arrival said where it leads.
     pub fn laid_out_on_arrival(&self) -> Option<String> {
-        let c = self.arrival_key()?;
         let order = self.orders.iter().find(|o| o.table_order)?;
+        if self.arrival().is_some() {
+            return Some(format!(
+                "{}: laid out as its rows arrive, since the DDL names no key and no column of it \
+                 has a B-tree: its blocks follow the rows' arrival, and each insert meets the newest",
+                self.name
+            ));
+        }
+        let Some(c) = self.arrival_key() else {
+            return order.given().then(|| {
+                format!(
+                    "{}: laid out along every column it orders, since the DDL names no key: equal \
+                     rows share a place",
+                    self.name
+                )
+            });
+        };
         let col = &self.columns[c];
+        let (along, on, names) = match order.given() {
+            true => ("every column it orders", format!("{} first", col.name), "no key"),
+            false => (order.name.as_str(), col.name.clone(), "no other order"),
+        };
         Some(if col.default.as_ref().is_some_and(hands_out_at_random) {
             format!(
-                "{}: laid out along {}, on {}, a key handed out at random as rows arrive, since the \
-                 DDL names no other order: each insert lands where its key falls, scattered across \
-                 the blocks",
-                self.name, order.name, col.name
+                "{}: laid out along {along}, on {on}, a key handed out at random as rows arrive, \
+                 since the DDL names {names}: each insert lands where its key falls, scattered \
+                 across the blocks",
+                self.name
             )
         } else {
             format!(
-                "{}: laid out along {}, on {}, a key handed out as rows arrive, since the DDL names \
-                 no other order: its blocks follow the rows' arrival, and each insert meets the \
+                "{}: laid out along {along}, on {on}, a key handed out as rows arrive, since the DDL \
+                 names {names}: its blocks follow the rows' arrival, and each insert meets the \
                  newest",
-                self.name, order.name, col.name
+                self.name
             )
         })
     }
@@ -1403,7 +1706,7 @@ impl Table {
                 .take(want.len())
                 .filter_map(|l| match l {
                     Level::Column(c) => Some(*c),
-                    Level::MonthUtc(_) => None,
+                    Level::MonthUtc(_) | Level::Scaled(..) => None,
                 })
                 .collect();
             lead.sort_unstable();
@@ -1728,6 +2031,17 @@ pub fn collation_casing(name: &str, declared: &[Collation]) -> Result<Casing> {
     }
 }
 
+/// Whether a collation's name names a column's own: the one its DDL names, else its type's, C for a
+/// name and the database's default for any other string.
+pub fn own_collation(column: &Column, name: &str) -> bool {
+    let bare = |n: &str| n.strip_prefix("pg_catalog.").unwrap_or(n).to_string();
+    match (&column.collation, column.ty) {
+        (Some(own), _) => bare(own) == bare(name),
+        (None, ColumnType::Name) => bare(name) == "C",
+        (None, _) => bare(name) == "default",
+    }
+}
+
 /// How the collation named maps case, where it orders text by its bytes: one of PostgreSQL's
 /// built-in collations ordering text by its bytes, the database's default (libc C.UTF-8, as every
 /// database on the certificates' server), or one `declared` like them.
@@ -1779,13 +2093,61 @@ pub fn library_spec(name: &str, declared: &[Collation]) -> Option<crate::collati
     Some(Spec::libc(&l, &l))
 }
 
+/// A view: its name, the names its column list gives its columns, and its question as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct View {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: String,
+    /// Its WITH CHECK OPTION, as PostgreSQL's reloptions write it: `cascaded` or `local`.
+    pub check_option: Option<&'static str>,
+}
+
+/// How a function's body is written: a string after AS, which pg_proc's prosrc holds, or in SQL's
+/// own words, RETURN or BEGIN ATOMIC, which its prosqlbody holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BodyForm {
+    Quoted,
+    Return,
+    Atomic,
+}
+
 /// A function written in SQL whose body is one expression over its arguments.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Function {
     pub name: String,
     pub args: Vec<ColumnType>,
+    /// Each parameter's name as its DDL gives it, folded as an identifier is; none where it has
+    /// none.
+    pub arg_names: Vec<Option<String>>,
+    /// The DEFAULTs of its last parameters, as written, in their order.
+    pub defaults: Vec<Expr>,
     pub body: Expr,
+    /// How its body is written.
+    pub form: BodyForm,
+    /// Its body's one statement as written: the string after AS, `SELECT` and the expression after
+    /// RETURN, or the statement inside BEGIN ATOMIC.
+    pub statement: String,
+    /// What it returns, as RETURNS declares it.
+    pub returns: ColumnType,
+    /// How its answer may change, as pg_proc's provolatile says it: i, s or v.
+    pub volatility: char,
+    /// Whether it answers NULL for a NULL argument without being called (STRICT).
+    pub strict: bool,
+    /// Whether it may run in a parallel worker, as pg_proc's proparallel says it: s, r or u.
+    pub parallel: char,
+    /// The string after AS, which pg_proc's prosrc holds; empty for a body in SQL's own words.
+    pub source: String,
+}
+
+impl Function {
+    /// The number of its parameters that have no DEFAULT.
+    pub fn required(&self) -> usize {
+        self.args.len() - self.defaults.len()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1800,11 +2162,19 @@ pub struct Catalog {
     pub domains: Vec<Domain>,
     pub sequences: Vec<Sequence>,
     pub collations: Vec<Collation>,
+    /// The views the DDL creates, each read as a step of the question that names it.
+    pub views: Vec<View>,
     /// The PostgreSQL release the file's OIDs came from, whose catalog names its reg* values.
     pub release: u8,
     /// The lc_monetary the file's money was written under, which every money value a statement
     /// reads or makes reads and prints under.
     pub monetary: crate::monetary::Monetary,
+    /// The file's default_text_search_config, the configuration a call naming none reads.
+    pub text_search: crate::tsearch::TextSearch,
+    /// The file's own default collation, as its root names it: empty for libc C.UTF-8.
+    pub collation: String,
+    /// The OIDs its DDL handed its objects, from 16384 on, in the order of its statements.
+    pub oids: std::sync::Arc<crate::oids::Oids>,
 }
 
 /// A DDL read a statement at a time: the catalog of the statements taken, and each statement taken
@@ -1852,6 +2222,8 @@ pub enum Shape {
     /// A timestamptz column at time zone 'UTC'.
     Clock(usize),
     MonthUtc(usize),
+    /// A double precision column times 10 to the power given, floored.
+    Scaled(usize, u32),
 }
 
 impl Sequence {
@@ -1860,7 +2232,6 @@ impl Sequence {
     pub(crate) fn made(
         name: &str,
         options: &[crate::ddl::SequenceOption],
-        what: &str,
     ) -> Result<Sequence> {
         let mut s = Sequence {
             name: name.to_string(),
@@ -1876,7 +2247,7 @@ impl Sequence {
             is_called: false,
             identity: false,
         };
-        s.set(options, true, what)?;
+        s.set(options, true)?;
         Ok(s)
     }
 
@@ -1884,10 +2255,9 @@ impl Sequence {
     pub(crate) fn alter(
         &mut self,
         options: &[crate::ddl::SequenceOption],
-        what: &str,
     ) -> Result<()> {
         let mut s = self.clone();
-        s.set(options, false, what)?;
+        s.set(options, false)?;
         *self = s;
         Ok(())
     }
@@ -1896,7 +2266,6 @@ impl Sequence {
         &mut self,
         options: &[crate::ddl::SequenceOption],
         init: bool,
-        what: &str,
     ) -> Result<()> {
         use crate::ddl::SequenceOption as O;
         let mut seen: Vec<std::mem::Discriminant<O>> = Vec::new();
@@ -1904,7 +2273,7 @@ impl Sequence {
             let d = std::mem::discriminant(o);
             if seen.contains(&d) {
                 return Err(Error::new(format!(
-                    "{what}: conflicting or redundant options"
+                    "conflicting or redundant options"
                 )));
             }
             seen.push(d);
@@ -1923,7 +2292,7 @@ impl Sequence {
         }
         if let Some(O::Increment(n)) = find(&|o| matches!(o, O::Increment(_))) {
             if *n == 0 {
-                return Err(Error::new(format!("{what}: INCREMENT must not be zero")));
+                return Err(Error::new(format!("INCREMENT must not be zero")));
             }
             self.increment = *n;
         } else if init {
@@ -1948,7 +2317,7 @@ impl Sequence {
         }
         if self.max < self.ty.min() || self.max > self.ty.max() {
             return Err(Error::new(format!(
-                "{what}: MAXVALUE ({}) is out of range for sequence data type {}",
+                "MAXVALUE ({}) is out of range for sequence data type {}",
                 self.max,
                 typename(self.ty)
             )));
@@ -1967,14 +2336,14 @@ impl Sequence {
         }
         if self.min < self.ty.min() || self.min > self.ty.max() {
             return Err(Error::new(format!(
-                "{what}: MINVALUE ({}) is out of range for sequence data type {}",
+                "MINVALUE ({}) is out of range for sequence data type {}",
                 self.min,
                 typename(self.ty)
             )));
         }
         if self.min >= self.max {
             return Err(Error::new(format!(
-                "{what}: MINVALUE ({}) must be less than MAXVALUE ({})",
+                "MINVALUE ({}) must be less than MAXVALUE ({})",
                 self.min, self.max
             )));
         }
@@ -1989,13 +2358,13 @@ impl Sequence {
         }
         if self.start < self.min {
             return Err(Error::new(format!(
-                "{what}: START value ({}) cannot be less than MINVALUE ({})",
+                "START value ({}) cannot be less than MINVALUE ({})",
                 self.start, self.min
             )));
         }
         if self.start > self.max {
             return Err(Error::new(format!(
-                "{what}: START value ({}) cannot be greater than MAXVALUE ({})",
+                "START value ({}) cannot be greater than MAXVALUE ({})",
                 self.start, self.max
             )));
         }
@@ -2008,20 +2377,20 @@ impl Sequence {
         }
         if self.last_value < self.min {
             return Err(Error::new(format!(
-                "{what}: RESTART value ({}) cannot be less than MINVALUE ({})",
+                "RESTART value ({}) cannot be less than MINVALUE ({})",
                 self.last_value, self.min
             )));
         }
         if self.last_value > self.max {
             return Err(Error::new(format!(
-                "{what}: RESTART value ({}) cannot be greater than MAXVALUE ({})",
+                "RESTART value ({}) cannot be greater than MAXVALUE ({})",
                 self.last_value, self.max
             )));
         }
         if let Some(O::Cache(n)) = find(&|o| matches!(o, O::Cache(_))) {
             if *n <= 0 {
                 return Err(Error::new(format!(
-                    "{what}: CACHE ({n}) must be greater than zero"
+                    "CACHE ({n}) must be greater than zero"
                 )));
             }
             self.cache = *n;
@@ -2029,6 +2398,16 @@ impl Sequence {
             self.cache = 1;
         }
         Ok(())
+    }
+}
+
+/// Whether a column's qualifier `q` finds the table `table` as PostgreSQL's parser looks a
+/// qualifier up: by its schema and name, or by its name alone where the search path, `public`,
+/// holds the table.
+pub(crate) fn found_by_qualifier(table: &str, q: &str) -> bool {
+    match table.rsplit_once('.') {
+        Some((schema, bare)) => q == table || (schema == "public" && q == bare),
+        None => q == table,
     }
 }
 pub fn object_name(name: &ObjectName) -> String {
@@ -2252,7 +2631,8 @@ fn type_length(n: u64, name: &str, most: u64) -> Result<u32> {
     Ok(n as u32)
 }
 
-/// The digits after the second a time type's typmod keeps: PostgreSQL takes more than 6 as 6.
+/// The digits after the second a time type's typmod keeps: PostgreSQL takes more than 6 as 6, with
+/// a WARNING where a statement names it (`read::spelled::precisions_reduced`).
 fn time_precision(p: Option<u64>) -> Option<u8> {
     p.map(|p| p.min(6) as u8)
 }
@@ -2394,6 +2774,7 @@ pub fn shape(
     alias: Option<&str>,
     columns: &[Column],
     functions: &[Function],
+    collations: &[Collation],
     env: &[Shape],
 ) -> Result<Shape> {
     let column = |name: &str| -> Result<Shape> {
@@ -2401,43 +2782,92 @@ pub fn shape(
             .iter()
             .position(|c| c.name == name)
             .map(Shape::Column)
-            .ok_or_else(|| Error::new(format!("{table} has no column {name}")))
+            .ok_or_else(|| Error::new(format!("column \"{name}\" does not exist")))
     };
     let bare = table.rsplit('.').next().unwrap_or(table);
     match expr {
-        Expr::Nested(e) => shape(e, table, alias, columns, functions, env),
+        Expr::Nested(e) => shape(e, table, alias, columns, functions, collations, env),
         Expr::Identifier(i) => column(&ident(i)),
         Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-            let qualifier = parts[..parts.len() - 1]
-                .iter()
-                .map(ident)
-                .collect::<Vec<_>>()
-                .join(".");
-            let name = ident(&parts[parts.len() - 1]);
-            if Some(qualifier.as_str()) == alias || qualifier == bare || qualifier == table {
-                column(&name)
-            } else {
+            let mut names: Vec<String> = parts.iter().map(ident).collect();
+            let name = names.pop().expect("a column's name");
+            // A database's name before a schema's names the file's alone; more names are refused.
+            let written = || format!("{}.{name}", names.join("."));
+            match names.len() {
+                3 if names[0] == crate::pgcatalog::DATABASE => {
+                    names.remove(0);
+                }
+                3 => {
+                    return Err(Error::new(format!(
+                        "cross-database references are not implemented: {}",
+                        written()
+                    )))
+                }
+                n if n > 3 => {
+                    return Err(Error::new(format!(
+                        "improper qualified name (too many dotted names): {}",
+                        written()
+                    )))
+                }
+                _ => {}
+            }
+            let qualifier = names.join(".");
+            let by_schema = names.len() == 2;
+            // An alias hides the table's own name, as PostgreSQL reads it, and a table named by
+            // its schema is found only where no alias names it.
+            let named = match (alias, by_schema) {
+                (Some(a), false) => qualifier == a,
+                (Some(_), true) => false,
+                (None, false) => qualifier == bare,
+                (None, true) => crate::oids::full(table) == qualifier,
+            };
+            let finds = match by_schema {
+                true => crate::oids::full(table) == qualifier,
+                false => found_by_qualifier(table, &qualifier),
+            };
+            // Refused in PostgreSQL's words, the relation named by its own part: the table where an
+            // alias hides the name that finds it, an alias of another name in a HINT; a relation
+            // going by the name a reference by schema writes last; else a name of no relation the
+            // statement reads.
+            let relation = names.last().expect("a relation's name").clone();
+            let entry = |found: &str| {
                 Err(Error::new(format!(
-                    "{qualifier}.{name} names no table the statement reads"
+                    "invalid reference to FROM-clause entry for table \"{relation}\": There is an \
+                     entry for table \"{found}\", but it cannot be referenced from this part of \
+                     the query."
                 )))
+            };
+            match alias {
+                _ if named => column(&name).map_err(|_| {
+                    Error::new(format!("column {relation}.{name} does not exist"))
+                }),
+                Some(a) if finds && a != relation => Err(Error::new(format!(
+                    "invalid reference to FROM-clause entry for table \"{relation}\"\nHINT:  \
+                     Perhaps you meant to reference the table alias \"{a}\"."
+                ))),
+                Some(a) if finds => entry(a),
+                a if by_schema && a.unwrap_or(bare) == relation => entry(&relation),
+                _ => Err(Error::new(format!(
+                    "missing FROM-clause entry for table \"{relation}\""
+                ))),
             }
         }
         Expr::Collate { expr, collation } => {
             let named = object_name(collation);
-            match shape(expr, table, alias, columns, functions, env)? {
+            match shape(expr, table, alias, columns, functions, collations, env)? {
                 // A COLLATE that orders as its column does: one of byte order on a column of byte
                 // order, or its column's own library collation.
                 Shape::Column(c)
                     if columns[c].ty.is_string()
                         && match &columns[c].library {
-                            None => bytes_casing(&named, &[]).is_some(),
-                            Some(own) => library_spec(&named, &[]).as_ref() == Some(own),
+                            None => bytes_casing(&named, collations).is_some(),
+                            Some(own) => library_spec(&named, collations).as_ref() == Some(own),
                         } =>
                 {
                     Ok(Shape::Column(c))
                 }
                 Shape::Column(c)
-                    if columns[c].ty.is_string() && collation_held(&named, &[]).is_some() =>
+                    if columns[c].ty.is_string() && collation_held(&named, collations).is_some() =>
                 {
                     Err(Error::new(format!(
                         "{expr} COLLATE {named}: a column read under a collation that orders \
@@ -2459,6 +2889,11 @@ pub fn shape(
                 .ok_or_else(|| Error::new(format!("{p} is no argument of the function read"))),
             other => Err(Error::new(format!("{other} is a value, not a level"))),
         },
+        // floor(column * 10^k), a double precision column counted in its places' units.
+        Expr::Floor {
+            expr: inner,
+            field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+        } => scaled(expr, inner, table, alias, columns, functions, collations, env),
         Expr::Function(f) => {
             let name = object_name(&f.name);
             let function = functions
@@ -2480,12 +2915,12 @@ pub fn shape(
             for a in args {
                 match a {
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-                        inner.push(shape(e, table, alias, columns, functions, env)?)
+                        inner.push(shape(e, table, alias, columns, functions, collations, env)?)
                     }
                     other => return Err(Error::new(format!("the argument {other} is not read"))),
                 }
             }
-            shape(&function.body, table, alias, columns, functions, &inner)
+            shape(&function.body, table, alias, columns, functions, collations, &inner)
         }
         Expr::AtTimeZone {
             timestamp,
@@ -2503,7 +2938,7 @@ pub fn shape(
                     "only the UTC clock is read, not {time_zone}"
                 )));
             }
-            match shape(timestamp, table, alias, columns, functions, env)? {
+            match shape(timestamp, table, alias, columns, functions, collations, env)? {
                 Shape::Column(c) if columns[c].ty.is_timestamptz() => Ok(Shape::Clock(c)),
                 _ => Err(Error::new(format!(
                     "{timestamp} AT TIME ZONE 'UTC' needs a timestamptz column"
@@ -2545,7 +2980,7 @@ pub fn shape(
                     "a month is read as smallint, not {data_type}"
                 )));
             }
-            match shape(month, table, alias, columns, functions, env)? {
+            match shape(month, table, alias, columns, functions, collations, env)? {
                 Shape::Clock(c) => Ok(Shape::MonthUtc(c)),
                 Shape::Column(c) if columns[c].ty.is_timestamptz() => Err(Error::new(format!(
                     "the month of {} needs a clock: extract on a timestamptz is stable, and \
@@ -2569,17 +3004,75 @@ pub fn shape(
     }
 }
 
+/// The shape of `floor(column * 10^k)` on a double precision column, k from 1 to 9: a count of its
+/// k places' units.
+#[allow(clippy::too_many_arguments)]
+fn scaled(
+    f: &Expr,
+    arg: &Expr,
+    table: &str,
+    alias: Option<&str>,
+    columns: &[Column],
+    functions: &[Function],
+    collations: &[Collation],
+    env: &[Shape],
+) -> Result<Shape> {
+    let refused = || {
+        Error::new(format!(
+            "{f} is not a level the snail reads: floor of a double precision column times a \
+             power of ten is"
+        ))
+    };
+    let mut arg = arg;
+    while let Expr::Nested(e) = arg {
+        arg = e;
+    }
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Multiply,
+        right,
+    } = arg
+    else {
+        return Err(refused());
+    };
+    let power = |e: &Expr| match e {
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => {
+                (1..=9u32).find(|&k| *n == format!("1{}", "0".repeat(k as usize)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let (column, k) = match (power(left), power(right)) {
+        (None, Some(k)) => (left, k),
+        (Some(k), None) => (right, k),
+        _ => return Err(refused()),
+    };
+    match shape(column, table, alias, columns, functions, collations, env)? {
+        Shape::Column(c) if columns[c].ty == ColumnType::Float8 => Ok(Shape::Scaled(c, k)),
+        _ => Err(refused()),
+    }
+}
+
 /// The level a key's expression is. A timestamptz column on the UTC clock keys as the column itself.
 pub(crate) fn level(s: Shape) -> Level {
     match s {
         Shape::Column(c) | Shape::Clock(c) => Level::Column(c),
         Shape::MonthUtc(c) => Level::MonthUtc(c),
+        Shape::Scaled(c, k) => Level::Scaled(c, k),
     }
 }
 
 impl Catalog {
-    /// The DDL read whole: refused at the first statement the snail does not read, by name.
+    /// The DDL read whole: refused at the first statement the snail does not read, by name. Each
+    /// literal PostgreSQL reads once, where its statement is declared, is kept as the value it
+    /// reads as now, under the zone in force: an instant or a time its zone reads, and a date or a
+    /// time the clock gives (`now`, `today`), in a CHECK, a DEFAULT, a generated column, a domain,
+    /// an index or a view.
     pub fn parse(ddl: &str) -> Result<Catalog> {
+        let ddl = crate::deparse::fold::folded(ddl, 0, 0, &|_| Ok(()))?;
+        let ddl = ddl.as_ref();
         let reading = crate::ddl::read_ddl(ddl, true)?;
         match reading.statements.iter().find_map(|s| s.refused.as_ref()) {
             Some(why) => Err(Error::new(why.clone())),
@@ -2594,7 +3087,17 @@ impl Catalog {
     /// library collation they name taken by a build without the feature `collations`, and refused
     /// only where it is used.
     pub fn parse_kept(ddl: &str, kept: usize) -> Result<Catalog> {
-        let reading = crate::ddl::read_ddl_kept(ddl, true, kept)?;
+        Self::parse_recorded(ddl, kept, &[])
+    }
+
+    /// The file's DDL read whole, as `parse_kept` reads it, each statement its root's record names
+    /// given its OIDs from the first the record gives it.
+    pub(crate) fn parse_recorded(
+        ddl: &str,
+        kept: usize,
+        record: &crate::oids::Record,
+    ) -> Result<Catalog> {
+        let reading = crate::ddl::read_ddl_recorded(ddl, kept, record)?;
         match reading.statements.iter().find_map(|s| s.refused.as_ref()) {
             Some(why) => Err(Error::new(why.clone())),
             None => Ok(Catalog {
@@ -2602,6 +3105,37 @@ impl Catalog {
                 ..reading.catalog
             }),
         }
+    }
+
+    /// `parse_recorded`, with what PostgreSQL says of the DDL's last statement, the one a session
+    /// declares: what IF [NOT] EXISTS passed over, what a DROP took with it.
+    pub(crate) fn parse_declared(
+        ddl: &str,
+        kept: usize,
+        record: &crate::oids::Record,
+    ) -> Result<(Catalog, Vec<String>)> {
+        let reading = crate::ddl::read_ddl_recorded(ddl, kept, record)?;
+        if let Some(why) = reading.statements.iter().find_map(|s| s.refused.as_ref()) {
+            return Err(Error::new(why.clone()));
+        }
+        let said = reading
+            .statements
+            .last()
+            .map(|s| {
+                s.notices
+                    .iter()
+                    .filter(|n| crate::ddl::said_by_postgresql(n))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((
+            Catalog {
+                ddl: ddl.to_string(),
+                ..reading.catalog
+            },
+            said,
+        ))
     }
 
     /// The number of statements a DDL holds.
@@ -2632,6 +3166,15 @@ impl Catalog {
         self.tables.iter().find(|t| t.name == name)
     }
 
+    /// A view by its name, or the last part of it.
+    pub fn view(&self, name: &str) -> Option<&View> {
+        self.views.iter().find(|v| v.name == name).or_else(|| {
+            self.views
+                .iter()
+                .find(|v| v.name.rsplit('.').next() == Some(name))
+        })
+    }
+
     /// Whether a schema of that name is the database's own, or one an object of the file names.
     pub(crate) fn holds_schema(&self, schema: &str) -> bool {
         let named = |n: &str| n.rsplit_once('.').is_some_and(|(s, _)| s == schema);
@@ -2646,10 +3189,30 @@ impl Catalog {
             || self.functions.iter().any(|f| named(&f.name))
     }
 
-    /// Each reg* type its columns, its functions' arguments and its domains name, named by the
-    /// catalog of `release`: refused where the release has no such type.
+    /// Each type its columns, its functions' arguments and its domains name, under `release`: refused
+    /// where the release has no such type, and where a view or a function's body writes a label
+    /// without the AS the release's keywords want.
     pub fn with_release(&mut self, release: u8) -> Result<()> {
         crate::regs::check_release(None, release)?;
+        for tokens in crate::ddl::statements(&self.ddl)? {
+            crate::read::labels_at_release(&crate::ddl::written(&tokens), release)?;
+        }
+        // An index on GiST taking inet's operator class unnamed takes 19's default, which an
+        // earlier release lacks: the DDL read again under it refuses that one.
+        let gist_inet = self.tables.iter().flat_map(|t| &t.orders).any(|o| {
+            o.method == Method::Gist && o.opclasses.iter().any(|c| c == "inet_ops")
+        });
+        if gist_inet && release < 19 {
+            let again = crate::ddl::read_ddl_at(&self.ddl, true, usize::MAX, release)?;
+            if let Some(why) = again
+                .statements
+                .iter()
+                .filter_map(|s| s.refused.as_ref())
+                .find(|why| why.ends_with("no default operator class for access method \"gist\""))
+            {
+                return Err(Error::new(why.clone()));
+            }
+        }
         self.release = release;
         let mut types: Vec<&mut ColumnType> = Vec::new();
         for t in &mut self.tables {
@@ -2661,10 +3224,18 @@ impl Catalog {
         }
         types.extend(self.domains.iter_mut().filter_map(|d| d.base_type.as_mut()));
         for ty in types {
-            if let ColumnType::Reg(kind, at) = ty {
-                crate::regs::check_release(Some(*kind), release)?;
-                *at = release;
-            }
+            *ty = ty.at_release(release)?;
+        }
+        Ok(())
+    }
+
+    /// Every call naming no text search configuration read under the one `recorded` names; refused
+    /// where the snail reads no such configuration.
+    pub fn with_text_search(&mut self, recorded: &str) -> Result<()> {
+        let s = crate::tsearch::TextSearch::open(recorded)?;
+        self.text_search = s;
+        for t in &mut self.tables {
+            t.text_search = s;
         }
         Ok(())
     }
@@ -2751,7 +3322,7 @@ mod tests {
     }
 
     const TABLE: &str =
-        "CREATE TABLE s.t (a integer NOT NULL, at timestamptz NOT NULL, PRIMARY KEY (a));";
+        "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, at timestamptz NOT NULL, PRIMARY KEY (a));";
 
     #[test]
     fn the_month_without_a_clock_is_refused_as_postgresql_refuses_it() {
@@ -2768,7 +3339,7 @@ mod tests {
                      AS $$ SELECT $1 AT TIME ZONE 'UTC' $$;";
         let month = "(extract(month FROM s.clock(at))::smallint)";
         let c = Catalog::parse(&format!(
-            "{clock} {TABLE} CREATE INDEX i ON s.t ((s.clock(at))); \
+            "{TABLE} {clock} CREATE INDEX i ON s.t ((s.clock(at))); \
              CREATE INDEX mi ON s.t ({month}, (s.clock(at))) INCLUDE (at, a); \
              CREATE INDEX mc ON s.t ({month}, at) INCLUDE (a);"
         ))
@@ -2787,7 +3358,7 @@ mod tests {
         let day = "CREATE FUNCTION r.day(timestamptz) RETURNS date LANGUAGE sql IMMUTABLE \
                    AS $$ SELECT ($1 AT TIME ZONE 'UTC')::date $$;";
         let c = Catalog::parse(&format!(
-            "{clock}\n{TABLE}\nCREATE INDEX i ON s.t (at);\n{day}\nALTER TABLE s.t CLUSTER ON i;"
+            "{TABLE}\n{clock}\nCREATE INDEX i ON s.t (at);\nCREATE SCHEMA r;\n{day}\nALTER TABLE s.t CLUSTER ON i;"
         ))
         .unwrap();
         let names: Vec<&str> = c.functions.iter().map(|f| f.name.as_str()).collect();
@@ -2796,15 +3367,64 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_no_order_is_refused() {
-        let e = refused("CREATE TABLE s.t (a integer NOT NULL);");
-        assert!(e.contains("has no order"), "{e}");
+    fn a_table_with_no_key_lies_along_every_column_it_orders() {
+        let c = Catalog::parse(
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, p point, b text COLLATE \"C\", \
+             j json, n numeric(6,2), v integer GENERATED ALWAYS AS (a + 1), x xid, w integer \
+             GENERATED ALWAYS AS (a * 2) STORED);",
+        )
+        .unwrap();
+        let t = &c.tables[0];
+        let o = &t.orders[0];
+        assert_eq!(t.orders.len(), 1);
+        assert!(o.given() && o.table_order && !o.unique && !o.clustered);
+        assert_eq!(o.method, Method::Btree);
+        // Neither a type with no B-tree nor a virtual column.
+        let at = |n: &str| t.columns.iter().position(|c| c.name == n).unwrap();
+        assert_eq!(
+            o.levels,
+            ["a", "b", "n", "w"].map(|n| Level::Column(at(n)))
+        );
+        assert_eq!(o.keys, ["a", "b", "n", "w"]);
+        assert_eq!(o.opclasses, ["int4_ops", "text_ops", "numeric_ops", "int4_ops"]);
+        assert_eq!(o.nulls_first, [false; 4]);
+        assert_eq!(o.desc, [false; 4]);
+        // It holds every column the table stores.
+        assert!(!o.columns.contains(&at("v")) && o.columns.len() == t.columns.len() - 1);
+        // Nor text a collation library orders, so that the order is the same in every build.
+        #[cfg(feature = "collations")]
+        {
+            let c = Catalog::parse(
+                "CREATE SCHEMA s; CREATE TABLE s.t (a integer, u text COLLATE \"en-x-icu\", b text);",
+            )
+            .unwrap();
+            assert_eq!(c.tables[0].orders[0].levels, [Level::Column(0), Level::Column(2)]);
+        }
+        // An index on it is a strand beside it; CLUSTER ON names the order.
+        let c = Catalog::parse(
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer, b text); CREATE INDEX i ON s.t (b);",
+        )
+        .unwrap();
+        let names: Vec<&str> = c.tables[0].orders.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, [GIVEN, "i"]);
+        let c = Catalog::parse(
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer, b text); CREATE INDEX i ON s.t (b); \
+             ALTER TABLE s.t CLUSTER ON i;",
+        )
+        .unwrap();
+        let o = &c.tables[0].orders[0];
+        assert!(o.name == "i" && o.table_order && !o.given() && c.tables[0].orders.len() == 1);
+        // A UNIQUE names no order.
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (x integer UNIQUE, y text);")
+            .unwrap();
+        let names: Vec<&str> = c.tables[0].orders.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, [GIVEN, "t_x_key"]);
     }
 
     #[test]
     fn an_index_s_nulls_lie_where_its_b_tree_read_ascending_holds_them() {
         let c = Catalog::parse(
-            "CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a));
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a));
              CREATE INDEX asc_last ON s.t (b, a);
              CREATE INDEX asc_first ON s.t (b ASC NULLS FIRST, a);
              CREATE INDEX desc_first ON s.t (b DESC, a DESC NULLS LAST);
@@ -2827,7 +3447,7 @@ mod tests {
         assert_eq!(read("not_distinct_b"), (vec![false], false));
         // Clustered on an index, the table's order takes its NULLs as the index lies.
         let c = Catalog::parse(
-            "CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a));
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a));
              CREATE UNIQUE INDEX u ON s.t (b NULLS FIRST) NULLS NOT DISTINCT;
              ALTER TABLE s.t CLUSTER ON u;",
         )
@@ -2857,19 +3477,19 @@ mod tests {
         let e = refused(&format!(
             "{TABLE} CREATE INDEX o ON s.t (at) INCLUDE (b); ALTER TABLE s.t CLUSTER ON o;"
         ));
-        assert!(e.contains("has no column b"), "{e}");
+        assert!(e.contains("column \"b\" does not exist"), "{e}");
     }
 
     #[test]
     fn a_type_not_held_is_refused() {
-        let e = refused("CREATE TABLE s.t (a int2vector NOT NULL, PRIMARY KEY (a));");
+        let e = refused("CREATE SCHEMA s; CREATE TABLE s.t (a trigger NOT NULL, PRIMARY KEY (a));");
         assert!(e.contains("is not held"), "{e}");
     }
 
     #[test]
     fn a_numeric_is_held_in_the_form_its_typmod_allows_and_bytea_as_a_level() {
         let c = Catalog::parse(
-            "CREATE TABLE s.t (a bigint NOT NULL, k bytea, m numeric(9,2) NOT NULL, \
+            "CREATE SCHEMA s; CREATE TABLE s.t (a bigint NOT NULL, k bytea, m numeric(9,2) NOT NULL, \
              w numeric(38,2), u numeric, x decimal(3,-1), y numeric(3,5), z numeric(40), \
              PRIMARY KEY (a));",
         )
@@ -2909,10 +3529,10 @@ mod tests {
                 "NUMERIC scale 1001 must be between -1000 and 1000",
             ),
         ] {
-            let e = refused(ddl);
+            let e = refused(&format!("CREATE SCHEMA s; {ddl}"));
             assert!(e.contains(why), "{ddl}: {e}");
         }
-        let c = Catalog::parse("CREATE TABLE s.t (k bytea NOT NULL, PRIMARY KEY (k));").unwrap();
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (k bytea NOT NULL, PRIMARY KEY (k));").unwrap();
         assert_eq!(c.tables[0].orders[0].levels, [Level::Column(0)]);
         assert_eq!(numeric_units("12.345", 9, 2).unwrap(), 1235);
         assert_eq!(numeric_units("-12.344", 9, 2).unwrap(), -1234);
@@ -2923,7 +3543,7 @@ mod tests {
     #[test]
     fn text_is_read_with_its_length_cap() {
         let c = Catalog::parse(
-            "CREATE TABLE s.t (a integer NOT NULL, b varchar(64), c character varying(255) NOT NULL, \
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b varchar(64), c character varying(255) NOT NULL, \
              d text, e varchar COLLATE \"C\", PRIMARY KEY (a));",
         )
         .unwrap();
@@ -2945,39 +3565,39 @@ mod tests {
     #[test]
     fn a_collation_not_ordered_by_bytes_is_refused_without_the_feature() {
         let ddl =
-            "CREATE TABLE s.t (a integer NOT NULL, b text COLLATE \"en_US\", PRIMARY KEY (a));";
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b text COLLATE \"en_US\", PRIMARY KEY (a));";
         if cfg!(feature = "collations") {
             assert!(Catalog::parse(ddl).unwrap().tables[0].columns[1].collated());
             let e = refused(
-                "CREATE TABLE s.t (a integer NOT NULL, b text COLLATE \"xx_YY\", PRIMARY KEY (a));",
+                "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b text COLLATE \"xx_YY\", PRIMARY KEY (a));",
             );
             assert!(e.contains("does not exist"), "{e}");
         } else {
             let e = refused(ddl);
             assert!(e.contains("only a collation of byte order"), "{e}");
-            let e = refused("CREATE COLLATION s.pt (provider = icu, locale = 'pt-PT')");
+            let e = refused("CREATE SCHEMA s; CREATE COLLATION s.pt (provider = icu, locale = 'pt-PT')");
             assert!(e.contains("only a collation of byte order"), "{e}");
         }
-        let e = refused("CREATE TABLE s.t (a integer NOT NULL COLLATE \"C\", PRIMARY KEY (a));");
+        let e = refused("CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL COLLATE \"C\", PRIMARY KEY (a));");
         assert!(e.contains("not text"), "{e}");
     }
 
     #[test]
     fn text_keys_an_order_and_an_index() {
-        let c = Catalog::parse("CREATE TABLE s.u (a integer NOT NULL, b text, PRIMARY KEY (a)); CREATE INDEX ub ON s.u (b, a);").unwrap();
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.u (a integer NOT NULL, b text, PRIMARY KEY (a)); CREATE INDEX ub ON s.u (b, a);").unwrap();
         let t = &c.tables[0];
         assert_eq!(t.orders[1].name, "ub");
         assert_eq!(t.orders[1].levels, [Level::Column(1), Level::Column(0)]);
         assert_eq!(t.orders[1].columns, [1, 0]);
-        let c = Catalog::parse("CREATE TABLE s.t (a text NOT NULL, PRIMARY KEY (a));").unwrap();
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (a text NOT NULL, PRIMARY KEY (a));").unwrap();
         assert_eq!(c.tables[0].orders[0].levels, [Level::Column(0)]);
     }
 
     #[test]
     fn a_clock_in_another_zone_is_refused() {
         let e = refused(&format!(
-            "CREATE FUNCTION s.c(timestamptz) RETURNS timestamp LANGUAGE sql IMMUTABLE AS $$ SELECT $1 AT TIME ZONE 'Europe/Lisbon' $$; \
-             {TABLE} CREATE INDEX m ON s.t ((extract(month FROM s.c(at))::smallint));"
+            "{TABLE} CREATE FUNCTION s.c(timestamptz) RETURNS timestamp LANGUAGE sql IMMUTABLE AS $$ SELECT $1 AT TIME ZONE 'Europe/Lisbon' $$; \
+             CREATE INDEX m ON s.t ((extract(month FROM s.c(at))::smallint));"
         ));
         assert!(e.contains("only the UTC clock"), "{e}");
     }
@@ -2985,18 +3605,20 @@ mod tests {
     #[test]
     fn a_ddl_is_read_a_statement_at_a_time_each_taken_or_refused_by_name() {
         let r = Catalog::read(
-            "CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a));
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a));
              CREATE TABLE s.u (a s.unknown NOT NULL, PRIMARY KEY (a));
              CREATE INDEX ua ON s.u (a);
              CREATE INDEX tg ON s.t USING gin (a);
              CREATE INDEX tp ON s.t (a) WHERE a > 0;
              CREATE INDEX tb ON s.t USING btree (a DESC) WITH (fillfactor = 90);
-             DROP TABLE s.t;",
+             ALTER INDEX s.tp RENAME TO tq;",
         )
         .unwrap();
+        // The schema's statement first, then the ones the test is about.
         let read: Vec<(&str, Option<&str>)> = r
             .statements
             .iter()
+            .skip(1)
             .map(|s| (s.object.as_str(), s.refused.as_deref()))
             .collect();
         assert_eq!(read[0], ("s.t", None));
@@ -3004,7 +3626,7 @@ mod tests {
             read[1]
                 .1
                 .unwrap()
-                .contains("the type s.unknown is not held"),
+                .contains("type \"s.unknown\" does not exist"),
             "{:?}",
             read[1]
         );
@@ -3025,10 +3647,10 @@ mod tests {
         assert_eq!(read[5].1, None);
         assert_eq!(r.catalog.tables[0].order("tb").unwrap().desc, [true]);
         assert_eq!(
-            r.statements[5].notices.len(),
+            r.statements[6].notices.len(),
             2,
             "{:?}",
-            r.statements[5].notices
+            r.statements[6].notices
         );
         assert!(read[6].1.unwrap().contains("is not read"));
         // The statements taken are a DDL of their own, which reads as the catalog they made.
@@ -3036,7 +3658,7 @@ mod tests {
         assert_eq!(again.facts(), r.catalog.facts());
         assert_eq!(again.tables[0].orders.len(), 3);
         let e = refused(
-            "CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a)); CREATE INDEX x ON s.t USING foo (a);",
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a)); CREATE INDEX x ON s.t USING foo (a);",
         );
         assert!(e.contains("access method \"foo\" does not exist"), "{e}");
     }
@@ -3059,7 +3681,7 @@ mod tests {
     #[test]
     fn keys_checks_and_sequences_are_named_as_postgresql_names_them() {
         let c = Catalog::parse(
-            "CREATE TABLE s.t (id serial, a integer UNIQUE, b integer CHECK (b > 0),
+            "CREATE SCHEMA s; CREATE TABLE s.t (id serial, a integer UNIQUE, b integer CHECK (b > 0),
                  c integer, d integer GENERATED BY DEFAULT AS IDENTITY,
                  PRIMARY KEY (id), UNIQUE (a, c) INCLUDE (b), UNIQUE (a),
                  CHECK (b < c), CHECK (c > 0), CONSTRAINT named CHECK (c < 9));",
@@ -3087,17 +3709,24 @@ mod tests {
         );
         // A name taken is numbered, the label first.
         let c = Catalog::parse(
-            "CREATE TABLE s.t (a integer NOT NULL, CONSTRAINT t_a_check CHECK (a < 9), CHECK (a > 0), PRIMARY KEY (a));",
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, CONSTRAINT t_a_check CHECK (a < 9), CHECK (a > 0), PRIMARY KEY (a));",
         )
         .unwrap();
         let checks: Vec<&str> = c.tables[0].checks.iter().map(|k| k.name.as_str()).collect();
         assert_eq!(checks, ["t_a_check", "t_a_check1"]);
+        // A column read under IS NORMALIZED names its check, as 18.6 names it.
+        let c = Catalog::parse(
+            "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, t text CHECK (t IS NFC NORMALIZED));",
+        )
+        .unwrap();
+        let checks: Vec<&str> = c.tables[0].checks.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(checks, ["t_t_check"]);
     }
 
     #[test]
     fn a_sequence_s_options_are_read_as_postgresql_reads_them() {
         let c = Catalog::parse(
-            "CREATE SEQUENCE s.up;
+            "CREATE SCHEMA s; CREATE SEQUENCE s.up;
              CREATE SEQUENCE s.down INCREMENT BY -1;
              CREATE SEQUENCE s.small AS smallint;
              ALTER SEQUENCE s.small AS integer;
@@ -3156,7 +3785,7 @@ mod tests {
             ),
             ("CREATE TEMP SEQUENCE s.x", "kept in its file"),
         ] {
-            let e = refused(ddl);
+            let e = refused(&format!("CREATE SCHEMA s; {ddl}"));
             assert!(e.contains(why), "{ddl}: {e}");
         }
     }
@@ -3164,7 +3793,7 @@ mod tests {
     #[test]
     fn types_domains_and_collations_are_kept_as_declared() {
         let c = Catalog::parse(
-            "CREATE TYPE s.mood AS ENUM ('sad', 'ok');
+            "CREATE SCHEMA s; CREATE TYPE s.mood AS ENUM ('sad', 'ok');
              ALTER TYPE s.mood ADD VALUE 'happy';
              ALTER TYPE s.mood ADD VALUE 'meh' BEFORE 'ok';
              ALTER TYPE s.mood ADD VALUE IF NOT EXISTS 'ok';
@@ -3210,7 +3839,7 @@ mod tests {
             ),
             ("CREATE TYPE s.b (INPUT = x, OUTPUT = y)", "written in C"),
         ] {
-            let e = refused(ddl);
+            let e = refused(&format!("CREATE SCHEMA s; {ddl}"));
             assert!(e.contains(why), "{ddl}: {e}");
         }
     }
@@ -3218,7 +3847,7 @@ mod tests {
     #[test]
     fn a_column_s_default_generation_and_checks_are_read_and_refused_by_name() {
         let c = Catalog::parse(
-            "CREATE SEQUENCE s.n;
+            "CREATE SCHEMA s; CREATE SEQUENCE s.n;
              CREATE TABLE s.t (a integer NOT NULL DEFAULT nextval('s.n'), at timestamptz DEFAULT now(),
                  q integer DEFAULT 1 + 1, g integer GENERATED ALWAYS AS (q * 2) STORED,
                  v integer GENERATED ALWAYS AS (q + 1), PRIMARY KEY (a));",
@@ -3237,7 +3866,7 @@ mod tests {
         // A uuid's key: a v7 rises as rows arrive, a v4 scatters them; a CLUSTER ON names another
         // order.
         let u = Catalog::parse(
-            "CREATE TABLE s.u (id uuid DEFAULT uuidv7() NOT NULL, PRIMARY KEY (id));
+            "CREATE SCHEMA s; CREATE TABLE s.u (id uuid DEFAULT uuidv7() NOT NULL, PRIMARY KEY (id));
              CREATE TABLE s.r (id uuid DEFAULT gen_random_uuid() NOT NULL, n integer NOT NULL,
                  PRIMARY KEY (id));
              CREATE TABLE s.c (id uuid DEFAULT gen_random_uuid() NOT NULL, n integer NOT NULL,
@@ -3257,7 +3886,7 @@ mod tests {
             .contains("a key handed out at random"));
         assert_eq!(words[2], None);
         for (ddl, why) in [
-            ("CREATE TABLE s.t (a integer NOT NULL DEFAULT nextval('s.none'), PRIMARY KEY (a))", "no sequence s.none"),
+            ("CREATE TABLE s.t (a integer NOT NULL DEFAULT nextval('s.none'), PRIMARY KEY (a))", "relation \"s.none\" does not exist"),
             ("CREATE TABLE s.t (a integer NOT NULL, b integer DEFAULT a, PRIMARY KEY (a))", "cannot use column reference"),
             ("CREATE TABLE s.t (a integer NOT NULL, b boolean DEFAULT now(), PRIMARY KEY (a))", "is of type boolean but default expression is of type timestamp with time zone"),
             ("CREATE TABLE s.t (a integer NOT NULL, b integer DEFAULT random(), PRIMARY KEY (a))", "which the snail does not read"),
@@ -3271,7 +3900,7 @@ mod tests {
             ("CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a)) PARTITION BY RANGE (a)", "is not read: only a table's columns"),
             ("CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a)); CREATE INDEX x ON s.t (a int8_ops)", "the operator class int8_ops is not read"),
         ] {
-            let e = refused(ddl);
+            let e = refused(&format!("CREATE SCHEMA s; {ddl}"));
             assert!(e.contains(why), "{ddl}: {e}");
         }
     }

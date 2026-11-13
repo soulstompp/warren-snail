@@ -33,6 +33,10 @@ pub const RELEASE_KEY: &str = "warren-snail.release";
 /// written under, which `write` takes.
 pub const MONETARY_KEY: &str = "warren-snail.lc_monetary";
 
+/// The key under which a file out of a table names the `default_text_search_config` its snail reads
+/// under.
+pub const TEXT_SEARCH_KEY: &str = "warren-snail.default_text_search_config";
+
 /// The key under which a file out names the columns holding an extreme kept for a value its page
 /// form has no value of its own for: an infinity, or a time's 24:00:00. A reader reads each as the
 /// number it lies as.
@@ -59,7 +63,7 @@ pub struct TableOut {
 
 /// The columns of `table` holding an extreme, by the least and greatest each block of `order` keeps
 /// of their leaves: an infinity at the ends of its leaf, a time's 24:00:00, an interval's infinity
-/// with each of its leaves at an end.
+/// at the ends of its one leaf.
 fn held_extremes(table: &Table, order: &crate::catalog::Order, blocks: &[Entry]) -> Vec<String> {
     use crate::times::TIME_END;
     let mut out = Vec::new();
@@ -84,18 +88,10 @@ fn held_extremes(table: &Table, order: &crate::catalog::Order, blocks: &[Entry])
             ColumnType::Time(_) | ColumnType::Timetz(_) => {
                 holds(&|s| s[0].max == i128::from(TIME_END))
             }
-            ColumnType::Interval { .. } => holds(&|s| {
-                let at = |pick: fn(&crate::directory::Summary) -> i128, e: [i128; 3]| {
-                    s.iter().zip(e).all(|(x, e)| pick(x) == e)
-                };
-                at(
-                    |x| x.max,
-                    [i32::MAX.into(), i32::MAX.into(), i64::MAX.into()],
-                ) || at(
-                    |x| x.min,
-                    [i32::MIN.into(), i32::MIN.into(), i64::MIN.into()],
-                )
-            }),
+            ColumnType::Interval { .. } => holds(&ends(
+                crate::times::Interval::NEG_INFINITY.total(),
+                crate::times::Interval::INFINITY.total(),
+            )),
             _ => false,
         };
         if found {
@@ -261,9 +257,9 @@ fn statistics(physical: PhysicalType, range: Option<(Extreme, Extreme)>, nulls: 
 impl Snail {
     /// The snail written afresh at `to`, where no file may be yet, every order cut under the rules
     /// this build reads it under: each table out as `out` writes it, into a directory beside `to`,
-    /// then written back as `write` writes it, carrying where its sequences stand and the
-    /// `lc_monetary` of its money. The way across for an order cut under a collation's other
-    /// version, which is refused until re-cut.
+    /// then written back as `write` writes it, carrying where its sequences stand, the
+    /// `lc_monetary` of its money, and the OIDs its objects were given. The way across for an order
+    /// cut under a collation's other version, which is refused until re-cut.
     pub fn recut(&mut self, to: &Path) -> Result<Vec<crate::write::Written>> {
         if to.exists() {
             return Err(Error::new(format!("{} exists already", to.display())));
@@ -280,10 +276,13 @@ impl Snail {
 
     fn recut_through(&mut self, to: &Path, parts: &Path) -> Result<Vec<crate::write::Written>> {
         self.out(parts)?;
-        let catalog = crate::catalog::Catalog::parse_kept(&self.catalog.ddl, usize::MAX)?;
+        // Each object keeps its OID, so that every reg* value written back names what it named.
+        let record = self.reader.oid_record(&self.root)?;
+        let catalog =
+            crate::catalog::Catalog::parse_recorded(&self.catalog.ddl, usize::MAX, &record)?;
         let mut tables = Vec::new();
         let mut sources = Vec::new();
-        for t in &catalog.tables {
+        for t in catalog.tables.iter().filter(|t| t.declared()) {
             let files = crate::write::parquet_files(&parts.join(format!("{}.parquet", t.name)))?;
             let mut batches = Vec::new();
             for f in &files {
@@ -302,14 +301,14 @@ impl Snail {
             ));
             sources.push((t.name.clone(), crate::write::sources(&files, t)?));
         }
-        let sequences = if self.root.sequences.bytes > 0 {
-            crate::file::decode_sequences(&self.reader.read_extent(self.root.sequences)?)?
-        } else {
-            Vec::new()
-        };
+        let sequences = self.reader.sequence_states(&self.root)?;
         let carried = crate::write::Carried {
             sequences,
             monetary: self.root.monetary.clone(),
+            text_search: self.root.text_search().to_string(),
+            replica: self.root.replica.clone(),
+            next_oid: self.root.next_oid,
+            oids: record,
         };
         crate::write::write_carried(
             to,
@@ -329,6 +328,9 @@ impl Snail {
         let mut out = Vec::new();
         for ti in 0..self.catalog.tables.len() {
             let table = self.catalog.tables[ti].clone();
+            if !table.declared() {
+                continue;
+            }
             let oi = table
                 .orders
                 .iter()
@@ -341,6 +343,13 @@ impl Snail {
                     return Err(Error::new(format!(
                         "{}: {pruned} blocks hold dead rows or rows out of place, which a Parquet \
                          file cannot carry; a snail open to write prunes them on their way out",
+                        table.name
+                    )));
+                }
+                if let Err(e) = self.writes_marked(&self.root) {
+                    return Err(Error::new(format!(
+                        "{}: {pruned} blocks hold dead rows or rows out of place, which a Parquet \
+                         file cannot carry, and only a writer prunes them on their way out: {e}",
                         table.name
                     )));
                 }
@@ -363,7 +372,7 @@ impl Snail {
         for _ in 1..head.height {
             let mut below = Vec::new();
             for e in &level {
-                below.extend(decode_page(&self.reader.read_extent(e.child)?, &head)?);
+                below.extend(decode_page(&self.reader.read_extent(e.child)?, &head, e.bound())?);
             }
             level = below;
         }
@@ -392,7 +401,7 @@ impl Snail {
         let order = &table.orders[oi];
         let (head, blocks) = self.blocks_of(table, oi)?;
         // The columns it stores: a virtual one is computed again from them when read.
-        let stored: Vec<usize> = (0..table.columns.len())
+        let stored: Vec<usize> = (0..table.own_columns().len())
             .filter(|&c| !table.columns[c].is_virtual())
             .collect();
         // Each stored column's leaves, each with its column, its descriptor and its slot in the order.
@@ -473,7 +482,7 @@ impl Snail {
                     }
                     Some(on)
                 }
-                Level::MonthUtc(_) => None,
+                Level::MonthUtc(_) | Level::Scaled(..) => None,
             })
             .collect::<Option<Vec<_>>>()
             .map(|levels| levels.concat());
@@ -491,6 +500,10 @@ impl Snail {
                     RELEASE_KEY.to_string(),
                     table.release.to_string(),
                 )))
+                .chain([KeyValue::new(
+                    TEXT_SEARCH_KEY.to_string(),
+                    table.text_search.name().to_string(),
+                )])
                 .chain(
                     table
                         .columns

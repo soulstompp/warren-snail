@@ -1,6 +1,6 @@
 //! Rows written into a snail by SQL statements: each answer afterwards as a snail written afresh
-//! from the same rows gives it, writers beside writers and readers, and a commit that never
-//! finished.
+//! from the same rows gives it, writers beside writers and readers, a commit that never
+//! finished, and the pages of a statement refused under exec --go-on after its draws wrote.
 
 mod weather;
 
@@ -108,7 +108,7 @@ fn rows_written_into_a_snail_answer_as_a_snail_written_afresh_from_the_same_rows
 
     // More rows than one last page has room for, all from one station: a part of the block now
     // fills a page, so the commit cuts the block as a block written afresh is cut, and a read
-    // narrowed to them prunes nothing.
+    // narrowed to them finds nothing the writer's next commit prunes.
     let observed = |i: i64| format!("2023-0{}-1{} 08:00:00+00", 1 + i % 9, i % 10);
     let values: Vec<String> = (0..1500)
         .map(|i| {
@@ -181,7 +181,8 @@ fn rows_written_into_a_snail_answer_as_a_snail_written_afresh_from_the_same_rows
         .iter_mut()
         .filter(|x| (x.0, x.1) == (9001, 2))
         .for_each(|x| x.2 = "Faro 0".into());
-    assert_eq!(w.execute("COMMIT").unwrap().generation, before + 1);
+    let d = w.execute("COMMIT").unwrap();
+    assert_eq!((d.generation, d.blocks_pruned), (before + 1, 0), "{d:?}");
 
     // A unique key is kept unique, a block's first key among them: the key finds it in the block
     // it begins.
@@ -702,12 +703,18 @@ fn a_block_statements_change_may_lie_in_two_files_and_a_block_written_whole_lies
             bag(&b)
         })
         .collect();
-    // Read whole along each order, the blocks the statements changed are pruned: each written whole,
-    // in one run, in one file.
+    // Read whole along each order, the blocks the statements changed are pruned by the writer's next
+    // commit that writes, here of a station: each written whole, in one run, in one file.
     for ((q, o), want) in questions.iter().zip(&asked) {
         let (b, _) = w.ask(q, Some(o)).unwrap();
         assert_eq!(&bag(&b), want, "{q}");
     }
+    let d = w
+        .execute(
+            "INSERT INTO weather.stations (network_id, station_no, name) VALUES (9001, 7, 'added')",
+        )
+        .unwrap();
+    assert!(d.blocks_pruned > 0, "{d:?}");
     let readings: Vec<u64> = w
         .blocks()
         .unwrap()
@@ -723,110 +730,29 @@ fn a_block_statements_change_may_lie_in_two_files_and_a_block_written_whole_lies
     }
 }
 
-/// Every block's entry of every order, read from the snail's directory as it stands.
-#[cfg(feature = "standalone")]
-fn block_entries(path: &std::path::Path) -> Vec<warren_snail::directory::Entry> {
-    use warren_snail::directory::{decode_page, decode_top};
-    let reader = warren_snail::file::Reader::open(path).unwrap();
-    let root = reader.root().unwrap();
-    let mut out = Vec::new();
-    for (_, _, top) in &root.orders {
-        let (head, mut level) = decode_top(&reader.read_extent(*top).unwrap()).unwrap();
-        for _ in 1..head.height {
-            level = level
-                .iter()
-                .flat_map(|e| decode_page(&reader.read_extent(e.child).unwrap(), &head).unwrap())
-                .collect();
-        }
-        out.extend(level);
-    }
-    out
-}
-
-/// A snail of an older format, made from `s`, answers as this build's own made from it does, before
-/// and after the same statements go into both: inserted, checked, moved and deleted rows. Gives this
-/// build's own.
-#[cfg(feature = "standalone")]
-fn written_alike(old: &std::path::Path, name: &str, s: &Sample) -> std::path::PathBuf {
-    let new = snail(name, s);
-    let order = in_order(s);
-    let (network, station, id) = order[100];
-    let questions: Vec<String> = vec![
-        "SELECT r.feed, count(*) FROM weather.readings r GROUP BY r.feed".into(),
-        format!(
-            "SELECT r.reading_id, r.feed FROM weather.readings r \
-             WHERE r.network_id = {network} AND r.station_no = {station}"
-        ),
-        "SELECT s.name, count(*) FROM weather.stations s GROUP BY s.name".into(),
-        format!("SELECT r.feed FROM weather.readings r WHERE r.reading_id = {id}"),
-    ];
-    same_answers(&mut fresh(old), &mut fresh(&new), &questions);
-    let (w_old, w_new) = (
-        &mut Snail::open_writing(old).unwrap(),
-        &mut Snail::open_writing(&new).unwrap(),
-    );
-    for st in [
-        format!(
-            "INSERT INTO weather.readings (reading_id, network_id, station_no, feed, observed_at, checked_at) \
-             VALUES (4000001, {network}, {station}, 'AWS Main', '2022-06-15 10:00:00+00', NULL)"
-        ),
-        format!("UPDATE weather.readings SET feed = 'f7' WHERE reading_id = {id}"),
-        format!(
-            "UPDATE weather.readings SET station_no = {} WHERE reading_id = {}",
-            order[3000].1, order[200].2
-        ),
-        format!("DELETE FROM weather.readings WHERE reading_id = {}", order[400].2),
-    ] {
-        w_old.execute(&st).unwrap();
-        w_new.execute(&st).unwrap();
-    }
-    for q in &questions {
-        w_old.ask(q, None).unwrap();
-        w_new.ask(q, None).unwrap();
-    }
-    same_answers(&mut fresh(old), &mut fresh(&new), &questions);
-    Snail::open(old).unwrap().census().unwrap();
-    Snail::open(&new).unwrap().census().unwrap();
-    new
-}
-
-/// The format a snail's root names.
-#[cfg(feature = "standalone")]
-fn format_of(path: &std::path::Path) -> u32 {
-    let reader = warren_snail::file::Reader::open(path).unwrap();
-    reader.root().unwrap();
-    reader.format()
-}
-
 #[test]
 #[cfg(feature = "standalone")]
-fn a_snail_of_format_seven_is_read_and_written_as_0_1_0_lays_it_and_stays_of_format_seven() {
-    let s = sample(5_000);
-    let catalog = warren_snail::catalog::Catalog::parse(DDL).unwrap();
-    let seven = tmp("seven.snail");
-    warren_snail::write::write_format_seven(&seven, &catalog, &tables(&s), span()).unwrap();
-    let nine = written_alike(&seven, "nine-beside-seven", &s);
-    // The format 7 snail still names its format, and every block's page map begins a run of its
-    // own, as 0.1.0 reads it; this build's own packs them.
-    assert_eq!(format_of(&seven), 7);
-    assert!(block_entries(&seven)
-        .iter()
-        .all(|e| e.child.bytes >> 32 == 0));
-    assert!(block_entries(&nine).iter().any(|e| e.child.bytes >> 32 > 0));
-}
-
-#[test]
-#[cfg(feature = "standalone")]
-fn a_snail_of_format_eight_is_read_and_written_as_0_1_1_lays_it_and_stays_of_format_eight() {
-    let s = sample(5_000);
-    let catalog = warren_snail::catalog::Catalog::parse(DDL).unwrap();
-    let eight = tmp("eight.snail");
-    warren_snail::write::write_format_eight(&eight, &catalog, &tables(&s), span()).unwrap();
-    let nine = written_alike(&eight, "nine-beside-eight", &s);
-    // Each still names its own format, and the format 8 snail's page maps are packed, as 0.1.1
-    // packs them.
-    assert_eq!((format_of(&eight), format_of(&nine)), (8, 9));
-    assert!(block_entries(&eight)
-        .iter()
-        .any(|e| e.child.bytes >> 32 > 0));
+fn exec_going_on_counts_the_pages_a_refused_statement_s_draws_wrote() {
+    // A SELECT whose draws run past the sequence's end is refused after three, which stay drawn,
+    // their pages written: its row counts them, so the system's bytes agree and exec goes on.
+    let path = tmp("exec-go-on.snail");
+    let ddl = "CREATE TABLE t (id integer PRIMARY KEY); CREATE SEQUENCE q MAXVALUE 3;";
+    let catalog = warren_snail::catalog::Catalog::parse(ddl).unwrap();
+    warren_snail::write::write_released(&path, &catalog, &[], &[], span(), 18).unwrap();
+    Snail::open_writing(&path)
+        .unwrap()
+        .execute("INSERT INTO t VALUES (1), (2), (3), (4), (5)")
+        .unwrap();
+    let statements = tmp("exec-go-on.sql");
+    std::fs::write(&statements, "SELECT nextval('q') FROM t;\nSELECT 1;\n").unwrap();
+    let done = tmp("exec-go-on.parquet");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warren-snail"))
+        .args(["exec", path.to_str().unwrap(), statements.to_str().unwrap(), "--out"])
+        .arg(&done)
+        .arg("--go-on")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("2 statements, 3 pages written"), "{said}");
 }

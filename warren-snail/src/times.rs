@@ -51,6 +51,25 @@ pub struct Interval {
 }
 
 impl Interval {
+    /// Its own 16 bytes: its microseconds, then its days and its months, each big-endian.
+    pub fn to_bytes(self) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&self.micros.to_be_bytes());
+        b[8..12].copy_from_slice(&self.days.to_be_bytes());
+        b[12..].copy_from_slice(&self.months.to_be_bytes());
+        b
+    }
+
+    /// An interval from its own 16 bytes, as `to_bytes` writes them.
+    pub fn from_bytes(b: &[u8]) -> Option<Interval> {
+        let b: &[u8; 16] = b.try_into().ok()?;
+        Some(Interval {
+            micros: i64::from_be_bytes(b[..8].try_into().unwrap()),
+            days: i32::from_be_bytes(b[8..12].try_into().unwrap()),
+            months: i32::from_be_bytes(b[12..].try_into().unwrap()),
+        })
+    }
+
     /// `infinity`: every field at its greatest.
     pub const INFINITY: Interval = Interval {
         months: i32::MAX,
@@ -66,6 +85,26 @@ impl Interval {
 
     pub fn is_finite(self) -> bool {
         self != Interval::INFINITY && self != Interval::NEG_INFINITY
+    }
+
+    /// An interval of `total` as `total` gives it: the infinities as they are; any other as whole
+    /// months of 30 days, then days, then microseconds, its fields each within their own range.
+    pub fn of_total(total: i128) -> Interval {
+        if total == Interval::INFINITY.total() {
+            return Interval::INFINITY;
+        }
+        if total == Interval::NEG_INFINITY.total() {
+            return Interval::NEG_INFINITY;
+        }
+        let day = i128::from(MICROS_PER_DAY);
+        let months = (total / (30 * day)).clamp(i128::from(i32::MIN) + 1, i128::from(i32::MAX) - 1);
+        let rest = total - months * 30 * day;
+        let days = (rest / day).clamp(i128::from(i32::MIN) + 1, i128::from(i32::MAX) - 1);
+        Interval {
+            months: months as i32,
+            days: days as i32,
+            micros: (rest - days * day) as i64,
+        }
     }
 
     /// The one number PostgreSQL compares intervals by: the microseconds, with a month counted as
@@ -233,9 +272,11 @@ type D<T> = std::result::Result<T, Dterr>;
 
 fn parse_error(e: Dterr, s: &str, datatype: &str) -> Error {
     match e {
-        Dterr::FieldOverflow | Dterr::MdFieldOverflow => {
-            Error::new(format!("date/time field value out of range: \"{s}\""))
-        }
+        Dterr::FieldOverflow => Error::new(format!("date/time field value out of range: \"{s}\"")),
+        Dterr::MdFieldOverflow => Error::new(format!(
+            "date/time field value out of range: \"{s}\"\nHINT:  Perhaps you need a different \
+             \"DateStyle\" setting."
+        )),
         Dterr::TzdispOverflow => {
             Error::new(format!("time zone displacement out of range: \"{s}\""))
         }
@@ -472,28 +513,55 @@ const DELTATKTBL: &[(&str, i32, i32)] = &[
     ("yrs", UNITS, DTK_YEAR),
 ];
 
-/// The abbreviations PostgreSQL's `Default` set reads at UTC, which the snail reads.
-const UTC_ABBREVIATIONS: &[&str] = &["gmt", "uct", "ut", "utc", "z", "zulu"];
+/// What a zone abbreviation names: an offset east of UTC, in seconds, and whether it is daylight
+/// time; or a zone, whose rules give the offset it means at the time it is read at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Abbreviated {
+    Fixed(i32, bool),
+    Zone(String),
+}
 
-/// Every other abbreviation of PostgreSQL's `Default` set, which the snail refuses by name.
-const OTHER_ABBREVIATIONS: &[&str] = &[
-    "acdt", "acsst", "acst", "act", "acwst", "adt", "aedt", "aesst", "aest", "aft", "akdt", "akst",
-    "almst", "almt", "amst", "amt", "anast", "anat", "arst", "art", "ast", "awsst", "awst",
-    "azost", "azot", "azst", "azt", "bdst", "bdt", "bnt", "bort", "bot", "bra", "brst", "brt",
-    "bst", "btt", "cadt", "cast", "cct", "cdt", "cest", "cet", "cetdst", "chadt", "chast", "chut",
-    "ckt", "clst", "clt", "cot", "cst", "cxt", "davt", "ddut", "easst", "east", "eat", "edt",
-    "eest", "eet", "eetdst", "egst", "egt", "est", "fet", "fjst", "fjt", "fkst", "fkt", "fnst",
-    "fnt", "galt", "gamt", "gest", "get", "gft", "gilt", "gyt", "hkt", "hst", "ict", "idt", "iot",
-    "irkst", "irkt", "irt", "ist", "jayt", "jst", "kdt", "kgst", "kgt", "kost", "krast", "krat",
-    "kst", "lhdt", "lhst", "ligt", "lint", "lkt", "magst", "magt", "mart", "mawt", "mdt", "mest",
-    "mesz", "met", "metdst", "mez", "mht", "mmt", "mpt", "msd", "msk", "mst", "must", "mut", "mvt",
-    "myt", "nddt", "ndt", "nft", "novst", "novt", "npt", "nst", "nut", "nzdt", "nzst", "nzt",
-    "omsst", "omst", "pdt", "pet", "petst", "pett", "pgt", "pht", "pkst", "pkt", "pmdt", "pmst",
-    "pont", "pst", "pwt", "pyst", "pyt", "ret", "sadt", "sast", "sct", "sgt", "taht", "tft", "tjt",
-    "tkt", "tmt", "tot", "trut", "tvt", "ulast", "ulat", "uyst", "uyt", "uzst", "uzt", "vet",
-    "vlast", "vlat", "volt", "vut", "wadt", "wakt", "wast", "wat", "wdt", "wet", "wetdst", "wft",
-    "wgst", "wgt", "xjt", "yakst", "yakt", "yapt", "yekst", "yekt",
-];
+/// PostgreSQL's `Default` set of zone abbreviations (`src/timezone/tznames/Default`, 18.6's and
+/// 19's alike), in its table's order, by each one's lowered name: each lowered, as written, and
+/// what it names.
+fn abbreviation_table() -> &'static [(String, &'static str, Abbreviated)] {
+    static ALL: std::sync::OnceLock<Vec<(String, &'static str, Abbreviated)>> =
+        std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        include_str!("abbrevs.txt")
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split('\t');
+                let (name, value, kind) = (f.next()?, f.next()?, f.next().unwrap_or(""));
+                Some((
+                    name.to_ascii_lowercase(),
+                    name,
+                    match value.parse::<i32>() {
+                        Ok(east) => Abbreviated::Fixed(east, kind == "D"),
+                        Err(_) => Abbreviated::Zone(value.to_string()),
+                    },
+                ))
+            })
+            .collect()
+    })
+}
+
+/// The abbreviations of PostgreSQL's `Default` set in its table's order: each as written, and what
+/// it names.
+pub fn abbreviations() -> impl Iterator<Item = (&'static str, &'static Abbreviated)> {
+    abbreviation_table().iter().map(|(_, w, a)| (*w, a))
+}
+
+/// A dynamic abbreviation's kind of field, beside TZ and DTZ.
+const DYNTZ: i32 = 7;
+
+/// The abbreviation a lowered word names in the set, compared on the first `TOKMAXLEN` bytes.
+fn abbreviation(key: &[u8]) -> Option<&'static Abbreviated> {
+    abbreviation_table()
+        .iter()
+        .find(|(t, _, _)| token_eq(key, t))
+        .map(|(_, _, a)| a)
+}
 
 /// Whether a field names a token, compared as PostgreSQL compares them: on their first
 /// `TOKMAXLEN` bytes.
@@ -521,30 +589,141 @@ fn decode_units(key: &[u8]) -> (i32, i32) {
     lookup(key, DELTATKTBL).unwrap_or((UNKNOWN_FIELD, 0))
 }
 
-/// A zone abbreviation: UTC's read at offset 0, any other of PostgreSQL's refused by name, and
-/// none for a word that is no abbreviation.
-fn decode_timezone_abbrev(key: &[u8]) -> D<Option<(i32, i32)>> {
-    if UTC_ABBREVIATIONS.iter().any(|t| token_eq(key, t)) {
-        return Ok(Some((TZ, 0)));
+/// A zone abbreviation, as PostgreSQL's DecodeTimezoneAbbrev reads a lowered word: from 18 on the
+/// statement zone's own first, then the set's. Its kind (TZ, DTZ or DYNTZ), its offset east of UTC
+/// where it has one, and the zone a dynamic one names, read where it is met; none for a word that is
+/// no abbreviation.
+fn decode_timezone_abbrev(key: &[u8]) -> D<Option<(i32, i32, Option<String>)>> {
+    let kind = |dst: bool| if dst { DTZ } else { TZ };
+    if crate::zones::zone_abbreviations_first() {
+        let upper = String::from_utf8_lossy(key).to_ascii_uppercase();
+        match crate::zones::session_abbrev_known(&upper).map_err(Dterr::Refused)? {
+            Some(Some((east, dst))) => return Ok(Some((kind(dst), east, None))),
+            Some(None) => return Ok(Some((DYNTZ, 0, crate::zones::session_named()))),
+            None => {}
+        }
     }
-    if OTHER_ABBREVIATIONS.iter().any(|t| token_eq(key, t)) {
-        return Err(Dterr::Refused(Error::new(format!(
-            "time zone abbreviation \"{}\" is not read: the snail reads only the abbreviations of UTC",
-            String::from_utf8_lossy(key)
-        ))));
+    Ok(match abbreviation(key) {
+        Some(Abbreviated::Fixed(east, dst)) => Some((kind(*dst), *east, None)),
+        Some(Abbreviated::Zone(zone)) => {
+            if let Err(e) = crate::zones::utc_offset(zone, 0) {
+                #[cfg(feature = "zones")]
+                let e = {
+                    let _ = e;
+                    Error::coded(
+                        "22023",
+                        format!(
+                            "time zone \"{zone}\" not recognized\nDETAIL:  This time zone name \
+                             appears in the configuration file for time zone abbreviation \"{}\".",
+                            String::from_utf8_lossy(key)
+                        ),
+                    )
+                };
+                return Err(Dterr::Refused(e));
+            }
+            Some((DYNTZ, 0, Some(zone.clone())))
+        }
+        None => None,
+    })
+}
+
+/// PostgreSQL's DetermineTimeZoneAbbrevOffset: the offset west of UTC that `abbrev`, an
+/// abbreviation of zone `zone`, means at the date and time `tm` on that zone's clock; the zone's
+/// own offset there where the zone gives it no meaning, and UTC's outside the Julian days.
+fn abbrev_offset(zone: &str, abbrev: &str, tm: &Tm) -> D<i32> {
+    let local = match valid_julian(tm.year, tm.mon) {
+        true => {
+            let day = i64::from(date2j_c(tm.year, tm.mon, tm.mday)) - UNIX_EPOCH_JDATE;
+            Some(day * SECS_PER_DAY + i64::from(tm.sec + (tm.min + tm.hour * 60) * 60))
+        }
+        false => None,
+    };
+    let east = match local {
+        Some(l) => crate::zones::local_offset(zone, l).map_err(Dterr::Refused)?,
+        None => 0,
+    };
+    let probe = local.map_or(0, |l| l - i64::from(east));
+    let meant = crate::zones::abbrev_meaning(zone, &abbrev.to_ascii_uppercase(), probe)
+        .map_err(Dterr::Refused)?;
+    Ok(-meant.map_or(east, |(e, _)| e))
+}
+
+/// The offset east of UTC that an abbreviation of zone `zone` means at a time `local` seconds after
+/// 1970-01-01 00:00 on that zone's clock, as AT TIME ZONE reads a timestamp by it.
+pub fn abbrev_local_offset(zone: &str, abbrev: &str, local: i64) -> Result<i32> {
+    let east = crate::zones::local_offset(zone, local)?;
+    let meant =
+        crate::zones::abbrev_meaning(zone, &abbrev.to_ascii_uppercase(), local - i64::from(east))?;
+    Ok(meant.map_or(east, |(e, _)| e))
+}
+
+/// The offset east of UTC, and whether it is daylight time, that an abbreviation of zone `zone`
+/// means at the instant `utc` seconds after 1970-01-01 00:00 UTC (PostgreSQL's
+/// DetermineTimeZoneAbbrevOffsetTS): the zone's own at that instant where it gives the abbreviation
+/// no meaning.
+pub fn abbrev_utc_offset(zone: &str, abbrev: &str, utc: i64) -> Result<(i32, bool)> {
+    match crate::zones::abbrev_meaning(zone, &abbrev.to_ascii_uppercase(), utc)? {
+        Some(m) => Ok(m),
+        None => {
+            let local = utc + i64::from(crate::zones::utc_offset(zone, utc)?);
+            let east = crate::zones::local_offset(zone, local)?;
+            Ok((east, crate::zones::dst_at(zone, local - i64::from(east))?))
+        }
     }
-    Ok(None)
+}
+
+/// What a lowered word names as an abbreviation where to_timestamp's TZ reads one, as PostgreSQL's
+/// DecodeTimezoneAbbrevPrefix tries each length: from 18 on the statement zone's own first, then
+/// the set's, a dynamic one whose zone cannot be read none.
+pub fn abbreviation_prefix(key: &[u8]) -> Result<Option<Abbreviated>> {
+    if crate::zones::zone_abbreviations_first() {
+        let upper = String::from_utf8_lossy(key).to_ascii_uppercase();
+        match crate::zones::session_abbrev_known(&upper)? {
+            Some(Some((east, dst))) => return Ok(Some(Abbreviated::Fixed(east, dst))),
+            Some(None) => return Ok(crate::zones::session_named().map(Abbreviated::Zone)),
+            None => {}
+        }
+    }
+    Ok(match abbreviation(key) {
+        Some(Abbreviated::Zone(zone)) => match crate::zones::utc_offset(zone, 0) {
+            Ok(_) => Some(Abbreviated::Zone(zone.clone())),
+            // A zone the directory lacks is passed over; one a build cannot read refused by name.
+            Err(e) if cfg!(not(feature = "zones")) => return Err(e),
+            Err(_) => None,
+        },
+        other => other.cloned(),
+    })
+}
+
+/// The offset west of UTC that `abbrev`, an abbreviation of zone `zone`, means at a date and a time
+/// of day on that zone's clock, as to_timestamp reads it.
+pub fn abbrev_west(
+    zone: &str,
+    abbrev: &str,
+    (year, mon, mday): (i32, i32, i32),
+    (hour, min, sec): (i32, i32, i32),
+) -> Result<i32> {
+    let tm = Tm {
+        year,
+        mon,
+        mday,
+        hour,
+        min,
+        sec,
+        ..Tm::default()
+    };
+    abbrev_offset(zone, abbrev, &tm).map_err(|e| parse_error(e, abbrev, "timestamp"))
 }
 
 /// A zone named in AT TIME ZONE or timezone() as an abbreviation, as PostgreSQL's
-/// DecodeTimezoneName reads it first, its name lowered and cut to 63 bytes: UTC's at offset 0, any
-/// other of PostgreSQL's refused by name; none for a name that is no abbreviation, which is then a
-/// zone's.
-pub fn zone_abbreviation(name: &str) -> Result<Option<i32>> {
+/// DecodeTimezoneName reads it first, its name lowered and cut to 63 bytes: what it names; none for
+/// a name that is no abbreviation, which is then a zone's.
+pub fn zone_abbreviation(name: &str) -> Result<Option<Abbreviated>> {
     let mut key: Vec<u8> = name.bytes().map(|b| b.to_ascii_lowercase()).collect();
     key.truncate(63);
     match decode_timezone_abbrev(&key) {
-        Ok(Some((_, offset))) => Ok(Some(offset)),
+        Ok(Some((DYNTZ, _, Some(zone)))) => Ok(Some(Abbreviated::Zone(zone))),
+        Ok(Some((kind, east, _))) => Ok(Some(Abbreviated::Fixed(east, kind == DTZ))),
         Ok(None) => Ok(None),
         Err(Dterr::Refused(e)) => Err(e),
         Err(_) => Ok(None),
@@ -1300,10 +1479,16 @@ fn decode_timezone(s: &[u8]) -> D<i32> {
     Ok(-tz)
 }
 
-/// A zone named in a text, refused by name by a build without the feature `zones`.
+/// A zone named in a text. A name no zone has is a bad format, as PostgreSQL's pg_tzset finding
+/// none makes it. A build without the feature `zones` cannot tell, so it reads the zone only where
+/// its offset is taken, after the rest of the text: a text bad whatever the name is refused as bad,
+/// and one that needs the zone refused by name.
 fn named_zone(name: &[u8]) -> D<String> {
     let name = String::from_utf8_lossy(name).into_owned();
-    crate::zones::utc_offset(&name, 0).map_err(Dterr::Refused)?;
+    #[cfg(feature = "zones")]
+    if crate::zones::utc_offset(&name, 0).is_err() {
+        return Err(Dterr::BadFormat);
+    }
     Ok(name)
 }
 
@@ -1320,12 +1505,15 @@ fn zone_offset(name: &str, tm: &Tm) -> D<i32> {
 }
 
 /// What DecodeDateTime and DecodeTimeOnly read: the date and time, the microseconds, the zone in
-/// seconds west of UTC, and what the text named (a date, `epoch` or an infinity).
+/// seconds west of UTC, what the text named (a date, `epoch` or an infinity), whether it named its
+/// zone (where not, the session's zone is the caller's to read), and whether it named a date.
 struct Decoded {
     tm: Tm,
     fsec: i32,
     tz: i32,
     dtype: i32,
+    zoned: bool,
+    dated: bool,
 }
 
 /// PostgreSQL's DecodeDateTime, its zone always asked for, under TimeZone UTC and DateStyle MDY.
@@ -1338,6 +1526,7 @@ fn decode_date_time(fields: &[Field], now: i64) -> D<Decoded> {
     let mut is2digits = false;
     let mut bc = false;
     let mut named: Option<String> = None;
+    let mut dynamic: Option<(String, String)> = None;
     let mut dtype = DTK_DATE;
     let mut tm = Tm::default();
     let mut fsec = 0;
@@ -1477,8 +1666,12 @@ fn decode_date_time(fields: &[Field], now: i64) -> D<Decoded> {
                 }
             }
             DTK_STRING | DTK_SPECIAL => {
+                let mut zone_of = None;
                 let (ty, val) = match decode_timezone_abbrev(&field)? {
-                    Some(found) => found,
+                    Some((ty, val, zone)) => {
+                        zone_of = zone;
+                        (ty, val)
+                    }
                     None => decode_special(&field),
                 };
                 if ty == IGNORE_DTF {
@@ -1490,15 +1683,15 @@ fn decode_date_time(fields: &[Field], now: i64) -> D<Decoded> {
                         DTK_NOW => {
                             tmask = DATE_M | TIME_M | m(TZ);
                             dtype = DTK_DATE;
-                            let (t, f) = now_tm(now);
+                            let (t, f, west) = now_local(now)?;
                             tm = t;
                             fsec = f;
-                            tz = 0;
+                            tz = west;
                         }
                         DTK_YESTERDAY | DTK_TODAY | DTK_TOMORROW => {
                             tmask = DATE_M;
                             dtype = DTK_DATE;
-                            let (t, _) = now_tm(now);
+                            let (t, _, _) = now_local(now)?;
                             let shift = match val {
                                 DTK_YESTERDAY => -1,
                                 DTK_TOMORROW => 1,
@@ -1545,6 +1738,11 @@ fn decode_date_time(fields: &[Field], now: i64) -> D<Decoded> {
                     }
                     TZ => {
                         tz = -val;
+                    }
+                    // A dynamic abbreviation's offset waits for the date it is read at.
+                    DYNTZ => {
+                        tmask |= m(TZ);
+                        dynamic = zone_of.map(|z| (z, String::from_utf8_lossy(&field).into_owned()));
                     }
                     AMPM => mer = val,
                     ADBC => bc = val == BC,
@@ -1603,18 +1801,29 @@ fn decode_date_time(fields: &[Field], now: i64) -> D<Decoded> {
             }
             tz = zone_offset(name, &tm)?;
         }
+        if let Some((zone, abbrev)) = &dynamic {
+            if fmask & m(DTZMOD) != 0 {
+                return Err(Dterr::BadFormat);
+            }
+            tz = abbrev_offset(zone, abbrev, &tm)?;
+        }
         if fmask & m(TZ) == 0 {
             if fmask & m(DTZMOD) != 0 {
                 return Err(Dterr::BadFormat);
             }
             tz = 0;
         }
+    } else if let Some(name) = &named {
+        // `epoch` or an infinity beside a zone: taken only where the name is a zone.
+        crate::zones::utc_offset(name, 0).map_err(Dterr::Refused)?;
     }
     Ok(Decoded {
         tm,
         fsec,
         tz,
         dtype,
+        zoned: fmask & m(TZ) != 0,
+        dated: fmask & DATE_M == DATE_M,
     })
 }
 
@@ -1628,6 +1837,7 @@ fn decode_time_only(fields: &mut [Field], now: i64) -> D<Decoded> {
     let mut bc = false;
     let mut mer = HR24;
     let mut named: Option<String> = None;
+    let mut dynamic: Option<(String, String)> = None;
     let dtype = DTK_TIME;
     let mut tm = Tm::default();
     let mut fsec = 0;
@@ -1765,8 +1975,12 @@ fn decode_time_only(fields: &mut [Field], now: i64) -> D<Decoded> {
                 }
             }
             DTK_STRING | DTK_SPECIAL => {
+                let mut zone_of = None;
                 let (ty, val) = match decode_timezone_abbrev(&field)? {
-                    Some(found) => found,
+                    Some((ty, val, zone)) => {
+                        zone_of = zone;
+                        (ty, val)
+                    }
                     None => decode_special(&field),
                 };
                 if ty == IGNORE_DTF {
@@ -1777,7 +1991,7 @@ fn decode_time_only(fields: &mut [Field], now: i64) -> D<Decoded> {
                     RESERV => match val {
                         DTK_NOW => {
                             tmask = TIME_M;
-                            let (t, f) = now_tm(now);
+                            let (t, f, _) = now_local(now)?;
                             tm = t;
                             fsec = f;
                         }
@@ -1800,6 +2014,12 @@ fn decode_time_only(fields: &mut [Field], now: i64) -> D<Decoded> {
                     }
                     TZ => {
                         tz = -val;
+                        fields[i].ftype = DTK_TZ;
+                    }
+                    // A dynamic abbreviation's offset waits for the date it is read at.
+                    DYNTZ => {
+                        tmask |= m(TZ);
+                        dynamic = zone_of.map(|z| (z, String::from_utf8_lossy(&field).into_owned()));
                         fields[i].ftype = DTK_TZ;
                     }
                     AMPM => mer = val,
@@ -1854,6 +2074,21 @@ fn decode_time_only(fields: &mut [Field], now: i64) -> D<Decoded> {
         }
         tz = zone_offset(name, &tm)?;
     }
+    // A dynamic abbreviation read at the date given, else at the statement's.
+    if let Some((zone, abbrev)) = &dynamic {
+        if fmask & m(DTZMOD) != 0 {
+            return Err(Dterr::BadFormat);
+        }
+        let mut at = match fmask & DATE_M {
+            0 => now_local(now)?.0,
+            d if d != DATE_M => return Err(Dterr::BadFormat),
+            _ => tm,
+        };
+        at.hour = tm.hour;
+        at.min = tm.min;
+        at.sec = tm.sec;
+        tz = abbrev_offset(zone, abbrev, &at)?;
+    }
     if fmask & m(TZ) == 0 {
         if fmask & m(DTZMOD) != 0 {
             return Err(Dterr::BadFormat);
@@ -1868,6 +2103,8 @@ fn decode_time_only(fields: &mut [Field], now: i64) -> D<Decoded> {
         fsec,
         tz,
         dtype,
+        zoned: fmask & m(TZ) != 0,
+        dated: fmask & DATE_M == DATE_M,
     })
 }
 
@@ -2077,7 +2314,18 @@ pub fn time_out(t: i64) -> String {
 /// A time with its zone as PostgreSQL's `timetz_in` reads it: microseconds since midnight, and
 /// the zone in seconds west of UTC.
 pub fn timetz_in(s: &str, precision: Option<u32>, now: i64) -> Result<(i64, i32)> {
-    let d = decoded(s, MAXDATELEN + 1, "time with time zone", now, true)?;
+    let mut d = decoded(s, MAXDATELEN + 1, "time with time zone", now, true)?;
+    if !d.zoned {
+        // The session's zone on the text's date, or on the transaction's own date there.
+        let mut on = match d.dated {
+            true => d.tm,
+            false => now_tm(local_of(now)?.0).0,
+        };
+        on.hour = d.tm.hour;
+        on.min = d.tm.min;
+        on.sec = d.tm.sec;
+        d.tz = session_offset(&on)?;
+    }
     let t = time2t(&d.tm, d.fsec);
     let t = match precision {
         Some(p) => round_time(t, p),
@@ -2093,6 +2341,85 @@ pub fn timetz_out(t: i64, zone: i32) -> String {
     out
 }
 
+/// The offset east of UTC, in seconds, the statement's zone gives the instant `t`, microseconds
+/// after 1970-01-01 UTC. The zone gives every instant the snail holds one.
+fn east_of(t: i64) -> Result<i64> {
+    if crate::zones::session_is_utc() {
+        return Ok(0);
+    }
+    Ok(i64::from(crate::zones::session_utc_offset(
+        t.div_euclid(USECS_PER_SEC),
+    )?))
+}
+
+/// An instant on the statement zone's clock, as PostgreSQL's timestamp2tm takes it apart there:
+/// microseconds after 1970-01-01 on that clock, and the zone's offset east of UTC in seconds.
+pub(crate) fn local_of(t: i64) -> Result<(i64, i64)> {
+    let east = east_of(t)?;
+    let local = t
+        .checked_add(east * USECS_PER_SEC)
+        .ok_or_else(|| out_of_range("timestamp"))?;
+    Ok((local, east))
+}
+
+/// PostgreSQL's DetermineTimeZoneOffset under the statement's zone: the offset west of UTC, in
+/// seconds, the zone gives the date and time `tm` on its own clock; UTC outside the Julian days.
+fn session_offset(tm: &Tm) -> Result<i32> {
+    if crate::zones::session_is_utc() || !valid_julian(tm.year, tm.mon) {
+        return Ok(0);
+    }
+    let day = i64::from(date2j_c(tm.year, tm.mon, tm.mday)) - UNIX_EPOCH_JDATE;
+    let local = day * SECS_PER_DAY + i64::from(tm.sec + (tm.min + tm.hour * 60) * 60);
+    Ok(-crate::zones::session_local_offset(local)?)
+}
+
+/// Whether a literal's text reads as an instant or a time of day naming no zone of its own, so
+/// that a timestamptz's or a timetz's input reads it on the zone it is read under: each bound or
+/// element where it is a range's or an array's.
+pub(crate) fn reads_on_the_zone(s: &str) -> bool {
+    let one = |p: &str| {
+        let p = p.trim().trim_matches('"').trim();
+        if p.is_empty() {
+            return false;
+        }
+        match decoded(p, MAXDATELEN + MAXDATEFIELDS, "timestamp with time zone", 0, false) {
+            Ok(d) => d.dtype == DTK_DATE && !d.zoned,
+            Err(_) => decoded(p, MAXDATELEN + 1, "time with time zone", 0, true)
+                .is_ok_and(|d| !d.zoned),
+        }
+    };
+    let t = s.trim();
+    match t.as_bytes().first() {
+        Some(b'[' | b'(' | b'{') => t[1..]
+            .trim_end_matches([']', ')', '}'])
+            .split(',')
+            .any(one),
+        _ => one(t),
+    }
+}
+
+/// The offset west of UTC, in seconds, the statement's zone gives a date and time on its clock, as
+/// PostgreSQL's DetermineTimeZoneOffset finds it.
+pub(crate) fn zone_offset_at(year: i32, mon: i32, mday: i32, hour: i32, min: i32, sec: i32) -> Result<i32> {
+    session_offset(&Tm {
+        year,
+        mon,
+        mday,
+        hour,
+        min,
+        sec,
+        yday: 0,
+    })
+}
+
+/// The statement's clock on its zone's clock, taken apart, its microseconds in the second, and the
+/// zone's offset west of UTC, as PostgreSQL's GetCurrentTimeUsec gives them.
+fn now_local(now: i64) -> D<(Tm, i32, i32)> {
+    let (local, east) = local_of(now).map_err(Dterr::Refused)?;
+    let (tm, fsec) = now_tm(local);
+    Ok((tm, fsec, -(east as i32)))
+}
+
 fn instant_in(s: &str, precision: Option<u32>, now: i64, zoned: bool) -> Result<i64> {
     let datatype = if zoned {
         "timestamp with time zone"
@@ -2100,7 +2427,10 @@ fn instant_in(s: &str, precision: Option<u32>, now: i64, zoned: bool) -> Result<
         "timestamp"
     };
     let zone = if zoned { "+00" } else { "" };
-    let d = decoded(s, MAXDATELEN + MAXDATEFIELDS, datatype, now, false)?;
+    let mut d = decoded(s, MAXDATELEN + MAXDATEFIELDS, datatype, now, false)?;
+    if zoned && !d.zoned && d.dtype == DTK_DATE {
+        d.tz = session_offset(&d.tm)?;
+    }
     let t2000 = match d.dtype {
         DTK_DATE => tm2timestamp(&d.tm, d.fsec, zoned.then_some(d.tz))
             .ok_or_else(|| Error::new(format!("timestamp out of range: \"{s}\"")))?,
@@ -2125,8 +2455,8 @@ pub fn timestamp_in(s: &str, precision: Option<u32>, now: i64) -> Result<i64> {
     instant_in(s, precision, now, false)
 }
 
-/// A timestamp with time zone as PostgreSQL's `timestamptz_in` reads it under TimeZone UTC:
-/// microseconds since 1970-01-01 UTC.
+/// A timestamp with time zone as PostgreSQL's `timestamptz_in` reads it, a text naming no zone on
+/// the statement zone's clock: microseconds since 1970-01-01 UTC.
 pub fn timestamptz_in(s: &str, precision: Option<u32>, now: i64) -> Result<i64> {
     instant_in(s, precision, now, true)
 }
@@ -2137,6 +2467,11 @@ fn instant_out(t: i64, zoned: bool) -> String {
         i64::MAX => return "infinity".into(),
         _ => {}
     }
+    // A timestamptz is written on the statement zone's clock, its offset after it.
+    let (t, east) = match zoned {
+        true => local_of(t).unwrap_or((t, 0)),
+        false => (t, 0),
+    };
     let (y, mo, d, h, mi, s, us) = civil(t);
     let mut out = format!(
         "{}-{}-{} {}:{}:",
@@ -2148,7 +2483,7 @@ fn instant_out(t: i64, zoned: bool) -> String {
     );
     append_seconds(&mut out, s as i32, us as i32, true);
     if zoned {
-        encode_timezone(&mut out, 0);
+        encode_timezone(&mut out, -(east as i32));
     }
     if y <= 0 {
         out.push_str(" BC");
@@ -2161,8 +2496,8 @@ pub fn timestamp_out(t: i64) -> String {
     instant_out(t, false)
 }
 
-/// A timestamp with time zone as PostgreSQL's `timestamptz_out` writes it under DateStyle ISO and
-/// TimeZone UTC.
+/// A timestamp with time zone as PostgreSQL's `timestamptz_out` writes it under DateStyle ISO, on
+/// the statement zone's clock.
 pub fn timestamptz_out(t: i64) -> String {
     instant_out(t, true)
 }
@@ -3099,9 +3434,22 @@ pub fn datetimetz_pl(d: i32, t: i64, zone: i32) -> Result<i64> {
     instant_from_pg(at)
 }
 
+/// PostgreSQL's timestamp2tm on its own count from 2000-01-01, a timestamptz on the statement
+/// zone's clock where `zoned`.
+fn pg_tm_in(t: i64, zoned: bool) -> Result<(Tm, i32)> {
+    let t = match zoned {
+        true => t
+            .checked_add(east_of(t.saturating_add(EPOCH_SHIFT))? * USECS_PER_SEC)
+            .ok_or_else(|| out_of_range("timestamp"))?,
+        false => t,
+    };
+    pg_tm(t).ok_or_else(|| out_of_range("timestamp"))
+}
+
 /// PostgreSQL's timestamp_pl_interval and timestamptz_pl_interval on its own count: the months
 /// on the calendar, a day past a month's end held to its last, then the days, then the
-/// microseconds. `zoned` takes timestamptz's bound on the Julian day.
+/// microseconds. `zoned` reads the calendar on the statement zone's clock, each step's offset
+/// there, and takes timestamptz's bound on the Julian day.
 fn pl_interval(t: i64, v: Interval, zoned: bool) -> Result<i64> {
     let oor = || out_of_range("timestamp");
     if v == Interval::NEG_INFINITY {
@@ -3122,8 +3470,14 @@ fn pl_interval(t: i64, v: Interval, zoned: bool) -> Result<i64> {
         return Ok(t);
     }
     let mut t = t;
+    let offset = |tm: &Tm| -> Result<Option<i32>> {
+        Ok(match zoned {
+            true => Some(session_offset(tm)?),
+            false => None,
+        })
+    };
     if v.months != 0 {
-        let (mut tm, fsec) = pg_tm(t).ok_or_else(oor)?;
+        let (mut tm, fsec) = pg_tm_in(t, zoned)?;
         tm.mon = tm.mon.checked_add(v.months).ok_or_else(oor)?;
         if tm.mon > MONTHS_PER_YEAR {
             tm.year = tm.year.wrapping_add((tm.mon - 1) / MONTHS_PER_YEAR);
@@ -3136,10 +3490,10 @@ fn pl_interval(t: i64, v: Interval, zoned: bool) -> Result<i64> {
         if tm.mday > last {
             tm.mday = last;
         }
-        t = tm2timestamp(&tm, fsec, None).ok_or_else(oor)?;
+        t = tm2timestamp(&tm, fsec, offset(&tm)?).ok_or_else(oor)?;
     }
     if v.days != 0 {
-        let (mut tm, fsec) = pg_tm(t).ok_or_else(oor)?;
+        let (mut tm, fsec) = pg_tm_in(t, zoned)?;
         let julian = date2j_c(tm.year, tm.mon, tm.mday)
             .checked_add(v.days)
             .filter(|&j| j >= if zoned { -1 } else { 0 })
@@ -3148,7 +3502,7 @@ fn pl_interval(t: i64, v: Interval, zoned: bool) -> Result<i64> {
         tm.year = y;
         tm.mon = mo;
         tm.mday = d;
-        t = tm2timestamp(&tm, fsec, if zoned { Some(0) } else { None }).ok_or_else(oor)?;
+        t = tm2timestamp(&tm, fsec, offset(&tm)?).ok_or_else(oor)?;
     }
     t = t.checked_add(v.micros).ok_or_else(oor)?;
     if !valid_timestamp(t) {
@@ -3168,12 +3522,13 @@ pub fn timestamp_mi_interval(t: i64, v: Interval) -> Result<i64> {
     instant_from_pg(pl_interval(instant_to_pg(t), v, false)?)
 }
 
-/// `timestamptz + interval`, and `interval + timestamptz`, under TimeZone UTC.
+/// `timestamptz + interval`, and `interval + timestamptz`, its months and days on the statement
+/// zone's clock.
 pub fn timestamptz_pl_interval(t: i64, v: Interval) -> Result<i64> {
     instant_from_pg(pl_interval(instant_to_pg(t), v, true)?)
 }
 
-/// `timestamptz - interval`, under TimeZone UTC.
+/// `timestamptz - interval`, its months and days on the statement zone's clock.
 pub fn timestamptz_mi_interval(t: i64, v: Interval) -> Result<i64> {
     let v = interval_um(v)?;
     instant_from_pg(pl_interval(instant_to_pg(t), v, true)?)
@@ -3514,9 +3869,87 @@ pub fn date_timestamp(d: i32) -> Result<i64> {
     instant_from_pg(date2timestamp(date_to_pg(d))?)
 }
 
-/// The cast `date::timestamptz` (implicit), under TimeZone UTC: its midnight.
+/// The cast `date::timestamptz` (implicit): its midnight on the statement zone's clock.
 pub fn date_timestamptz(d: i32) -> Result<i64> {
-    date_timestamp(d)
+    match date_tz_rank(d)? {
+        (0, _) => Ok(i64::MIN),
+        (3, _) => Ok(i64::MAX),
+        (1, at) if at != i128::MIN => instant_from_pg((at - i128::from(EPOCH_SHIFT)) as i64),
+        _ => Err(Error::new("date out of range for timestamp")),
+    }
+}
+
+/// The offset west of UTC, in seconds, the statement's zone gives a date's midnight on its clock,
+/// as PostgreSQL's DetermineTimeZoneOffset finds it; UTC for an infinity.
+pub fn date_zone_offset(d: i32) -> Result<i32> {
+    match d {
+        i32::MIN | i32::MAX => Ok(0),
+        _ => session_offset(&midnight(date_to_pg(d))),
+    }
+}
+
+/// The offset west of UTC, in seconds, the statement's zone gives a timestamp's time on its clock;
+/// UTC for an infinity.
+pub fn timestamp_zone_offset(t: i64) -> Result<i32> {
+    match t {
+        i64::MIN | i64::MAX => Ok(0),
+        _ => Ok(-crate::zones::session_local_offset(
+            t.div_euclid(USECS_PER_SEC),
+        )?),
+    }
+}
+
+/// The midnight of a date counted from 2000-01-01, taken apart.
+fn midnight(d: i32) -> Tm {
+    let (year, mon, mday) = j2date_c(d.wrapping_add(POSTGRES_EPOCH_JDATE as i32));
+    Tm {
+        year,
+        mon,
+        mday,
+        ..Tm::default()
+    }
+}
+
+/// Where a date's midnight on the statement zone's clock lies among instants, as PostgreSQL's
+/// date2timestamptz_opt_overflow places it, ranked as `instant_rank` ranks: one past an instant's
+/// range just inside the infinity on its side.
+fn date_tz_rank(d: i32) -> Result<(u8, i128)> {
+    let pg = date_to_pg(d);
+    Ok(match pg {
+        i32::MIN => (0, 0),
+        i32::MAX => (3, 0),
+        _ if i64::from(pg) >= TIMESTAMP_END_JULIAN - POSTGRES_EPOCH_JDATE => (2, 0),
+        _ => {
+            let west = session_offset(&midnight(pg))?;
+            let at = i64::from(pg) * MICROS_PER_DAY + i64::from(west) * USECS_PER_SEC;
+            past_instants(at)
+        }
+    })
+}
+
+/// A finite instant counted from 2000-01-01 ranked as `instant_rank` ranks one, past PostgreSQL's
+/// range just inside the infinity on its side.
+fn past_instants(at: i64) -> (u8, i128) {
+    if at < MIN_TIMESTAMP {
+        (1, i128::MIN)
+    } else if at >= END_TIMESTAMP {
+        (2, 0)
+    } else {
+        (1, i128::from(at) + i128::from(EPOCH_SHIFT))
+    }
+}
+
+/// Where a timestamp, a time on the statement zone's clock, lies among instants, as PostgreSQL's
+/// timestamp2timestamptz_opt_overflow places it, ranked as `date_tz_rank` ranks.
+fn timestamp_tz_rank(t: i64) -> Result<(u8, i128)> {
+    Ok(match t {
+        i64::MIN => (0, 0),
+        i64::MAX => (3, 0),
+        _ => {
+            let east = crate::zones::session_local_offset(t.div_euclid(USECS_PER_SEC))?;
+            past_instants(t - EPOCH_SHIFT - i64::from(east) * USECS_PER_SEC)
+        }
+    })
 }
 
 /// The cast `timestamp::date` (by assignment): its day; an infinity the date's.
@@ -3528,9 +3961,12 @@ pub fn timestamp_date(t: i64) -> Result<i32> {
     }
 }
 
-/// The cast `timestamptz::date` (by assignment), under TimeZone UTC.
+/// The cast `timestamptz::date` (by assignment): its day on the statement zone's clock.
 pub fn timestamptz_date(t: i64) -> Result<i32> {
-    timestamp_date(t)
+    match t {
+        i64::MIN | i64::MAX => timestamp_date(t),
+        _ => timestamp_date(local_of(t)?.0),
+    }
 }
 
 /// The cast `timestamp::time` (by assignment): its time of day; NULL for an infinity, as
@@ -3542,30 +3978,63 @@ pub fn timestamp_time(t: i64) -> Result<Option<i64>> {
     }
 }
 
-/// The cast `timestamptz::time` (by assignment), under TimeZone UTC; NULL for an infinity.
+/// The cast `timestamptz::time` (by assignment): its time of day on the statement zone's clock;
+/// NULL for an infinity.
 pub fn timestamptz_time(t: i64) -> Result<Option<i64>> {
-    timestamp_time(t)
+    match t {
+        i64::MIN | i64::MAX => Ok(None),
+        _ => timestamp_time(local_of(t)?.0),
+    }
 }
 
-/// The cast `timestamptz::timetz` (by assignment), under TimeZone UTC: its time of day at zone
-/// 0; NULL for an infinity, as PostgreSQL gives.
+/// The cast `timestamptz::timetz` (by assignment): its time of day on the statement zone's clock,
+/// at the zone's offset there; NULL for an infinity, as PostgreSQL gives.
 pub fn timestamptz_timetz(t: i64) -> Result<Option<(i64, i32)>> {
-    Ok(timestamp_time(t)?.map(|time| (time, 0)))
+    match t {
+        i64::MIN | i64::MAX => Ok(None),
+        _ => {
+            let (local, east) = local_of(t)?;
+            Ok(timestamp_time(local)?.map(|time| (time, -(east as i32))))
+        }
+    }
 }
 
-/// The cast `timestamp::timestamptz` (implicit), under TimeZone UTC: the same instant.
-pub fn timestamp_timestamptz(t: i64) -> i64 {
-    t
+/// The cast `timestamp::timestamptz` (implicit): the instant its time names on the statement
+/// zone's clock.
+pub fn timestamp_timestamptz(t: i64) -> Result<i64> {
+    match timestamp_tz_rank(t)? {
+        (0, _) => Ok(i64::MIN),
+        (3, _) => Ok(i64::MAX),
+        (1, at) if at != i128::MIN => instant_from_pg((at - i128::from(EPOCH_SHIFT)) as i64),
+        _ => Err(out_of_range("timestamp")),
+    }
 }
 
-/// The cast `timestamptz::timestamp` (by assignment), under TimeZone UTC: the same instant.
-pub fn timestamptz_timestamp(t: i64) -> i64 {
-    t
+/// The cast `timestamptz::timestamp` (by assignment): the instant's time on the statement zone's
+/// clock.
+pub fn timestamptz_timestamp(t: i64) -> Result<i64> {
+    match t {
+        i64::MIN | i64::MAX => Ok(t),
+        _ => {
+            let local = local_of(t)?.0;
+            if !valid_timestamp(local - EPOCH_SHIFT) {
+                return Err(out_of_range("timestamp"));
+            }
+            instant_from_pg(local - EPOCH_SHIFT)
+        }
+    }
 }
 
-/// The cast `time::timetz` (implicit), under TimeZone UTC: zone 0.
-pub fn time_timetz(t: i64) -> (i64, i32) {
-    (t, 0)
+/// The cast `time::timetz` (implicit): the time at the statement zone's offset on the
+/// transaction's own date there.
+pub fn time_timetz(t: i64) -> Result<(i64, i32)> {
+    if crate::zones::session_is_utc() {
+        return Ok((t, 0));
+    }
+    let (mut tm, _) = now_tm(local_of(crate::scalars::transaction_clock())?.0);
+    let mut fsec = 0;
+    dt2time(t, &mut tm, &mut fsec);
+    Ok((t, session_offset(&tm)?))
 }
 
 /// The cast `timetz::time` (by assignment): its time, its zone passed over.
@@ -3617,14 +4086,14 @@ pub fn date_cmp_timestamp(d: i32, t: i64) -> Ordering {
     date_rank(d).cmp(&instant_rank(t))
 }
 
-/// A date against a timestamptz, under TimeZone UTC.
-pub fn date_cmp_timestamptz(d: i32, t: i64) -> Ordering {
-    date_cmp_timestamp(d, t)
+/// A date against a timestamptz, the date's midnight on the statement zone's clock.
+pub fn date_cmp_timestamptz(d: i32, t: i64) -> Result<Ordering> {
+    Ok(date_tz_rank(d)?.cmp(&instant_rank(t)))
 }
 
-/// A timestamp against a timestamptz, under TimeZone UTC: the same count.
-pub fn timestamp_cmp_timestamptz(a: i64, b: i64) -> Ordering {
-    a.cmp(&b)
+/// A timestamp against a timestamptz, the timestamp's time on the statement zone's clock.
+pub fn timestamp_cmp_timestamptz(a: i64, b: i64) -> Result<Ordering> {
+    Ok(timestamp_tz_rank(a)?.cmp(&instant_rank(b)))
 }
 
 /// A timestamp against a date: the reverse of `date_cmp_timestamp`.
@@ -3632,14 +4101,14 @@ pub fn timestamp_cmp_date(t: i64, d: i32) -> Ordering {
     date_cmp_timestamp(d, t).reverse()
 }
 
-/// A timestamptz against a date, under TimeZone UTC.
-pub fn timestamptz_cmp_date(t: i64, d: i32) -> Ordering {
-    date_cmp_timestamp(d, t).reverse()
+/// A timestamptz against a date: the reverse of `date_cmp_timestamptz`.
+pub fn timestamptz_cmp_date(t: i64, d: i32) -> Result<Ordering> {
+    Ok(date_cmp_timestamptz(d, t)?.reverse())
 }
 
-/// A timestamptz against a timestamp, under TimeZone UTC.
-pub fn timestamptz_cmp_timestamp(a: i64, b: i64) -> Ordering {
-    a.cmp(&b)
+/// A timestamptz against a timestamp: the reverse of `timestamp_cmp_timestamptz`.
+pub fn timestamptz_cmp_timestamp(a: i64, b: i64) -> Result<Ordering> {
+    Ok(timestamp_cmp_timestamptz(b, a)?.reverse())
 }
 
 /// The cast `timetz::timetz(p)`: its time rounded to `precision` digits, its zone kept.
@@ -3824,7 +4293,8 @@ mod tests {
             ),
             (
                 "2024-13-01",
-                "date/time field value out of range: \"2024-13-01\"",
+                "date/time field value out of range: \"2024-13-01\"\nHINT:  Perhaps you need a \
+                 different \"DateStyle\" setting.",
             ),
             ("12:00", "invalid input syntax for type date: \"12:00\""),
             (
@@ -3842,6 +4312,9 @@ mod tests {
 
     #[test]
     fn an_instant_reads_and_writes_as_postgresql_does_under_utc() {
+        // Moscow's and New York's files are read through the directory another test may set.
+        #[cfg(feature = "zones")]
+        let _held = crate::zones::directory_held();
         for (s, want) in [
             ("2024-03-05 13:04:05.5", "2024-03-05 13:04:05.5+00"),
             ("2024-03-05 13:04:05+02", "2024-03-05 11:04:05+00"),
@@ -3875,7 +4348,16 @@ mod tests {
             tstz("294277-01-01 00:00:00+00"),
             "ERROR: timestamp out of range: \"294277-01-01 00:00:00+00\""
         );
-        assert!(tstz("2024-03-05 13:04 EST").contains("abbreviation \"est\" is not read"));
+        // Every abbreviation of PostgreSQL's set: a fixed one at its offset, a daylight one too, and
+        // one of a zone by its rules, which only the feature zones reads.
+        assert_eq!(tstz("2024-03-05 13:04 EST"), "2024-03-05 18:04:00+00");
+        assert_eq!(tstz("2024-07-05 13:04 PDT"), "2024-07-05 20:04:00+00");
+        assert_eq!(tstz("2024-07-05 13:04:05 MET DST"), "2024-07-05 11:04:05+00");
+        let msk = tstz("2010-07-05 13:04 MSK");
+        #[cfg(not(feature = "zones"))]
+        assert!(msk.contains("Europe/Moscow") && msk.contains("zones"), "{msk}");
+        #[cfg(feature = "zones")]
+        assert_eq!(msk, "2010-07-05 10:04:00+00");
         let named = tstz("2024-03-05 13:04 America/New_York");
         #[cfg(not(feature = "zones"))]
         assert!(named.contains("zones"), "{named}");

@@ -8,45 +8,158 @@ mod across;
 mod aggregates;
 mod answer;
 mod arrays;
-mod calls;
+mod beside;
+mod binary;
+pub(crate) mod calls;
+pub(crate) mod sysviews;
 mod change;
 mod clock;
 mod collate;
+mod copy;
+mod cursor;
+pub(crate) mod elements;
+mod explain;
 pub(crate) mod fill;
+mod folded;
+mod grouping;
 pub(crate) mod foreign;
+pub mod handed;
 mod hash;
+mod hint;
+pub(crate) mod image;
 mod join;
 mod json;
 mod level;
+mod limited;
+mod locking;
+mod named;
+mod nearest;
+mod ops;
+pub(crate) mod own;
+mod ordering;
 mod out;
+mod outputs;
 pub(crate) mod partial;
-mod pipeline;
+pub(crate) mod pipeline;
 mod point;
+mod populate;
 mod prefix;
+mod prepared;
+mod prng;
 mod question;
 mod ranges;
+mod relations;
 mod rest;
+mod savepoint;
+mod sequences;
+pub(crate) mod serial;
+mod series;
+mod session;
+pub(crate) mod settings;
 mod sets;
-mod spelled;
+mod spill;
+mod tablesample;
+pub(crate) mod spelled;
+mod strands;
+mod summed;
+pub mod tablelock;
 pub mod statement;
+mod subqueries;
 mod together;
+mod unread;
+pub(crate) mod updatable;
 mod tsearch;
 mod typed;
 mod walk;
 
 pub use across::{Snails, StopAcross};
 pub use change::Done;
-pub use level::{LevelCounts, PlaceRows};
-pub use out::{TableOut, DDL_KEY, MONETARY_KEY, RELEASE_KEY};
+pub use level::{held_of_key, LevelCounts, PlaceRows};
+pub use out::{TableOut, DDL_KEY, MONETARY_KEY, RELEASE_KEY, TEXT_SEARCH_KEY};
 pub use pipeline::{numeric_text, Value};
 pub use point::Point;
-pub use together::{answer_together, at_one_moment, price_together, Priced, TablePrice};
+pub use together::{
+    answer_together, at_one_moment, begin_together, price_stopped, price_together, Answering,
+    Priced, Stopped, TablePrice,
+};
 
 /// An answer's rows as values, as a pipeline reads them.
 pub fn pipeline_rows(batch: &RecordBatch) -> Result<Vec<Vec<Value>>> {
     Ok(pipeline::relation_of(batch)?.rows)
 }
+
+/// An answer's rows as PostgreSQL's output functions write each value, a NULL as `None`: what a
+/// client reading the rows as text is handed, each value as COPY … TO writes it.
+pub fn answer_text(batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>> {
+    let types = change::answer_types(batch)?;
+    Ok(change::rows_of(batch)?
+        .iter()
+        .map(|r| {
+            r.iter()
+                .zip(&types)
+                .map(|(d, ty)| match d {
+                    statement::Datum::Null => None,
+                    d => Some(crate::composed::scalar_out(*ty, d)),
+                })
+                .collect()
+        })
+        .collect())
+}
+
+/// The names of the columns a view's question returns, read over the catalog as PostgreSQL's
+/// parser reads it as the view is made, the file's functions held: no row read.
+pub(crate) fn view_columns(catalog: &Catalog, q: &sqlparser::ast::Query) -> Result<Vec<String>> {
+    let _own = own::holding(&catalog.functions, catalog.release);
+    relations::checked(catalog, q)
+}
+
+impl relations::Reads for Snail {
+    fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    fn catalog_rows(&self) -> &Catalog {
+        self.seen.as_ref().unwrap_or(&self.catalog)
+    }
+
+    fn read_join(
+        &self,
+        q: &Question,
+        each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+    ) -> Result<Round> {
+        let at: Vec<(usize, usize)> = q.sides.iter().map(|s| (0, s.table)).collect();
+        join::read_join(&[self], &at, q, each)
+    }
+
+    fn read_each(
+        &self,
+        q: &Question,
+        order: Option<&str>,
+        kept: Option<&KeySet>,
+        most: &std::cell::Cell<Option<u64>>,
+        each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+    ) -> Result<Round> {
+        self.read_blocks(q, order, kept, most, each)
+    }
+
+    fn strand_wins(&self, q: &Question, strand: &str) -> Result<bool> {
+        let table = &self.catalog.tables[q.sides[0].table];
+        let o = table.orders.iter().position(|o| o.name == strand);
+        match o {
+            Some(o) => Snail::strand_wins(self, q, table, o, None),
+            None => Ok(false),
+        }
+    }
+
+    fn snails(&self) -> usize {
+        1
+    }
+}
+pub use own::stack_given;
 pub use question::{instant, truth};
+pub(crate) use spelled::{scanned_unseeded, scanned_view};
+pub(crate) use spelled::{ddl_labels, labels_at_release};
+pub(crate) use typed::element_of as element_type;
 
 use crate::catalog::{Catalog, Table};
 use crate::cut::PAGE;
@@ -56,67 +169,130 @@ use crate::places::{shown, Sublevels};
 use crate::{Error, Result};
 use answer::{Answer, Cell, Dict};
 use arrow::array::RecordBatch;
+use elements::Along;
 use question::{Key, Question};
 use std::path::Path;
-use walk::{condition_columns, next_down, ruled_out, Plan, Sink, Want};
+use walk::{condition_columns, next_down, ruled_out, KeySet, Plan, Sink, Want};
 
 /// What an open snail holds between rounds unless told otherwise: PostgreSQL's default
 /// `shared_buffers`.
 pub const HELD_BYTES: usize = 128 << 20;
 
-/// A catalog as a snail of `format` holds its tables: their columns as the format's leaves, and
-/// their orders as it names them: 0.1.x, formats 7 and 8, named a primary key's order for its
-/// table, whatever its constraint was named.
-pub(crate) fn old_names(catalog: &mut Catalog, format: u32) {
-    for t in &mut catalog.tables {
-        t.format = format;
-    }
-    if format >= 9 {
-        return;
-    }
-    for t in &mut catalog.tables {
-        let bare = t.name.rsplit('.').next().unwrap_or(&t.name).to_string();
-        for o in &mut t.orders {
-            if o.constraint.as_ref().is_some_and(|k| k.primary) {
-                o.name = format!("{bare}_pkey");
-            }
-        }
-    }
-}
-
-/// Calls `f` on each table a query's FROMs name, in its steps and in its body.
+/// Calls `f` on each table a query's FROMs name, in its steps and in its body, each arm of a set
+/// operation among them, and in its derived tables and subqueries.
 fn each_table(q: &mut sqlparser::ast::Query, f: &mut dyn FnMut(&mut sqlparser::ast::TableFactor)) {
-    use sqlparser::ast::SetExpr;
     if let Some(with) = q.with.as_mut() {
         for cte in &mut with.cte_tables {
             each_table(&mut cte.query, f);
         }
     }
-    if let SetExpr::Select(s) = q.body.as_mut() {
-        for item in &mut s.from {
-            f(&mut item.relation);
-            for j in &mut item.joins {
-                f(&mut j.relation);
-            }
+    each_table_of(q.body.as_mut(), f);
+    if let Some(sqlparser::ast::OrderBy {
+        kind: sqlparser::ast::OrderByKind::Expressions(sorts),
+        ..
+    }) = q.order_by.as_mut()
+    {
+        for s in sorts {
+            subqueries::each_query_mut(&mut s.expr, &mut |q| each_table(q, f));
         }
     }
 }
 
-/// A question that reads a table's virtual columns, read through a first step that computes them
-/// from the columns the table stores; none where it reads no such column.
+fn each_table_of(
+    body: &mut sqlparser::ast::SetExpr,
+    f: &mut dyn FnMut(&mut sqlparser::ast::TableFactor),
+) {
+    use sqlparser::ast::{SelectItem, SetExpr, TableFactor};
+    fn factor(t: &mut TableFactor, f: &mut dyn FnMut(&mut TableFactor)) {
+        f(t);
+        match t {
+            TableFactor::Derived { subquery, .. } => each_table(subquery, f),
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => {
+                factor(&mut table_with_joins.relation, f);
+                for j in &mut table_with_joins.joins {
+                    factor(&mut j.relation, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    match body {
+        SetExpr::Select(s) => {
+            for item in &mut s.from {
+                factor(&mut item.relation, f);
+                for j in &mut item.joins {
+                    factor(&mut j.relation, f);
+                }
+            }
+            let mut exprs: Vec<&mut sqlparser::ast::Expr> = Vec::new();
+            for p in &mut s.projection {
+                if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = p {
+                    exprs.push(e);
+                }
+            }
+            exprs.extend(s.selection.as_mut());
+            exprs.extend(s.having.as_mut());
+            if let sqlparser::ast::GroupByExpr::Expressions(by, _) = &mut s.group_by {
+                exprs.extend(by.iter_mut());
+            }
+            for e in exprs {
+                subqueries::each_query_mut(e, &mut |q| each_table(q, f));
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            each_table_of(left, f);
+            each_table_of(right, f);
+        }
+        SetExpr::Query(q) => each_table(q, f),
+        _ => {}
+    }
+}
+
+/// What names the step that computes a table's virtual columns, before the table's place in the
+/// catalog.
+pub(super) const COMPUTED: &str = "snail_computed_";
+
+/// A question that reads a table's virtual columns, by name, by a star or in its whole row, read
+/// through a first step that computes them from the columns the table stores; none where it reads
+/// no such column.
 fn computed(catalog: &Catalog, q: &sqlparser::ast::Query) -> Result<Option<sqlparser::ast::Query>> {
     use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, TableAlias, TableFactor};
     let mut read: Vec<usize> = Vec::new();
+    // Each table read by the name the question gives it, its alias where it has one.
+    let mut named: Vec<(usize, String)> = Vec::new();
     let mut q = q.clone();
     each_table(&mut q, &mut |t| {
-        if let TableFactor::Table { name, .. } = t {
+        if let TableFactor::Table { name, alias, .. } = t {
             let n = crate::catalog::object_name(name);
             if let Some(i) = catalog.tables.iter().position(|x| x.name == n) {
                 if !read.contains(&i) {
                     read.push(i);
                 }
+                named.push((
+                    i,
+                    match alias {
+                        Some(a) => crate::catalog::ident(&a.name),
+                        None => n.rsplit('.').next().unwrap_or(&n).to_string(),
+                    },
+                ));
             }
         }
+    });
+    // The names the question reads alone, each a whole row where it names a table read and no
+    // column of a table read bears it.
+    let mut alone: Vec<String> = Vec::new();
+    let _ = sqlparser::ast::visit_expressions(&q, |e| {
+        if let sqlparser::ast::Expr::Identifier(i) = e {
+            alone.push(crate::catalog::ident(i));
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    alone.retain(|a| {
+        !read
+            .iter()
+            .any(|&i| catalog.tables[i].columns.iter().any(|c| &c.name == a))
     });
     let text = q.to_string();
     let words: Vec<String> =
@@ -148,23 +324,27 @@ fn computed(catalog: &Catalog, q: &sqlparser::ast::Query) -> Result<Option<sqlpa
     let mut steps = Vec::new();
     for &i in &read {
         let t = &catalog.tables[i];
+        let whole = named.iter().any(|(j, n)| *j == i && alone.contains(n));
         let reads = t
             .columns
             .iter()
-            .any(|c| c.is_virtual() && (wildcard || words.contains(&c.name)));
+            .any(|c| c.is_virtual() && (wildcard || whole || words.contains(&c.name)));
         if !reads {
             continue;
         }
         let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        // The number a table with no column of a B-tree lies along, only where the question names
+        // it: no star reads it.
         let items: Vec<String> = t
             .columns
             .iter()
+            .filter(|c| !c.is_arrival() || words.contains(&c.name))
             .map(|c| match &c.generated {
                 Some(g) if !g.stored => format!("({}) AS {}", g.expr, quote(&c.name)),
                 _ => quote(&c.name),
             })
             .collect();
-        let step = format!("snail_computed_{i}");
+        let step = format!("{COMPUTED}{i}");
         steps.push((
             i,
             step.clone(),
@@ -214,7 +394,7 @@ fn computed(catalog: &Catalog, q: &sqlparser::ast::Query) -> Result<Option<sqlpa
         }
         None => format!("WITH {} {q}", with.join(", ")),
     };
-    match sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &rest)?
+    match image::parse_sql(&rest)?
         .as_slice()
     {
         [sqlparser::ast::Statement::Query(q)] => Ok(Some((**q).clone())),
@@ -222,9 +402,126 @@ fn computed(catalog: &Catalog, q: &sqlparser::ast::Query) -> Result<Option<sqlpa
     }
 }
 
+/// `n` of the ordinals below `total`, each set of `n` as likely as any other, ascending; every one
+/// where `n` is no fewer. `random` draws a number from 0 up to 1.
+fn drawn(total: u64, n: u64, random: &mut dyn FnMut() -> f64) -> Vec<u64> {
+    if n >= total {
+        return (0..total).collect();
+    }
+    let mut picked = std::collections::BTreeSet::new();
+    for j in total - n..total {
+        let t = ((random() * (j + 1) as f64) as u64).min(j);
+        if !picked.insert(t) {
+            picked.insert(j);
+        }
+    }
+    picked.into_iter().collect()
+}
+
 /// The tag of the pages read for one order of one table.
 fn order_tag(table: usize, order: usize) -> u32 {
     (table as u32) << 16 | order as u32
+}
+
+/// What a question a pipeline reads off one table hands to the table's read: its FROM, the alias it
+/// gives the table kept, and each conjunct of its WHERE fixing a column of the table's order by `=`
+/// with a constant written out, or an OR of such, so that the read goes by the keys and a
+/// serializable round marks what those keys reach. The pipeline reads the WHERE whole after. None where the question has a WITH,
+/// whose steps may give a column of the table's name another value, or a FROM of more than the table.
+fn keyed_conjuncts<'q>(
+    q: &'q sqlparser::ast::Query,
+    table: &Table,
+    order: &crate::catalog::Order,
+) -> (String, Vec<&'q sqlparser::ast::Expr>) {
+    use sqlparser::ast::{BinaryOperator, Expr, SetExpr, TableFactor, Value};
+    fn constant(e: &Expr) -> bool {
+        match e {
+            Expr::Value(v) => !matches!(v.value, Value::Placeholder(_) | Value::Null),
+            Expr::TypedString { .. } => true,
+            Expr::Cast { expr, .. } | Expr::UnaryOp { expr, .. } | Expr::Nested(expr) => {
+                constant(expr)
+            }
+            _ => false,
+        }
+    }
+    let bare = || (table.name.clone(), Vec::new());
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return bare();
+    };
+    let [only] = s.from.as_slice() else {
+        return bare();
+    };
+    if q.with.is_some() || !only.joins.is_empty() {
+        return bare();
+    }
+    let TableFactor::Table { alias, .. } = &only.relation else {
+        return bare();
+    };
+    let (from, named) = match alias {
+        Some(a) if a.columns.is_empty() => (
+            format!("{} {}", table.name, a.name),
+            crate::catalog::ident(&a.name),
+        ),
+        Some(_) => return bare(),
+        None => (
+            table.name.clone(),
+            table
+                .name
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        ),
+    };
+    let keys: Vec<&str> = order
+        .levels
+        .iter()
+        .map(|l| table.columns[l.column()].name.as_str())
+        .collect();
+    // A column of the order's key, bare or under the name the FROM gives the table.
+    let key = |e: &Expr| match e {
+        Expr::Identifier(i) => keys.contains(&crate::catalog::ident(i).as_str()),
+        Expr::CompoundIdentifier(p) if p.len() == 2 => {
+            crate::catalog::ident(&p[0]) == named
+                && keys.contains(&crate::catalog::ident(&p[1]).as_str())
+        }
+        _ => false,
+    };
+    let by_key = |c: &Expr| {
+        matches!(c, Expr::BinaryOp { left, op: BinaryOperator::Eq, right }
+                if key(left) && constant(right) || key(right) && constant(left))
+    };
+    let mut all = Vec::new();
+    if let Some(w) = &s.selection {
+        relations::conjuncts(w, &mut all);
+    }
+    let keyed = all
+        .into_iter()
+        .filter(|c| by_key(c) || of_keys(c, &by_key, false))
+        .collect();
+    (from, keyed)
+}
+
+/// Whether a condition is an OR, inside any parentheses, of ANDs and ORs whose every condition
+/// `by_key` holds of; `under_or` where one stands above it.
+fn of_keys(
+    e: &sqlparser::ast::Expr,
+    by_key: &dyn Fn(&sqlparser::ast::Expr) -> bool,
+    under_or: bool,
+) -> bool {
+    use sqlparser::ast::{BinaryOperator, Expr};
+    match e {
+        Expr::Nested(x) => of_keys(x, by_key, under_or),
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => {
+            let or = under_or || *op == BinaryOperator::Or;
+            or && of_keys(left, by_key, true) && of_keys(right, by_key, true)
+        }
+        e => under_or && by_key(e),
+    }
 }
 
 /// A snail opened for reading: its root and its catalog read, nothing else.
@@ -241,10 +538,16 @@ pub struct Snail {
     begun: Option<(Root, bool)>,
     /// Whether a statement of the transaction under way failed: it is rolled back at its end.
     aborted: bool,
+    /// The isolation levels of its transactions, as they are named.
+    pub(crate) levels: statement::Levels,
     /// Where the snail is open to write, its writer's slot among the file's writers.
     slot: u64,
-    /// The blocks a round read a page or more of waste in, which it prunes as it ends.
+    /// The blocks a round read a page or more of waste in: in a transaction, it prunes them as it
+    /// ends.
     wasted: std::cell::RefCell<Vec<Wasted>>,
+    /// The blocks rounds outside a transaction found wasted, each once, and the catalog they read
+    /// them under: the writer's next commit that writes prunes them.
+    unpruned: Option<((Extent, u64), Vec<Wasted>)>,
     /// The blocks the statement or the transaction under way has written, by table and order, each
     /// against the block it began from.
     rebased: std::collections::BTreeMap<(usize, usize), Vec<change::Rebased>>,
@@ -252,6 +555,14 @@ pub struct Snail {
     /// whether the statement found one written since the root it read.
     locks: std::collections::BTreeSet<u64>,
     stale: bool,
+    /// The bytes of the rows the transaction under way has locked, each with whether it is held
+    /// shared, and of the tables whose rows it locked or changed; and the tables whose rows it
+    /// changed without naming them.
+    row_locks: std::collections::BTreeMap<u64, bool>,
+    unnamed: std::collections::BTreeSet<usize>,
+    /// Whether the transaction under way, at REPEATABLE READ, holds the generation its first read
+    /// took.
+    held: bool,
     /// The pages its commits have written into pages freed before.
     reused: u64,
     /// The catalog the statement or the transaction under way has declared.
@@ -265,8 +576,24 @@ pub struct Snail {
     /// The values each sequence has handed this writer and it has not used, as PostgreSQL's
     /// sequences cache them a session.
     handed: std::collections::HashMap<String, std::collections::VecDeque<i64>>,
+    /// The value each sequence last handed this session, and the sequence it drew from last.
+    drawn: sequences::Drawn,
+    /// What the session's random() and its kin draw from.
+    drawing: prng::Drawing,
+    /// The changes a write makes to its own table, kept where its statement returns rows of them.
+    kept: Option<Vec<change::Change>>,
+    /// The values of RETURNING's sequence calls each row an INSERT proposes was made with.
+    returned_calls: Vec<statement::Row>,
+    /// A write inside WITH's changes, held unapplied while every write of the statement finds its
+    /// rows on one snapshot.
+    dry: Option<Vec<(usize, Vec<change::Change>)>>,
+    /// A write through a view's table, and the CHECK OPTION conditions each new row of it must
+    /// meet, each with its view.
+    checking: Option<(usize, Vec<(String, sqlparser::ast::Expr)>)>,
     /// The sequences' states a commit at the root's turn writes.
     advancing: Option<Vec<crate::file::SequenceState>>,
+    /// The OID counter a commit at the root's turn writes, past the OIDs a statement took from it.
+    taking: Option<u32>,
     /// Where the snail is open to write, what its writer shares among the snails it writes, and
     /// the snail's place among them.
     group: Option<(std::rc::Rc<across::Group>, usize)>,
@@ -279,6 +606,38 @@ pub struct Snail {
     touched: foreign::Touched,
     pending: foreign::Touched,
     modes: std::collections::BTreeMap<(usize, usize), bool>,
+    /// The source whose applier the writer presents itself as, where it does.
+    applier: Option<String>,
+    /// The replica mark the statement or the transaction under way sets, or clears.
+    marking: Option<Option<String>>,
+    /// The functions its caller has handed it, which its questions call.
+    functions: std::rc::Rc<Vec<std::rc::Rc<handed::Function>>>,
+    /// The serializable transaction under way, and what the next commit writes for one rolled back;
+    /// or the host's monitor that is told of its rounds, the file keeping no marks.
+    serial: std::cell::RefCell<Option<serial::Serial>>,
+    ending: Option<serial::Record>,
+    monitor: Option<std::rc::Rc<dyn crate::carry::Monitor>>,
+    /// Whether the round under way reads the newest root only to compare a statement's rows with it,
+    /// the statement to be refused or to go on as it found them: it reads nothing of its own.
+    comparing: std::cell::Cell<bool>,
+    /// What a transaction of one snapshot has changed so far, by table, which its commit writes into
+    /// the newest root; its snapshot as it took it; whether that commit is under way; and for each block of the version it reads
+    /// whose first key its rows lowered, the lock byte of the first key its snapshot gives it.
+    own: std::collections::BTreeMap<String, beside::OwnRows>,
+    own_from: Option<Root>,
+    committing: bool,
+    first_bytes: std::collections::BTreeMap<u64, u64>,
+    /// In a transaction of one snapshot that declared, or named as committed once another writer's
+    /// DDL moved the catalog: the catalog of its snapshot, and the catalog its root named then.
+    snapshot_catalog: Option<(Catalog, (Extent, u64))>,
+    /// The catalog a round's catalog tables are made from where it is not the one it names by: in a
+    /// transaction of one snapshot whose catalog another writer's DDL moved since, its snapshot's
+    /// objects and its own (`pgcatalog::seen`).
+    seen: Option<Catalog>,
+    /// The savepoints of the transaction under way, oldest first.
+    savepoints: Vec<savepoint::Savepoint>,
+    /// What the session holds between its statements.
+    session: session::Session,
 }
 
 /// A block a round found a page or more of waste in: its table and order, its first key, and its
@@ -317,9 +676,11 @@ pub struct Round {
     /// The pages read from the file as the round began, after the first round of an open snail: the
     /// root's two copies, and the catalog on a new generation. The first round's are the open's.
     pub pages_at_start: u64,
-    /// The directory pages the round touched, and of them, those found held.
+    /// The directory pages the round touched, and of them, those found held; and those it was to touch,
+    /// known before it read a column page: its blocks' maps it reads as it reaches them among them.
     pub directory_pages: u64,
     pub directory_pages_held: u64,
+    pub directory_pages_predicted: u64,
     /// The fewest and the most column pages the order's directory allowed: at its top, and at its
     /// blocks before their page maps.
     pub column_pages_top_low: u64,
@@ -341,7 +702,8 @@ pub struct Round {
     /// Blocks whose pages were read; the rest were answered from their counts or skipped.
     pub blocks_read: u64,
     pub rows: u64,
-    /// On a snail open to write, the blocks the round pruned as it ended, and the pages it wrote.
+    /// On a snail open to write, in a transaction, the blocks the round pruned as it ended, and the
+    /// pages it wrote; outside one, the writer's next commit that writes prunes them.
     pub blocks_pruned: u64,
     pub pages_written: u64,
     /// For a question read as a pipeline, the most rows it held at once as the table's rows came:
@@ -353,6 +715,15 @@ pub struct Round {
     /// For a round across several snails, each snail's part of it, in the order they were opened:
     /// the root pages it read as the round began, and what it read of each of its tables.
     pub snails: Vec<Round>,
+    /// The most bytes the round held at once: the rows its places held, at their held width, and
+    /// the pages it kept for its later reads.
+    pub bytes_held: u64,
+    /// The pages the round wrote to its spill, the rows past its room, and those it read back.
+    pub spill_pages_written: u64,
+    pub spill_pages_read: u64,
+    /// For a question read as a pipeline over several relations, each of its reads in the order it
+    /// made them, each priced before its pages were read: the round's pages are their sum.
+    pub reads: Vec<Round>,
 }
 
 impl Round {
@@ -365,6 +736,7 @@ impl Round {
         self.consulted.extend(table.consulted.iter().cloned());
         self.directory_pages += table.directory_pages;
         self.directory_pages_held += table.directory_pages_held;
+        self.directory_pages_predicted += table.directory_pages_predicted;
         self.column_pages_top_low += table.column_pages_top_low;
         self.column_pages_top_high += table.column_pages_top_high;
         self.column_pages_low += table.column_pages_low;
@@ -412,11 +784,32 @@ pub struct Price {
     /// text level that keeps more than a run, as `<>` does. The estimate takes the blocks they open
     /// whole.
     pub keyless: Vec<String>,
-    /// The directory pages the pricing read, page maps among them, and the column pages a round
-    /// along the order reads, exactly.
+    /// The directory pages the pricing read, page maps among them; those a round along the order goes
+    /// on to read of the maps of the blocks it reaches; and the column pages it reads, exactly.
     pub directory_pages: u64,
+    pub map_pages: u64,
     pub column_pages: u64,
     pub blocks: u64,
+    /// The bytes a round holds of a row it reads: 0 where it reads no column page.
+    pub row_bytes: u64,
+}
+
+/// The bytes a round holds of a row of `table` a plan reads, of `columns`: each at its held width, or
+/// the bytes a row takes of it in the pages read where those are more. None where it reads no page.
+fn row_bytes(plan: &Plan, table: &Table, columns: impl Iterator<Item = usize>) -> u64 {
+    if plan.column_pages == 0 {
+        return 0;
+    }
+    let order = &table.orders[plan.walk.order];
+    columns
+        .filter(|&c| !crate::catalog::is_system(c))
+        .map(|c| {
+            let written = order
+                .slots(table, c)
+                .map_or(0, |slots| plan.bytes_a_row(slots));
+            strands::held_width(table.columns[c].ty).max(written)
+        })
+        .sum()
 }
 
 /// A round handed out a block at a time: `Snail::scan` begins it on the root the snail last read,
@@ -425,6 +818,9 @@ pub struct Price {
 #[non_exhaustive]
 pub struct Scan {
     q: Question,
+    /// The keys its element strands found, which it is kept to, and their round.
+    kept: Option<KeySet>,
+    strands: Round,
     plan: Plan,
     columns: Vec<(usize, bool)>,
     next: usize,
@@ -438,7 +834,17 @@ pub struct Scan {
 impl Scan {
     /// What the round has read so far, and the rows it has handed out.
     pub fn round(&self) -> Round {
-        self.round.clone()
+        if self.strands.order.is_empty() {
+            return self.round.clone();
+        }
+        let mut r = self.strands.clone();
+        r.add_table(&self.round, &self.round.order);
+        r.served = self.round.served.clone();
+        r.rows = self.round.rows;
+        r.rows_walked += self.round.rows_walked;
+        r.rows_taken += self.round.rows_taken;
+        r.reads.push(self.round.clone());
+        r
     }
 }
 
@@ -470,23 +876,50 @@ impl Snail {
             writer: None,
             begun: None,
             aborted: false,
+            levels: Default::default(),
             slot: 0,
             wasted: Default::default(),
+            unpruned: None,
             walked: Default::default(),
             taken: Default::default(),
             rebased: Default::default(),
             locks: Default::default(),
+            row_locks: Default::default(),
+            unnamed: Default::default(),
+            held: false,
             stale: false,
             reused: 0,
             declared: None,
             clock: (0, 0),
             handed: Default::default(),
+            drawn: Default::default(),
+            drawing: Default::default(),
+            kept: None,
+            returned_calls: Vec::new(),
+            dry: None,
+            checking: None,
             advancing: None,
+            taking: None,
             group: None,
             deciding: None,
             touched: Default::default(),
             pending: Default::default(),
             modes: Default::default(),
+            applier: None,
+            marking: None,
+            functions: Default::default(),
+            serial: Default::default(),
+            ending: None,
+            monitor: None,
+            comparing: Default::default(),
+            own: Default::default(),
+            own_from: None,
+            committing: false,
+            first_bytes: Default::default(),
+            snapshot_catalog: None,
+            seen: None,
+            savepoints: Vec::new(),
+            session: Default::default(),
         })
     }
 
@@ -553,13 +986,65 @@ impl Snail {
         Ok(snail)
     }
 
+    /// Writes from now on as the applier of `source`: on a snail marked a replica of `source`, the
+    /// one writer it takes; on any other, a writer as any.
+    pub fn applying(&mut self, source: &str) -> Result<()> {
+        if self.writer.is_none() {
+            return Err(Error::new(
+                "this snail was opened to read; open it to write",
+            ));
+        }
+        self.applier = Some(source.to_string());
+        Ok(())
+    }
+
     fn catalog(reader: &Reader, root: &Root) -> Result<Catalog> {
-        let ddl = String::from_utf8(reader.read_extent(root.catalog)?)
+        let ddl = String::from_utf8(reader.catalog_text(root)?)
             .map_err(|_| Error::new("the catalog is not UTF-8"))?;
-        let mut catalog = Catalog::parse_kept(&ddl, usize::MAX)?;
-        old_names(&mut catalog, reader.format());
+        let record = reader.oid_record(root)?;
+        let mut catalog = Catalog::parse_recorded(&ddl, usize::MAX, &record)?;
         catalog.with_release(root.release)?;
         catalog.with_monetary(&root.monetary)?;
+        catalog.with_text_search(root.text_search())?;
+        catalog.collation = root.collation().to_string();
+        Ok(catalog)
+    }
+
+    /// The catalog `newest` names, where a commit moved it past `from`, with `own` declared on it:
+    /// what a transaction's statements, `own` among them, name as committed, each of them `given`
+    /// names keeping the OIDs it took (`own_on`). Refused in the words of the first of `own`
+    /// refused there.
+    fn committed_ddl(
+        &self,
+        newest: &Root,
+        from: (Extent, u64),
+        own: &str,
+        given: &[change::Took],
+    ) -> Result<Option<Catalog>> {
+        if newest.catalog_named() == from {
+            return Ok(None);
+        }
+        self.own_on(newest, own, given).map(Some)
+    }
+
+    /// The catalog `newest` names with `own` declared on it, each of its statements `given` names,
+    /// by its place among them, taking its OIDs from the first it took; the root's record read with
+    /// the text.
+    fn own_on(&self, newest: &Root, own: &str, given: &[change::Took]) -> Result<Catalog> {
+        let committed = String::from_utf8(self.reader.catalog_text(newest)?)
+            .map_err(|_| Error::new("the catalog is not UTF-8"))?;
+        let text = format!("{}\n{own}", crate::ddl::ended(&committed)?.trim_end());
+        let mut record = self.reader.oid_record(newest)?;
+        if !given.is_empty() {
+            let at = Catalog::statements_in(&committed)?;
+            record.extend(given.iter().map(|t| ((at + t.place) as u32, t.first)));
+            record.sort_unstable();
+        }
+        let mut catalog = Catalog::parse_recorded(&text, usize::MAX, &record)?;
+        catalog.with_release(newest.release)?;
+        catalog.with_monetary(&crate::file::monetary_of(&catalog, &newest.monetary))?;
+        catalog.with_text_search(newest.text_search())?;
+        catalog.collation = newest.collation().to_string();
         Ok(catalog)
     }
 
@@ -568,11 +1053,18 @@ impl Snail {
     fn renew(&mut self) -> Result<u64> {
         let before = self.reader.pages_read();
         let root = self.reader.begin_round()?;
-        if root.generation != self.root.generation {
+        if self.catalog_moved(&root) {
             self.catalog = Snail::catalog(&self.reader, &root)?;
         }
         self.root = root;
         Ok(self.reader.pages_read() - before)
+    }
+
+    /// Whether the catalog must be read again for `root`: at every generation where the root holds
+    /// its tables, and where it cut them, only once a commit wrote the catalog afresh.
+    pub(super) fn catalog_moved(&self, root: &Root) -> bool {
+        root.generation != self.root.generation
+            && (root.cut.is_none() || root.catalog_named() != self.root.catalog_named())
     }
 
     /// The generation of the root the snail reads.
@@ -587,6 +1079,15 @@ impl Snail {
         self.reader.unseen()
     }
 
+    /// The source the snail is marked a replica of, where it is marked one: as the root it reads
+    /// records it, or as the transaction under way leaves it.
+    pub fn replica(&self) -> Option<&str> {
+        match &self.marking {
+            Some(m) => m.as_deref(),
+            None => self.root.replica.as_deref(),
+        }
+    }
+
     /// The PostgreSQL release the file's OIDs came from, whose catalog names its reg* values.
     pub fn release(&self) -> u8 {
         self.root.release
@@ -596,6 +1097,11 @@ impl Snail {
     /// locale.
     pub fn monetary(&self) -> &[(String, String, String)] {
         &self.root.monetary
+    }
+
+    /// The file's `default_text_search_config`: the configuration a call naming none reads.
+    pub fn text_search(&self) -> &str {
+        self.root.text_search()
     }
 
     /// The transactions across snails whose commit this snail's root wrote, each naming the root it
@@ -609,11 +1115,7 @@ impl Snail {
     /// Where each sequence stands, as the file holds it: its last value and whether it was handed
     /// out; where the file holds none, where its DDL leaves it.
     pub fn sequences(&self) -> Result<Vec<crate::file::SequenceState>> {
-        let held = if self.root.sequences.bytes > 0 {
-            crate::file::decode_sequences(&self.reader.read_extent(self.root.sequences)?)?
-        } else {
-            Vec::new()
-        };
+        let held = self.reader.sequence_states(&self.root)?;
         Ok(self
             .catalog
             .sequences
@@ -643,6 +1145,44 @@ impl Snail {
         self.reader.pages_read() + self.reader.pages_held()
     }
 
+    /// The orders of a table that hold every column a question reads, by their place.
+    fn serving(&self, want: &Want) -> Result<Vec<usize>> {
+        let table = want.table;
+        let mut needed = condition_columns(want.side);
+        needed.extend(want.columns.iter().copied());
+        if let Some(k) = want.keys {
+            needed.extend(k.columns.iter().copied());
+        }
+        let mut served = Vec::new();
+        for o in 0..table.orders.len() {
+            if needed.iter().all(|&c| table.orders[o].holds(c)) {
+                let predicate = partial::Predicate::of(&self.catalog, table, &table.orders[o])?;
+                if predicate.is_none_or(|p| p.implied_by(want.side)) {
+                    served.push(o);
+                }
+            }
+        }
+        Ok(served)
+    }
+
+    /// The fewest of what each order that serves a question says at its top it reads at most, and the
+    /// directory pages that read.
+    pub(super) fn most_at_tops(&self, want: &Want) -> Result<(u64, u64)> {
+        let (mut most, mut read) = (u64::MAX, 0);
+        for o in self.serving(want)? {
+            let walk = self.start(o, want)?;
+            most = most.min(walk.top.1);
+            read += walk.directory_pages;
+        }
+        if most == u64::MAX {
+            return Err(Error::new(format!(
+                "no order of {} holds every column the question reads",
+                want.table.name
+            )));
+        }
+        Ok((most, read))
+    }
+
     /// One table's round: every order that serves it priced from its top, each walked one level
     /// further down while another order's bounds overlap its own, and the one whose exact pages are
     /// fewest read.
@@ -665,7 +1205,7 @@ impl Snail {
         };
         let mut served = Vec::new();
         for o in 0..table.orders.len() {
-            if needed.iter().all(|&c| table.orders[o].slot(c).is_some()) && implied(o)? {
+            if needed.iter().all(|&c| table.orders[o].holds(c)) && implied(o)? {
                 served.push(o);
             }
         }
@@ -771,29 +1311,33 @@ impl Snail {
                 continue;
             }
             let plan = self.predict(walk, want)?;
-            let held = self.reader.held_among(plan.disk_pages());
             consulted.push(Consulted {
                 order: name,
                 directory_pages: plan.walk.directory_pages,
                 low: plan.walk.low,
                 high: plan.walk.high,
                 exact: Some(plan.column_pages),
-                held,
+                held: plan.held,
             });
-            plans.push((plan, held));
+            plans.push(plan);
         }
         // The fewest pages from the file win; then the fewest touched, then the fewest directory pages.
         let best = (0..plans.len())
             .min_by_key(|&i| {
-                let (p, held) = &plans[i];
+                let p = &plans[i];
                 (
-                    p.column_pages - held,
+                    p.column_pages - p.held,
                     p.column_pages,
-                    p.walk.directory_pages,
+                    p.walk.directory_pages + p.map_pages,
                 )
             })
             .unwrap();
-        let (plan, _) = plans.swap_remove(best);
+        let plan = plans.swap_remove(best);
+        // The order it reads goes on to read the maps of its blocks as it reaches them.
+        let order_read = &table.orders[plan.walk.order].name;
+        if let Some(c) = consulted.iter_mut().find(|c| &c.order == order_read) {
+            c.directory_pages += plan.map_pages;
+        }
         Ok(Part {
             plan,
             served: served
@@ -813,9 +1357,27 @@ impl Snail {
         let q = self.one_table(sql)?;
         let (want, _) = self.want_of(&q);
         let before = self.touched();
-        let part = self.part(&want, order)?;
+        let mut shown = want.table;
+        let part = match self.along_elements(&q, &want, order)? {
+            Along::Not => self.part(&want, order)?,
+            Along::Table(part) => part,
+            Along::Count(asked) => {
+                shown = &self.catalog.tables[asked.sides[0].table];
+                let w = Want {
+                    table: shown,
+                    side: &asked.sides[0],
+                    columns: Vec::new(),
+                    countable: asked.select.countable(),
+                    keys: None,
+                };
+                self.part(&w, None)?
+            }
+            Along::Strands(chosen) => return self.price_along(&want, *chosen, before),
+        };
+        let row_bytes = row_bytes(&part.plan, want.table, want.columns.iter().copied());
         Ok(Price {
-            order: want.table.orders[part.plan.walk.order].name.clone(),
+            row_bytes,
+            order: shown.orders[part.plan.walk.order].name.clone(),
             served: part.served,
             consulted: part.consulted,
             table_rows: part.table_rows,
@@ -830,6 +1392,7 @@ impl Snail {
                 .map(|&i| want.table.columns[want.side.texts[i].column].name.clone())
                 .collect(),
             directory_pages: self.touched() - before,
+            map_pages: part.plan.map_pages,
             column_pages: part.plan.column_pages,
             blocks: part.plan.blocks_read(),
         })
@@ -838,10 +1401,31 @@ impl Snail {
     /// Begins a round on one table on the root the snail last read, its blocks handed out one at a
     /// time by `next_block`.
     pub fn scan(&self, sql: &str, order: Option<&str>) -> Result<Scan> {
-        let q = self.one_table(sql)?;
+        self.scan_question(self.one_table(sql)?, order)
+    }
+
+    fn scan_question(&self, q: Question, order: Option<&str>) -> Result<Scan> {
         let (want, columns) = self.want_of(&q);
-        let (before, held_before) = (self.touched(), self.pages_held());
-        let part = self.part(&want, order)?;
+        let (mut before, mut held_before) = (self.touched(), self.pages_held());
+        let (part, kept, strands) = match self.along_elements(&q, &want, order)? {
+            Along::Not => (self.part(&want, order)?, None, Round::default()),
+            Along::Table(part) => (part, None, Round::default()),
+            Along::Count(asked) => return self.scan_question(*asked, None),
+            Along::Strands(chosen) => {
+                let (kept, strands, _) = self.keys_of(want.table, &chosen)?;
+                (before, held_before) = (self.touched(), self.pages_held());
+                let w = Want {
+                    table: want.table,
+                    side: want.side,
+                    columns: want.columns.clone(),
+                    countable: want.countable.filter(|_| kept.is_none()),
+                    keys: kept.as_ref(),
+                };
+                let part = self.part(&w, None)?;
+                (part, kept, strands)
+            }
+        };
+        self.mark_read(want.side.table, &part.plan.walk)?;
         let w = &part.plan.walk;
         let round = Round {
             order: want.table.orders[w.order].name.clone(),
@@ -849,6 +1433,7 @@ impl Snail {
             consulted: part.consulted.clone(),
             directory_pages: self.touched() - before,
             directory_pages_held: self.pages_held() - held_before,
+            directory_pages_predicted: self.touched() - before + part.plan.map_pages,
             column_pages_top_low: w.top.0,
             column_pages_top_high: w.top.1,
             column_pages_low: w.low,
@@ -861,10 +1446,26 @@ impl Snail {
             blocks_read: part.plan.blocks_read(),
             ..Default::default()
         };
-        let whole = !(matches!(q.select, question::Select::Rows(_)) && q.order.is_empty());
+        // Ordered as the order it reads leads, each block's rows come in their order, those written
+        // after its sorted ones put in their place: a block at a time.
+        let o = &want.table.orders[w.order];
+        let inputs = q.select.inputs();
+        let led = q.order.len() <= o.levels.len()
+            && q.order.iter().enumerate().all(|(i, s)| {
+                inputs.get(s.at).is_some_and(|k| {
+                    !matches!(k, Key::Month(_))
+                        && o.levels[i] == crate::catalog::Level::Column(k.col().column)
+                        && o.desc[i] == s.desc
+                        && o.nulls_first[i] == s.nulls_first
+                })
+            });
+        let whole =
+            !(matches!(q.select, question::Select::Rows(_)) && (q.order.is_empty() || led));
         let counted = (w.counted, w.counted_months);
         Ok(Scan {
             q,
+            kept,
+            strands,
             plan: part.plan,
             columns,
             next: 0,
@@ -874,6 +1475,36 @@ impl Snail {
             counted,
             round,
         })
+    }
+
+    /// Begins a round on one table, a question with no condition, that hands out `rows` of its live
+    /// rows, each set of them as likely as any other by the counts, its blocks one at a time by
+    /// `next_block`, reading only the column pages that hold them; with the live rows the table
+    /// holds. `random` draws a number from 0 up to 1.
+    pub fn sample(
+        &self,
+        sql: &str,
+        rows: u64,
+        random: &mut dyn FnMut() -> f64,
+    ) -> Result<(Scan, u64)> {
+        let mut scan = self.scan(sql, None)?;
+        if !scan.q.sides[0].is_whole() {
+            return Err(Error::new(format!(
+                "a sample is drawn from a whole table: {sql}"
+            )));
+        }
+        let live = scan.plan.live_rows();
+        let (touched, held) = (self.touched(), self.pages_held());
+        {
+            let (want, _) = self.want_of(&scan.q);
+            self.keep_rows(&mut scan.plan, &drawn(live, rows, random), &want)?;
+        }
+        scan.round.directory_pages += self.touched() - touched;
+        scan.round.directory_pages_held += self.pages_held() - held;
+        scan.round.directory_pages_predicted = scan.round.directory_pages + scan.plan.map_pages;
+        scan.round.column_pages_predicted = scan.plan.column_pages;
+        scan.round.blocks_read = scan.plan.blocks_read();
+        Ok((scan, live))
     }
 
     /// The next block's rows of a round `scan` began, or none once every block has come. A question
@@ -890,8 +1521,8 @@ impl Snail {
             table,
             side: &scan.q.sides[0],
             columns: scan.columns.iter().map(|c| c.0).collect(),
-            countable: scan.q.select.countable(),
-            keys: None,
+            countable: scan.q.select.countable().filter(|_| scan.kept.is_none()),
+            keys: scan.kept.as_ref(),
         };
         let blocks = scan.plan.blocks_read() as usize;
         let (read0, walked, taken) = (
@@ -899,6 +1530,7 @@ impl Snail {
             self.walked.get(),
             self.taken.get(),
         );
+        let maps0 = scan.plan.maps_read();
         let mut answer = Answer::new(&scan.q.select).typed(&[table]);
         let range = if scan.whole {
             scan.next..blocks
@@ -917,7 +1549,11 @@ impl Snail {
         }
         let batch = answer.finish(&[table], &scan.q.select, &scan.q.order)?;
         let r = &mut scan.round;
-        r.column_pages_read += self.reader.pages_read() - read0;
+        let maps = scan.plan.maps_read();
+        r.column_pages_read += self.reader.pages_read() - read0 - (maps.file - maps0.file);
+        r.column_pages_held = scan.plan.held_read();
+        r.directory_pages += maps.touched - maps0.touched;
+        r.directory_pages_held += maps.held - maps0.held;
         r.rows += batch.num_rows() as u64;
         r.rows_walked += self.walked.get() - walked;
         r.rows_taken += self.taken.get() - taken;
@@ -934,12 +1570,18 @@ impl Snail {
     ) -> Result<Round> {
         let pages_at_start = self.begin_round()?;
         let _clocked = crate::scalars::clocked(self.clock.0, self.clock.1);
+        let _zoned = self.in_zone();
+        let _named = crate::oids::named(self.catalog.oids.clone());
+        let _deparsing = crate::deparse::holding(&self.catalog, sql);
+        let _standing = sequences::standing(&self.catalog, sql, || self.sequences_newest())?;
+        let _drawing = prng::lending(&self.drawing);
         let mut scan = self.scan(sql, order)?;
         while let Some(batch) = self.next_block(&mut scan)? {
             each(batch)?;
         }
         let mut round = scan.round();
         round.pages_at_start = pages_at_start;
+        self.serial_alone_ends()?;
         Ok(round)
     }
 
@@ -949,10 +1591,19 @@ impl Snail {
         if self.aborted {
             return Err(Error::new(change::ABORTED));
         }
-        let pages_at_start = if self.rounds > 0 && self.begun.is_none() {
+        let begun = self.begun.is_some();
+        let pages_at_start = if self.writer.is_some() && self.levels.serializable(begun) {
+            let before = self.reader.pages_read();
+            self.serial_snapshot(begun)?;
+            self.held = begun;
+            self.reader.pages_read() - before
+        } else if self.rounds > 0 && self.begun.is_none() {
             self.renew()?
-        } else if self.rounds > 0 {
-            self.renew_in_transaction()?
+        } else if self.rounds > 0 && !self.held {
+            let pages = self.renew_in_transaction()?;
+            // At REPEATABLE READ, the generation the first read takes is the transaction's.
+            self.held = self.levels.repeatable(true);
+            pages
         } else {
             0
         };
@@ -962,6 +1613,8 @@ impl Snail {
         self.clock.1 = at;
         if self.begun.is_none() {
             self.clock.0 = at;
+        } else {
+            self.levels.read();
         }
         Ok(pages_at_start)
     }
@@ -1002,6 +1655,40 @@ impl Snail {
         self.ask_with(sql, order, &[])
     }
 
+    /// The pages it has written since it was opened to write, its roots among them: those a
+    /// statement wrote before it was refused, the draws it made committed, by the difference.
+    pub fn pages_written(&self) -> u64 {
+        self.written()
+    }
+
+    /// An answer's rows as `answer_text` writes them, under the session's TimeZone as it stands:
+    /// what PostgreSQL hands a client reading rows as text, a timestamptz on the session zone's
+    /// clock, and an OID of the file's own objects in a reg* type by its name.
+    pub fn text_of(&self, batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>> {
+        let _zoned = self.in_zone();
+        let _named = crate::oids::named(self.catalog.oids.clone());
+        answer_text(batch)
+    }
+
+    /// Gives each round from now on the room `sizes` names: the bytes it holds its rows and the pages
+    /// it keeps for its later reads in, 128 MB unless told otherwise; the directory it writes the rows
+    /// past them to, a file of its own removed as soon as it is opened; and the most it writes there.
+    pub fn size_rounds(&mut self, sizes: crate::room::Sizes) {
+        self.reader.room().set_sizes(sizes);
+    }
+
+    /// The room each round is given.
+    pub fn round_sizes(&self) -> crate::room::Sizes {
+        self.reader.room().sizes()
+    }
+
+    /// Hands the snail a function of its caller's, which its questions and statements then call by
+    /// its name as any function: refused where PostgreSQL or the snail's DDL has a function of its
+    /// name, or a form of the same arguments is handed already.
+    pub fn hand(&mut self, f: handed::Function) -> Result<()> {
+        handed::hand(&mut self.functions, &self.catalog, f)
+    }
+
     /// Answers a question with its parameters, `$1` and on, given as text: one round.
     pub fn ask_with(
         &mut self,
@@ -1009,16 +1696,126 @@ impl Snail {
         order: Option<&str>,
         params: &[String],
     ) -> Result<(RecordBatch, Round)> {
+        let asked = self.round_asked(sql, order, params);
+        // At SERIALIZABLE a round that fails fails its transaction.
+        let begun = self.begun.is_some();
+        match &asked {
+            Err(_) if self.levels.serializable(begun) && self.writer.is_some() => {
+                if !self.aborted {
+                    self.failed()?;
+                }
+            }
+            Err(_) => {}
+            Ok(_) => self.serial_alone_ends()?,
+        }
+        asked
+    }
+
+    /// A protocol's Parse of a statement given its parameters: each typed as PostgreSQL's parse
+    /// analysis types them before anything runs, and refused where that reading refuses it.
+    pub(super) fn parameters_read(&self, sql: &str, params: &[String]) -> Result<()> {
+        if params.is_empty() {
+            return Ok(());
+        }
+        let _named = crate::oids::named(self.catalog.oids.clone());
+        match crate::deparse::params::types(&self.catalog, sql, &[], true) {
+            Err(e) if crate::deparse::params::refuses(&e) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn round_asked(
+        &mut self,
+        sql: &str,
+        order: Option<&str>,
+        params: &[String],
+    ) -> Result<(RecordBatch, Round)> {
+        // In a transaction of one snapshot a question names as committed.
+        if !self.aborted {
+            self.named_as_committed()?;
+        }
+        self.parameters_read(sql, params)?;
         let pages_at_start = self.begin_round()?;
         let _clocked = crate::scalars::clocked(self.clock.0, self.clock.1);
+        let _zoned = self.in_zone();
+        let _named = crate::oids::named(self.catalog.oids.clone());
+        let _deparsing = crate::deparse::holding(&self.catalog, sql);
+        let _standing = sequences::standing(&self.catalog, sql, || self.sequences_newest())?;
+        let _handed = handed::holding(&self.functions);
+        let _own = own::holding(&self.catalog.functions, self.catalog.release);
+        let _prepared = prepared::viewing(&self.session.prepared);
+        let _drawing = prng::lending(&self.drawing);
+        let viewing = settings::viewing(self.settings_view());
+        let _timing = self.timing();
+        let room = self.reader.room();
+        let _room = self.entered_round(&room);
         self.wasted.borrow_mut().clear();
-        let (batch, mut round) = self.answer_with(sql, order, params)?;
+        // Its constants folded before any row is read, as PostgreSQL's planner folds them; its
+        // parameters' values among them, as a statement bound to them is planned.
+        let shut = match params.is_empty() {
+            true => folded::folded(&self.catalog, sql, Some(&*self))?,
+            false => match statement::with_params(sql, params) {
+                Ok(bound) => folded::folded(&self.catalog, &bound, Some(&*self))?,
+                Err(_) => false,
+            },
+        };
+        // One whose one-time conditions shut out every row its plan reads is answered as it is
+        // over tables holding none, but where it reads the catalog, whose rows are no table's.
+        let shut = shut && order.is_none() && !crate::pgcatalog::names_catalog(sql);
+        // A question that calls the sequence functions is asked on a tab, and again over what its
+        // calls came to wherever a run owed the file, drawing again from where it began.
+        let began = self.drawing.stands();
+        let (batch, mut round) = match self.sequence_runs(sql)? {
+            None => match locking::clauses(sql)? {
+                Some(l) => self.ask_locking(l, order, params)?,
+                None if shut => self.answer_over_none(sql, params)?,
+                None => self.answer_with(sql, order, params)?,
+            },
+            Some(mut runs) => loop {
+                self.drawing.put_back(began);
+                let tabbing = self.tab_for(&runs);
+                let asked = match locking::clauses(sql) {
+                    Ok(Some(l)) => self.ask_locking(l, order, params),
+                    Ok(None) => self.answer_with(sql, order, params),
+                    Err(e) => Err(e),
+                };
+                let tab = tabbing.ended();
+                if tab.owes() {
+                    self.replay_run(&mut runs, &tab)?;
+                    continue;
+                }
+                self.took_tab(tab);
+                break asked?;
+            },
+        };
+        // What set_config set stands for the session once the question is answered.
+        for (name, taken, local) in viewing.changed() {
+            self.take_setting(&name, taken, local)?;
+        }
         round.pages_at_start = pages_at_start;
         let wasted = self.wasted.take();
         if !wasted.is_empty() {
-            (round.blocks_pruned, round.pages_written) = self.prune(wasted)?;
+            (round.blocks_pruned, round.pages_written) = self.round_wasted(wasted)?;
         }
         Ok((batch, round))
+    }
+
+    /// A question whose one-time conditions shut out every row its plan reads, answered as it is
+    /// over tables holding none.
+    fn answer_over_none(&self, sql: &str, params: &[String]) -> Result<(RecordBatch, Round)> {
+        let sql = &*spelled::scanned(sql, self.catalog.release)?;
+        question::unlocked_words(sql)?;
+        relations::unread_clauses(sql)?;
+        let sql = &*spelled::spelled(sql)?;
+        let parsed = image::parse_sql(sql)?;
+        let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() else {
+            return self.answer_with(sql, None, params);
+        };
+        question::unlocked(q)?;
+        let _rows = handed::rows_of(&self.catalog);
+        let q = pipeline::windows::written(&spelled::between_written(q))?;
+        let q = computed(&self.catalog, &q)?.unwrap_or(q);
+        relations::answer(&relations::Empty(&self.catalog), &q, params)
     }
 
     /// A question answered on the file as this round reads it.
@@ -1032,10 +1829,29 @@ impl Snail {
         order: Option<&str>,
         params: &[String],
     ) -> Result<(RecordBatch, Round)> {
+        let room = self.reader.room();
+        let entered = self.entered_round(&room);
+        let (batch, mut round) = self.answer_in_room(sql, order, params)?;
+        let room = crate::room::current().expect("a round under way has its room");
+        round.bytes_held = room.most();
+        (round.spill_pages_written, round.spill_pages_read) = room.spill_pages();
+        drop(entered);
+        Ok((batch, round))
+    }
+
+    fn answer_in_room(
+        &self,
+        sql: &str,
+        order: Option<&str>,
+        params: &[String],
+    ) -> Result<(RecordBatch, Round)> {
+        let sql = &*spelled::scanned(sql, self.catalog.release)?;
+        question::unlocked_words(sql)?;
+        relations::unread_clauses(sql)?;
         let sql = &*spelled::spelled(sql)?;
-        let parsed =
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)?;
+        let parsed = image::parse_sql(sql)?;
         if let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() {
+            question::unlocked(q)?;
             if let Some(r) = computed(&self.catalog, q)? {
                 if order.is_some() {
                     return Err(Error::new(
@@ -1044,48 +1860,132 @@ impl Snail {
                 }
                 return self.ask_pipeline(&r, params);
             }
-            if pipeline::is_pipeline(q)
-                || pipeline::tests_composite_null(&self.catalog, q)
-                || pipeline::reads_per_row(&self.catalog, q)
-            {
-                if order.is_some() && pipeline::is_pipeline(q) {
-                    return Err(Error::new("a pipeline reads its table along its own order"));
+            // A subquery is read by the pipeline over several relations.
+            if subqueries::held(q) {
+                if order.is_some() {
+                    return Err(Error::new(
+                        "a question holding a subquery chooses its orders itself",
+                    ));
                 }
                 return self.ask_pipeline(q, params);
             }
-            // What the question path does not read, a pipeline reads.
-            if pipeline::hands_over(q) && question::parse(&self.catalog, sql).is_err() {
+            // So is a call of the file's function whose body reads relations, which asks the snail.
+            if own::reads_relations(&self.catalog, q) {
                 if order.is_some() {
-                    return Err(Error::new("a pipeline reads its table along its own order"));
+                    return Err(Error::new(
+                        "a question calling a function whose body reads relations chooses its \
+                         orders itself",
+                    ));
+                }
+                return self.ask_pipeline(q, params);
+            }
+            // Ordered by a distance from a point: along a strand on the plane, or left to the read below.
+            let priced = match self.ask_nearest(q, order, params)? {
+                nearest::Nearest::Answered(batch, round) => return Ok((batch, round)),
+                nearest::Nearest::Table(touched, held) => Some((touched, held)),
+                nearest::Nearest::Not => None,
+            };
+            if let Some((touched, held)) = priced {
+                let (batch, mut round) = self.ask_pipeline(q, params)?;
+                round.directory_pages += touched;
+                round.directory_pages_held += held;
+                round.directory_pages_predicted += touched;
+                return Ok((batch, round));
+            }
+            let relations = relations::is_set_operation(q)
+                || relations::is_values(q)
+                || relations::renames_columns(q);
+            if pipeline::is_pipeline(q)
+                || relations
+                || pipeline::tests_composite_null(&self.catalog, q)
+                || pipeline::reads_per_row(&self.catalog, q)
+                || pipeline::reads_whole_rows(&self.catalog, q)
+                || image::asks_an_operator(sql)
+            {
+                if order.is_some() && (pipeline::is_pipeline(q) || relations) {
+                    return Err(self.along_its_own_order(sql));
+                }
+                return self.ask_pipeline(q, params);
+            }
+            // What the question path does not read, a pipeline reads: a view, and parameters, among
+            // them.
+            if relations::names_a_view(&self.catalog, q)
+                || crate::pgcatalog::names_catalog(sql)
+                || !params.is_empty()
+                || pipeline::hands_over(q) && question::parse(&self.catalog, sql).is_err()
+                || elements::read_a_row_at_a_time(&self.catalog, q)
+                    && question::parse(&self.catalog, sql).is_err()
+                || own::calls(&self.catalog, q) && question::parse(&self.catalog, sql).is_err()
+            {
+                if order.is_some() {
+                    return Err(self.along_its_own_order(sql));
                 }
                 return self.ask_pipeline(q, params);
             }
         }
         if !params.is_empty() {
-            return Err(Error::new("parameters are read only in a pipeline"));
+            return Err(Error::new(
+                "parameters are read only in a question on one table",
+            ));
         }
         let q = question::parse(&self.catalog, sql)?;
         match q.sides.len() {
             1 => self.ask_one(&q, order),
             _ if order.is_some() => Err(Error::new("a join chooses its orders itself")),
-            _ => self.ask_join(&q),
+            _ => match (self.ask_join(&q), parsed.as_slice()) {
+                (Err(e), [sqlparser::ast::Statement::Query(q)]) if join::past_the_room(&e) => {
+                    self.ask_pipeline(q, params)
+                }
+                (r, _) => r,
+            },
         }
     }
 
-    /// A question read as a pipeline: its one table read whole along its own order, then its steps.
+    /// The refusal of a question a pipeline reads, asked along an order: PostgreSQL's where it
+    /// refuses the question as it types it, an operator or a call no form takes, before the order's.
+    fn along_its_own_order(&self, sql: &str) -> Error {
+        match question::parse(&self.catalog, sql) {
+            Err(e) if e.sqlstate() == Some("42883") => e,
+            _ => Error::new("a pipeline reads its table along its own order"),
+        }
+    }
+
+    /// A question read as a pipeline: its one table read whole along its own order, then its steps;
+    /// one over several relations, each step's FROM met as one.
     fn ask_pipeline(
         &self,
         q: &sqlparser::ast::Query,
         params: &[String],
     ) -> Result<(RecordBatch, Round)> {
-        let q = &spelled::between_written(q);
+        let _rows = handed::rows_of(&self.catalog);
+        let mut q = pipeline::windows::written(&spelled::between_written(q))?;
+        // Its cut taken by a FROM subquery it reads alone, and each output of its subqueries nothing
+        // reads left unmade.
+        limited::pushed(&mut q, self.catalog.release);
+        outputs::dropped(&mut q, &self.catalog);
+        let q = &q;
+        // A question naming a system column reads it where each table holds it past its own.
+        let names_system = {
+            let t = q.to_string().to_lowercase();
+            t.contains("ctid") || t.contains("tableoid") || crate::pgcatalog::names_catalog(&t)
+        };
+        if relations::several(&self.catalog, q)
+            || subqueries::held(q)
+            || pipeline::samples(q)
+            || names_system
+            || pipeline::reads_whole_rows(&self.catalog, q)
+            || own::reads_relations(&self.catalog, q)
+            || relations::renames_columns(q)
+        {
+            return relations::answer(self, q, params);
+        }
         let name = pipeline::table_named(q)?;
         let table = self
             .catalog
             .tables
             .iter()
             .find(|t| t.name == name || t.name.rsplit('.').next() == Some(name.as_str()))
-            .ok_or_else(|| Error::new(format!("{name} is not in the snail")))?;
+            .ok_or_else(|| Error::new(format!("relation \"{name}\" does not exist")))?;
         let order = table
             .orders
             .iter()
@@ -1100,10 +2000,8 @@ impl Snail {
             .map(|&c| format!("\"{}\"", table.columns[c].name.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(", ");
-        let base = question::parse(
-            &self.catalog,
-            &format!("SELECT {columns} FROM {}", table.name),
-        )?;
+        let (from, keyed) = keyed_conjuncts(q, table, order);
+        let base = relations::parsed(&self.catalog, &columns, &from, &keyed)?;
         // The table's order carries its windows where it is one level, unique, every row its own
         // peer: its key's column, NOT NULL, or holding at most one NULL, last.
         let along = match (order.unique, order.levels.as_slice()) {
@@ -1131,6 +2029,16 @@ impl Snail {
                     .collect()
             })
             .unwrap_or_default();
+        // A strand the question's windows read along, a partition at a time, where its pages are
+        // fewer than the table's own order's with the sort it saves; the rows of each block in
+        // their place among its sorted rows.
+        let priced = (self.touched(), self.pages_held());
+        let strand = match strands::of_step(q, table, &stored) {
+            Some(s) if self.strand_wins(&base, table, s.0, Some(&order.name))? => Some(s),
+            _ => None,
+        };
+        let priced = (self.touched() - priced.0, self.pages_held() - priced.1);
+        let along = along.filter(|_| strand.is_none());
         let mut stream = pipeline::Stream::new(
             q,
             &table.name,
@@ -1142,20 +2050,50 @@ impl Snail {
             table.release,
             pipeline::Casings::of_table(table, &self.catalog.collations),
         )?;
+        if stream.holds_steps() {
+            drop(stream);
+            return relations::answer(self, q, params);
+        }
+        if let Some((_, _, led)) = &strand {
+            stream.along(*led);
+        }
+        if strands::backward(q, table) {
+            stream.backward();
+        }
+        let sorted_at = strand.as_ref().map(|(_, at, _)| at.clone());
         // Each block's rows go to the pipeline as the scan reads them, in the order.
+        let most = std::cell::Cell::new(None);
+        let mut told = false;
         let mut blocks = Blocks {
             table,
             q: &base,
             answer: Answer::new(&base.select),
+            most: Some(&most),
             feed: |batch: RecordBatch| {
+                if !told {
+                    told = true;
+                    if let Some(n) = most.get() {
+                        stream.expect_rows(n);
+                    }
+                }
                 let mut rel = pipeline::relation_of(&batch)?;
                 if let Some(c) = along {
                     pipeline::in_order(&mut rel, c)?;
                 }
+                if let Some(at) = &sorted_at {
+                    pipeline::in_place(&mut rel.rows, at)?;
+                }
                 stream.feed(rel)
             },
         };
-        let (mut round, _, _) = self.scan_one(&base, Some(&order.name), &mut blocks)?;
+        let read_along = match &strand {
+            Some((o, _, _)) => &table.orders[*o].name,
+            None => &order.name,
+        };
+        let (mut round, _, _) = self.scan_one(&base, Some(read_along), None, &mut blocks)?;
+        round.directory_pages += priced.0;
+        round.directory_pages_predicted += priced.0;
+        round.directory_pages_held += priced.1;
         drop(blocks);
         round.rows_held = stream.most_held() as u64;
         let out = stream.finish()?;
@@ -1165,13 +2103,51 @@ impl Snail {
     }
 
     fn ask_one(&self, q: &Question, order: Option<&str>) -> Result<(RecordBatch, Round)> {
+        self.ask_one_kept(q, order, None)
+    }
+
+    fn ask_one_kept(
+        &self,
+        q: &Question,
+        order: Option<&str>,
+        kept: Option<&KeySet>,
+    ) -> Result<(RecordBatch, Round)> {
         let table = &self.catalog.tables[q.sides[0].table];
         let mut answer = Answer::new(&q.select).typed(&[table]);
-        let (mut round, counted, months) = self.scan_one(q, order, &mut answer)?;
+        let (mut round, counted, months) = self.scan_one(q, order, kept, &mut answer)?;
         answer.counted(counted, &months, q.select.countable());
         let batch = answer.finish(&[table], &q.select, &q.order)?;
         round.rows = batch.num_rows() as u64;
         Ok((batch, round))
+    }
+
+    /// A question of rows on one table, kept to the keys `kept` holds where it is given them: the
+    /// round along the order whose pages are fewest, those keys known before it is priced, its rows
+    /// handed to `each` a block at a time as they are read.
+    pub(super) fn read_blocks(
+        &self,
+        q: &Question,
+        order: Option<&str>,
+        kept: Option<&KeySet>,
+        most: &std::cell::Cell<Option<u64>>,
+        each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+    ) -> Result<Round> {
+        let table = &self.catalog.tables[q.sides[0].table];
+        let mut rows = 0u64;
+        let mut blocks = Blocks {
+            table,
+            q,
+            answer: Answer::new(&q.select).typed(&[table]),
+            most: Some(most),
+            feed: |batch: RecordBatch| {
+                rows += batch.num_rows() as u64;
+                each(pipeline::relation_of(&batch)?.rows)
+            },
+        };
+        let (mut round, _, _) = self.scan_one(q, order, kept, &mut blocks)?;
+        drop(blocks);
+        round.rows = rows;
+        Ok(round)
     }
 
     /// A question on one table read along an order into a sink: the round, and what the directory
@@ -1180,6 +2156,7 @@ impl Snail {
         &self,
         q: &Question,
         order: Option<&str>,
+        kept: Option<&KeySet>,
         sink: &mut dyn Sink,
     ) -> Result<(Round, u64, [u64; 12])> {
         let table = &self.catalog.tables[q.sides[0].table];
@@ -1192,19 +2169,142 @@ impl Snail {
             table,
             side: &q.sides[0],
             columns: columns.iter().map(|c| c.0).collect(),
-            countable: q.select.countable(),
-            keys: None,
+            countable: q.select.countable().filter(|_| kept.is_none()),
+            keys: kept,
         };
         let (before, held_before) = (self.touched(), self.pages_held());
-        let part = self.part(&want, order)?;
+        // A sample is drawn from the table read whole along its order, before anything is kept.
+        if let Some(sample) = &q.sample {
+            if kept.is_some() || !q.sides[0].is_whole() {
+                return Err(Error::new("a sample is drawn from a whole table"));
+            }
+            let mut part = self.part(&want, None)?;
+            self.keep_drawn(&mut part.plan, sample, &want)?;
+            return self.scan_part(&want, &columns, part, sink, before, held_before);
+        }
+        // An OR of keys of the table's own order: each key read by a walk of its own.
+        let own = table.orders.iter().find(|o| o.table_order);
+        if let (None, Some(own)) = (kept, own.filter(|o| order.is_none_or(|n| n == o.name))) {
+            if let Some(each) = question::by_points(table, want.side) {
+                return self.scan_points(&want, &columns, &own.name, each, sink);
+            }
+        }
+        let along = match kept {
+            None => self.along_elements(q, &want, order)?,
+            Some(_) => Along::Not,
+        };
+        let part = match along {
+            Along::Not => self.part(&want, order)?,
+            Along::Table(part) => part,
+            Along::Count(asked) => return self.scan_one(&asked, None, None, sink),
+            Along::Strands(chosen) => {
+                let (keys, mut strands, _held) = self.keys_of(table, &chosen)?;
+                let want = Want {
+                    table,
+                    side: want.side,
+                    columns: want.columns,
+                    countable: want.countable.filter(|_| keys.is_none()),
+                    keys: keys.as_ref(),
+                };
+                let (before, held_before) = (self.touched(), self.pages_held());
+                let part = self.part(&want, None)?;
+                let (r, counted, months) =
+                    self.scan_part(&want, &columns, part, sink, before, held_before)?;
+                strands.add_table(&r, &r.order);
+                strands.served = r.served.clone();
+                strands.rows_walked += r.rows_walked;
+                strands.rows_taken += r.rows_taken;
+                strands.reads.push(r);
+                return Ok((strands, counted, months));
+            }
+        };
+        self.scan_part(&want, &columns, part, sink, before, held_before)
+    }
+
+    /// A table read a key at a time along its own order, each key's side read by a walk of its own,
+    /// in the order's order, into one sink: the rounds summed, and what the directories counted.
+    fn scan_points(
+        &self,
+        want: &Want,
+        columns: &[(usize, bool)],
+        order: &str,
+        each: Vec<question::Side>,
+        sink: &mut dyn Sink,
+    ) -> Result<(Round, u64, [u64; 12])> {
+        // Each key holds one row at most.
+        sink.rows_most(each.len() as u64);
+        let mut sink = Told(sink);
+        let mut total: Option<Round> = None;
+        let (mut counted, mut months) = (0, [0u64; 12]);
+        for side in &each {
+            let want = Want {
+                table: want.table,
+                side,
+                columns: want.columns.clone(),
+                countable: want.countable,
+                keys: want.keys,
+            };
+            let (before, held_before) = (self.touched(), self.pages_held());
+            let part = self.part(&want, Some(order))?;
+            let (r, c, m) = self.scan_part(&want, columns, part, &mut sink, before, held_before)?;
+            counted += c;
+            months.iter_mut().zip(m).for_each(|(x, y)| *x += y);
+            match &mut total {
+                None => total = Some(r),
+                Some(t) => {
+                    t.add_table(&r, "");
+                    t.order = r.order;
+                    t.rows_walked += r.rows_walked;
+                    t.rows_taken += r.rows_taken;
+                }
+            }
+        }
+        Ok((total.unwrap_or_default(), counted, months))
+    }
+
+    /// A table's read along the order priced: the round, and what the directory counted, in all and
+    /// by month.
+    fn scan_part(
+        &self,
+        want: &Want,
+        columns: &[(usize, bool)],
+        part: Part,
+        sink: &mut dyn Sink,
+        before: u64,
+        held_before: u64,
+    ) -> Result<(Round, u64, [u64; 12])> {
+        let table = want.table;
+        self.mark_read(want.side.table, &part.plan.walk)?;
         let directory_pages = self.touched() - before;
         let directory_pages_held = self.pages_held() - held_before;
-        let column_pages_held = self.reader.keep_for_round(part.plan.disk_pages());
+        self.keep_held(&part.plan, want)?;
         let mid = self.reader.pages_read();
         let (walked, taken) = (self.walked.get(), self.taken.get());
-        self.read_plan(&part.plan, &want, &columns, sink)?;
-        let column_pages_read = self.reader.pages_read() - mid;
+        sink.rows_most(part.rows.1);
+        let read = self.read_plan(&part.plan, want, columns, sink);
+        self.reader.read_done();
+        let maps = part.plan.maps_read();
+        let column_pages_read = self.reader.pages_read() - mid - maps.file;
+        let column_pages_held = part.plan.held_read();
+        let directory_pages_predicted = directory_pages + part.plan.map_pages;
+        let directory_pages = directory_pages + maps.touched;
+        let directory_pages_held = directory_pages_held + maps.held;
         let w = &part.plan.walk;
+        if let Err(e) = read {
+            if join::past_the_room(&e) {
+                join::stop_with(Round {
+                    order: table.orders[w.order].name.clone(),
+                    directory_pages,
+                    directory_pages_held,
+                    directory_pages_predicted: directory_pages,
+                    column_pages_predicted: column_pages_read,
+                    column_pages_held,
+                    column_pages_read,
+                    ..Default::default()
+                });
+            }
+            return Err(e);
+        }
         let round = Round {
             order: table.orders[w.order].name.clone(),
             served: part.served.clone(),
@@ -1212,6 +2312,7 @@ impl Snail {
             pages_at_start: 0,
             directory_pages,
             directory_pages_held,
+            directory_pages_predicted,
             column_pages_top_low: w.top.0,
             column_pages_top_high: w.top.1,
             column_pages_low: w.low,
@@ -1231,6 +2332,7 @@ impl Snail {
             rows_walked: self.walked.get() - walked,
             rows_taken: self.taken.get() - taken,
             snails: Vec::new(),
+            ..Default::default()
         };
         Ok((round, w.counted, w.counted_months))
     }
@@ -1252,10 +2354,25 @@ impl Snail {
             }
             Ok(())
         };
-        mark(self.root.catalog, 1)?;
-        // Where the sequences stand, once one has handed out a value.
-        if self.root.sequences.bytes > 0 {
-            mark(self.root.sequences, 1)?;
+        if self.root.cut.is_some() {
+            // The pages of the lists the root cut: the tables', the catalog's and the sequences'.
+            for e in self.reader.listed_pages(&self.root)? {
+                mark(e, 1)?;
+            }
+        } else {
+            mark(self.root.catalog, 1)?;
+            // Where the sequences stand, once one has handed out a value.
+            if self.root.sequences.bytes > 0 {
+                mark(self.root.sequences, 1)?;
+            }
+        }
+        // The serializable transactions' records, while a round older than their commits runs.
+        if self.root.serial.bytes > 0 {
+            mark(self.root.serial, 1)?;
+        }
+        // The record of the statements whose OIDs depart from the catalog's text's order.
+        if self.root.oids.bytes > 0 {
+            mark(self.root.oids, 1)?;
         }
         // The roots each decision across snails carries.
         for d in &self.root.decided {
@@ -1279,7 +2396,7 @@ impl Snail {
                     let mut below = Vec::new();
                     for e in &level {
                         mark(e.child, 1)?;
-                        below.extend(decode_page(&self.reader.read_extent(e.child)?, &head)?);
+                        below.extend(decode_page(&self.reader.read_extent(e.child)?, &head, e.bound())?);
                     }
                     level = below;
                 }
@@ -1316,10 +2433,7 @@ impl Snail {
         }
         let (runs, spent) = if self.root.free.bytes > 0 {
             mark(self.root.free, 1)?;
-            crate::file::decode_free(
-                &self.reader.read_extent(self.root.free)?,
-                self.reader.format(),
-            )?
+            crate::file::decode_free(&self.reader.read_extent(self.root.free)?)?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -1368,16 +2482,22 @@ impl Snail {
                 for _ in 1..head.height {
                     let mut below = Vec::new();
                     for e in &level {
-                        below.extend(decode_page(&self.reader.read_extent(e.child)?, &head)?);
+                        below.extend(decode_page(&self.reader.read_extent(e.child)?, &head, e.bound())?);
                     }
                     level = below;
                 }
                 let sublevels = Sublevels::new(order, table, &head.level_text);
                 for (bi, b) in level.iter().enumerate() {
-                    let place: Vec<i64> = (0..b.depth as usize)
-                        .map(|r| sublevels.value(&b.first, r))
-                        .collect();
                     let map = read_map(&self.reader, b, &head.level_text)?;
+                    // The block's first key, as its first page names it: an entry may keep only the
+                    // separator below it.
+                    let first = map
+                        .columns
+                        .first()
+                        .and_then(|c| c.pages.first())
+                        .map_or(&b.first, |p| &p.first);
+                    let mut place = sublevels.all(first);
+                    place.truncate(b.depth as usize);
                     let (map_run, _) = b.map_run();
                     for (s, (c, leaf)) in order.leaves(table).iter().enumerate() {
                         let cp = &map.columns[s];
@@ -1387,12 +2507,12 @@ impl Snail {
                             block: bi as u64,
                             depth: b.depth as u64,
                             place: format!("{:?}", place),
-                            first: shown(&b.first),
-                            last: shown(&b.last),
+                            first: shown(first),
+                            last: shown(&walk::narrowed(b, order, table).1),
                             rows: b.rows as u64,
                             map_pages: map_run.pages(),
                             column: leaf.name(&table.columns[*c].name),
-                            k: head.units[s] as u64,
+                            k: if cp.unit != 0 { cp.unit } else { head.units[s] } as u64,
                             dictionary_pages: cp.dictionary.map_or(0, Extent::pages),
                             data_pages: cp.pages.len() as u64,
                             disk_pages: cp.dictionary.map_or(0, Extent::pages)
@@ -1434,10 +2554,18 @@ struct Blocks<'a, F: FnMut(RecordBatch) -> Result<()>> {
     table: &'a Table,
     q: &'a Question,
     answer: Answer,
+    /// Told the rows the counts say the round may give, before its first block.
+    most: Option<&'a std::cell::Cell<Option<u64>>>,
     feed: F,
 }
 
 impl<F: FnMut(RecordBatch) -> Result<()>> Sink for Blocks<'_, F> {
+    fn rows_most(&mut self, n: u64) {
+        if let Some(m) = self.most {
+            m.set(Some(n));
+        }
+    }
+
     fn dictionaries(&mut self, dicts: &[Dict]) {
         self.answer.dictionaries(dicts);
     }
@@ -1454,6 +2582,40 @@ impl<F: FnMut(RecordBatch) -> Result<()>> Sink for Blocks<'_, F> {
         );
         let batch = done.finish(&[self.table], &self.q.select, &self.q.order)?;
         (self.feed)(batch)
+    }
+}
+
+/// A sink read by several walks, already told the rows they may give in all.
+struct Told<'a>(&'a mut dyn Sink);
+
+impl Sink for Told<'_> {
+    fn dictionaries(&mut self, dicts: &[Dict]) {
+        self.0.dictionaries(dicts);
+    }
+
+    fn lead(&self) -> usize {
+        self.0.lead()
+    }
+
+    fn admits(&mut self, lead: &[Cell]) -> bool {
+        self.0.admits(lead)
+    }
+
+    fn row(&mut self, cells: &[Cell]) {
+        self.0.row(cells);
+    }
+
+    fn run(
+        &mut self,
+        outs: &[(bool, bool, usize, &crate::values::Values)],
+        from: usize,
+        to: usize,
+    ) -> bool {
+        self.0.run(outs, from, to)
+    }
+
+    fn block_end(&mut self) -> Result<()> {
+        self.0.block_end()
     }
 }
 
@@ -1474,7 +2636,10 @@ pub struct BlockRow {
     pub block: u64,
     pub depth: u64,
     pub place: String,
+    /// The block's first key.
     pub first: String,
+    /// Its last key; where its order keeps one separator between blocks, the greatest key the
+    /// separator above it leaves it.
     pub last: String,
     pub rows: u64,
     pub map_pages: u64,

@@ -71,6 +71,8 @@ pub(super) fn typed(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Op
     let no_form = || Err(super::typed::no_form(name, args));
     Ok(Some(match name {
         "string_to_array" | "parse_ident" => text_array,
+        "string_to_table" if (2..=3).contains(&args.len()) => Some(ColumnType::Text(None)),
+        "oidvectortypes" if args.len() == 1 => Some(ColumnType::Text(None)),
         "acldefault" => Some(aclitem_array()),
         "aclexplode" | "pg_options_to_table" => record(name),
         "generate_subscripts"
@@ -89,16 +91,74 @@ pub(super) fn typed(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Op
             Some(ColumnType::Text(None))
         }
         "array_fill" => first.map(array_of),
-        "array_remove" | "array_replace" | "array_reverse" | "array_sort" | "trim_array"
-        | "array_shuffle" | "array_sample"
+        // A vector's is its elements' array's, as anycompatiblearray finds it.
+        "array_remove" | "array_replace" if array.is_some() || first.is_none() => {
+            array.map(crate::composed::array_type)
+        }
+        "array_reverse" | "array_sort" | "trim_array" | "array_shuffle" | "array_sample"
             if array.is_some() || first.is_none() =>
         {
             array
         }
+        // An element put after or before an array, or two arrays joined: the array of the common
+        // type of the elements, as anycompatiblearray and anycompatible find it.
+        "array_append" | "array_prepend" | "array_cat" if args.len() == 2 => {
+            let (whole, other) = match name {
+                "array_prepend" => (args[1], args[0]),
+                _ => (args[0], args[1]),
+            };
+            let elements = |t: Option<ColumnType>| match t {
+                None => Ok(None),
+                Some(t) => element_of(t).map(Some).ok_or(()),
+            };
+            let Ok(of_whole) = elements(whole) else {
+                return no_form();
+            };
+            let of_other = match name {
+                "array_cat" => match elements(other) {
+                    Ok(e) => e,
+                    Err(()) => return no_form(),
+                },
+                _ => other,
+            };
+            match super::typed::common_type(&[of_whole, of_other], name) {
+                Ok(t) => Some(array_of(t)),
+                Err(_) => return no_form(),
+            }
+        }
+        "array_append" | "array_prepend" | "array_cat" => return no_form(),
         "width_bucket" if args.len() == 2 => int4,
         _ if is_array_function(name) => return no_form(),
         _ => return Ok(None),
     }))
+}
+
+fn oidvector() -> ColumnType {
+    crate::composed::built_in("oidvector").expect("oidvector is built in")
+}
+
+/// `oidvectortypes`: each OID's type named as `format_type` names it, 0 `-`, an OID the release's
+/// catalog does not name `???`.
+fn oid_types(item: &Item, release: u8) -> String {
+    let Item::Array { elements, .. } = item else {
+        return String::new();
+    };
+    elements
+        .iter()
+        .map(|e| match e {
+            Item::Scalar(Datum::Int(k)) => {
+                let oid = crate::scalars::unsigned_of(*k, 32) as u32;
+                let text = crate::regs::reg_text(crate::regs::RegKind::Type, oid, release);
+                if oid != 0 && text == oid.to_string() {
+                    "???".to_string()
+                } else {
+                    text
+                }
+            }
+            _ => String::new(),
+        })
+        .collect::<Vec<String>>()
+        .join(", ")
 }
 
 /// A draw of a uniform integer below `bound`, from the machine's own random source.
@@ -261,10 +321,18 @@ pub(super) fn arrays(
                 a::acldefault(kind.bytes().next().unwrap_or(0), owner)?,
             )
         }
-        ("oidvectortypes", _) => {
-            return Err(Error::new(format!(
-                "{name}: oidvector is not a type the snail holds"
-            )))
+        ("oidvectortypes", [(v, _)]) => {
+            let v = match v {
+                Value::Text(s) => super::pipeline::composed_value(oidvector(), s)?,
+                v => v.clone(),
+            };
+            match (&v, v.is_null()) {
+                (_, true) => Value::Null,
+                (Value::Composed(ty, c), _) if *ty == oidvector() => {
+                    Value::Text(oid_types(&c.item, super::handed::release_held()))
+                }
+                _ => return Err(no_such(name, std::slice::from_ref(&v))),
+            }
         }
         ("array_fill", [(v, q), (d, _)]) | ("array_fill", [(v, q), (d, _), _]) => {
             // The element's type is the step's, a NULL's too; an untyped literal has none.
@@ -330,10 +398,14 @@ pub(super) fn arrays(
                     super::typed::array_of(ColumnType::Int4),
                     a::positions(elem, item, &element(1)?)?,
                 ),
-                ("array_remove", 2) => out(ty, a::remove(elem, item, &element(1)?)?),
-                ("array_replace", 3) => {
-                    out(ty, a::replace(elem, item, &element(1)?, &element(2)?)?)
-                }
+                ("array_remove", 2) => out(
+                    crate::composed::array_type(ty),
+                    a::remove(elem, item, &element(1)?)?,
+                ),
+                ("array_replace", 3) => out(
+                    crate::composed::array_type(ty),
+                    a::replace(elem, item, &element(1)?, &element(2)?)?,
+                ),
                 ("array_reverse", 1) => out(ty, a::reverse(item)),
                 ("array_sort", 1..=3) => {
                     let descending = match values.get(1) {
@@ -383,6 +455,20 @@ pub(super) fn sets(name: &str, args: &[Value]) -> Result<Option<Vec<Value>>> {
             .collect()
     };
     Ok(Some(match (name, args) {
+        // string_to_array's elements, one a row; none of a NULL string.
+        ("string_to_table", [s, d]) | ("string_to_table", [s, d, _]) => {
+            let Some(s) = text(s) else {
+                return Ok(Some(Vec::new()));
+            };
+            let null = args.get(2).and_then(text);
+            match crate::arrays::string_to_array(&s, text(d).as_deref(), null.as_deref()) {
+                Item::Array { elements, .. } => elements
+                    .iter()
+                    .map(|e| super::pipeline::part_value(ColumnType::Text(None), e))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
         ("generate_subscripts", [a, d]) | ("generate_subscripts", [a, d, _]) => {
             let Some((_, _, item)) = array_arg(name, a)? else {
                 return Ok(Some(Vec::new()));

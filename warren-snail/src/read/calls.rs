@@ -8,133 +8,18 @@ use crate::catalog::ColumnType;
 use crate::numeric::Numeric;
 use crate::{Error, Result};
 
-extern "C" {
-    fn sin(x: f64) -> f64;
-    fn cos(x: f64) -> f64;
-    fn tan(x: f64) -> f64;
-    fn asin(x: f64) -> f64;
-    fn acos(x: f64) -> f64;
-    fn atan(x: f64) -> f64;
-    fn atan2(y: f64, x: f64) -> f64;
-    fn sinh(x: f64) -> f64;
-    fn cosh(x: f64) -> f64;
-    fn tanh(x: f64) -> f64;
-    fn asinh(x: f64) -> f64;
-    fn acosh(x: f64) -> f64;
-    fn atanh(x: f64) -> f64;
-    fn exp(x: f64) -> f64;
-    fn log(x: f64) -> f64;
-    fn log10(x: f64) -> f64;
-    fn cbrt(x: f64) -> f64;
-    fn pow(x: f64, y: f64) -> f64;
-    fn erf(x: f64) -> f64;
-    fn erfc(x: f64) -> f64;
-    fn tgamma(x: f64) -> f64;
-    fn lgamma(x: f64) -> f64;
-}
-
-type F1 = unsafe extern "C" fn(f64) -> f64;
-type F2 = unsafe extern "C" fn(f64, f64) -> f64;
-
-/// The C library's functions of a double that PostgreSQL calls, as the machine's libm defines them:
-/// looked up in it by name, since the toolchain links copies of its own under some of those names;
-/// where the machine has no libm.so.6, the copies linked.
-struct Libm {
-    sin: F1,
-    cos: F1,
-    tan: F1,
-    asin: F1,
-    acos: F1,
-    atan: F1,
-    atan2: F2,
-    sinh: F1,
-    cosh: F1,
-    tanh: F1,
-    asinh: F1,
-    acosh: F1,
-    atanh: F1,
-    exp: F1,
-    log: F1,
-    log10: F1,
-    cbrt: F1,
-    pow: F2,
-    erf: F1,
-    erfc: F1,
-    tgamma: F1,
-    lgamma: F1,
-}
-
-fn libm() -> &'static Libm {
-    static LIBM: std::sync::OnceLock<Libm> = std::sync::OnceLock::new();
-    LIBM.get_or_init(|| {
-        // SAFETY: dlopen reads the NUL-terminated name; the library stays open for the program.
-        let h = unsafe { libc::dlopen(c"libm.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        let found = |name: &std::ffi::CStr| -> *mut libc::c_void {
-            if h.is_null() {
-                return std::ptr::null_mut();
-            }
-            // SAFETY: the handle is open and the name NUL-terminated.
-            unsafe { libc::dlsym(h, name.as_ptr()) }
-        };
-        let f1 = |name: &std::ffi::CStr, linked: F1| -> F1 {
-            let p = found(name);
-            // SAFETY: libm's function of that name takes a double and returns one.
-            if p.is_null() {
-                linked
-            } else {
-                unsafe { std::mem::transmute::<*mut libc::c_void, F1>(p) }
-            }
-        };
-        let f2 = |name: &std::ffi::CStr, linked: F2| -> F2 {
-            let p = found(name);
-            // SAFETY: libm's function of that name takes two doubles and returns one.
-            if p.is_null() {
-                linked
-            } else {
-                unsafe { std::mem::transmute::<*mut libc::c_void, F2>(p) }
-            }
-        };
-        Libm {
-            sin: f1(c"sin", sin),
-            cos: f1(c"cos", cos),
-            tan: f1(c"tan", tan),
-            asin: f1(c"asin", asin),
-            acos: f1(c"acos", acos),
-            atan: f1(c"atan", atan),
-            atan2: f2(c"atan2", atan2),
-            sinh: f1(c"sinh", sinh),
-            cosh: f1(c"cosh", cosh),
-            tanh: f1(c"tanh", tanh),
-            asinh: f1(c"asinh", asinh),
-            acosh: f1(c"acosh", acosh),
-            atanh: f1(c"atanh", atanh),
-            exp: f1(c"exp", exp),
-            log: f1(c"log", log),
-            log10: f1(c"log10", log10),
-            cbrt: f1(c"cbrt", cbrt),
-            pow: f2(c"pow", pow),
-            erf: f1(c"erf", erf),
-            erfc: f1(c"erfc", erfc),
-            tgamma: f1(c"tgamma", tgamma),
-            lgamma: f1(c"lgamma", lgamma),
-        }
-    })
-}
+use crate::sys::libm::{libm, Fn1};
 
 /// A function of the C library called with errno cleared: its result, and errno after it.
 fn errno_of(f: impl FnOnce() -> f64) -> (f64, i32) {
-    // SAFETY: errno is the calling thread's own; the functions read only their arguments.
-    unsafe {
-        *libc::__errno_location() = 0;
-        let r = f();
-        (r, *libc::__errno_location())
-    }
+    errno::set_errno(errno::Errno(0));
+    let r = f();
+    (r, errno::errno().0)
 }
 
 /// A function of the C library over one double, which reads only its argument.
-fn c1(f: unsafe extern "C" fn(f64) -> f64, x: f64) -> f64 {
-    // SAFETY: the function reads only its argument.
-    unsafe { f(x) }
+fn c1(f: Fn1, x: f64) -> f64 {
+    f.call(x)
 }
 
 fn overflow() -> Error {
@@ -499,9 +384,9 @@ fn degrees() -> &'static Degrees {
         let mut d = Degrees {
             sin_30: c1(libm().sin, std::hint::black_box(30.0) * RADIANS_PER_DEGREE),
             one_minus_cos_60: 1.0 - c1(libm().cos, std::hint::black_box(60.0) * RADIANS_PER_DEGREE),
-            asin_0_5: c1(libm().asin, std::hint::black_box(0.5)),
-            acos_0_5: c1(libm().acos, std::hint::black_box(0.5)),
-            atan_1_0: c1(libm().atan, std::hint::black_box(1.0)),
+            asin_0_5: std::hint::black_box(0.5f64).asin(),
+            acos_0_5: std::hint::black_box(0.5f64).acos(),
+            atan_1_0: std::hint::black_box(1.0f64).atan(),
             tan_45: 0.0,
             cot_45: 0.0,
         };
@@ -514,17 +399,17 @@ fn degrees() -> &'static Degrees {
 
 fn asind_q1(d: &Degrees, x: f64) -> f64 {
     if x <= 0.5 {
-        (c1(libm().asin, x) / d.asin_0_5) * 30.0
+        (x.asin() / d.asin_0_5) * 30.0
     } else {
-        90.0 - (c1(libm().acos, x) / d.acos_0_5) * 60.0
+        90.0 - (x.acos() / d.acos_0_5) * 60.0
     }
 }
 
 fn acosd_q1(d: &Degrees, x: f64) -> f64 {
     if x <= 0.5 {
-        90.0 - (c1(libm().asin, x) / d.asin_0_5) * 30.0
+        90.0 - (x.asin() / d.asin_0_5) * 30.0
     } else {
-        (c1(libm().acos, x) / d.acos_0_5) * 60.0
+        (x.acos() / d.acos_0_5) * 60.0
     }
 }
 
@@ -650,8 +535,7 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
                     0.0
                 }
             } else {
-                // SAFETY: exp reads only its argument.
-                let (r, errno) = errno_of(|| unsafe { (libm().exp)(x) });
+                let (r, errno) = errno_of(|| libm().exp.call(x));
                 if errno == libc::ERANGE {
                     return Err(if r != 0.0 { overflow() } else { underflow() });
                 }
@@ -672,9 +556,9 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
                 return Err(Error::new("cannot take logarithm of a negative number"));
             }
             let r = if matches!(name, "ln" | "dlog1") {
-                c1(libm().log, x)
+                x.ln()
             } else {
-                c1(libm().log10, x)
+                x.log10()
             };
             if r.is_infinite() && !x.is_infinite() {
                 return Err(overflow());
@@ -692,23 +576,22 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
                 return Err(out_of_range());
             }
             finite_result(if name == "acos" {
-                c1(libm().acos, x)
+                x.acos()
             } else {
-                c1(libm().asin, x)
+                x.asin()
             })?
         }
         ("atan", [_]) => {
             if x.is_nan() {
                 return Ok(nan);
             }
-            finite_result(c1(libm().atan, x))?
+            finite_result(x.atan())?
         }
         ("atan2", [y, x]) => {
             if x.is_nan() || y.is_nan() {
                 return Ok(nan);
             }
-            // SAFETY: atan2 reads only its arguments.
-            finite_result(unsafe { (libm().atan2)(*y, *x) })?
+            finite_result(y.atan2(*x))?
         }
         ("cos" | "sin" | "tan" | "cot", [_]) => {
             if x.is_nan() {
@@ -719,8 +602,7 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
                 "sin" => libm().sin,
                 _ => libm().tan,
             };
-            // SAFETY: the function reads only its argument.
-            let (r, errno) = errno_of(|| unsafe { f(x) });
+            let (r, errno) = errno_of(|| f.call(x));
             if errno != 0 || x.is_infinite() {
                 return Err(out_of_range());
             }
@@ -750,15 +632,14 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
                 return Ok(nan);
             }
             let d = degrees();
-            finite_result((c1(libm().atan, x) / d.atan_1_0) * 45.0)?
+            finite_result((x.atan() / d.atan_1_0) * 45.0)?
         }
         ("atan2d", [y, x]) => {
             if x.is_nan() || y.is_nan() {
                 return Ok(nan);
             }
             let d = degrees();
-            // SAFETY: atan2 reads only its arguments.
-            finite_result((unsafe { (libm().atan2)(*y, *x) } / d.atan_1_0) * 45.0)?
+            finite_result((y.atan2(*x) / d.atan_1_0) * 45.0)?
         }
         ("sind" | "cosd" | "tand" | "cotd", [_]) => {
             if x.is_nan() {
@@ -790,8 +671,7 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
         ("degrees", [_]) => checked_div(x, RADIANS_PER_DEGREE)?,
         ("radians", [_]) => checked_mul(x, RADIANS_PER_DEGREE)?,
         ("sinh", [_]) => {
-            // SAFETY: sinh reads only its argument.
-            let (r, errno) = errno_of(|| unsafe { (libm().sinh)(x) });
+            let (r, errno) = errno_of(|| libm().sinh.call(x));
             if errno == libc::ERANGE {
                 if x < 0.0 {
                     f64::NEG_INFINITY
@@ -803,8 +683,7 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
             }
         }
         ("cosh", [_]) => {
-            // SAFETY: cosh reads only its argument.
-            let (r, errno) = errno_of(|| unsafe { (libm().cosh)(x) });
+            let (r, errno) = errno_of(|| libm().cosh.call(x));
             let r = if errno == libc::ERANGE {
                 f64::INFINITY
             } else {
@@ -815,13 +694,13 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
             }
             r
         }
-        ("tanh", [_]) => finite_result(c1(libm().tanh, x))?,
-        ("asinh", [_]) => c1(libm().asinh, x),
+        ("tanh", [_]) => finite_result(x.tanh())?,
+        ("asinh", [_]) => x.asinh(),
         ("acosh", [_]) => {
             if x < 1.0 {
                 return Err(out_of_range());
             }
-            c1(libm().acosh, x)
+            x.acosh()
         }
         ("atanh", [_]) => {
             if x < -1.0 || x > 1.0 {
@@ -846,8 +725,7 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
                 }
                 x
             } else {
-                // SAFETY: tgamma reads only its argument.
-                let (r, errno) = errno_of(|| unsafe { (libm().tgamma)(x) });
+                let (r, errno) = errno_of(|| libm().tgamma.call(x));
                 if errno != 0 || r.is_infinite() || r.is_nan() {
                     return Err(if r != 0.0 { overflow() } else { underflow() });
                 }
@@ -858,8 +736,7 @@ fn doubles(name: &str, args: &[Value]) -> Result<f64> {
             }
         }
         ("lgamma", [_]) => {
-            // SAFETY: lgamma reads only its argument.
-            let (r, errno) = errno_of(|| unsafe { (libm().lgamma)(x) });
+            let (r, errno) = errno_of(|| libm().lgamma.call(x));
             if errno == libc::ERANGE || (r.is_infinite() && !x.is_infinite()) {
                 return Err(overflow());
             }
@@ -934,8 +811,7 @@ fn dpow(x: f64, y: f64) -> Result<f64> {
             }
         });
     }
-    // SAFETY: pow reads only its arguments.
-    let (r, errno) = errno_of(|| unsafe { (libm().pow)(x, y) });
+    let (r, errno) = errno_of(|| libm().pow.call(x, y));
     if errno == libc::EDOM || r.is_nan() {
         if x == 0.0 {
             return Ok(0.0);
@@ -1103,19 +979,22 @@ fn timestamptz(t: i64) -> Value {
     Value::Scalar(ColumnType::Timestamptz, t)
 }
 
-/// The machine's clock as PostgreSQL's timeofday writes it, under UTC.
-fn timeofday(micros: i64) -> String {
+/// The machine's clock as PostgreSQL's timeofday writes it, on the statement zone's clock with the
+/// zone's abbreviation.
+fn timeofday(micros: i64) -> Result<String> {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
+    let abbrev = crate::zones::session_abbrev(micros.div_euclid(1_000_000))?;
+    let micros = crate::times::local_of(micros)?.0;
     let (year, month, day, hour, min, sec, usec) = crate::times::civil(micros);
     let days = micros.div_euclid(crate::times::MICROS_PER_DAY);
-    format!(
-        "{} {} {day:02} {hour:02}:{min:02}:{sec:02}.{usec:06} {year} UTC",
+    Ok(format!(
+        "{} {} {day:02} {hour:02}:{min:02}:{sec:02}.{usec:06} {year} {abbrev}",
         DAYS[days.rem_euclid(7) as usize],
         MONTHS[(month - 1) as usize]
-    )
+    ))
 }
 
 /// The value of a function of time over its arguments' values, `now` the statement's clock: `ret`
@@ -1140,22 +1019,45 @@ pub(super) fn time(
             return Ok(Some(timestamptz(crate::scalars::statement_clock())))
         }
         ("clock_timestamp", []) => return Ok(Some(timestamptz(crate::scalars::wall_clock()))),
-        ("timeofday", []) => return Ok(Some(Value::Text(timeofday(crate::scalars::wall_clock())))),
-        ("current_date", []) => {
-            return Ok(Some(Value::Scalar(ColumnType::Date, now.div_euclid(day))))
+        ("timeofday", []) => {
+            return Ok(Some(Value::Text(timeofday(crate::scalars::wall_clock())?)))
         }
-        ("localtimestamp", []) => return Ok(Some(timestamp(now))),
+        // The transaction's clock on the statement zone's.
+        ("current_date", []) => {
+            let local = t::local_of(now)?.0;
+            return Ok(Some(Value::Scalar(ColumnType::Date, local.div_euclid(day))));
+        }
+        ("localtimestamp", []) => return Ok(Some(timestamp(t::local_of(now)?.0))),
         ("localtime", []) => {
             return Ok(Some(Value::Scalar(
                 ColumnType::Time(None),
-                now.rem_euclid(day),
+                t::local_of(now)?.0.rem_euclid(day),
             )))
         }
         ("current_time", []) => {
+            let (local, east) = t::local_of(now)?;
             return Ok(Some(Value::Scalar(
                 ColumnType::Timetz(None),
-                crate::scalars::timetz_key(now.rem_euclid(day), 0),
-            )))
+                crate::scalars::timetz_key(local.rem_euclid(day), -(east as i32)),
+            )));
+        }
+        // With a precision, the same clock rounded to its digits, more than 6 taken as 6.
+        (
+            "current_timestamp" | "localtimestamp" | "current_time" | "localtime",
+            [Value::Int(p)],
+        ) => {
+            let p = (*p).clamp(0, 6) as u32;
+            let (local, east) = t::local_of(now)?;
+            let time = t::round_time(local.rem_euclid(day), p);
+            return Ok(Some(match name {
+                "current_timestamp" => timestamptz(t::round_instant(now, p)?),
+                "localtimestamp" => timestamp(t::round_instant(local, p)?),
+                "localtime" => Value::Scalar(ColumnType::Time(None), time),
+                _ => Value::Scalar(
+                    ColumnType::Timetz(None),
+                    crate::scalars::timetz_key(time, -(east as i32)),
+                ),
+            }));
         }
         _ => {}
     }
@@ -1203,14 +1105,19 @@ pub(super) fn time(
         )?),
         ("age", [a, b]) => {
             let wide = tz(a) || tz(b) || ret.is_none();
-            Value::Interval(t::timestamp_age(
-                instant(a, wide, now)?,
-                instant(b, wide, now)?,
-            )?)
+            let (a, b) = (instant(a, wide, now)?, instant(b, wide, now)?);
+            Value::Interval(match wide {
+                true => t::timestamptz_age(a, b)?,
+                false => t::timestamp_age(a, b)?,
+            })
         }
+        // age(x) is age(current_date, x), the date cast to x's type.
         ("age", [x]) => {
-            let midnight = now.div_euclid(day) * day;
-            Value::Interval(t::timestamp_age(midnight, instant(x, tz(x), now)?)?)
+            let today = t::local_of(now)?.0.div_euclid(day) as i32;
+            Value::Interval(match tz(x) {
+                true => t::timestamptz_age(t::date_timestamptz(today)?, instant(x, true, now)?)?,
+                false => t::timestamp_age(t::date_timestamp(today)?, instant(x, false, now)?)?,
+            })
         }
         ("make_date", [y, m, d]) => {
             let d = t::make_date(int32(y)?, int32(m)?, int32(d)?)?;
@@ -1300,7 +1207,10 @@ pub(super) fn time(
         }
         ("timestamptz", [Value::Scalar(ColumnType::Date, d), Value::Scalar(ty, k)]) => {
             match super::clock::base(*ty) {
-                ColumnType::Time(_) => timestamptz(t::datetime_pl(*d as i32, *k)?),
+                // date + time, a timestamp, cast to a timestamptz on the statement zone's clock.
+                ColumnType::Time(_) => {
+                    timestamptz(t::timestamp_timestamptz(t::datetime_pl(*d as i32, *k)?)?)
+                }
                 ColumnType::Timetz(_) => {
                     let (time, zone) = crate::scalars::timetz_parts(*k);
                     timestamptz(t::datetimetz_pl(*d as i32, time, zone)?)
@@ -1540,7 +1450,7 @@ fn output_text(v: &Value) -> Option<String> {
 }
 
 /// The keywords of PostgreSQL 19's grammar that are not unreserved, which quote_ident quotes.
-fn reserved() -> &'static std::collections::HashSet<&'static str> {
+pub(super) fn reserved() -> &'static std::collections::HashSet<&'static str> {
     static RESERVED: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
         std::sync::OnceLock::new();
     RESERVED.get_or_init(|| include_str!("../keywords.txt").lines().collect())
@@ -1549,7 +1459,7 @@ fn reserved() -> &'static std::collections::HashSet<&'static str> {
 /// A name as PostgreSQL's quote_identifier writes it: bare where it is lower-case letters, digits
 /// and underscores, begun by a letter or underscore, and no keyword but an unreserved one; else in
 /// double quotes, each double quote doubled.
-pub(super) fn quote_ident(s: &str) -> String {
+pub(crate) fn quote_ident(s: &str) -> String {
     let safe = s
         .bytes()
         .next()
@@ -2358,7 +2268,7 @@ pub(super) fn text_array() -> ColumnType {
 }
 
 /// A one-dimensional `text[]` of the elements, from 1.
-fn text_array_of(elements: Vec<Option<String>>) -> Value {
+pub(super) fn text_array_of(elements: Vec<Option<String>>) -> Value {
     use crate::composed::{Compound, Item};
     let ty = text_array();
     let n = elements.len() as i32;

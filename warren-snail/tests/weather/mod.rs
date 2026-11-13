@@ -211,9 +211,13 @@ pub fn snail_bytes(path: &Path) -> u64 {
     total
 }
 
-/// A round read exactly the column pages it predicted, less those it held, and predicted them within
-/// its order's bounds.
+/// A round read exactly the column pages it predicted, less those it held, predicted them within its
+/// order's bounds, and touched the directory pages it predicted.
 pub fn exact(q: &str, round: &Round) {
+    assert_eq!(
+        round.directory_pages, round.directory_pages_predicted,
+        "{q}: {round:?}"
+    );
     assert_eq!(
         round.column_pages_read,
         round.column_pages_predicted - round.column_pages_held,
@@ -485,7 +489,7 @@ pub fn parquet_of(path: &Path) -> (Vec<RecordBatch>, usize) {
 
 /// The wind log: a line's place in the log, its station's code as bytes, and the turn in tenths of
 /// a degree.
-pub const WIND_DDL: &str = "CREATE TABLE weather.wind (seq bigint NOT NULL, station bytea NOT NULL, turn numeric(5,1) NOT NULL, PRIMARY KEY (seq));";
+pub const WIND_DDL: &str = "CREATE SCHEMA weather; CREATE TABLE weather.wind (seq bigint NOT NULL, station bytea NOT NULL, turn numeric(5,1) NOT NULL, PRIMARY KEY (seq));";
 /// The wind, run by run.
 pub const WIND: &str = include_str!("../wind.sql");
 
@@ -658,4 +662,30 @@ pub fn tally(
         *m.entry(key(i)).or_default() += 1;
     }
     m.into_iter().collect()
+}
+
+/// A refusal's words with the HINT 18.6 gives under them: of an operator or a function no form or
+/// several forms of which take its arguments, and of a value no assignment cast takes to its
+/// column. Any other words, and words holding their HINT, as they are.
+pub fn hinted(words: &str) -> String {
+    let operator = |c: char| "+-*/<>=~!@#%^&|`?".contains(c);
+    let hint = if words.contains("\nHINT:") {
+        return words.to_string();
+    } else if let Some(rest) = words.strip_prefix("operator does not exist: ") {
+        match rest.starts_with(operator) {
+            true => "No operator matches the given name and argument type. You might need to add \
+                     an explicit type cast.",
+            false => "No operator matches the given name and argument types. You might need to \
+                      add explicit type casts.",
+        }
+    } else if words.starts_with("operator is not unique: ") {
+        "Could not choose a best candidate operator. You might need to add explicit type casts."
+    } else if words.starts_with("function ") && words.ends_with(" is not unique") {
+        "Could not choose a best candidate function. You might need to add explicit type casts."
+    } else if words.starts_with("column \"") && words.contains(" but expression is of type ") {
+        "You will need to rewrite or cast the expression."
+    } else {
+        return words.to_string();
+    };
+    format!("{words}\nHINT:  {hint}")
 }

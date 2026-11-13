@@ -5,20 +5,32 @@ use super::answer::{same, Answer, Cell, Dict, Text};
 use super::question::{Cond, Countable, OpCond, Side, TextCond};
 use super::{Snail, Wasted};
 use crate::catalog::{ColumnType, Level, Order, Shape, Table};
-use crate::directory::{decode_page, decode_top, Entry, Head, PageMap, Summary};
+use crate::cut::PAGE;
+use crate::directory::{
+    below_least, decode_page, decode_top, map_run_of, past_greatest, Entry, Head, PageMap, Summary,
+    Tail,
+};
 use crate::encode::decode_leaf_with;
 use crate::file::Extent;
+use crate::geo::{GeoKind, Point};
 use crate::places::{level_key, month_of, null_key, KeyValue};
+use crate::plane::Near;
+use crate::room::{HeldIn, Room};
 use crate::values::Values;
 use crate::{Error, Result};
+use std::cell::{Cell as Counted, RefCell};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::rc::Rc;
 
 /// A column's collator, where a library orders its text.
 type Coll = Option<&'static crate::collations::Collator>;
 
 /// Where a scan hands the rows it keeps.
 pub trait Sink {
+    /// The rows the counts say the round may give at most, told before its first.
+    fn rows_most(&mut self, _n: u64) {}
     /// The dictionaries the codes of the rows that follow index, one for each column scanned.
     fn dictionaries(&mut self, dicts: &[Dict]);
     /// How many of the columns scanned, from the first, `admits` looks at.
@@ -54,6 +66,10 @@ impl Sink for Answer {
 
     fn run(&mut self, outs: &[(bool, bool, usize, &Values)], from: usize, to: usize) -> bool {
         Answer::run(self, outs, from, to)
+    }
+
+    fn block_end(&mut self) -> Result<()> {
+        self.within_room()
     }
 }
 
@@ -98,7 +114,7 @@ impl KeySet {
     }
 
     /// Whether some key lies from `first` to `last`, both read on their first `j` values.
-    fn meets(&self, first: &[KeyValue], last: &[KeyValue]) -> bool {
+    fn meets(&self, first: &[KeyValue], last: &[KeyValue], open: bool) -> bool {
         let (mut lo, mut hi) = (0, self.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -108,7 +124,12 @@ impl KeySet {
                 hi = mid;
             }
         }
-        lo < self.len() && self.key(lo) <= last
+        lo < self.len()
+            && if open {
+                self.key(lo) < last
+            } else {
+                self.key(lo) <= last
+            }
     }
 }
 
@@ -119,9 +140,9 @@ enum Status {
     Must,
 }
 
-/// An entry the round reads below, or at the blocks reads the pages of, and what of it is left open.
-struct Open {
-    entry: Entry,
+/// What of an entry the round reads is left open, the same for most entries in a row, which share one.
+#[derive(PartialEq)]
+struct Reading {
     interval_may: bool,
     /// The conditions off the leading levels that the entry's counts leave open.
     rest_may: Vec<usize>,
@@ -133,6 +154,49 @@ struct Open {
     op_may: Vec<usize>,
     /// The columns the round reads under it.
     slots: Vec<usize>,
+}
+
+/// An entry's keys, where the round goes on needing them: above the blocks, and at a block whose pages
+/// are chosen by them or which a writer may prune.
+struct Ends {
+    first: Vec<KeyValue>,
+    last: Vec<KeyValue>,
+    open: bool,
+}
+
+/// The bytes a key holds.
+fn key_bytes(key: &[KeyValue]) -> u64 {
+    let held: usize = key
+        .iter()
+        .map(|v| match v {
+            KeyValue::Text(s) => s.len(),
+            KeyValue::Bytes(b) => b.len(),
+            _ => 0,
+        })
+        .sum();
+    (std::mem::size_of_val(key) + held) as u64
+}
+
+/// An entry the round reads below, or at the blocks reads the pages of.
+struct Open {
+    reading: Rc<Reading>,
+    /// The directory page below it, or at the blocks what it names of the block's page map.
+    child: Extent,
+    rows: u32,
+    /// At the blocks, the disk pages of the columns it reads.
+    pages: u32,
+    /// At the blocks, the share of its rows the conditions off the leading levels cover.
+    share: f64,
+    ends: Option<Box<Ends>>,
+}
+
+impl Open {
+    /// The bytes it holds past its place among the entries left open.
+    fn held_past(&self) -> u64 {
+        self.ends.as_ref().map_or(0, |e| {
+            (std::mem::size_of::<Ends>()) as u64 + key_bytes(&e.first) + key_bytes(&e.last)
+        })
+    }
 }
 
 /// One order, as a round walks down its directory from the top.
@@ -150,6 +214,8 @@ pub struct Walk {
     pub(super) texts: Vec<usize>,
     /// The tests for NULL no level fixes, by their place among the side's.
     nulls: Vec<usize>,
+    /// The key of each BRIN summary its entries keep.
+    summed: Vec<Level>,
     /// How many leading levels are the join's columns another table's keys restrict, or 0.
     keyed: usize,
     /// The entries left open, all on one level.
@@ -173,6 +239,29 @@ pub struct Walk {
     pub high: u64,
     pub top: (u64, u64),
     pub statuses: (u64, u64, u64),
+    /// Whether the round marks what it looks at; each block it looked at, by its first key, that a
+    /// key the question holds belongs with, whether or not it reads a row of it; whether it stopped
+    /// above the blocks anywhere, so that it marks the order whole; and whether its conditions hold
+    /// no row whatever the table holds.
+    marking: bool,
+    pub(super) marks: Vec<Vec<KeyValue>>,
+    pub(super) upper: bool,
+    pub(super) empty: bool,
+    /// Whether the round may prune what it reads, so its blocks' first keys go on being needed.
+    writing: bool,
+    /// What it reads of the entry last left open.
+    reading: Option<Rc<Reading>>,
+    /// The bytes of each leaf under the blocks left open that it reads whole, as their entries give them,
+    /// and each leaf's width where it has one.
+    whole_bytes: Vec<u64>,
+    widths: Vec<Option<u64>>,
+    /// What the entries left open hold, and then the plan, counted in the round's room.
+    held: HeldIn,
+    open_bytes: u64,
+    /// Where it walks a strand nearest first: the point and its box's place in an entry; and how near
+    /// each entry left open may lie.
+    nearest: Option<Nearest>,
+    near: Vec<Near>,
 }
 
 impl Walk {
@@ -200,21 +289,41 @@ impl Walk {
         self.over(k.cmp(self.hi.as_slice()))
     }
 
-    /// `before` and `past`, holding the run's ends alone.
-    fn bounds(&self) -> (impl Fn(&[KeyValue]) -> bool, impl Fn(&[KeyValue]) -> bool) {
-        let (lo, hi, (lo_open, hi_open)) = (self.lo.clone(), self.hi.clone(), self.ends_open);
-        (
-            move |k: &[KeyValue]| match k.cmp(lo.as_slice()) {
-                Ordering::Less => true,
-                Ordering::Equal => lo_open,
-                Ordering::Greater => false,
-            },
-            move |k: &[KeyValue]| match k.cmp(hi.as_slice()) {
-                Ordering::Greater => true,
-                Ordering::Equal => hi_open,
-                Ordering::Less => false,
-            },
-        )
+    /// The one key of the table's own order, a unique one, the walk fixes whole, each of its levels a
+    /// column by `=`: at most one row, which a serializable round marks by itself.
+    pub(super) fn point(&self, order: &Order) -> Option<&[KeyValue]> {
+        Walk::one_key(order, self.m, &self.lo, &self.hi, self.ends_open)
+            .then_some(self.lo.as_slice())
+    }
+
+    /// Whether a run of keys of the leading levels is one key of the table's own order, a unique
+    /// one, fixed whole, each of its levels a column by `=`, none NULL: at most one row.
+    fn one_key(
+        order: &Order,
+        m: usize,
+        lo: &[KeyValue],
+        hi: &[KeyValue],
+        ends_open: (bool, bool),
+    ) -> bool {
+        let whole = order.unique
+            && order.table_order
+            && m == order.levels.len()
+            && order.levels.iter().all(|l| matches!(l, Level::Column(_)))
+            && lo == hi
+            && ends_open == (false, false);
+        whole && !lo.iter().any(KeyValue::is_null)
+    }
+
+    /// Counts what the entries left open hold now in the round's room.
+    fn count_open(&mut self) {
+        let now = (self.open.capacity() * std::mem::size_of::<Open>()) as u64
+            + self.open.iter().map(Open::held_past).sum::<u64>();
+        if now > self.open_bytes {
+            self.held.more(now - self.open_bytes);
+        } else {
+            self.held.less(self.open_bytes - now);
+        }
+        self.open_bytes = now;
     }
 
     /// The directory pages the round reads next, under the entries left open: a directory page each
@@ -225,9 +334,9 @@ impl Walk {
             .iter()
             .flat_map(|o| {
                 let run = if self.level == 1 {
-                    o.entry.map_run().0
+                    map_run_of(o.child).0
                 } else {
-                    o.entry.child
+                    o.child
                 };
                 run.start..run.start + run.pages()
             })
@@ -236,15 +345,244 @@ impl Walk {
     }
 }
 
+/// The run of keys a side's conditions fix the leading levels of an order to, each by IS NULL on its
+/// column, by an equality on it, or by a range, the last level fixed by a range ending the run; and
+/// which conditions fixed them, each read by the walk no further.
+struct Fixed {
+    lo: Vec<KeyValue>,
+    hi: Vec<KeyValue>,
+    ends_open: (bool, bool),
+    used: Vec<bool>,
+    used_texts: Vec<bool>,
+    used_nulls: Vec<bool>,
+}
+
+/// The one key of the table's own order a side's conditions fix whole, as a walk of it reads it by
+/// itself (`Walk::point`), and the side's conditions that fix it.
+pub(super) fn point_of(table: &Table, order: &Order, side: &Side) -> Option<(Vec<KeyValue>, Side)> {
+    let f = fixed(table, order, side);
+    if !Walk::one_key(order, f.lo.len(), &f.lo, &f.hi, f.ends_open) {
+        return None;
+    }
+    let fixing = Side {
+        conds: (side.conds.iter().zip(&f.used))
+            .filter(|(_, u)| **u)
+            .map(|(c, _)| c.clone())
+            .collect(),
+        texts: (side.texts.iter().zip(&f.used_texts))
+            .filter(|(_, u)| **u)
+            .map(|(t, _)| t.clone())
+            .collect(),
+        nulls: Vec::new(),
+        empty: false,
+        ops: Vec::new(),
+        ..side.clone()
+    };
+    Some((f.lo, fixing))
+}
+
+/// What a side's conditions fix of an order's leading levels.
+fn fixed(table: &Table, order: &Order, side: &Side) -> Fixed {
+    let (conds, texts, nulls) = (&side.conds, &side.texts, &side.nulls);
+    let mut used = vec![false; conds.len()];
+    let mut used_texts = vec![false; texts.len()];
+    let mut used_nulls = vec![false; nulls.len()];
+    let (mut lo, mut hi) = (Vec::new(), Vec::new());
+    let mut ends_open = (false, false);
+    // For each level fixed, the test for NULL that fixed it, if one did.
+    let mut by_null: Vec<Option<usize>> = Vec::new();
+    for (li, l) in order.levels.iter().enumerate() {
+        // A level is fixed on its NULL rows' own run by IS NULL on its column.
+        if let Some(i) = nulls.iter().position(|&n| n == (l.column(), true)) {
+            used_nulls[i] = true;
+            lo.push(null_key(order, li));
+            hi.push(null_key(order, li));
+            by_null.push(Some(i));
+            continue;
+        }
+        by_null.push(None);
+        // A level of a string type, bytea or a bit string is fixed by an equality on it, or by a
+        // range, each end its bound's key; an end left open by the NULLs on its side, which no
+        // value is.
+        if let Level::Column(c) = *l {
+            let ty = table.columns[c].ty;
+            if ty.keyed_by_text() || ty.keyed_by_bytes() {
+                let column = &table.columns[c];
+                let fixed = texts.iter().position(|t| {
+                    t.column == c && t.gaps.is_empty() && matches!((&t.lo, &t.hi), (Bound::Included(a), Bound::Included(b)) if a == b)
+                });
+                if let Some(i) = fixed {
+                    used_texts[i] = true;
+                    let Bound::Included(v) = &texts[i].lo else {
+                        unreachable!()
+                    };
+                    lo.push(crate::places::column_byte_key(column, v));
+                    hi.push(crate::places::column_byte_key(column, v));
+                    continue;
+                }
+                let ranged = texts.iter().position(|t| {
+                    t.column == c
+                        && t.is_range()
+                        && !matches!((&t.lo, &t.hi), (Bound::Unbounded, Bound::Unbounded))
+                });
+                if let Some(i) = ranged {
+                    used_texts[i] = true;
+                    let end = |b: &Bound<Vec<u8>>, first: bool| match b {
+                        Bound::Included(v) => (crate::places::column_byte_key(column, v), false),
+                        Bound::Excluded(v) => (crate::places::column_byte_key(column, v), true),
+                        Bound::Unbounded => (KeyValue::Null { first }, true),
+                    };
+                    let (l, lo_open) = end(&texts[i].lo, true);
+                    let (h, hi_open) = end(&texts[i].hi, false);
+                    lo.push(l);
+                    hi.push(h);
+                    ends_open = (lo_open, hi_open);
+                }
+                break;
+            }
+        }
+        let wanted = match *l {
+            Level::Column(c) => Shape::Column(c),
+            Level::MonthUtc(c) => Shape::MonthUtc(c),
+            Level::Scaled(c, k) => Shape::Scaled(c, k),
+        };
+        // A level is fixed by a range on it; `<>`, and a test that keeps NULLs, stay
+        // conditions to read.
+        match conds.iter().position(|c| c.shape == wanted && c.is_range()) {
+            Some(i) => {
+                used[i] = true;
+                let iv = conds[i].kept;
+                let bound = |v: i128| {
+                    if table.columns[l.column()].ty.is_wide() {
+                        KeyValue::Wide(v)
+                    } else {
+                        KeyValue::Int(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+                    }
+                };
+                lo.push(bound(iv.lo));
+                hi.push(bound(iv.hi));
+                if iv.lo != iv.hi {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    // A NULL run fixed last narrows nothing the NULLs counted do not, and the counts close a
+    // block holding values beside it, so IS NULL fixes a level only ahead of another fixed.
+    by_null.truncate(lo.len());
+    while let Some(Some(i)) = by_null.last().copied() {
+        used_nulls[i] = false;
+        by_null.pop();
+        lo.pop();
+        hi.pop();
+    }
+    Fixed {
+        lo,
+        hi,
+        ends_open,
+        used,
+        used_texts,
+        used_nulls,
+    }
+}
+
+/// A strand's walk nearest first: the point, its column's kind, and where an entry keeps its box.
+struct Nearest {
+    point: Point,
+    kind: GeoKind,
+    span_at: usize,
+}
+
+/// A strand's entries as a walk nearest first has them left: each by how near it may lie, then the
+/// lower level, then as they came.
+pub(super) struct Best {
+    walk: Option<Walk>,
+    queue: BTreeMap<(Near, u32, u64), Open>,
+    seq: u64,
+    /// What the walk held in the round's room as it made the plan under way.
+    before_plan: u64,
+}
+
+/// The bytes an entry takes in the queue.
+fn queued_bytes(o: &Open) -> u64 {
+    (std::mem::size_of::<(Near, u32, u64)>() + std::mem::size_of::<Open>()) as u64 + o.held_past()
+}
+
+impl Best {
+    /// How near the nearest entry left may lie.
+    pub(super) fn next(&self) -> Option<Near> {
+        self.queue.keys().next().map(|k| k.0)
+    }
+
+    /// The walk under way.
+    pub(super) fn walk(&self) -> &Walk {
+        self.walk.as_ref().expect("a walk under way")
+    }
+
+    /// The walk under way, which marks the order whole: a block it leaves unread may take a row nearer
+    /// than the rows it finds.
+    pub(super) fn mark_whole(&mut self) -> &Walk {
+        let w = self.walk.as_mut().expect("a walk under way");
+        w.upper = true;
+        w
+    }
+
+    /// The walk back from a plan read, what the plan held let go.
+    pub(super) fn read(&mut self, plan: Plan) {
+        let w = plan.walk;
+        w.held.less(w.held.holds().saturating_sub(self.before_plan));
+        self.walk = Some(w);
+    }
+
+    /// The entries the walk has just left open, queued.
+    fn queue_open(&mut self) {
+        let w = self.walk.as_mut().expect("a walk under way");
+        let open = std::mem::take(&mut w.open);
+        let near = std::mem::take(&mut w.near);
+        w.count_open();
+        for (o, n) in open.into_iter().zip(near) {
+            self.seq += 1;
+            w.held.more(queued_bytes(&o));
+            self.queue.insert((n, w.level, self.seq), o);
+        }
+    }
+}
+
+/// What a block read in part goes on needing: its last key, where its pages are chosen by keys, and
+/// the rows a sample keeps.
+struct Partly {
+    last: Vec<KeyValue>,
+    only: Option<Vec<u32>>,
+}
+
+/// A block a plan reads: what of it is left open, where its page map lies, its live rows and the disk
+/// pages its reads take. Its map is read when it is reached, and the pages to read chosen again from it.
 struct BlockRead {
-    map: PageMap,
-    interval_may: bool,
-    rest_may: Vec<usize>,
-    text_may: Vec<usize>,
-    null_may: Vec<usize>,
-    op_may: Vec<usize>,
-    /// For every column read, its slot and the pages read of it, ascending.
-    reads: Vec<(usize, Vec<usize>)>,
+    reading: Rc<Reading>,
+    child: Extent,
+    rows: u32,
+    pages: u32,
+    partly: Option<Box<Partly>>,
+}
+
+impl BlockRead {
+    fn last(&self) -> &[KeyValue] {
+        self.partly.as_ref().map_or(&[][..], |p| &p.last)
+    }
+
+    fn only(&self) -> Option<&[u32]> {
+        self.partly.as_ref().and_then(|p| p.only.as_deref())
+    }
+}
+
+/// The directory pages of its page maps a read touched as its blocks were reached: all of them, those
+/// found held, and those read from the file.
+#[derive(Clone, Copy, Default)]
+pub(super) struct MapsRead {
+    pub(super) touched: u64,
+    pub(super) held: u64,
+    pub(super) file: u64,
 }
 
 pub struct Plan {
@@ -254,29 +592,216 @@ pub struct Plan {
     /// The rows the question holds, estimated from the blocks' page maps: those the counts closed on,
     /// and of each block read in part, its rows by the share of it each open condition covers.
     pub rows_estimate: f64,
+    /// The pages of page maps the plan holds, as long as its round's room lets it, and those read last
+    /// as a block was reached.
+    maps: RefCell<MapPagesHeld>,
+    /// The directory pages the read touches of page maps as its blocks are reached, known before it
+    /// reads a column page, and what it has touched so far.
+    pub map_pages: u64,
+    maps_read: Counted<MapsRead>,
+    /// Of the column pages, those held when the plan was made, and those found held as the read reached
+    /// them.
+    pub held: u64,
+    held_read: Counted<u64>,
+    /// The bytes of the pages it reads of each leaf.
+    written: Vec<u64>,
 }
 
 impl Plan {
+    /// The bytes a row of the blocks the plan reads holds of the held leaves `slots`, as it writes them.
+    pub(super) fn bytes_a_row(&self, slots: std::ops::Range<usize>) -> u64 {
+        let bytes: u64 = self.written[slots].iter().sum();
+        bytes / self.live_rows().max(1)
+    }
+
+    /// The live rows of the blocks the plan reads.
+    pub(super) fn live_rows(&self) -> u64 {
+        self.reads.iter().map(|br| u64::from(br.rows)).sum()
+    }
+
+    /// Of the blocks it reads, the most rows one holds, and the most and the fewest of their pages it
+    /// reads.
+    pub(super) fn block_bounds(&self) -> (u32, u32, u32) {
+        let rows = self.reads.iter().map(|br| br.rows).max().unwrap_or(0);
+        let pages = self.reads.iter().map(|br| br.pages);
+        (
+            rows,
+            pages.clone().max().unwrap_or(0),
+            pages.min().unwrap_or(0),
+        )
+    }
+
     pub fn blocks_read(&self) -> u64 {
         self.reads.len() as u64
     }
 
-    /// Every disk page the plan's column reads take, the dictionaries' among them.
-    pub fn disk_pages(&self) -> impl Iterator<Item = u64> + '_ {
-        let span = |e: Extent| e.start..e.start + e.pages();
-        self.reads.iter().flat_map(move |br| {
-            br.reads
-                .iter()
-                .filter(|(_, chosen)| !chosen.is_empty())
-                .flat_map(move |(s, chosen)| {
-                    let cp = &br.map.columns[*s];
-                    cp.dictionary
-                        .into_iter()
-                        .flat_map(span)
-                        .chain(chosen.iter().flat_map(move |&p| span(cp.pages[p].at)))
-                })
-        })
+    /// The directory pages its read has touched of page maps so far.
+    pub(super) fn maps_read(&self) -> MapsRead {
+        self.maps_read.get()
     }
+
+    /// The column pages its read has found held so far.
+    pub(super) fn held_read(&self) -> u64 {
+        self.held_read.get()
+    }
+
+    /// The directory pages reaching its blocks touches, each block's map found among those the plan
+    /// holds or those last read.
+    fn count_map_pages(&mut self) {
+        let mut last: Option<(u64, u64)> = None;
+        let mut n = 0;
+        let maps = &self.maps.get_mut().pages;
+        for br in &self.reads {
+            let run = map_run_of(br.child).0;
+            let pages = run.pages();
+            let enough = pages * PAGE as u64;
+            let held = maps
+                .get(&run.start)
+                .is_some_and(|b| b.len() as u64 >= enough);
+            if held || matches!(last, Some((s, p)) if s == run.start && p >= pages) {
+                continue;
+            }
+            n += pages;
+            last = Some((run.start, pages));
+        }
+        self.map_pages = n;
+    }
+}
+
+/// The pages of a block's map a read reads of a leaf, ascending, and the disk pages among them read
+/// only for rows written after the sorted ones: a page holding such rows is read whenever the block
+/// is, and a page's next key bounds it only while that key is a sorted row's. A page of the tail holds
+/// no sorted row, so no key range brings a read to it.
+fn leaf_pages(
+    map: &PageMap,
+    slot: usize,
+    interval_may: bool,
+    walk: &Walk,
+    keys: Option<&KeySet>,
+    last: &[KeyValue],
+) -> (Vec<usize>, u64) {
+    let (m, j) = (walk.m, walk.keyed);
+    let pages = &map.columns[slot].pages;
+    let unsorted = |p: usize| pages[p].first_row + pages[p].rows > map.sorted;
+    let next = |p: usize| {
+        if p + 1 < pages.len() && !unsorted(p) && pages[p + 1].first_row < map.sorted {
+            &pages[p + 1].first[..]
+        } else {
+            last
+        }
+    };
+    let fits = |p: usize| {
+        pages[p].first_row < map.sorted
+            && (!interval_may || (!walk.past(&pages[p].first[..m]) && !walk.before(&next(p)[..m])))
+            && (j == 0
+                || keys
+                    .unwrap()
+                    .meets(&pages[p].first[..j], &next(p)[..j], false))
+    };
+    let chosen: Vec<usize> = (0..pages.len())
+        .filter(|&p| unsorted(p) || fits(p))
+        .collect();
+    let extra = chosen
+        .iter()
+        .filter(|&&p| !fits(p))
+        .map(|&p| pages[p].at.pages())
+        .sum();
+    (chosen, extra)
+}
+
+/// Whether a page holds one of these rows.
+fn holds_any(page: &crate::directory::PageEntry, rows: &[u32]) -> bool {
+    let (a, z) = (page.first_row, page.first_row + page.rows);
+    rows.iter().any(|&r| a <= r && r < z)
+}
+
+/// For every column a block's read reads, its slot and the pages read of it, ascending.
+fn pages_read_of(
+    map: &PageMap,
+    br: &BlockRead,
+    walk: &Walk,
+    keys: Option<&KeySet>,
+) -> Vec<(usize, Vec<usize>)> {
+    br.reading
+        .slots
+        .iter()
+        .map(|&s| {
+            let (mut chosen, _) =
+                leaf_pages(map, s, br.reading.interval_may, walk, keys, br.last());
+            if let Some(rows) = br.only() {
+                chosen.retain(|&p| holds_any(&map.columns[s].pages[p], rows));
+            }
+            (s, chosen)
+        })
+        .collect()
+}
+
+/// Every disk page these reads of a block's columns take, the dictionaries' among them.
+fn disk_pages<'a>(
+    map: &'a PageMap,
+    reads: &'a [(usize, Vec<usize>)],
+) -> impl Iterator<Item = u64> + 'a {
+    let span = |e: Extent| e.start..e.start + e.pages();
+    reads
+        .iter()
+        .filter(|(_, chosen)| !chosen.is_empty())
+        .flat_map(move |(s, chosen)| {
+            let cp = &map.columns[*s];
+            cp.dictionary
+                .into_iter()
+                .flat_map(span)
+                .chain(chosen.iter().flat_map(move |&p| span(cp.pages[p].at)))
+        })
+}
+
+/// The share of a plan's room the page maps it holds may take, the rest kept for the rows it reads.
+const MAPS_SHARE: u64 = 4;
+
+/// What the plan's read counts of a page map's pages: those it holds, by their first, and those last
+/// read.
+#[derive(Default)]
+struct MapPagesHeld {
+    pages: BTreeMap<u64, Vec<u8>>,
+    bytes: u64,
+    last: Option<(u64, Vec<u8>)>,
+}
+
+impl MapPagesHeld {
+    /// The bytes of the run a map lies in, where they are held.
+    fn found(&self, start: u64, pages: u64) -> Option<&[u8]> {
+        let enough = pages as usize * PAGE;
+        self.pages
+            .get(&start)
+            .filter(|b| b.len() >= enough)
+            .map(|b| &b[..])
+            .or_else(|| {
+                self.last
+                    .as_ref()
+                    .filter(|(s, b)| *s == start && b.len() >= enough)
+                    .map(|(_, b)| &b[..])
+            })
+    }
+
+    /// Holds the bytes of a run just read, as long as the room lets it; or as the last read.
+    fn take(&mut self, start: u64, bytes: Vec<u8>, held: &HeldIn) {
+        let cost = bytes.len() as u64;
+        if self.bytes + cost <= held.size() / MAPS_SHARE && held.fits(cost) {
+            self.bytes += cost;
+            self.pages.insert(start, bytes);
+        } else {
+            self.last = Some((start, bytes));
+        }
+    }
+}
+
+/// The bytes a block read holds in a plan.
+fn block_held(br: &BlockRead) -> u64 {
+    std::mem::size_of::<BlockRead>() as u64
+        + br.partly.as_ref().map_or(0, |p| {
+            std::mem::size_of::<Partly>() as u64
+                + key_bytes(&p.last)
+                + p.only.as_ref().map_or(0, |o| 4 * o.len() as u64)
+        })
 }
 
 /// Of the orders that can read one level further down, given with their fewest pages, the one whose
@@ -294,9 +819,13 @@ pub fn ruled_out(ranges: &[(u64, u64)]) -> Vec<bool> {
 
 pub fn s_column(s: Shape) -> usize {
     match s {
-        Shape::Column(c) | Shape::Clock(c) | Shape::MonthUtc(c) => c,
+        Shape::Column(c) | Shape::Clock(c) | Shape::MonthUtc(c) | Shape::Scaled(c, _) => c,
     }
 }
+
+/// What an OR or a NOT reads of a block: its columns' names, and those past its first, each with its
+/// type and where its values start.
+type OpBeside<'a> = (Vec<String>, Vec<(ColumnType, usize, &'a Values)>);
 
 /// The columns a side's own conditions read.
 pub fn condition_columns(side: &Side) -> Vec<usize> {
@@ -306,6 +835,7 @@ pub fn condition_columns(side: &Side) -> Vec<usize> {
         .chain(side.texts.iter().map(|t| t.column))
         .chain(side.nulls.iter().map(|&(c, _)| c))
         .chain(side.ops.iter().map(|o| o.column))
+        .chain(side.ops.iter().flat_map(|o| o.beside.iter().map(|b| b.0)))
         .collect()
 }
 
@@ -330,106 +860,29 @@ impl Snail {
 
     /// A round along one order, begun at its directory's top.
     pub(super) fn start(&self, oi: usize, want: &Want) -> Result<Walk> {
+        self.start_near(oi, want, None)
+    }
+
+    /// A round along one order begun at its top, each entry left open weighed by how near a point it
+    /// may lie, where a point of a column of the plane is given.
+    fn start_near(
+        &self,
+        oi: usize,
+        want: &Want,
+        point: Option<(usize, Point)>,
+    ) -> Result<Walk> {
         let order = &want.table.orders[oi];
         let (head, entries, pages) = self.top(want.table, oi)?;
         crate::write::cut_checked(want.table, order, &head)?;
-        let conds = &want.side.conds;
-        let texts = &want.side.texts;
-        let nulls = &want.side.nulls;
-        let mut used = vec![false; conds.len()];
-        let mut used_texts = vec![false; texts.len()];
-        let mut used_nulls = vec![false; nulls.len()];
-        let (mut lo, mut hi) = (Vec::new(), Vec::new());
-        let mut ends_open = (false, false);
-        // For each level fixed, the test for NULL that fixed it, if one did.
-        let mut by_null: Vec<Option<usize>> = Vec::new();
-        for (li, l) in order.levels.iter().enumerate() {
-            // A level is fixed on its NULL rows' own run by IS NULL on its column.
-            if let Some(i) = nulls.iter().position(|&n| n == (l.column(), true)) {
-                used_nulls[i] = true;
-                lo.push(null_key(order, li));
-                hi.push(null_key(order, li));
-                by_null.push(Some(i));
-                continue;
-            }
-            by_null.push(None);
-            // A level of a string type, bytea or a bit string is fixed by an equality on it, or by a
-            // range, each end its bound's key; an end left open by the NULLs on its side, which no
-            // value is.
-            if let Level::Column(c) = *l {
-                let ty = want.table.columns[c].ty;
-                if ty.keyed_by_text() || ty.keyed_by_bytes() {
-                    let column = &want.table.columns[c];
-                    let fixed = texts.iter().position(|t| {
-                        t.column == c && t.gaps.is_empty() && matches!((&t.lo, &t.hi), (Bound::Included(a), Bound::Included(b)) if a == b)
-                    });
-                    if let Some(i) = fixed {
-                        used_texts[i] = true;
-                        let Bound::Included(v) = &texts[i].lo else {
-                            unreachable!()
-                        };
-                        lo.push(crate::places::column_byte_key(column, v));
-                        hi.push(crate::places::column_byte_key(column, v));
-                        continue;
-                    }
-                    let ranged = texts.iter().position(|t| {
-                        t.column == c
-                            && t.is_range()
-                            && !matches!((&t.lo, &t.hi), (Bound::Unbounded, Bound::Unbounded))
-                    });
-                    if let Some(i) = ranged {
-                        used_texts[i] = true;
-                        let end = |b: &Bound<Vec<u8>>, first: bool| match b {
-                            Bound::Included(v) => {
-                                (crate::places::column_byte_key(column, v), false)
-                            }
-                            Bound::Excluded(v) => (crate::places::column_byte_key(column, v), true),
-                            Bound::Unbounded => (KeyValue::Null { first }, true),
-                        };
-                        let (l, lo_open) = end(&texts[i].lo, true);
-                        let (h, hi_open) = end(&texts[i].hi, false);
-                        lo.push(l);
-                        hi.push(h);
-                        ends_open = (lo_open, hi_open);
-                    }
-                    break;
-                }
-            }
-            let wanted = match *l {
-                Level::Column(c) => Shape::Column(c),
-                Level::MonthUtc(c) => Shape::MonthUtc(c),
-            };
-            // A level is fixed by a range on it; `<>`, and a test that keeps NULLs, stay
-            // conditions to read.
-            match conds.iter().position(|c| c.shape == wanted && c.is_range()) {
-                Some(i) => {
-                    used[i] = true;
-                    let iv = conds[i].kept;
-                    let bound = |v: i128| {
-                        if want.table.columns[l.column()].ty.is_wide() {
-                            KeyValue::Wide(v)
-                        } else {
-                            KeyValue::Int(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
-                        }
-                    };
-                    lo.push(bound(iv.lo));
-                    hi.push(bound(iv.hi));
-                    if iv.lo != iv.hi {
-                        break;
-                    }
-                }
-                None => break,
-            }
-        }
-        // A NULL run fixed last narrows nothing the NULLs counted do not, and the counts close a
-        // block holding values beside it, so IS NULL fixes a level only ahead of another fixed.
-        by_null.truncate(lo.len());
-        while let Some(Some(i)) = by_null.last().copied() {
-            used_nulls[i] = false;
-            by_null.pop();
-            lo.pop();
-            hi.pop();
-        }
+        let (conds, texts, nulls) = (&want.side.conds, &want.side.texts, &want.side.nulls);
+        let Fixed {
+            lo,
+            hi,
+            ends_open,
+            used,
+            used_texts,
+            used_nulls,
+        } = fixed(want.table, order, want.side);
         let m = lo.len();
         let rest: Vec<Cond> = conds
             .iter()
@@ -453,6 +906,24 @@ impl Snail {
             _ => 0,
         };
         let level = head.height;
+        let whole_bytes = vec![0; head.units.len()];
+        let nearest = point.and_then(|(c, point)| {
+            let slot = order.leaf_slot(want.table, c)? as u32;
+            let span_at = head.span_slots.iter().position(|&s| s == slot)?;
+            match want.table.columns[c].ty {
+                ColumnType::Geometric(kind) => Some(Nearest {
+                    point,
+                    kind,
+                    span_at,
+                }),
+                _ => None,
+            }
+        });
+        let widths = order
+            .leaves(want.table)
+            .iter()
+            .map(|(_, l)| l.ty.width().map(|w| w as u64))
+            .collect();
         let mut walk = Walk {
             order: oi,
             head,
@@ -463,6 +934,10 @@ impl Snail {
             rest,
             texts,
             nulls,
+            summed: crate::brin::kept(want.table, order)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect(),
             keyed,
             open: Vec::new(),
             level,
@@ -477,12 +952,109 @@ impl Snail {
             high: 0,
             top: (0, 0),
             statuses: (0, 0, 0),
+            marking: self.marking(),
+            marks: Vec::new(),
+            upper: false,
+            empty: want.side.empty,
+            writing: self.writer.is_some(),
+            reading: None,
+            whole_bytes,
+            widths,
+            held: HeldIn::new(
+                crate::room::current().unwrap_or_else(|| Room::new(self.reader.room().sizes())),
+            ),
+            open_bytes: 0,
+            nearest,
+            near: Vec::new(),
         };
         for e in entries {
             assess(&mut walk, e, order, want);
         }
+        walk.count_open();
         walk.top = (walk.low, walk.high);
         Ok(walk)
+    }
+
+    /// A strand of a column of the plane walked nearest first from `point`, begun at its top.
+    pub(super) fn best_first(
+        &self,
+        oi: usize,
+        want: &Want,
+        column: usize,
+        point: Point,
+    ) -> Result<Best> {
+        let walk = self.start_near(oi, want, Some((column, point)))?;
+        let mut best = Best {
+            walk: Some(walk),
+            queue: BTreeMap::new(),
+            seq: 0,
+            before_plan: 0,
+        };
+        best.queue_open();
+        Ok(best)
+    }
+
+    /// The entries under one above the blocks, read from the file and queued.
+    fn best_down(&self, best: &mut Best, level: u32, o: Open, want: &Want) -> Result<()> {
+        let w = best.walk.as_mut().expect("a walk under way");
+        w.held.less(queued_bytes(&o));
+        let ends = o
+            .ends
+            .as_ref()
+            .expect("an entry above the blocks keeps its last key");
+        let entries = decode_page(
+            &self.reader.read_extent(o.child)?,
+            &w.head,
+            (&ends.last, ends.open),
+        )?;
+        w.directory_pages += o.child.pages();
+        w.level = level - 1;
+        let order = &want.table.orders[w.order];
+        for e in entries {
+            assess(w, e, order, want);
+        }
+        best.queue_open();
+        Ok(())
+    }
+
+    /// The pages of the nearest blocks whose live rows come to `rows`, nothing read but the directory
+    /// above them: the fewest a walk that stops at that many rows reads.
+    pub(super) fn best_fewest(&self, best: &mut Best, want: &Want, rows: u64) -> Result<u64> {
+        let (mut low, mut found) = (0u64, 0u64);
+        let mut aside = Vec::new();
+        while found < rows {
+            let Some((k, o)) = best.queue.pop_first() else {
+                break;
+            };
+            if k.1 > 1 {
+                self.best_down(best, k.1, o, want)?;
+                continue;
+            }
+            low += u64::from(o.pages);
+            found += u64::from(o.rows);
+            aside.push((k, o));
+        }
+        best.queue.extend(aside);
+        Ok(low)
+    }
+
+    /// The walk's next step: the directory page under the nearest entry, read, which gives no plan; or
+    /// the nearest block's plan, its pages known now.
+    pub(super) fn best_step(&self, best: &mut Best, want: &Want) -> Result<Option<Plan>> {
+        let Some((k, o)) = best.queue.pop_first() else {
+            return Ok(None);
+        };
+        if k.1 > 1 {
+            self.best_down(best, k.1, o, want)?;
+            return Ok(None);
+        }
+        let mut w = best.walk.take().expect("a walk under way");
+        w.held.less(queued_bytes(&o));
+        best.before_plan = w.held.holds();
+        w.level = 1;
+        w.open.push(o);
+        w.near.clear();
+        self.predict(w, want).map(Some)
     }
 
     /// Reads one level further down: the page under every entry left open.
@@ -495,71 +1067,79 @@ impl Snail {
         walk.rows_low = 0;
         walk.rows_high = 0;
         for o in open {
-            let entries = decode_page(&self.reader.read_extent(o.entry.child)?, &walk.head)?;
-            walk.directory_pages += o.entry.child.pages();
+            let ends = o
+                .ends
+                .as_ref()
+                .expect("an entry above the blocks keeps its last key");
+            let entries = decode_page(
+                &self.reader.read_extent(o.child)?,
+                &walk.head,
+                (&ends.last, ends.open),
+            )?;
+            walk.directory_pages += o.child.pages();
             for e in entries {
                 assess(walk, e, order, want);
             }
         }
+        walk.count_open();
         Ok(())
     }
 
-    /// The column pages a round along an order walked down to its blocks reads, exactly, from the
-    /// page maps of the blocks it reads.
+    /// The column pages a round along an order walked down to its blocks reads, exactly: of a block
+    /// read whole, the pages its entry lists; of one read in part, those its page map names. A snail
+    /// open to write prunes by what each map says, and where pages of the order are held, which ones
+    /// is known from the maps, so there every block's is read now.
     pub(super) fn predict(&self, mut walk: Walk, want: &Want) -> Result<Plan> {
+        let table = want.side.table;
+        let maps_now = self.writer.is_some()
+            || self.reader.held_under(super::order_tag(table, walk.order)) > 0;
+        let mut written: Vec<u64> = match maps_now {
+            true => vec![0; walk.whole_bytes.len()],
+            false => walk.whole_bytes.clone(),
+        };
         let mut column_pages = 0u64;
+        let mut held = 0u64;
         let mut rows_estimate = walk.rows_closed as f64;
-        let mut reads = Vec::with_capacity(walk.open.len());
-        // The pages that hold the page maps last read: blocks side by side share them.
-        let mut held: Option<(u64, Vec<u8>)> = None;
-        for o in std::mem::take(&mut walk.open) {
-            let (m, j) = (walk.m, walk.keyed);
-            let (before, past) = walk.bounds();
-            let b = &o.entry;
-            let (run, at) = b.map_run();
-            let pages = run.pages();
-            if !matches!(&held, Some((start, buf)) if *start == run.start && buf.len() as u64 >= pages * crate::cut::PAGE as u64)
-            {
-                held = Some((run.start, self.reader.read(run.start, pages)?));
-                walk.directory_pages += pages;
+        let open = std::mem::take(&mut walk.open);
+        let mut reads = Vec::with_capacity(open.len());
+        let mut maps = MapPagesHeld::default();
+        walk.held
+            .more((open.len() * std::mem::size_of::<BlockRead>()) as u64);
+        for o in open {
+            let by_keys = o.reading.interval_may || walk.keyed > 0;
+            let rows = o.rows as f64 * o.share;
+            if !by_keys && !maps_now {
+                column_pages += u64::from(o.pages);
+                rows_estimate += rows;
+                reads.push(BlockRead {
+                    reading: o.reading,
+                    child: o.child,
+                    rows: o.rows,
+                    pages: o.pages,
+                    partly: None,
+                });
+                continue;
             }
-            let map = PageMap::decode(&held.as_ref().unwrap().1[at..], &walk.head.level_text)?;
-            rows_estimate += estimate(&o, &map, &walk, want.table, &want.side.nulls);
-            let mut block_reads = Vec::new();
-            let mut waste = 0u64;
-            for &s in &o.slots {
+            let (run, at) = map_run_of(o.child);
+            if maps.found(run.start, run.pages()).is_none() {
+                let bytes = self.reader.read(run.start, run.pages())?;
+                walk.directory_pages += run.pages();
+                maps.take(run.start, bytes, &walk.held);
+            }
+            let map = PageMap::decode(
+                &maps.found(run.start, run.pages()).unwrap()[at..],
+                &walk.head.level_text,
+            )?;
+            let last = o.ends.as_ref().map_or(&[][..], |e| &e.last[..]);
+            rows_estimate += rows * interval_share(&o.reading, &map, &walk, last);
+            let mut block_reads = Vec::with_capacity(o.reading.slots.len());
+            let (mut pages_of_block, mut waste) = (0u64, 0u64);
+            for &s in &o.reading.slots {
+                let (chosen, extra) =
+                    leaf_pages(&map, s, o.reading.interval_may, &walk, want.keys, last);
                 let pages = &map.columns[s].pages;
-                // A page holding rows written after the sorted ones is read whenever the block is,
-                // and a page's next key bounds it only while that key is a sorted row's. A page of
-                // the tail holds no sorted row, so no key range brings a read to it.
-                let unsorted = |p: usize| pages[p].first_row + pages[p].rows > map.sorted;
-                let next = |p: usize| {
-                    if p + 1 < pages.len() && !unsorted(p) && pages[p + 1].first_row < map.sorted {
-                        &pages[p + 1].first
-                    } else {
-                        &b.last
-                    }
-                };
-                let fits = |p: usize| {
-                    pages[p].first_row < map.sorted
-                        && (!o.interval_may
-                            || (!past(&pages[p].first[..m]) && !before(&next(p)[..m])))
-                        && (j == 0
-                            || want
-                                .keys
-                                .unwrap()
-                                .meets(&pages[p].first[..j], &next(p)[..j]))
-                };
-                let chosen: Vec<usize> = (0..pages.len())
-                    .filter(|&p| unsorted(p) || fits(p))
-                    .collect();
-                // The column's waste: the pages read only for rows written after the sorted ones,
-                // and the pages the dead rows among those read fill.
-                let extra: u64 = chosen
-                    .iter()
-                    .filter(|&&p| !fits(p))
-                    .map(|&p| pages[p].at.pages())
-                    .sum();
+                // The column's waste: the pages read only for rows written after the sorted ones, and
+                // the pages the dead rows among those read fill.
                 let (mut rows, mut dead, mut disk) = (0u64, 0u64, 0u64);
                 for &p in &chosen {
                     let (a, z) = (pages[p].first_row, pages[p].first_row + pages[p].rows);
@@ -567,6 +1147,7 @@ impl Snail {
                     dead += (map.dead.partition_point(|&x| x < z)
                         - map.dead.partition_point(|&x| x < a)) as u64;
                     disk += pages[p].at.pages();
+                    written[s] += pages[p].at.bytes;
                 }
                 let live = if rows == 0 {
                     0
@@ -575,35 +1156,179 @@ impl Snail {
                 };
                 waste = waste.max(extra + disk - live);
                 if !chosen.is_empty() {
-                    column_pages += map.columns[s].dictionary.map_or(0, Extent::pages);
-                    column_pages += chosen.iter().map(|&p| pages[p].at.pages()).sum::<u64>();
+                    pages_of_block += map.columns[s].dictionary.map_or(0, Extent::pages);
+                    pages_of_block += disk;
                 }
                 block_reads.push((s, chosen));
             }
             if waste >= 1 && self.writer.is_some() {
+                let ends = o.ends.as_ref().expect("a writer keeps a block's first key");
                 self.wasted.borrow_mut().push(Wasted {
-                    table: want.side.table,
+                    table,
                     order: walk.order,
-                    first: b.first.clone(),
-                    child: b.child,
+                    first: ends.first.clone(),
+                    child: o.child,
                 });
             }
-            reads.push(BlockRead {
-                map,
-                interval_may: o.interval_may,
-                rest_may: o.rest_may,
-                text_may: o.text_may,
-                null_may: o.null_may,
-                op_may: o.op_may,
-                reads: block_reads,
+            if maps_now {
+                held += self.reader.held_among(disk_pages(&map, &block_reads));
+            }
+            column_pages += pages_of_block;
+            let partly = by_keys.then(|| {
+                let last = o.ends.map_or_else(Vec::new, |e| e.last);
+                Box::new(Partly { last, only: None })
             });
+            let read = BlockRead {
+                reading: o.reading,
+                child: o.child,
+                rows: o.rows,
+                pages: pages_of_block as u32,
+                partly,
+            };
+            walk.held
+                .more(block_held(&read) - std::mem::size_of::<BlockRead>() as u64);
+            reads.push(read);
         }
-        Ok(Plan {
+        walk.count_open();
+        maps.last = None;
+        let mut plan = Plan {
             walk,
             reads,
             column_pages,
             rows_estimate,
-        })
+            maps: RefCell::new(maps),
+            map_pages: 0,
+            maps_read: Default::default(),
+            held,
+            held_read: Default::default(),
+            written,
+        };
+        plan.count_map_pages();
+        Ok(plan)
+    }
+
+    /// The plan kept to the live rows `picks` names, ascending, each counted from the first live row
+    /// of the first block it reads: each block holding none of them left unread, and of every other,
+    /// each column's pages that hold one.
+    pub(super) fn keep_rows(&self, plan: &mut Plan, picks: &[u64], want: &Want) -> Result<()> {
+        let mut before = 0u64;
+        let mut at = 0;
+        let mut kept = Vec::new();
+        let mut column_pages = 0u64;
+        let mut maps = std::mem::take(plan.maps.get_mut());
+        for mut br in std::mem::take(&mut plan.reads) {
+            let live = u64::from(br.rows);
+            let mut mine = Vec::new();
+            while at < picks.len() && picks[at] < before + live {
+                mine.push(picks[at] - before);
+                at += 1;
+            }
+            before += live;
+            if mine.is_empty() {
+                continue;
+            }
+            let (run, start) = map_run_of(br.child);
+            if maps.found(run.start, run.pages()).is_none() {
+                let bytes = self.reader.read(run.start, run.pages())?;
+                plan.walk.directory_pages += run.pages();
+                maps.take(run.start, bytes, &plan.walk.held);
+            }
+            let map = PageMap::decode(
+                &maps.found(run.start, run.pages()).unwrap()[start..],
+                &plan.walk.head.level_text,
+            )?;
+            // Each live ordinal as the row it is, past the dead rows before it.
+            let mut rows = Vec::with_capacity(mine.len());
+            let (mut d, mut seen) = (0, 0u64);
+            for r in 0..map.rows() {
+                if map.dead.get(d) == Some(&r) {
+                    d += 1;
+                    continue;
+                }
+                if rows.len() < mine.len() && mine[rows.len()] == seen {
+                    rows.push(r);
+                }
+                seen += 1;
+            }
+            br.partly = Some(Box::new(Partly {
+                last: br.partly.take().map_or_else(Vec::new, |p| p.last),
+                only: Some(rows),
+            }));
+            let reads = pages_read_of(&map, &br, &plan.walk, want.keys);
+            let pages = disk_pages(&map, &reads).count() as u64;
+            br.pages = pages as u32;
+            column_pages += pages;
+            plan.walk
+                .held
+                .more(block_held(&br) - std::mem::size_of::<BlockRead>() as u64);
+            kept.push(br);
+        }
+        maps.last = None;
+        *plan.maps.get_mut() = maps;
+        plan.reads = kept;
+        plan.column_pages = column_pages;
+        plan.count_map_pages();
+        Ok(())
+    }
+
+    /// The plan of a whole table kept to the rows a sample draws from its blocks' live rows.
+    pub(super) fn keep_drawn(
+        &self,
+        plan: &mut Plan,
+        sample: &super::tablesample::Sample,
+        want: &Want,
+    ) -> Result<()> {
+        let live: Vec<u64> = plan.reads.iter().map(|br| u64::from(br.rows)).collect();
+        self.keep_rows(plan, &sample.picks(&live), want)
+    }
+
+    /// Of the pages a plan's read will read that are known now, those held the round keeps until the
+    /// read ends: those of the blocks whose maps the plan holds, where any of the order's are held.
+    pub(super) fn keep_held(&self, plan: &Plan, want: &Want) -> Result<()> {
+        let maps = plan.maps.borrow();
+        if maps.pages.is_empty()
+            || self
+                .reader
+                .held_under(super::order_tag(want.side.table, plan.walk.order))
+                == 0
+                && self.writer.is_none()
+        {
+            return Ok(());
+        }
+        for br in &plan.reads {
+            let (run, at) = map_run_of(br.child);
+            if let Some(bytes) = maps.pages.get(&run.start) {
+                if bytes.len() as u64 >= run.pages() * PAGE as u64 {
+                    let map = PageMap::decode(&bytes[at..], &plan.walk.head.level_text)?;
+                    let reads = pages_read_of(&map, br, &plan.walk, want.keys);
+                    self.reader.keep_for_round(disk_pages(&map, &reads));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A block's page map as a read reaches it: from the pages the plan holds, or those last read, or
+    /// read now, counted as directory pages and never under the read's tag.
+    fn reached_map(&self, plan: &Plan, br: &BlockRead, tag: u32) -> Result<PageMap> {
+        let (run, at) = map_run_of(br.child);
+        let mut maps = plan.maps.borrow_mut();
+        if maps.found(run.start, run.pages()).is_none() {
+            let (file, held) = (self.reader.pages_read(), self.reader.pages_held());
+            self.reader.tag_reads(None);
+            let bytes = self.reader.read(run.start, run.pages());
+            self.reader.tag_reads(Some(tag));
+            let mut read = plan.maps_read.get();
+            read.touched += run.pages();
+            read.held += self.reader.pages_held() - held;
+            read.file += self.reader.pages_read() - file;
+            plan.maps_read.set(read);
+            maps.last = Some((run.start, bytes?));
+        }
+        PageMap::decode(
+            &maps.found(run.start, run.pages()).unwrap()[at..],
+            &plan.walk.head.level_text,
+        )
     }
 
     /// Hands each row the plan keeps to `each`, as the values of `columns`, in the order's order. The
@@ -634,6 +1359,55 @@ impl Snail {
         read
     }
 
+    /// A system column's values over the rows `from` to `to` of a block: the OID the file gave the
+    /// table; or each row's ctid, the first page its block's page map names, a page the block alone
+    /// owns as PostgreSQL's tid names a page of the heap, and the row's place in the block from 1.
+    /// A page the transaction staged is numbered past every page the root names, in the order it
+    /// was staged.
+    fn system_values(
+        &self,
+        table: &Table,
+        map: &crate::directory::PageMap,
+        c: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<Values> {
+        if c == crate::catalog::TABLEOID {
+            let class = crate::oids::Object::Class(crate::oids::full(&table.name));
+            let oid = self.catalog.oids.of(&class).unwrap_or(0);
+            let key = crate::scalars::unsigned_key(u64::from(oid), 32);
+            return Ok(Values::Int(vec![Some(key); to - from]));
+        }
+        let first = map
+            .columns
+            .iter()
+            .flat_map(|cp| cp.dictionary.iter().chain(cp.pages.iter().map(|p| &p.at)))
+            .map(|e| e.start)
+            .min()
+            .ok_or_else(|| Error::new(format!("ctid of {}: a block of no pages", table.name)))?;
+        let first = match first.checked_sub(crate::file::STAGED) {
+            Some(staged) => self.root.pages + staged,
+            None => first,
+        };
+        let block = u32::try_from(first).map_err(|_| {
+            Error::new(format!(
+                "ctid of {}: its block's first page {first} lies past a tid's 2^32 blocks",
+                table.name
+            ))
+        })?;
+        if to > usize::from(u16::MAX) {
+            return Err(Error::new(format!(
+                "ctid of {}: a block of {to} rows, where a tid's place counts to 65,535",
+                table.name
+            )));
+        }
+        Ok(Values::Int(
+            (from..to)
+                .map(|r| Some(crate::scalars::tid_key(block, (r + 1) as u16)))
+                .collect(),
+        ))
+    }
+
     fn scan_tagged(
         &self,
         plan: &Plan,
@@ -659,15 +1433,24 @@ impl Snail {
             .chain(want.side.texts.iter().map(|t| t.column))
             .chain(order.levels.iter().map(|l| l.column()))
         {
+            if crate::catalog::is_system(c) {
+                continue;
+            }
             orderers[c] = table.columns[c].orderer()?;
         }
         let descs = crate::write::leaf_descriptors(table, order)?;
+        let tag = super::order_tag(want.side.table, plan.walk.order);
         for br in &plan.reads[blocks] {
+            let map = self.reached_map(plan, br, tag)?;
+            let reads = pages_read_of(&map, br, walk, want.keys);
+            debug_assert_eq!(disk_pages(&map, &reads).count() as u32, br.pages);
+            plan.held_read
+                .set(plan.held_read.get() + self.reader.keep_for_round(disk_pages(&map, &reads)));
             // For every leaf read, its runs of pages decoded: (slot, [(first row, values)]).
             let mut held: Vec<(usize, Vec<(usize, Values)>)> = Vec::new();
-            for (s, chosen) in &br.reads {
+            for (s, chosen) in &reads {
                 let leaf = &leaves[*s].1;
-                let cp = &br.map.columns[*s];
+                let cp = &map.columns[*s];
                 let mut runs = Vec::new();
                 if !chosen.is_empty() {
                     let dictionary = match cp.dictionary {
@@ -718,8 +1501,8 @@ impl Snail {
                 held.push((*s, runs));
             }
             // The rows every leaf read holds. Within one of these ranges each leaf is one run.
-            let mut rows: Vec<(usize, usize)> = vec![(0, br.map.rows() as usize)];
-            let dead = &br.map.dead;
+            let mut rows: Vec<(usize, usize)> = vec![(0, map.rows() as usize)];
+            let dead = &map.dead;
             for (_, runs) in &held {
                 let mut kept = Vec::new();
                 for &(a, z) in &rows {
@@ -732,9 +1515,18 @@ impl Snail {
                 }
                 rows = kept;
             }
+            // A sample keeps its own rows alone.
+            if let Some(only) = br.only() {
+                rows = only
+                    .iter()
+                    .map(|&r| r as usize)
+                    .filter(|r| rows.iter().any(|&(a, z)| a <= *r && *r < z))
+                    .map(|r| (r, r + 1))
+                    .collect();
+            }
             // The columns read whose values are a group of leaves.
             let mut groups: Vec<usize> = Vec::new();
-            for (s, _) in &br.reads {
+            for (s, _) in &reads {
                 let c = leaves[*s].0;
                 if table.is_group(c) && !groups.contains(&c) {
                     groups.push(c);
@@ -765,14 +1557,23 @@ impl Snail {
                         (c, Values::from_leaves(table.columns[c].ty, parts))
                     })
                     .collect();
+                // The system columns asked over this range, made rather than read.
+                let systems: Vec<(usize, Values)> = columns
+                    .iter()
+                    .filter(|&&(c, _)| crate::catalog::is_system(c))
+                    .map(|&(c, _)| Ok((c, self.system_values(table, &map, c, from, to)?)))
+                    .collect::<Result<_>>()?;
                 // Each column read: the values that hold this range, and their first row.
                 let column = |c: usize| -> (usize, &Values) {
+                    if let Some((_, v)) = systems.iter().find(|s| s.0 == c) {
+                        return (from, v);
+                    }
                     match joined.iter().find(|j| j.0 == c) {
                         Some((_, v)) => (from, v),
                         None => run(order.leaf_slot(table, c).unwrap()),
                     }
                 };
-                let fixed = if br.interval_may {
+                let fixed = if br.reading.interval_may {
                     &order.levels[..walk.m]
                 } else {
                     &[][..]
@@ -791,6 +1592,7 @@ impl Snail {
                     })
                     .collect();
                 let rests: Vec<(&Cond, usize, &Values)> = br
+                    .reading
                     .rest_may
                     .iter()
                     .map(|&ri| {
@@ -800,6 +1602,7 @@ impl Snail {
                     })
                     .collect();
                 let texts: Vec<(&TextCond, ColumnType, usize, &Values, Coll)> = br
+                    .reading
                     .text_may
                     .iter()
                     .map(|&ti| {
@@ -809,6 +1612,7 @@ impl Snail {
                     })
                     .collect();
                 let nulls: Vec<(bool, usize, &Values)> = br
+                    .reading
                     .null_may
                     .iter()
                     .map(|&ni| {
@@ -818,6 +1622,7 @@ impl Snail {
                     })
                     .collect();
                 let ops: Vec<(&OpCond, ColumnType, usize, &Values)> = br
+                    .reading
                     .op_may
                     .iter()
                     .map(|&oi| {
@@ -826,11 +1631,27 @@ impl Snail {
                         (o, table.columns[o.column].ty, start, v)
                     })
                     .collect();
+                let beside: Vec<OpBeside> = ops
+                    .iter()
+                    .map(|(o, ..)| {
+                        let mut names = vec![o.name.clone()];
+                        names.extend(o.beside.iter().map(|b| b.1.clone()));
+                        let others = o
+                            .beside
+                            .iter()
+                            .map(|b| {
+                                let (start, v) = column(b.0);
+                                (table.columns[b.0].ty, start, v)
+                            })
+                            .collect();
+                        (names, others)
+                    })
+                    .collect();
                 let outs: Vec<(bool, bool, usize, &Values)> = columns
                     .iter()
                     .map(|&(c, month)| {
                         let (start, v) = column(c);
-                        let ty = table.columns[c].ty;
+                        let ty = table.column_at(c).ty;
                         (ty.is_byte_array() || ty.is_bits(), month, start, v)
                     })
                     .collect();
@@ -841,7 +1662,7 @@ impl Snail {
                 let keyed: Vec<Option<ColumnType>> = columns
                     .iter()
                     .map(|&(c, _)| {
-                        let ty = table.columns[c].ty;
+                        let ty = table.column_at(c).ty;
                         matches!(ty, ColumnType::Bpchar(_) | ColumnType::Textual(_))
                             .then_some(ty)
                             .filter(|t| t.keyed_by_bytes() || matches!(t, ColumnType::Bpchar(_)))
@@ -849,12 +1670,15 @@ impl Snail {
                     .collect();
                 let collated: Vec<(ColumnType, Coll)> = columns
                     .iter()
-                    .map(|&(c, _)| (table.columns[c].ty, orderers[c]))
+                    .map(|&(c, _)| match crate::catalog::is_system(c) {
+                        true => (table.column_at(c).ty, None),
+                        false => (table.columns[c].ty, orderers[c]),
+                    })
                     .collect();
                 // Which of them are numerics held as their text, each kept beside its class.
                 let classed: Vec<bool> = columns
                     .iter()
-                    .map(|&(c, _)| matches!(table.columns[c].ty, ColumnType::NumericText(_)))
+                    .map(|&(c, _)| matches!(table.column_at(c).ty, ColumnType::NumericText(_)))
                     .collect();
                 let dicts: Vec<Dict> = outs.iter().map(|o| o.3.dict().cloned()).collect();
                 if !same(&sent, &dicts) {
@@ -915,7 +1739,7 @@ impl Snail {
                         &order.nulls_first[..walk.keyed],
                         from,
                         to,
-                        br.map.sorted as usize,
+                        map.sorted as usize,
                     ),
                     _ => vec![(from, to)],
                 };
@@ -923,7 +1747,7 @@ impl Snail {
                     let mut d = dead.partition_point(|&x| (x as usize) < a);
                     // A run every row of which is wanted goes to the sink at once, where it takes it.
                     if lead == 0
-                        && !br.interval_may
+                        && !br.reading.interval_may
                         && rests.is_empty()
                         && texts.is_empty()
                         && nulls.is_empty()
@@ -941,7 +1765,7 @@ impl Snail {
                             d += 1;
                             continue;
                         }
-                        if br.interval_may
+                        if br.reading.interval_may
                             && (walk.short_of(against(r, &walk.lo))
                                 || walk.over(against(r, &walk.hi)))
                         {
@@ -953,6 +1777,9 @@ impl Snail {
                                 Shape::MonthUtc(_) => {
                                     v.int(r - start).and_then(month_of).map(i128::from)
                                 }
+                                Shape::Scaled(_, k) => v
+                                    .int(r - start)
+                                    .map(|x| i128::from(crate::places::scaled_key(x, k))),
                                 _ => v.wide(r - start),
                             };
                             c.holds(x)
@@ -969,19 +1796,24 @@ impl Snail {
                             continue;
                         }
                         // A condition by an operator or a pattern, held as a pipeline holds it; one
-                        // it cannot hold fails the question. Every such condition is strict: a NULL
-                        // fails it.
+                        // it cannot hold fails the question. Every such condition but an OR's or a
+                        // NOT's is strict: a NULL fails it.
                         let mut kept = true;
-                        for &(o, ty, start, v) in &ops {
-                            if v.is_null(r - start) {
+                        for (&(o, ty, start, v), (names, others)) in ops.iter().zip(&beside) {
+                            if o.arms.is_none() && v.is_null(r - start) {
                                 kept = false;
                                 break;
                             }
                             let d = crate::values::datum_of(v, r - start, ty);
+                            let mut values = vec![super::fill::value_of(&d, ty)];
+                            for &(ty, start, v) in others {
+                                let d = crate::values::datum_of(v, r - start, ty);
+                                values.push(super::fill::value_of(&d, ty));
+                            }
                             let held = super::pipeline::eval_on(
                                 &o.expr,
-                                std::slice::from_ref(&o.name),
-                                &[super::fill::value_of(&d, ty)],
+                                names,
+                                &values,
                                 table.release,
                                 &casings,
                             )?;
@@ -1164,20 +1996,161 @@ pub(super) fn against_key(
     }
 }
 
+/// An entry's bounds: its first and last keys, each narrowed by the least and greatest its leaves keep
+/// of each leading level a number of one leaf keys, a month by its instants' within a year, a level's
+/// NULLs on their side; and whether every key under it sorts before its last.
+pub(crate) fn narrowed(
+    e: &Entry,
+    order: &Order,
+    table: &Table,
+) -> (Vec<KeyValue>, Vec<KeyValue>, bool) {
+    let (mut lo, mut hi) = (Vec::new(), Vec::new());
+    for (li, l) in order.levels.iter().enumerate() {
+        let c = l.column();
+        let ty = table.columns[c].ty;
+        let Some(slot) = order.leaf_slot(table, c) else {
+            break;
+        };
+        if table.leaf_count(c) != 1 || crate::write::bounded(table, c) {
+            break;
+        }
+        let s = &e.columns[slot];
+        let null = KeyValue::Null {
+            first: order.nulls_first[li],
+        };
+        let (a, b) = if s.nulls == e.rows {
+            (null.clone(), null.clone())
+        } else {
+            match l {
+                Level::Column(_) if ty.is_wide() => (KeyValue::Wide(s.min), KeyValue::Wide(s.max)),
+                Level::Column(_) => (KeyValue::Int(s.min as i64), KeyValue::Int(s.max as i64)),
+                Level::Scaled(_, k) => (
+                    KeyValue::Int(crate::places::scaled_key(s.min as i64, *k)),
+                    KeyValue::Int(crate::places::scaled_key(s.max as i64, *k)),
+                ),
+                Level::MonthUtc(_) => match (month_of(s.min as i64), month_of(s.max as i64)) {
+                    (Some(a), Some(b))
+                        if crate::times::civil(s.min as i64).0
+                            == crate::times::civil(s.max as i64).0 =>
+                    {
+                        (KeyValue::Int(a), KeyValue::Int(b))
+                    }
+                    _ => break,
+                },
+            }
+        };
+        let (a, b) = match (s.nulls > 0 && s.nulls < e.rows, order.nulls_first[li]) {
+            (true, true) => (null, b),
+            (true, false) => (a, null),
+            _ => (a, b),
+        };
+        lo.push(a);
+        hi.push(b);
+    }
+    let levels = order.levels.len();
+    lo.resize(levels, KeyValue::Null { first: true });
+    hi.resize(levels, KeyValue::Null { first: false });
+    let first = e.first.clone().max(lo);
+    if hi < e.last {
+        (first, hi, false)
+    } else {
+        (first, e.last.clone(), e.open)
+    }
+}
+
+/// Whether an entry's bounds on the first `levels` of its order are keys it holds, so that a block
+/// they meet holds a page they reach: one level at most, a number of one leaf, a month by its
+/// instants' within a year.
+fn leads_by_its_own(e: &Entry, order: &Order, table: &Table, levels: usize) -> bool {
+    if levels > 1 {
+        return false;
+    }
+    let Some(&l) = order.levels.first() else {
+        return true;
+    };
+    let c = l.column();
+    let Some(slot) = order.leaf_slot(table, c) else {
+        return false;
+    };
+    if table.leaf_count(c) != 1 || crate::write::bounded(table, c) {
+        return false;
+    }
+    let s = &e.columns[slot];
+    match l {
+        Level::MonthUtc(_) => {
+            crate::times::civil(s.min as i64).0 == crate::times::civil(s.max as i64).0
+        }
+        _ => true,
+    }
+}
+
+/// Whether a key the question holds belongs with an entry, its gaps counted: within its first and the
+/// last the next entry's separator leaves it, whatever its leaves' least and greatest rule out.
+fn belongs(walk: &Walk, e: &Entry, want: &Want) -> bool {
+    if want.side.empty {
+        return false;
+    }
+    let m = walk.m;
+    if m > 0 {
+        let (first, last) = (&e.first[..m], &e.last[..m]);
+        let short = if e.open && crate::directory::kept_len(&e.last) <= m {
+            last <= walk.lo.as_slice()
+        } else {
+            walk.before(last)
+        };
+        if short || walk.past(first) {
+            return false;
+        }
+    }
+    let j = walk.keyed;
+    match want.keys {
+        Some(k) if j > 0 => {
+            let open = e.open && crate::directory::kept_len(&e.last) <= j;
+            k.meets(&e.first[..j], &e.last[..j], open)
+        }
+        _ => true,
+    }
+}
+
+/// One entry on the walk's level, marked where the walk marks: a block a key the question holds
+/// belongs with; above the blocks, an entry it does not go down under marks the order whole.
+fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
+    if !walk.marking {
+        return assess_entry(walk, e, order, want);
+    }
+    let first = belongs(walk, &e, want).then(|| e.first.clone());
+    let open = walk.open.len();
+    assess_entry(walk, e, order, want);
+    if let Some(first) = first {
+        if walk.level == 1 {
+            walk.marks.push(first);
+        } else if walk.open.len() == open {
+            walk.upper = true;
+        }
+    }
+}
+
 /// What a question makes of one entry on the walk's level: none of its rows, so it is skipped; all of
 /// a count, taken from its counts; or rows the round reads under it, left open with the columns it
 /// reads. An open entry adds its columns' pages to the walk's bounds. Above the blocks the fewest are
 /// those pages only where every row under the entry is read whole, since a block under it may hold none.
-fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
+fn assess_entry(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
     let m = walk.m;
     let side = want.side;
+    let bounds = narrowed(&e, order, want.table);
     let mut interval = if side.empty {
         Status::None
     } else if m == 0 {
         Status::Must
     } else {
-        let (pf, pl) = (&e.first[..m], &e.last[..m]);
-        if walk.before(pl) || walk.past(pf) {
+        let (pf, pl) = (&bounds.0[..m], &bounds.1[..m]);
+        // Every key under an entry whose last is the separator above it sorts before that.
+        let short = if bounds.2 && crate::directory::kept_len(&bounds.1) <= m {
+            pl <= walk.lo.as_slice()
+        } else {
+            walk.before(pl)
+        };
+        if short || walk.past(pf) || outside_bounds(walk, &e, order, want.table) {
             Status::None
         } else if !walk.before(pf) && !walk.past(pl) {
             Status::Must
@@ -1188,7 +2161,8 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
     let j = walk.keyed;
     let keys_may = match want.keys {
         Some(k) if j > 0 => {
-            if !k.meets(&e.first[..j], &e.last[..j]) {
+            let open = bounds.2 && crate::directory::kept_len(&bounds.1) <= j;
+            if !k.meets(&bounds.0[..j], &bounds.1[..j], open) {
                 interval = Status::None;
             }
             true
@@ -1233,14 +2207,25 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
     let mut text_may = Vec::new();
     for &ti in &walk.texts {
         let t = &side.texts[ti];
-        if e.columns[order.leaf_slot(table, t.column).unwrap()].nulls == e.rows {
+        let slot = order.leaf_slot(table, t.column).unwrap();
+        let sum = &e.columns[slot];
+        // Where the entry keeps the column's least and greatest, a value outside what it keeps of them
+        // is none of the entry's.
+        let outside = walk
+            .head
+            .bound_slots
+            .iter()
+            .position(|&b| b as usize == slot)
+            .is_some_and(|k| !within_bounds(t, table.columns[t.column].ty, sum, e.tail(k)));
+        if sum.nulls == e.rows || outside {
             status = Status::None;
         } else {
             text_may.push(ti);
         }
     }
-    // A condition by an operator rules the entry out where the column holds no value there, or where
-    // its span, kept on a GiST or SP-GiST strand, says no value there can hold it.
+    // A condition by an operator rules the entry out where the column holds no value there, or where a
+    // summary the entry keeps of it says no value there can hold it: its span, kept on a GiST or SP-GiST
+    // strand or for a BRIN inclusion, or a box's leaves.
     let mut op_may = Vec::new();
     for (oi, o) in side.ops.iter().enumerate() {
         let slot = order.leaf_slot(table, o.column).unwrap();
@@ -1250,21 +2235,22 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
             .iter()
             .position(|&s| s as usize == slot)
             .and_then(|k| e.spans.get(k));
-        let ruled_out = e.columns[slot].nulls == e.rows
-            || match (span, &o.probe) {
-                (Some(span), Some(probe)) => !crate::spans::may_hold(
-                    &o.op,
-                    span,
-                    probe,
-                    crate::spans::is_inet(table.columns[o.column].ty),
-                ),
-                _ => false,
-            };
+        let inet = crate::spans::is_inet(table.columns[o.column].ty);
+        let ruled_out = o.arms.is_none()
+            && (e.columns[slot].nulls == e.rows
+                || o.probe.as_ref().is_some_and(|probe| {
+                    span.is_some_and(|span| !crate::spans::may_hold(&o.op, span, probe, inet))
+                        || !crate::spans::box_may_hold(&o.op, probe, &e.columns[slot..])
+                }));
         if ruled_out {
             status = Status::None;
         } else {
             op_may.push(oi);
         }
+    }
+    // A BRIN summary rules the entry out where no value it sums can hold a condition on its key.
+    if super::summed::rules_out(&walk.summed, &e.summed, side) {
+        status = Status::None;
     }
     let may = rest_may.len() + null_may.len();
     if status != Status::None && (may > 0 || !text_may.is_empty() || !op_may.is_empty() || keys_may)
@@ -1340,7 +2326,7 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
             }
         }
     };
-    for &c in &want.columns {
+    for &c in want.columns.iter().filter(|&&c| !crate::catalog::is_system(c)) {
         need(c);
     }
     if interval == Status::May {
@@ -1356,6 +2342,9 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
     }
     for &oi in &op_may {
         need(side.ops[oi].column);
+        for b in &side.ops[oi].beside {
+            need(b.0);
+        }
     }
     for &ni in &null_may {
         need(side.nulls[ni].0);
@@ -1379,6 +2368,8 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
         }
     } else if interval == Status::Must && j == 0 {
         whole
+    } else if !leads_by_its_own(&e, order, want.table, m.max(j)) {
+        0
     } else {
         slots.len() as u64
     };
@@ -1404,19 +2395,144 @@ fn assess(walk: &mut Walk, e: Entry, order: &Order, want: &Want) {
             _ => walk.rows_high += rows,
         }
     }
-    walk.open.push(Open {
-        entry: e,
+    let reading = Reading {
         interval_may: interval == Status::May,
         rest_may,
         text_may,
         null_may,
         op_may,
         slots,
+    };
+    let reading = match &walk.reading {
+        Some(r) if **r == reading => r.clone(),
+        _ => {
+            let r = Rc::new(reading);
+            walk.reading = Some(r.clone());
+            r
+        }
+    };
+    let at_blocks = walk.level == 1;
+    let by_keys = reading.interval_may || j > 0;
+    let (pages, share) = if at_blocks {
+        if !by_keys {
+            for &s in &reading.slots {
+                let (sum, text) = (
+                    &e.columns[s],
+                    walk.head.text_slots.iter().position(|&t| t as usize == s),
+                );
+                let values = u64::from(e.rows.saturating_sub(sum.nulls));
+                walk.whole_bytes[s] += match (text, walk.widths[s]) {
+                    (Some(t), _) => u64::from(e.bytes[t]) + 4 * values,
+                    (None, Some(w)) => w * values,
+                    (None, None) => u64::from(sum.pages) * PAGE as u64,
+                };
+            }
+        }
+        (whole as u32, off_level_share(&reading, &e, walk, want))
+    } else {
+        (0, 1.0)
+    };
+    let ends = (!at_blocks || by_keys || walk.writing).then(|| {
+        Box::new(Ends {
+            first: if at_blocks && walk.writing {
+                e.first.clone()
+            } else {
+                Vec::new()
+            },
+            last: if !at_blocks || by_keys {
+                e.last.clone()
+            } else {
+                Vec::new()
+            },
+            open: e.open,
+        })
+    });
+    if let Some(n) = &walk.nearest {
+        let near = e.spans.get(n.span_at).map_or(Near::of(0.0), |span| {
+            crate::plane::least_near(n.kind, span, &n.point)
+        });
+        walk.near.push(near);
+    }
+    walk.open.push(Open {
+        reading,
+        child: e.child,
+        rows: e.rows,
+        pages,
+        share,
+        ends,
     });
 }
 
 /// What an entry keeps of the column a condition reads: its one leaf's summary, or the one its
 /// leaves' summaries make; and the slot of its first leaf.
+/// A composed value's key, its bytes written as hex, as far as an entry's bounds keep it; any other
+/// value's bytes as they are.
+fn bound_bytes(v: &[u8], ty: ColumnType) -> std::borrow::Cow<'_, [u8]> {
+    if ty.is_nested() {
+        let d = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+        v.as_chunks::<2>()
+            .0
+            .iter()
+            .take(64)
+            .map(|h| d(h[0]) << 4 | d(h[1]))
+            .collect()
+    } else {
+        v.into()
+    }
+}
+
+/// Whether the run the walk's leading levels fix lies outside what an entry keeps of its least and
+/// greatest of a level keyed by its bytes: at the first level, or one whose levels before it the run
+/// fixes at one value.
+fn outside_bounds(walk: &Walk, e: &Entry, order: &Order, table: &Table) -> bool {
+    let bytes = |v: &KeyValue| match v {
+        KeyValue::Text(s) => Some(s.as_bytes().to_vec()),
+        KeyValue::Bytes(b) => Some(b.to_vec()),
+        _ => None,
+    };
+    for li in 0..walk.m.min(walk.lo.len()).min(walk.hi.len()) {
+        if walk.lo[..li] != walk.hi[..li] {
+            break;
+        }
+        let c = order.levels[li].column();
+        let Some(slot) = order.leaf_slot(table, c) else {
+            break;
+        };
+        let Some(k) = walk
+            .head
+            .bound_slots
+            .iter()
+            .position(|&b| b as usize == slot)
+        else {
+            continue;
+        };
+        if e.columns[slot].nulls > 0 {
+            continue;
+        }
+        let (sum, ty, tail) = (&e.columns[slot], table.columns[c].ty, e.tail(k));
+        if bytes(&walk.lo[li]).is_some_and(|v| past_greatest(sum, tail, &bound_bytes(&v, ty)))
+            || bytes(&walk.hi[li]).is_some_and(|v| below_least(sum, tail, &bound_bytes(&v, ty)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a value `t` keeps may lie within what an entry keeps of its column's least and greatest; a
+/// composed value's bounds in `t` written as hex.
+fn within_bounds(t: &TextCond, ty: ColumnType, sum: &Summary, tail: &Tail) -> bool {
+    let above = match &t.lo {
+        Bound::Included(l) | Bound::Excluded(l) => !past_greatest(sum, tail, &bound_bytes(l, ty)),
+        Bound::Unbounded => true,
+    };
+    let below = match &t.hi {
+        Bound::Included(h) | Bound::Excluded(h) => !below_least(sum, tail, &bound_bytes(h, ty)),
+        Bound::Unbounded => true,
+    };
+    above && below
+}
+
 fn summary_of(table: &Table, order: &Order, c: &Cond, e: &Entry) -> (Summary, usize) {
     let column = s_column(c.shape);
     let slots = order
@@ -1424,6 +2540,16 @@ fn summary_of(table: &Table, order: &Order, c: &Cond, e: &Entry) -> (Summary, us
         .expect("an order holds the columns read along it");
     let leaves = &e.columns[slots.clone()];
     if let [one] = leaves {
+        // A count of a double precision's places, from its least and greatest.
+        if let Shape::Scaled(_, k) = c.shape {
+            let scaled = |x: i128| i128::from(crate::places::scaled_key(x as i64, k));
+            let sum = Summary {
+                min: scaled(one.min),
+                max: scaled(one.max),
+                ..*one
+            };
+            return (sum, slots.start);
+        }
         return (*one, slots.start);
     }
     // A group's least and greatest: its leaves' least, and its leaves' greatest, each made into
@@ -1543,52 +2669,57 @@ fn rest_status(
     }
 }
 
-/// The rows of the question an open block holds, estimated. The leading levels' range covers the
-/// block page by page, each page's rows taken as lying evenly across its keys; each condition off
-/// the levels covers the block by the share of its least to greatest it takes, or by its count
-/// where the counts give one, and a test for NULL by the NULLs counted; a condition on text off the
-/// levels leaves the block whole.
-fn estimate(o: &Open, map: &PageMap, walk: &Walk, table: &Table, nulls: &[(usize, bool)]) -> f64 {
-    let order = &table.orders[walk.order];
-    let e = &o.entry;
-    let mut share = 1.0;
-    if o.interval_may {
-        let m = walk.m;
-        let finest = o
-            .slots
-            .iter()
-            .copied()
-            .max_by_key(|&s| map.columns[s].pages.len());
-        if let Some(s) = finest {
-            let pages = &map.columns[s].pages;
-            let keyed = |p: usize| map.sorted > pages[p].first_row;
-            let (mut covered, mut all) = (0.0, 0.0);
-            for p in (0..pages.len()).filter(|&p| keyed(p)) {
-                let rows = pages[p].rows as f64;
-                let (next, last) = if p + 1 < pages.len() && keyed(p + 1) {
-                    (&pages[p + 1].first[..m], false)
-                } else {
-                    (&e.last[..m], true)
-                };
-                all += rows;
-                covered += rows * page_share(&pages[p].first[..m], next, last, &walk.lo, &walk.hi);
-            }
-            if all > 0.0 {
-                share *= covered / all;
-            }
+/// The share of an open block's rows the leading levels' range covers, page by page, each page's
+/// rows taken as lying evenly across its keys.
+fn interval_share(reading: &Reading, map: &PageMap, walk: &Walk, block_last: &[KeyValue]) -> f64 {
+    if !reading.interval_may {
+        return 1.0;
+    }
+    let m = walk.m;
+    let finest = reading
+        .slots
+        .iter()
+        .copied()
+        .max_by_key(|&s| map.columns[s].pages.len());
+    if let Some(s) = finest {
+        let pages = &map.columns[s].pages;
+        let keyed = |p: usize| map.sorted > pages[p].first_row;
+        let (mut covered, mut all) = (0.0, 0.0);
+        for p in (0..pages.len()).filter(|&p| keyed(p)) {
+            let rows = pages[p].rows as f64;
+            let (next, last) = if p + 1 < pages.len() && keyed(p + 1) {
+                (&pages[p + 1].first[..m], false)
+            } else {
+                (&block_last[..m], true)
+            };
+            all += rows;
+            covered += rows * page_share(&pages[p].first[..m], next, last, &walk.lo, &walk.hi);
+        }
+        if all > 0.0 {
+            return covered / all;
         }
     }
-    for &ri in &o.rest_may {
+    1.0
+}
+
+/// The share of an open block's rows the conditions off the levels cover: each by the share of its
+/// least to greatest it takes, or by its count where the counts give one, and a test for NULL by the
+/// NULLs counted; a condition on text off the levels leaves the block whole.
+fn off_level_share(reading: &Reading, e: &Entry, walk: &Walk, want: &Want) -> f64 {
+    let table = want.table;
+    let order = &table.orders[walk.order];
+    let mut share = 1.0;
+    for &ri in &reading.rest_may {
         let c = &walk.rest[ri];
         let (sum, slot) = summary_of(table, order, c, e);
         share *= rest_share(sum, slot, c, e, &walk.head);
     }
-    for &ni in &o.null_may {
-        let (c, null) = nulls[ni];
+    for &ni in &reading.null_may {
+        let (c, null) = want.side.nulls[ni];
         let n = e.columns[order.leaf_slot(table, c).unwrap()].nulls as f64;
         share *= if null { n } else { e.rows as f64 - n } / (e.rows as f64).max(1.0);
     }
-    e.rows as f64 * share
+    share
 }
 
 /// The share of a page's rows the range `lo` to `hi` covers, the page holding the keys from `first`
@@ -1699,6 +2830,7 @@ mod tests {
         let mut months = [9u32; 12];
         months[11] = 21;
         let block = Entry {
+            open: false,
             depth: 1,
             rows: 120,
             dead: 0,
@@ -1718,6 +2850,8 @@ mod tests {
             ends: vec![[0, 0]],
             bytes: vec![],
             spans: Vec::new(),
+            summed: Vec::new(),
+            tails: Vec::new(),
             child: Extent::default(),
         };
         let head = Head {
@@ -1742,6 +2876,7 @@ mod tests {
     fn a_comparison_every_value_passes_is_counted_less_the_nulls() {
         // 100 rows, `nulls` of them NULL, the rest from 1 to 50.
         let block = |nulls: u32| Entry {
+            open: false,
             depth: 1,
             rows: 100,
             dead: 0,
@@ -1758,6 +2893,8 @@ mod tests {
             ends: vec![],
             bytes: vec![],
             spans: Vec::new(),
+            summed: Vec::new(),
+            tails: Vec::new(),
             child: Extent::default(),
         };
         let head = Head::default();
@@ -1778,6 +2915,7 @@ mod tests {
     fn unequal_and_a_test_keeping_nulls_are_counted_where_the_counts_close() {
         // 100 rows, 20 of them NULL, the rest from 1 to 50.
         let block = |min: i128, max: i128, nulls: u32| Entry {
+            open: false,
             depth: 1,
             rows: 100,
             dead: 0,
@@ -1794,6 +2932,8 @@ mod tests {
             ends: vec![],
             bytes: vec![],
             spans: Vec::new(),
+            summed: Vec::new(),
+            tails: Vec::new(),
             child: Extent::default(),
         };
         let head = Head::default();
@@ -1858,10 +2998,10 @@ mod tests {
             vec![0, 1],
             [ints([3, 1]), ints([7, 2]), ints([3, 9]), ints([3, 1])],
         );
-        assert!(keys.meets(&ints([3, 0]), &ints([3, 1])));
-        assert!(keys.meets(&ints([3, 1]), &ints([3, 1])));
-        assert!(keys.meets(&ints([3, 2]), &ints([5, 0])));
-        assert!(!keys.meets(&ints([3, 2]), &ints([3, 8])));
-        assert!(!keys.meets(&ints([7, 3]), &ints([9, 9])));
+        assert!(keys.meets(&ints([3, 0]), &ints([3, 1]), false));
+        assert!(keys.meets(&ints([3, 1]), &ints([3, 1]), false));
+        assert!(keys.meets(&ints([3, 2]), &ints([5, 0]), false));
+        assert!(!keys.meets(&ints([3, 2]), &ints([3, 8]), false));
+        assert!(!keys.meets(&ints([7, 3]), &ints([9, 9]), false));
     }
 }

@@ -289,6 +289,48 @@ pub(crate) fn unsigned_in(s: &str, bits: u32, name: &str) -> Result<u64> {
     Ok(v)
 }
 
+/// An oid at the start of a text, as `oidvectorin` reads each of its elements: its key, and where the
+/// reading stopped.
+pub(crate) fn oid_prefix(s: &str) -> Result<(i64, usize)> {
+    let wrong = || Error::new(format!("invalid input syntax for type oid: \"{s}\""));
+    let range = || Error::new(format!("value \"{s}\" is out of range for type oid"));
+    let (v, over, end) = strtoul(s.as_bytes()).ok_or_else(wrong)?;
+    let r = v as u32;
+    if over || (v != u64::from(r) && v != (r as i32) as i64 as u64) {
+        return Err(range());
+    }
+    Ok((unsigned_key(u64::from(r), 32), end))
+}
+
+/// A smallint at the start of a text, as `int2vectorin` reads each of its elements: in base 10, a
+/// blank or nothing after it; the number, and where the reading stopped.
+pub(crate) fn int2_prefix(s: &str) -> Result<(i64, usize)> {
+    let wrong = || Error::new(format!("invalid input syntax for type smallint: \"{s}\""));
+    let range = || Error::new(format!("value \"{s}\" is out of range for type smallint"));
+    let b = s.as_bytes();
+    let neg = b.first() == Some(&b'-');
+    let digits = usize::from(matches!(b.first(), Some(b'-' | b'+')));
+    let end = digits + b[digits..].iter().take_while(|c| c.is_ascii_digit()).count();
+    if end == digits {
+        return Err(wrong());
+    }
+    let v = s[digits..end].bytes().try_fold(0i64, |v, c| {
+        v.checked_mul(10)?.checked_add(i64::from(c - b'0'))
+    });
+    let v = match v {
+        Some(v) if neg => -v,
+        Some(v) => v,
+        None => return Err(range()),
+    };
+    if !(i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&v) {
+        return Err(range());
+    }
+    if !matches!(b.get(end), None | Some(b' ')) {
+        return Err(wrong());
+    }
+    Ok((v, end))
+}
+
 /// A `"char"` as PostgreSQL's `charin` reads it: a backslash and three octal digits, or else the
 /// first byte, none for the empty string.
 fn char_in(s: &str) -> u8 {
@@ -613,6 +655,15 @@ pub fn float4_key(bits: u32) -> i64 {
     }
     let s = if bits == 0x8000_0000 { 0 } else { bits as i32 };
     i64::from(if s >= 0 { s } else { s ^ 0x7fff_ffff })
+}
+
+/// A real's bits from its key: `0` for the class of `-0` and `0`, the quiet NaN for every NaN's.
+pub fn float4_of_key(key: i64) -> u32 {
+    if key == 0x7f80_0001 {
+        return f32::NAN.to_bits();
+    }
+    let s = key as i32;
+    (if s >= 0 { s } else { s ^ 0x7fff_ffff }) as u32
 }
 
 /// The key of a double precision's bits, as `float4_key` keys a real's.
@@ -1212,7 +1263,7 @@ fn timetz_fields() -> arrow::datatypes::Fields {
     .into()
 }
 
-/// An interval's three leaves as arrow's Parquet reader gives them.
+/// An interval's three fields, as an answer holds them.
 fn interval_fields() -> arrow::datatypes::Fields {
     use arrow::datatypes::{DataType as A, Field};
     vec![
@@ -1223,7 +1274,7 @@ fn interval_fields() -> arrow::datatypes::Fields {
     .into()
 }
 
-/// A column of intervals as an answer holds it: a struct of its three leaves.
+/// A column of intervals as an answer holds it: a struct of its three fields.
 pub fn interval_array(
     values: impl Iterator<Item = Option<crate::times::Interval>>,
 ) -> arrow::array::ArrayRef {
@@ -1248,7 +1299,7 @@ pub fn interval_array(
             vec![Arc::new(months), Arc::new(days), Arc::new(micros)],
             Some(values.iter().map(Option::is_some).collect()),
         )
-        .expect("an interval takes its three leaves"),
+        .expect("an interval takes its three fields"),
     )
 }
 

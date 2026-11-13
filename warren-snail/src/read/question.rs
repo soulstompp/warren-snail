@@ -2,6 +2,7 @@
 //! each, the keys two tables meet on, and what it returns.
 
 use crate::catalog::{ident, object_name, shape, Catalog, ColumnType, Shape, Table};
+use crate::error::{NO_OPERATOR, OPERATOR_NOT_UNIQUE};
 use crate::{Error, Result};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
@@ -9,7 +10,6 @@ use sqlparser::ast::{
     TableFactor, UnaryOperator, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 /// Values from `lo` to `hi`, both included, as their keys.
@@ -132,7 +132,7 @@ pub enum Item {
     Avg(Col),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Select {
     /// Rows, as they are.
@@ -287,6 +287,8 @@ pub struct Sort {
 #[non_exhaustive]
 pub struct Side {
     pub table: usize,
+    /// The name it goes by in the question: its alias, or its own without its schema.
+    pub(crate) goes_by: String,
     pub conds: Vec<Cond>,
     pub texts: Vec<TextCond>,
     /// Each column a condition keeps to its NULLs, IS NULL (true), or to its values, IS NOT NULL
@@ -315,9 +317,38 @@ pub struct OpCond {
     /// rules a block out by it.
     pub op: String,
     pub probe: Option<crate::spans::Probe>,
+    /// The value it compares with, where an element strand may answer it.
+    pub value: Option<super::statement::Datum>,
+    /// An OR or a NOT over conditions of this table: what its parts ask of the element strands. It
+    /// is held to a row with its NULLs, and reads the other columns `beside` names.
+    pub arms: Option<Arm>,
+    pub beside: Vec<(usize, String)>,
+}
+
+/// What a part of an OR or a NOT over conditions of one table asks of the element strands.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Arm {
+    /// A condition an element strand may answer.
+    Op(Box<OpCond>),
+    /// A condition an order may answer, its rows found by their keys where it rules blocks out.
+    Read(Box<Side>),
+    /// A condition held a row at a time, asking nothing of a strand.
+    Held,
+    All(Vec<Arm>),
+    Any(Vec<Arm>),
 }
 
 impl Side {
+    /// Whether it keeps every row of its table: no condition on it.
+    pub fn is_whole(&self) -> bool {
+        self.conds.is_empty()
+            && self.texts.is_empty()
+            && self.nulls.is_empty()
+            && self.ops.is_empty()
+            && !self.empty
+    }
+
     /// A condition on this table alone, kept beside the ones it has.
     fn take(&mut self, piece: Piece, table: &Table) {
         match piece {
@@ -358,7 +389,8 @@ impl Piece {
         match self {
             Piece::Cond(c) => !c.nulls,
             Piece::Null(_, null) => !null,
-            Piece::Text(_) | Piece::Empty | Piece::Op(_) => true,
+            Piece::Op(o) => o.arms.is_none(),
+            Piece::Text(_) | Piece::Empty => true,
         }
     }
 
@@ -367,7 +399,7 @@ impl Piece {
         match self {
             Piece::Cond(c) => Some(match c.shape {
                 Shape::MonthUtc(x) => (x, true),
-                Shape::Column(x) | Shape::Clock(x) => (x, false),
+                Shape::Column(x) | Shape::Clock(x) | Shape::Scaled(x, _) => (x, false),
             }),
             Piece::Text(t) => Some((t.column, false)),
             Piece::Null(c, _) => Some((*c, false)),
@@ -454,7 +486,7 @@ pub enum Test {
 
 /// A table an outer join may leave NULL, and its ON: it meets the tables before it on `meets`, each
 /// written from its own column, and a pair of rows joins only where `tests` hold too.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Outer {
     pub side: usize,
@@ -462,7 +494,7 @@ pub struct Outer {
     pub tests: Vec<Test>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Question {
     pub sides: Vec<Side>,
@@ -479,6 +511,8 @@ pub struct Question {
     pub select: Select,
     /// How the answer is ordered: by which of its columns, outermost first.
     pub order: Vec<Sort>,
+    /// The rows of its one table a TABLESAMPLE draws, where it names one: read a step at a time.
+    pub(crate) sample: Option<super::tablesample::Sample>,
 }
 
 impl Question {
@@ -561,18 +595,39 @@ fn literal(e: &Expr, s: Shape, table: &Table) -> Result<i128> {
                 crate::scalars::uuid_parse(&text_literal(e)?)
             }
             Shape::Column(c) => match table.columns[c].ty {
-                // An interval is compared by its total, a literal read as the column's type reads it.
-                // Read as an interval of every field, whatever fields the column keeps.
-                ColumnType::Interval { .. } => Ok(crate::times::interval_in(
-                    &text_literal(uncast_to(e, "interval")).map_err(|_| err)?,
-                    crate::times::INTERVAL_FULL_RANGE,
-                    None,
-                )?
-                .total()),
+                // An interval is compared by its total, a literal read as the column's type reads it:
+                // as an interval of every field, whatever fields the column keeps, or of the fields
+                // its cast names.
+                ColumnType::Interval { .. } => {
+                    let (range, precision) = match interval_cast(e) {
+                        Some(ColumnType::Interval { range, precision }) => {
+                            (range, precision.map(u32::from))
+                        }
+                        _ => (crate::times::INTERVAL_FULL_RANGE, None),
+                    };
+                    Ok(crate::times::interval_in(
+                        &text_literal(uncast_to(e, "interval")).map_err(|_| err)?,
+                        range,
+                        precision,
+                    )?
+                    .total())
+                }
                 _ => Err(err),
             },
             _ => Err(err),
         })
+}
+
+/// The interval a literal's cast names, with its fields and precision; none where it names none.
+fn interval_cast(e: &Expr) -> Option<ColumnType> {
+    match e {
+        Expr::Cast {
+            data_type: t @ sqlparser::ast::DataType::Interval { .. },
+            ..
+        } => crate::catalog::held_type(t).ok(),
+        Expr::Nested(x) => interval_cast(x),
+        _ => None,
+    }
 }
 
 /// A literal as written, its cast to the type named taken off.
@@ -589,6 +644,8 @@ fn uncast_to<'e>(e: &'e Expr, name: &str) -> &'e Expr {
 fn literal_i64(e: &Expr, s: Shape, table: &Table) -> Result<i64> {
     match s {
         Shape::MonthUtc(_) => number(e).ok_or_else(|| Error::new(format!("{e} is not a month"))),
+        // A count of a double precision's places is a double precision.
+        Shape::Scaled(c, _) => literal_i64(e, Shape::Column(c), table),
         Shape::Column(c) => match table.columns[c].ty {
             ty if crate::scalars::is_scalar(ty) => scalar_literal(e, ty, table.release),
             ty @ (ColumnType::Float4 | ColumnType::Float8) => {
@@ -695,7 +752,7 @@ fn scalar_literal(e: &Expr, ty: ColumnType, release: u8) -> Result<i64> {
         Some((super::statement::Datum::Int(n), ColumnType::Int4 | ColumnType::Int8)) => n,
         Some((_, from)) => {
             return Err(Error::new(format!(
-                "operator does not exist: {} = {}",
+                "operator does not exist: {} = {}{NO_OPERATOR}",
                 ty.pg_name(),
                 from.pg_name().split('(').next().unwrap_or_default()
             )))
@@ -718,7 +775,7 @@ fn scalar_literal(e: &Expr, ty: ColumnType, release: u8) -> Result<i64> {
         ColumnType::Xid if int4 => n as i32 as u32,
         _ => {
             return Err(Error::new(format!(
-                "operator does not exist: {} = {}",
+                "operator does not exist: {} = {}{NO_OPERATOR}",
                 ty.pg_name(),
                 if int4 { "integer" } else { "bigint" }
             )))
@@ -741,7 +798,7 @@ fn bytes_literal(e: &Expr, ty: ColumnType) -> Result<Vec<u8>> {
     if let Some(s) = bit_literal(e) {
         if !ty.is_bits() {
             return Err(Error::new(format!(
-                "operator does not exist: {} = bit",
+                "operator does not exist: {} = bit{NO_OPERATOR}",
                 ty.pg_name().split('(').next().unwrap_or_default()
             )));
         }
@@ -797,6 +854,28 @@ pub(super) fn text_literal(e: &Expr) -> Result<String> {
         },
         Expr::Nested(e) => text_literal(e),
         _ => Err(Error::new(format!("{e} is not text"))),
+    }
+}
+
+/// The type of a number written out, or of a literal cast to a number's type, beside a column of a
+/// string type or bytea; none beside any other, or for any other value.
+fn number_beside_string(e: &Expr, ty: ColumnType) -> Option<ColumnType> {
+    if !matches!(
+        ty,
+        ColumnType::Text(_) | ColumnType::Bpchar(_) | ColumnType::Name | ColumnType::Bytes
+    ) {
+        return None;
+    }
+    match e {
+        Expr::Nested(x) => number_beside_string(x, ty),
+        Expr::Cast {
+            expr, data_type, ..
+        } if super::statement::number_datum(expr).is_some() || text_literal(expr).is_ok() => {
+            crate::catalog::held_type(data_type)
+                .ok()
+                .filter(|t| t.is_integer() || t.is_numeric() || t.is_float())
+        }
+        _ => super::statement::number_datum(e).map(|(_, t)| t),
     }
 }
 
@@ -959,6 +1038,7 @@ fn truth_test(from: &From, e: &Expr) -> Result<Option<(usize, Cond)>> {
                 (_, Shape::Column(c)) | (_, Shape::Clock(c)) =>
                     from.table(side).columns[c].ty.pg_name(),
                 (_, Shape::MonthUtc(_)) => "smallint".into(),
+                (_, Shape::Scaled(..)) => "double precision".into(),
             }
         ))),
         _ => Ok(None),
@@ -980,15 +1060,57 @@ fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// PostgreSQL's refusal of an expression naming a column more than one table holds: by that
+/// column's name.
+fn ambiguous(e: &Expr) -> Error {
+    let mut read = Vec::new();
+    super::pipeline::columns_read(e, &mut read);
+    let name = read
+        .into_iter()
+        .find(|(q, _)| q.is_none())
+        .map_or_else(|| e.to_string(), |(_, n)| n);
+    Error::new(format!("column reference \"{name}\" is ambiguous"))
+}
+
 /// The tables a question reads, as it names them.
 struct From<'a> {
     catalog: &'a Catalog,
     tables: Vec<(usize, Option<String>)>,
+    /// While a join's ON is read, the first and last of the tables it joins: a name more than one
+    /// table holds is the one of them among those.
+    seen: std::cell::Cell<Option<(usize, usize)>>,
 }
 
 impl From<'_> {
     fn table(&self, side: usize) -> &Table {
         &self.catalog.tables[self.tables[side].0]
+    }
+
+    /// A missing column's refusal with the HINT PostgreSQL gives it, the column of the question's
+    /// tables spelled most like it; any other refusal as it is.
+    fn hinted(&self, e: &Expr, err: Error) -> Error {
+        let words = err.to_string();
+        if !words.starts_with("column ") || !words.ends_with(" does not exist") {
+            return err;
+        }
+        let (alias, column) = match e {
+            Expr::Identifier(i) => (None, ident(i)),
+            Expr::CompoundIdentifier(p) if p.len() >= 2 => {
+                (Some(ident(&p[p.len() - 2])), ident(&p[p.len() - 1]))
+            }
+            _ => return err,
+        };
+        let relations: Vec<(String, Vec<String>)> = (0..self.tables.len())
+            .map(|s| {
+                let named = self.named(s);
+                let bare = named.rsplit('.').next().unwrap_or(&named).to_string();
+                (bare, self.table(s).columns.iter().map(|c| c.name.clone()).collect())
+            })
+            .collect();
+        match super::hint::column_hint(&relations, alias.as_deref(), &column) {
+            Some(hint) => Error::new(format!("{words}{hint}")),
+            None => err,
+        }
     }
 
     /// The name a table goes by in the question: its alias, or its own.
@@ -999,8 +1121,59 @@ impl From<'_> {
         }
     }
 
+    /// The refusal of an ON's condition `p` that reads the table at `side`, outside the tables its
+    /// join joins, in PostgreSQL's words: laid before the join, an entry it cannot reference, or for
+    /// a bare name a column, each with its DETAIL; joined after it, missing there.
+    fn unseen(&self, p: &Expr, side: usize, before: bool) -> Error {
+        let named = self.named(side);
+        let t = self.table(side);
+        let mut read = Vec::new();
+        super::pipeline::columns_read(p, &mut read);
+        let names = |q: &str| match &self.tables[side].1 {
+            Some(a) => q == a,
+            None => q == t.name || Some(q) == t.name.rsplit('.').next(),
+        };
+        let found = read.into_iter().find(|(q, n)| match q {
+            Some(q) => names(q),
+            None => t.columns.iter().any(|c| c.name == *n),
+        });
+        let cannot = "but it cannot be referenced from this part of the query.";
+        match (found, before) {
+            (Some((Some(q), _)), true) => {
+                let relation = q.rsplit('.').next().unwrap_or(&q);
+                Error::new(format!(
+                    "invalid reference to FROM-clause entry for table \"{relation}\": There is an \
+                     entry for table \"{named}\", {cannot}"
+                ))
+            }
+            (Some((None, n)), true) => Error::new(format!(
+                "column \"{n}\" does not exist: There is a column named \"{n}\" in table \
+                 \"{named}\", {cannot}"
+            )),
+            (Some((Some(q), _)), false) => {
+                let relation = q.rsplit('.').next().unwrap_or(&q).to_string();
+                Error::new(format!(
+                    "missing FROM-clause entry for table \"{relation}\""
+                ))
+            }
+            (Some((None, n)), false) => Error::new(format!("column \"{n}\" does not exist")),
+            (None, _) => Error::new(format!(
+                "invalid reference to FROM-clause entry for table \"{named}\""
+            )),
+        }
+    }
+
     /// What an expression reads, and of which table: the one table whose columns it names.
     fn resolve(&self, e: &Expr) -> Result<(usize, Shape)> {
+        if let Some(call) = undeclared(e, &self.catalog.functions) {
+            return Err(Error::new(format!("{call} is not read")));
+        }
+        if self.system(e)?.is_some() {
+            return Err(Error::new(format!(
+                "{e} is a system column: a question reads it in its select list, a step anywhere \
+                 else"
+            )));
+        }
         let mut found = Vec::new();
         let mut first_error = None;
         for (side, (ti, alias)) in self.tables.iter().enumerate() {
@@ -1011,6 +1184,7 @@ impl From<'_> {
                 alias.as_deref(),
                 &t.columns,
                 &self.catalog.functions,
+                &self.catalog.collations,
                 &[],
             ) {
                 Ok(s) => found.push((side, s)),
@@ -1027,18 +1201,61 @@ impl From<'_> {
                 )))
             }
             [one] => Ok(*one),
-            [] => Err(first_error.unwrap_or_else(|| Error::new(format!("{e} reads no table")))),
-            _ => Err(Error::new(format!(
-                "{e} could name a column of more than one table: qualify it"
-            ))),
+            [] => Err(match first_error {
+                Some(err) => self.hinted(e, err),
+                None => Error::new(format!("{e} reads no table")),
+            }),
+            many => match self.seen.get() {
+                Some((start, side)) => {
+                    let joined: Vec<_> = many
+                        .iter()
+                        .filter(|(s, _)| (start..=side).contains(s))
+                        .collect();
+                    match joined.as_slice() {
+                        [one] => Ok(**one),
+                        [] => Ok(many[0]),
+                        _ => Err(ambiguous(e)),
+                    }
+                }
+                None => Err(ambiguous(e)),
+            },
+        }
+    }
+
+    /// The system column an expression names, and the table it is of: `ctid` or `tableoid`, alone
+    /// or qualified by the table's name or alias. None where it names no system column.
+    fn system(&self, e: &Expr) -> Result<Option<(usize, usize)>> {
+        let (q, n) = match e {
+            Expr::Identifier(i) => (None, ident(i)),
+            Expr::CompoundIdentifier(p) if p.len() == 2 => (Some(ident(&p[0])), ident(&p[1])),
+            _ => return Ok(None),
+        };
+        let Some(c) = crate::catalog::system_column(&n)? else {
+            return Ok(None);
+        };
+        let sides: Vec<usize> = (0..self.tables.len())
+            .filter(|&s| {
+                q.as_ref().is_none_or(|q| {
+                    let named = self.named(s);
+                    *q == named || Some(q.as_str()) == named.rsplit('.').next()
+                })
+            })
+            .collect();
+        match sides.as_slice() {
+            [s] => Ok(Some((*s, c))),
+            [] => Ok(None),
+            _ => Err(Error::new(format!("column reference \"{n}\" is ambiguous"))),
         }
     }
 
     fn key_of(&self, e: &Expr) -> Result<Key> {
+        if let Some((side, column)) = self.system(e)? {
+            return Ok(Key::Column(Col { side, column }));
+        }
         match self.resolve(e)? {
             (side, Shape::Column(column)) => Ok(Key::Column(Col { side, column })),
             (side, Shape::MonthUtc(column)) => Ok(Key::Month(Col { side, column })),
-            (_, Shape::Clock(_)) => Err(Error::new(format!(
+            (_, Shape::Clock(_) | Shape::Scaled(..)) => Err(Error::new(format!(
                 "{e}: return the column itself, or its month"
             ))),
         }
@@ -1086,6 +1303,10 @@ impl From<'_> {
                 {
                     Ok(Some(Item::Sum(Col { side, column })))
                 }
+                (side, Shape::Column(column)) => Err(super::typed::no_form(
+                    &name,
+                    &[Some(self.table(side).columns[column].ty)],
+                )),
                 _ => Err(Error::new(format!(
                     "{e}: sum is read over an integer, numeric or money column"
                 ))),
@@ -1171,21 +1392,18 @@ impl From<'_> {
                             Item::Greatest(col)
                         }))
                     }
-                    ColumnType::Textual(_) | ColumnType::Internal(_) => Err(Error::new(format!(
-                        "function {name}({}) does not exist",
-                        ty.pg_name()
-                    ))),
-                    ColumnType::Boolean
+                    ColumnType::Textual(_)
+                    | ColumnType::Internal(_)
+                    | ColumnType::Boolean
                     | ColumnType::Uuid
                     | ColumnType::Xid
                     | ColumnType::Cid
                     | ColumnType::Bit(_)
                     | ColumnType::Varbit(_)
-                    | ColumnType::Composed(_) => Err(Error::new(format!(
-                        "function {name}({}) does not exist",
-                        ty.pg_name().split('(').next().unwrap_or_default()
-                    ))),
-                    _ => Err(Error::new(format!("{e} is not read"))),
+                    | ColumnType::Macaddr
+                    | ColumnType::Macaddr8
+                    | ColumnType::Geometric(_)
+                    | ColumnType::Composed(_) => Err(super::typed::no_form(&name, &[Some(ty)])),
                 }
             }
             _ => Err(Error::new(format!("{e} is not read"))),
@@ -1195,7 +1413,7 @@ impl From<'_> {
     /// The name PostgreSQL gives a column the question leaves unnamed.
     fn default_name(&self, item: Item) -> String {
         match item {
-            Item::Key(Key::Column(c)) => self.table(c.side).columns[c.column].name.clone(),
+            Item::Key(Key::Column(c)) => self.table(c.side).column_at(c.column).name.clone(),
             Item::Key(Key::Month(_)) => "extract".into(),
             Item::Count => "count".into(),
             Item::Sum(_) => "sum".into(),
@@ -1203,6 +1421,41 @@ impl From<'_> {
             Item::Greatest(_) => "max".into(),
             Item::Avg(_) => "avg".into(),
         }
+    }
+}
+
+/// Whether an expression is a value written out: a literal, signed, cast or in parentheses.
+fn valued(e: &Expr) -> bool {
+    match e {
+        Expr::Value(_) | Expr::TypedString(_) => true,
+        Expr::Nested(x) | Expr::UnaryOp { expr: x, .. } | Expr::Cast { expr: x, .. } => valued(x),
+        _ => false,
+    }
+}
+
+/// The first call in an expression, outermost first, of a function the DDL does not declare: a
+/// level reads only the DDL's own.
+fn undeclared<'e>(e: &'e Expr, functions: &[crate::catalog::Function]) -> Option<&'e Expr> {
+    match e {
+        Expr::Function(f) => {
+            let name = object_name(&f.name);
+            if !functions.iter().any(|g| g.name == name) {
+                return Some(e);
+            }
+            match &f.args {
+                FunctionArguments::List(l) => l.args.iter().find_map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => undeclared(x, functions),
+                    _ => None,
+                }),
+                _ => None,
+            }
+        }
+        Expr::Nested(x) | Expr::Collate { expr: x, .. } | Expr::Cast { expr: x, .. } => {
+            undeclared(x, functions)
+        }
+        Expr::AtTimeZone { timestamp, .. } => undeclared(timestamp, functions),
+        Expr::Extract { expr, .. } => undeclared(expr, functions),
+        _ => None,
     }
 }
 
@@ -1214,28 +1467,132 @@ fn relation(catalog: &Catalog, t: &TableFactor) -> Result<(usize, Option<String>
                 .tables
                 .iter()
                 .position(|t| t.name == name)
-                .ok_or_else(|| Error::new(format!("{name} is not in the snail")))?;
+                .ok_or_else(|| Error::new(format!("relation \"{name}\" does not exist")))?;
             Ok((ti, alias.as_ref().map(|a| ident(&a.name))))
         }
-        _ => Err(Error::new("a question reads tables")),
+        other => Err(Error::new(format!(
+            "{other} is not read: a question reads tables"
+        ))),
     }
 }
 
+/// A locking clause refused by name, here and in each step and subquery of a FROM: a question takes
+/// no lock on the rows it reads.
+pub(crate) fn unlocked(q: &sqlparser::ast::Query) -> Result<()> {
+    if let Some(lock) = q.locks.first() {
+        return Err(Error::new(format!(
+            "{lock} is not read: a question takes no lock on the rows it reads"
+        )));
+    }
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            unlocked(&cte.query)?;
+        }
+    }
+    unlocked_body(&q.body)
+}
+
+fn unlocked_body(body: &SetExpr) -> Result<()> {
+    match body {
+        SetExpr::Query(q) => unlocked(q),
+        SetExpr::SetOperation { left, right, .. } => {
+            unlocked_body(left)?;
+            unlocked_body(right)
+        }
+        SetExpr::Select(s) => {
+            for t in &s.from {
+                for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+                    if let TableFactor::Derived { subquery, .. } = f {
+                        unlocked(subquery)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The locking clauses sqlparser does not read, `FOR NO KEY UPDATE` and `FOR KEY SHARE`, refused by
+/// name before it parses the statement, as `unlocked` refuses the others.
+pub(crate) fn unlocked_words(sql: &str) -> Result<()> {
+    let lower = sql.to_ascii_lowercase();
+    if !(lower.contains("for") && lower.contains("key")) {
+        return Ok(());
+    }
+    let Ok(tokens) = sqlparser::tokenizer::Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize()
+    else {
+        return Ok(());
+    };
+    let words: Vec<Option<String>> = tokens
+        .iter()
+        .filter(|t| !matches!(t, sqlparser::tokenizer::Token::Whitespace(_)))
+        .map(|t| match t {
+            sqlparser::tokenizer::Token::Word(w) if w.quote_style.is_none() => {
+                Some(w.value.to_ascii_uppercase())
+            }
+            _ => None,
+        })
+        .collect();
+    let at = |i: usize, w: &str| words.get(i).and_then(Option::as_deref) == Some(w);
+    for i in 0..words.len() {
+        let strength = if at(i, "FOR") && at(i + 1, "NO") && at(i + 2, "KEY") && at(i + 3, "UPDATE")
+        {
+            "FOR NO KEY UPDATE"
+        } else if at(i, "FOR") && at(i + 1, "KEY") && at(i + 2, "SHARE") {
+            "FOR KEY SHARE"
+        } else {
+            continue;
+        };
+        return Err(Error::new(format!(
+            "{strength} is not read: a question takes no lock on the rows it reads"
+        )));
+    }
+    Ok(())
+}
+
 pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)?;
+    let sql = &*super::spelled::scanned(sql, catalog.release)?;
+    unlocked_words(sql)?;
+    let bound = crate::grammar::bound(sql);
+    let statements = super::image::parse_sql(bound.as_deref().unwrap_or(sql))?;
     let q = match statements.as_slice() {
         [Statement::Query(q)] => q,
         _ => return Err(Error::new("a question is one SELECT")),
     };
-    if q.with.is_some() || q.limit_clause.is_some() || q.fetch.is_some() {
-        return Err(Error::new("WITH, LIMIT and FETCH are not read"));
-    }
+    unlocked(q)?;
     let s = match q.body.as_ref() {
         SetExpr::Select(s) => s,
         _ => return Err(Error::new("set operations are not read")),
     };
-    if s.distinct.is_some() || s.having.is_some() {
-        return Err(Error::new("DISTINCT and HAVING are not read"));
+    // Each clause the question path does not read, by its name.
+    let over = match s.from.len() > 1 || s.from.iter().any(|t| !t.joins.is_empty()) {
+        true => " over a join",
+        false => "",
+    };
+    let limit = match &q.limit_clause {
+        Some(sqlparser::ast::LimitClause::LimitOffset {
+            limit: None,
+            offset: Some(_),
+            ..
+        }) => Some("OFFSET"),
+        Some(_) => Some("LIMIT"),
+        None => None,
+    };
+    let distinct = match &s.distinct {
+        Some(sqlparser::ast::Distinct::Distinct) => Some("DISTINCT"),
+        Some(sqlparser::ast::Distinct::On(_)) => Some("DISTINCT ON"),
+        Some(sqlparser::ast::Distinct::All) | None => None,
+    };
+    let clause = [
+        q.with.as_ref().map(|_| "WITH"),
+        limit,
+        q.fetch.as_ref().map(|_| "FETCH"),
+        distinct,
+        s.having.as_ref().map(|_| "HAVING"),
+    ];
+    if let Some(clause) = clause.into_iter().flatten().next() {
+        return Err(Error::new(format!("{clause} is not read{over}")));
     }
     // Each table after the first, and how it is joined to those before it: its join, the conjuncts
     // of its ON, and the first table of its FROM item, before which its ON may read nothing.
@@ -1302,20 +1659,53 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
             )));
         }
     }
-    let from = From { catalog, tables };
+    let from = From {
+        catalog,
+        tables,
+        seen: Default::default(),
+    };
 
     let mut listed: Vec<(String, Item)> = Vec::new();
     for item in &s.projection {
         let (e, label) = match item {
             SelectItem::UnnamedExpr(e) => (e, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident(alias))),
-            _ => return Err(Error::new("name each column a question returns")),
+            other => {
+                return Err(Error::new(format!(
+                    "{other} is not read: name each column a question returns"
+                )))
+            }
         };
         let it = match from.aggregate(e)? {
             Some(a) => a,
             None => Item::Key(from.key_of(e)?),
         };
         listed.push((label.unwrap_or_else(|| from.default_name(it)), it));
+    }
+    // An ORDER BY item naming a column of a type with no ordering is refused before GROUP BY is
+    // read, as PostgreSQL's parser reads the ORDER BY first.
+    if let Some(OrderByKind::Expressions(exprs)) = q.order_by.as_ref().map(|o| &o.kind) {
+        for o in exprs {
+            let named = match (number(&o.expr), &o.expr) {
+                (Some(n), _) => listed.get((n as usize).wrapping_sub(1)).map(|(_, i)| *i),
+                (None, Expr::Identifier(i)) => listed
+                    .iter()
+                    .find(|(n, _)| *n == ident(i))
+                    .map(|(_, i)| *i)
+                    .or_else(|| from.key_of(&o.expr).ok().map(Item::Key)),
+                (None, e) => from.key_of(e).ok().map(Item::Key),
+            };
+            if let (
+                Some(Item::Key(Key::Column(c))),
+                None | Some(OrderBySort::Asc | OrderBySort::Desc),
+            ) = (named, &o.options.sort)
+            {
+                let ty = from.table(c.side).column_at(c.column).ty;
+                if !ty.ordered() {
+                    return Err(super::pipeline::unordered(&ty.pg_name()));
+                }
+            }
+        }
     }
     let grouping = match &s.group_by {
         GroupByExpr::Expressions(e, modifiers) if modifiers.is_empty() => e,
@@ -1335,6 +1725,10 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
     } else {
         let mut keys = Vec::new();
         for g in grouping {
+            // Grouping sets are a step's.
+            if super::grouping::written(std::slice::from_ref(g)) {
+                return Err(Error::new(format!("GROUP BY {g} is read in a step")));
+            }
             let k = match number(g) {
                 Some(n) => match listed.get((n as usize).wrapping_sub(1)) {
                     Some((_, Item::Key(k))) => *k,
@@ -1348,7 +1742,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
             };
             // A type PostgreSQL has no equality for is grouped by none.
             if let Key::Column(c) = k {
-                let ty = from.table(c.side).columns[c.column].ty;
+                let ty = from.table(c.side).column_at(c.column).ty;
                 if !ty.grouped() {
                     return Err(Error::new(format!(
                         "could not identify an equality operator for type {}",
@@ -1410,7 +1804,12 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
                         }
                         _ => None,
                     };
-                    match named {
+                    // An aggregate the select list writes as it is sorts by that column.
+                    let folded = match from.aggregate(&o.expr)? {
+                        Some(a) => listed.iter().position(|(_, i)| *i == a),
+                        None => None,
+                    };
+                    match named.or(folded) {
                         Some(at) => at,
                         None => {
                             let k = from.key_of(&o.expr)?;
@@ -1427,25 +1826,23 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
                     }
                 }
             };
-            let desc = match &o.options.sort {
-                None | Some(OrderBySort::Asc) => false,
-                Some(OrderBySort::Desc) => true,
-                Some(_) => {
+            let desc = match (&o.options.sort, &listed[at]) {
+                (None | Some(OrderBySort::Asc), _) => false,
+                (Some(OrderBySort::Desc), _) => true,
+                (Some(_), (_, Item::Key(Key::Column(c)))) => {
+                    let ty = from.table(c.side).column_at(c.column).ty;
+                    super::ordering::checked(&o.options, Some(ty))?;
+                    super::ordering::along_a_key(&o.options).ok_or_else(|| {
+                        Error::new(format!("ORDER BY {}: its operator is read in a step", o.expr))
+                    })?
+                }
+                (Some(_), _) => {
                     return Err(Error::new(format!(
-                        "ORDER BY {}: USING is not read",
+                        "ORDER BY {}: USING is read in a step",
                         o.expr
                     )))
                 }
             };
-            if let (_, Item::Key(Key::Column(c))) = listed[at] {
-                let ty = from.table(c.side).columns[c.column].ty;
-                if !ty.ordered() {
-                    return Err(Error::new(format!(
-                        "could not identify an ordering operator for type {}",
-                        ty.pg_name()
-                    )));
-                }
-            }
             order.push(Sort {
                 at,
                 desc,
@@ -1472,13 +1869,13 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
         let side = k + 1;
         let mut read = Vec::new();
         for p in on {
-            for c in read_conjunct(&from, p)? {
+            from.seen.set(Some((start, side)));
+            let conjuncts = read_conjunct(&from, p);
+            from.seen.set(None);
+            for c in conjuncts? {
                 // An ON reads only the tables of its FROM item joined by then.
                 if let Some(&s) = c.sides().iter().find(|&&s| s < start || s > side) {
-                    return Err(Error::new(format!(
-                        "invalid reference to FROM-clause entry for table \"{}\"",
-                        from.named(s)
-                    )));
+                    return Err(from.unseen(p, s, s < start));
                 }
                 read.push(c);
             }
@@ -1522,8 +1919,12 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
     let mut sides: Vec<Side> = from
         .tables
         .iter()
-        .map(|(ti, _)| Side {
+        .map(|(ti, alias)| Side {
             table: *ti,
+            goes_by: alias.clone().unwrap_or_else(|| {
+                let name = &catalog.tables[*ti].name;
+                name.rsplit('.').next().unwrap_or(name).to_string()
+            }),
             conds: Vec::new(),
             texts: Vec::new(),
             nulls: Vec::new(),
@@ -1631,6 +2032,23 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
             || side.texts.iter().any(TextCond::is_empty)
             || side.nulls.iter().any(|&(c, null)| null && compared(c));
     }
+    // A sample is drawn from a table read alone, of its rows, as a step reads it.
+    let sampled: Vec<&sqlparser::ast::TableSampleKind> = s
+        .from
+        .iter()
+        .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)))
+        .filter_map(|f| match f {
+            TableFactor::Table { sample: Some(k), .. } => Some(k),
+            _ => None,
+        })
+        .collect();
+    let sample = match sampled.as_slice() {
+        [] => None,
+        [k] if sides.len() == 1 && matches!(select, Select::Rows(_)) && order.is_empty() => {
+            Some(super::tablesample::read(k)?)
+        }
+        _ => return Err(Error::new("a TABLESAMPLE is read in a step")),
+    };
     Ok(Question {
         sides,
         meets,
@@ -1639,6 +2057,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
         after,
         select,
         order,
+        sample,
     })
 }
 
@@ -1687,7 +2106,7 @@ impl Conj {
 /// equality.
 fn join_family(ty: ColumnType) -> std::result::Result<String, String> {
     use crate::textual::{Internal, Textual};
-    let none = || format!("operator does not exist: {0} = {0}", ty.pg_name());
+    let none = || format!("operator does not exist: {0} = {0}{NO_OPERATOR}", ty.pg_name());
     Ok(match ty {
         ColumnType::Int2 | ColumnType::Int4 | ColumnType::Int8 => "integer".into(),
         ColumnType::Numeric { scale, .. } => format!("numeric {scale}"),
@@ -1713,7 +2132,7 @@ fn join_family(ty: ColumnType) -> std::result::Result<String, String> {
         ColumnType::Textual(t) => format!("{t:?}"),
         ColumnType::Internal(Internal::NodeTree) => "text".into(),
         ColumnType::Internal(Internal::Ndistinct | Internal::Dependencies | Internal::McvList) => {
-            return Err(format!("operator is not unique: {0} = {0}", ty.pg_name()))
+            return Err(format!("operator is not unique: {0} = {0}{OPERATOR_NOT_UNIQUE}", ty.pg_name()))
         }
         ColumnType::Internal(_)
         | ColumnType::Geometric(crate::geo::GeoKind::Point | crate::geo::GeoKind::Polygon) => {
@@ -1807,7 +2226,7 @@ fn comparable(
             Cmp::GtEq => ">=",
         };
         return Err(Error::new(format!(
-            "operator does not exist: {} {sign} {}",
+            "operator does not exist: {} {sign} {}{NO_OPERATOR}",
             a.pg_name(),
             b.pg_name()
         )));
@@ -1815,9 +2234,344 @@ fn comparable(
     Ok(())
 }
 
+/// A part of an OR or a NOT read on one table: what it asks of the element strands, the condition a
+/// row is held to, the columns it reads, and whether an operator a strand may answer stands in it.
+struct Arms {
+    side: usize,
+    arm: Arm,
+    expr: Expr,
+    columns: Vec<usize>,
+    element: bool,
+}
+
+/// The names of a condition read as its table's columns, written bare; false where it holds what a
+/// row is not held to here.
+fn own_names(e: &mut Expr, table: &Table, columns: &mut Vec<usize>) -> bool {
+    let mut one = |e: &mut Expr| own_names(e, table, columns);
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let name = match e {
+                Expr::Identifier(i) => ident(i),
+                Expr::CompoundIdentifier(p) => ident(p.last().expect("a name has a last part")),
+                _ => unreachable!("a name is one of these"),
+            };
+            let Some(c) = table.columns.iter().position(|x| x.name == name) else {
+                return false;
+            };
+            if !columns.contains(&c) {
+                columns.push(c);
+            }
+            *e = Expr::Identifier(sqlparser::ast::Ident::with_quote('"', name));
+            true
+        }
+        Expr::Value(_) => true,
+        Expr::Nested(x)
+        | Expr::UnaryOp { expr: x, .. }
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull(x)
+        | Expr::IsNotNull(x)
+        | Expr::IsTrue(x)
+        | Expr::IsFalse(x)
+        | Expr::IsNotTrue(x)
+        | Expr::IsNotFalse(x)
+        | Expr::IsUnknown(x)
+        | Expr::IsNotUnknown(x) => one(x),
+        Expr::BinaryOp { left, right, .. }
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::ILike {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::SimilarTo {
+            expr: left,
+            pattern: right,
+            ..
+        } => one(left) && one(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => one(expr) && one(low) && one(high),
+        Expr::InList { expr, list, .. } => one(expr) && list.iter_mut().all(one),
+        _ => false,
+    }
+}
+
+/// Whether a condition is NULL or FALSE written out, inside any parentheses.
+fn keeps_none(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(x) => keeps_none(x),
+        Expr::Value(v) => matches!(v.value, Value::Null | Value::Boolean(false)),
+        _ => false,
+    }
+}
+
+/// An OR, a NOT or what stands under one, read on one table.
+fn arms_of(from: &From, e: &Expr) -> Result<Arms> {
+    let not_one = || Error::new(format!("{e} reads more than one table"));
+    match e {
+        Expr::Nested(x) => {
+            let mut a = arms_of(from, x)?;
+            a.expr = Expr::Nested(Box::new(a.expr));
+            Ok(a)
+        }
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOperator::And | BinaryOperator::Or),
+            right,
+        } => {
+            // NULL or FALSE written out keeps no row, on the other side's table.
+            let none = |side: usize, e: &Expr| Arms {
+                side,
+                arm: Arm::Read(Box::new(Side {
+                    table: from.tables[side].0,
+                    goes_by: String::new(),
+                    conds: Vec::new(),
+                    texts: Vec::new(),
+                    nulls: Vec::new(),
+                    empty: true,
+                    ops: Vec::new(),
+                })),
+                expr: e.clone(),
+                columns: Vec::new(),
+                element: false,
+            };
+            let (l, r) = match (keeps_none(left), keeps_none(right)) {
+                (true, false) => {
+                    let r = arms_of(from, right)?;
+                    (none(r.side, left), r)
+                }
+                (false, true) => {
+                    let l = arms_of(from, left)?;
+                    let r = none(l.side, right);
+                    (l, r)
+                }
+                _ => (arms_of(from, left)?, arms_of(from, right)?),
+            };
+            if l.side != r.side {
+                return Err(not_one());
+            }
+            let mut columns = l.columns;
+            columns.extend(r.columns);
+            columns.sort_unstable();
+            columns.dedup();
+            Ok(Arms {
+                side: l.side,
+                arm: match op {
+                    BinaryOperator::And => Arm::All(vec![l.arm, r.arm]),
+                    _ => Arm::Any(vec![l.arm, r.arm]),
+                },
+                expr: Expr::BinaryOp {
+                    left: Box::new(l.expr),
+                    op: op.clone(),
+                    right: Box::new(r.expr),
+                },
+                columns,
+                element: l.element || r.element,
+            })
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => {
+            let inner = arms_of(from, expr)?;
+            Ok(Arms {
+                arm: Arm::Held,
+                expr: Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    expr: Box::new(inner.expr),
+                },
+                ..inner
+            })
+        }
+        e => {
+            let read = read_conjunct(from, e)?;
+            let side = match read.as_slice() {
+                [Conj::One(s, _), rest @ ..]
+                    if rest.iter().all(|c| matches!(c, Conj::One(t, _) if t == s)) =>
+                {
+                    *s
+                }
+                _ => return Err(not_one()),
+            };
+            if let [Conj::One(_, Piece::Op(o))] = read.as_slice() {
+                if o.value.is_some() {
+                    return Ok(Arms {
+                        side,
+                        arm: Arm::Op(Box::new(o.clone())),
+                        expr: o.expr.clone(),
+                        columns: vec![o.column],
+                        element: true,
+                    });
+                }
+            }
+            // A condition a strand of the table answers by its span stands as one an element's does.
+            let element =
+                matches!(read.as_slice(), [Conj::One(_, Piece::Op(o))] if o.probe.is_some());
+            let (mut expr, mut columns) = (e.clone(), Vec::new());
+            if !own_names(&mut expr, from.table(side), &mut columns) {
+                return Err(Error::new(format!("{e} is not held a row at a time here")));
+            }
+            let mut own = Side {
+                table: from.tables[side].0,
+                goes_by: String::new(),
+                conds: Vec::new(),
+                texts: Vec::new(),
+                nulls: Vec::new(),
+                empty: false,
+                ops: Vec::new(),
+            };
+            for c in read {
+                if let Conj::One(_, piece) = c {
+                    own.take(piece, from.table(side));
+                }
+            }
+            Ok(Arms {
+                side,
+                arm: Arm::Read(Box::new(own)),
+                expr,
+                columns,
+                element,
+            })
+        }
+    }
+}
+
+/// An OR or a NOT over conditions of one table with an operator a strand may answer among them, or
+/// an OR whose every arm is one key of the table's own order (`points`); none where it is any other,
+/// or reads what is not held a row at a time here.
+fn over_operators(from: &From, p: &Expr) -> Option<Conj> {
+    let mut e = p;
+    while let Expr::Nested(x) = e {
+        e = x;
+    }
+    if !matches!(
+        e,
+        Expr::BinaryOp {
+            op: BinaryOperator::Or,
+            ..
+        } | Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let a = arms_of(from, e)
+        .ok()
+        .filter(|a| a.element || points(from.table(a.side), &a.arm).is_some())?;
+    let table = from.table(a.side);
+    let name = |c: usize| table.columns[c].name.clone();
+    Some(Conj::One(
+        a.side,
+        Piece::Op(OpCond {
+            column: a.columns[0],
+            expr: a.expr,
+            name: name(a.columns[0]),
+            op: String::new(),
+            probe: None,
+            value: None,
+            arms: Some(a.arm),
+            beside: a.columns[1..].iter().map(|&c| (c, name(c))).collect(),
+        }),
+    ))
+}
+
+/// The keys an OR reads of its table's own order, a unique one, where each of its arms, at any depth,
+/// fixes every level of that order by `=` to a value, none NULL, as a walk of it reads one key
+/// (`walk::point_of`), other conditions beside them; an arm that keeps no row is left out. Each key
+/// once, in the order's order, with the conditions that fix it. None where an arm is any other, or
+/// none is left.
+fn points(table: &Table, arm: &Arm) -> Option<Vec<(Vec<crate::places::KeyValue>, Side)>> {
+    let order = table.orders.iter().find(|o| o.table_order && o.unique)?;
+    let mut arms = Vec::new();
+    any_arms(arm, &mut arms);
+    let mut keys = Vec::new();
+    for a in arms {
+        let side = all_of(table, a)?;
+        if !side.empty {
+            keys.push(super::walk::point_of(table, order, &side)?);
+        }
+    }
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    keys.dedup_by(|a, b| a.0 == b.0);
+    (!keys.is_empty()).then_some(keys)
+}
+
+/// A side holding an OR of keys (`points`), read a key at a time: for each key, in the order's
+/// order, the side with the conditions that fix it beside its own. None where it holds none.
+pub(super) fn by_points(table: &Table, side: &Side) -> Option<Vec<Side>> {
+    let keys = side
+        .ops
+        .iter()
+        .find_map(|o| o.arms.as_ref().and_then(|a| points(table, a)))?;
+    let each = keys.into_iter().map(|(_, fixing)| {
+        let mut s = side.clone();
+        for c in fixing.conds {
+            s.take(Piece::Cond(c), table);
+        }
+        for t in fixing.texts {
+            s.take(Piece::Text(t), table);
+        }
+        s
+    });
+    Some(each.collect())
+}
+
+/// The arms of an OR, each OR among them opened.
+fn any_arms<'a>(arm: &'a Arm, out: &mut Vec<&'a Arm>) {
+    match arm {
+        Arm::Any(v) => v.iter().for_each(|a| any_arms(a, out)),
+        a => out.push(a),
+    }
+}
+
+/// The conditions an arm holds a row to on the table's levels: its own, or those of each part of
+/// an AND that an order may answer, the others standing beside them. None where it is no such arm.
+fn all_of(table: &Table, arm: &Arm) -> Option<Side> {
+    match arm {
+        Arm::Read(own) => Some(own.as_ref().clone()),
+        Arm::All(parts) => {
+            let mut sides = parts.iter().filter_map(|p| all_of(table, p));
+            let mut side = sides.next()?;
+            for s in sides {
+                for c in s.conds {
+                    side.take(Piece::Cond(c), table);
+                }
+                for t in s.texts {
+                    side.take(Piece::Text(t), table);
+                }
+                for (c, null) in s.nulls {
+                    side.take(Piece::Null(c, null), table);
+                }
+                side.empty |= s.empty;
+            }
+            Some(side)
+        }
+        Arm::Op(_) | Arm::Held | Arm::Any(_) => None,
+    }
+}
+
 /// What one conjunct says, as the conditions and comparisons PostgreSQL's analyser reads it as: a
-/// BETWEEN as its comparisons; a pattern as itself, and the keys its fixed prefix narrows to.
+/// BETWEEN as its comparisons; a pattern as itself, and the keys its fixed prefix narrows to; a row
+/// IN a list of rows, or two rows compared, as the conjuncts of their comparisons.
 fn read_conjunct(from: &From, p: &Expr) -> Result<Vec<Conj>> {
+    let written = super::spelled::rows_in(p).or_else(|| super::spelled::rows_compared(p));
+    if let Some(w) = written {
+        let mut parts = Vec::new();
+        conjuncts(&w, &mut parts);
+        let mut read = Vec::new();
+        for c in parts {
+            read.extend(read_conjunct(from, c)?);
+        }
+        return Ok(read);
+    }
+    if let Some(read) = over_operators(from, p) {
+        return Ok(vec![read]);
+    }
     if let Some(read) = pattern(from, p)? {
         return Ok(read);
     }
@@ -1832,14 +2586,15 @@ fn read_conjunct(from: &From, p: &Expr) -> Result<Vec<Conj>> {
     }
 }
 
-/// How a pattern matches: LIKE, ILIKE, SIMILAR TO, or a regular expression, `~*` and `!~*`
-/// ignoring case.
+/// How a pattern matches: LIKE, ILIKE, SIMILAR TO, a regular expression, `~*` and `!~*` ignoring
+/// case, or `^@`, its right side a prefix.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Matched {
     Like,
     ILike,
     Similar,
     Regex { icase: bool },
+    Prefix,
 }
 
 /// The casing a column's text takes, as a pipeline's `Casings` gives it: its collation's, a name's
@@ -1903,6 +2658,7 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
                     ),
                 },
             ),
+            BinaryOperator::PGStartsWith => (left, right, &None, false, Matched::Prefix),
             _ => return Ok(None),
         },
         _ => return Ok(None),
@@ -1952,6 +2708,8 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
                 fixed
             }
         }
+        Matched::Prefix if text.is_empty() => super::prefix::Fixed::None,
+        Matched::Prefix => super::prefix::Fixed::Partial(text.into_bytes()),
         _ if negated => super::prefix::Fixed::None,
         Matched::Like if column.ty == ColumnType::Bytes => match escape {
             None => super::prefix::like_fixed_prefix(&crate::strings::bytea_in(&text)?),
@@ -2033,6 +2791,9 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
             name: column.name.clone(),
             op: String::new(),
             probe: None,
+            value: None,
+            arms: None,
+            beside: Vec::new(),
         }),
     )];
     if let Some(t) = super::prefix::narrowing(c, column, fixed)? {
@@ -2166,7 +2927,46 @@ fn between(
 }
 
 /// What one conjunct says: a condition on one table's column, or two tables' columns compared.
+/// `x @@@ y` as the `@@` it is on a tsvector and a tsquery; refused on a column of any other type, as
+/// PostgreSQL refuses it.
+fn three_ats(from: &From, p: &Expr) -> Result<Option<Expr>> {
+    let Expr::BinaryOp {
+        left,
+        op: op @ BinaryOperator::AtAt,
+        right,
+    } = p
+    else {
+        return Ok(None);
+    };
+    let Some(inner) = super::spelled::right_of_three_ats(right) else {
+        return Ok(None);
+    };
+    for e in [left.as_ref(), inner] {
+        if let Ok((side, Shape::Column(c))) = from.resolve(e) {
+            let ty = from.table(side).columns[c].ty;
+            if !matches!(
+                ty,
+                ColumnType::Textual(
+                    crate::textual::Textual::Tsvector | crate::textual::Textual::Tsquery
+                )
+            ) {
+                return Err(Error::new(format!(
+                    "operator does not exist: {} @@@ unknown{NO_OPERATOR}",
+                    ty.pg_name()
+                )));
+            }
+        }
+    }
+    Ok(Some(Expr::BinaryOp {
+        left: left.clone(),
+        op: op.clone(),
+        right: Box::new(inner.clone()),
+    }))
+}
+
 fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
+    let matched = three_ats(from, p)?;
+    let p = matched.as_ref().unwrap_or(p);
     if let Some((side, cond)) = truth_test(from, p)? {
         return Ok(Conj::One(side, Piece::Cond(cond)));
     }
@@ -2230,11 +3030,23 @@ fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
             b: Col { side: b, column: y },
         }));
     }
+    // A pattern comparison of text keyed by its bytes is the comparison of its key.
+    let op = match super::ops::pattern_comparison(&op) {
+        Some(cmp) if pattern_on_key(from, left, right) || pattern_on_key(from, right, left) => cmp,
+        Some(_) => return Err(Error::new(format!("{p} is read a row at a time"))),
+        None => op,
+    };
     let lit_left = from.resolve(left).is_err();
+    let written_op = op.clone();
     let (side, s, lit, op) = match from.resolve(left) {
         Ok((side, s)) => (side, s, right, op),
-        Err(_) => {
-            let (side, s) = from.resolve(right)?;
+        Err(on_left) => {
+            // Neither side a level: the one that is no value is named.
+            let (side, s) = match from.resolve(right) {
+                Ok(found) => found,
+                Err(_) if !valued(left) => return Err(on_left),
+                Err(on_right) => return Err(on_right),
+            };
             let flipped = match op {
                 BinaryOperator::Lt => BinaryOperator::Gt,
                 BinaryOperator::LtEq => BinaryOperator::GtEq,
@@ -2264,7 +3076,7 @@ fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
         let number = super::statement::number_datum(lit).is_some();
         if !has || (ty == ColumnType::Xid && lit_left && number) {
             return Err(Error::new(format!(
-                "operator does not exist: {} {op} {}",
+                "operator does not exist: {} {op} {}{NO_OPERATOR}",
                 if lit_left {
                     "integer".into()
                 } else {
@@ -2350,6 +3162,27 @@ fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
                     "could not identify an equality operator for type {}",
                     part.pg_name()
                 )));
+            }
+            // A number, or a literal cast to a number's type, beside a string or bytes: no
+            // operator takes the two, as PostgreSQL finds before it reads a value.
+            let compares = matches!(
+                written_op,
+                BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+            );
+            if let Some(other) = number_beside_string(lit, ty).filter(|_| compares) {
+                let column = super::typed::arg_name(Some(ty));
+                let other = super::typed::arg_name(Some(other));
+                let (l, r) = if lit_left {
+                    (other, column)
+                } else {
+                    (column, other)
+                };
+                return Err(super::typed::no_operator(&l, &written_op.to_string(), &r));
             }
             // A numeric held as its text, by its class's key; a composed value by its key,
             // written as text that sorts as the key does.
@@ -2479,6 +3312,20 @@ fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
     Ok(Conj::One(side, Piece::Cond(cond)))
 }
 
+/// Whether `x` is a column of text or bpchar keyed by its bytes, and `lit` a quoted literal, which
+/// a pattern comparison reads as of its type, or NULL.
+fn pattern_on_key(from: &From, x: &Expr, lit: &Expr) -> bool {
+    let literal = matches!(lit, Expr::Value(v)
+        if matches!(v.value, Value::SingleQuotedString(_) | Value::Null));
+    match from.resolve(x) {
+        Ok((side, Shape::Column(c))) if literal => {
+            let column = &from.table(side).columns[c];
+            (column.ty.is_text() || matches!(column.ty, ColumnType::Bpchar(_))) && !column.collated()
+        }
+        _ => false,
+    }
+}
+
 /// A condition by an operator a GiST or SP-GiST strand answers, on column `c` and the value `lit`,
 /// the column on the operator's left unless `lit_left`; none where `op` is no such operator on the
 /// column's type.
@@ -2490,7 +3337,18 @@ fn op_cond(
     lit_left: bool,
 ) -> Result<Option<OpCond>> {
     use crate::composed::{Composed, Item};
+    // A value the statement draws is no value a strand is read by, as no volatile value is an
+    // index's condition in PostgreSQL.
+    if super::pipeline::draws(lit) {
+        return Ok(None);
+    }
+    if let Some(o) = super::elements::element_cond(table, c, op, lit, lit_left)? {
+        return Ok(Some(o));
+    }
     let ty = table.columns[c].ty;
+    if crate::plane::on_plane(ty) {
+        return plane_cond(table, c, op, lit, lit_left);
+    }
     let name = op.to_string();
     let def = match ty {
         ColumnType::Composed(r) => Some(r.def()),
@@ -2597,7 +3455,93 @@ fn op_cond(
         name: column,
         op: seen.unwrap_or_default().to_string(),
         probe: seen.and(probe),
+        value: None,
+        arms: None,
+        beside: Vec::new(),
     }))
+}
+
+/// A condition on a column of the plane by an operator its operator classes take, with a constant:
+/// a value on the left read through the operator's other form, where it has one. A string literal is
+/// read as the column's type, but beside a point's `<@`, where it is no one type.
+fn plane_cond(
+    table: &Table,
+    c: usize,
+    op: &BinaryOperator,
+    lit: &Expr,
+    lit_left: bool,
+) -> Result<Option<OpCond>> {
+    use super::pipeline::{eval_on, Casings, Value as Held};
+    let ColumnType::Geometric(kind) = table.columns[c].ty else {
+        return Ok(None);
+    };
+    let name = op.to_string();
+    let seen = if lit_left {
+        crate::plane::commuted(&name)
+    } else {
+        Some(name.as_str())
+    };
+    let quoted = matches!(lit, Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_)));
+    let casings = Casings::under(table);
+    let value = match eval_on(lit, &[], &[], table.release, &casings)? {
+        Held::Geometric(g) => g,
+        Held::Text(t)
+            if quoted && (kind != crate::geo::GeoKind::Point || name != "<@" && name != "@>") =>
+        {
+            crate::geo::geo_in(kind, &t)?
+        }
+        _ => return Ok(None),
+    };
+    // `&<`, `&>`, `&<|` and `|&>` have no other side: read with no rule, as a range's are.
+    if !crate::plane::takes(kind, seen.unwrap_or(&name), value.kind()) {
+        return Ok(None);
+    }
+    let column = table.columns[c].name.clone();
+    let own = Box::new(Expr::Identifier(sqlparser::ast::Ident::with_quote(
+        '"',
+        column.clone(),
+    )));
+    let (left, right) = if lit_left {
+        (Box::new(lit.clone()), own)
+    } else {
+        (own, Box::new(lit.clone()))
+    };
+    Ok(Some(OpCond {
+        column: c,
+        expr: Expr::BinaryOp {
+            left,
+            op: op.clone(),
+            right,
+        },
+        name: column,
+        op: seen.unwrap_or_default().to_string(),
+        probe: seen.map(|_| crate::spans::Probe::Plane(kind, value)),
+        value: None,
+        arms: None,
+        beside: Vec::new(),
+    }))
+}
+
+/// Whether a condition on one table reads a column of the plane by an operator its operator classes
+/// take, with a constant, so that the question path rules blocks out by it.
+pub(super) fn plane_condition(table: &Table, e: &Expr) -> bool {
+    let Expr::BinaryOp { left, op, right } = e else {
+        return false;
+    };
+    let column = |x: &Expr| {
+        let name = match x {
+            Expr::Identifier(i) => crate::catalog::ident(i),
+            Expr::CompoundIdentifier(parts) => crate::catalog::ident(parts.last()?),
+            _ => return None,
+        };
+        table.columns.iter().position(|c| c.name == name)
+    };
+    let cond = match (column(left), column(right)) {
+        (Some(c), None) if !super::pipeline::draws(right) => plane_cond(table, c, op, right, false),
+        (None, Some(c)) if !super::pipeline::draws(left) => plane_cond(table, c, op, left, true),
+        _ => return false,
+    };
+    matches!(cond, Ok(Some(_)))
 }
 
 #[cfg(test)]

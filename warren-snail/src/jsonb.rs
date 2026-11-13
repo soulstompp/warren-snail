@@ -817,7 +817,7 @@ impl Doc {
 
 /// A string written as `escape_json` writes it: in quotes, `"`, `\` and the control characters
 /// escaped, every other character as it is.
-fn escape_json(out: &mut String, s: &str) {
+pub(crate) fn escape_json(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -930,6 +930,64 @@ pub fn jsonb_key(text: &str) -> Vec<u8> {
         }
     }
     k
+}
+
+/// A jsonb's normal text from the key of its class, as `jsonb_key` writes it, each number written
+/// with the digits its class holds; none where it is no such key.
+pub fn jsonb_of_key(key: &[u8]) -> Option<String> {
+    fn part(key: &[u8], at: &mut usize) -> Option<Vec<u8>> {
+        let rest = key.get(*at..)?;
+        let (part, after) = crate::places::split_varying(rest);
+        *at = key.len() - after.len();
+        Some(part)
+    }
+    fn count(key: &[u8], at: &mut usize) -> Option<usize> {
+        let n = u32::from_be_bytes(key.get(*at..*at + 4)?.try_into().ok()?);
+        *at += 4;
+        Some(n as usize)
+    }
+    fn value(key: &[u8], at: &mut usize, toks: &mut Vec<Tok>) -> Option<()> {
+        let code = *key.get(*at)?;
+        *at += 1;
+        match code {
+            0x10 => {
+                let n = count(key, at)?;
+                let raw = *key.get(*at)? == 0;
+                *at += 1;
+                toks.push(Tok::Array { count: n, raw });
+                for _ in 0..n {
+                    value(key, at, toks)?;
+                }
+                toks.push(Tok::EndArray);
+            }
+            0x11 => {
+                let n = count(key, at)?;
+                toks.push(Tok::Object { count: n });
+                for _ in 0..n {
+                    toks.push(Tok::Key(String::from_utf8(part(key, at)?).ok()?));
+                    value(key, at, toks)?;
+                }
+                toks.push(Tok::EndObject);
+            }
+            0x00 => toks.push(Tok::Null),
+            0x01 => toks.push(Tok::Str(String::from_utf8(part(key, at)?).ok()?)),
+            0x02 => {
+                let class = String::from_utf8(part(key, at)?).ok()?;
+                let text = crate::numeric::text_of_class(&class)?;
+                toks.push(Tok::Num(Numeric::parse(&text).ok()?));
+            }
+            0x03 => {
+                toks.push(Tok::Bool(*key.get(*at)? != 0));
+                *at += 1;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut toks = Vec::new();
+    let mut at = 0;
+    value(key, &mut at, &mut toks)?;
+    (at == key.len()).then(|| Doc::of(toks).out())
 }
 
 /// The integer `strtoint` reads in base 10, where it reads the whole text (blanks first and a sign
@@ -1498,6 +1556,117 @@ fn has_key(d: &Doc, key: &str) -> bool {
             .iter()
             .any(|&e| matches!(&d.toks[e], Tok::Str(s) if s == key))
     }
+}
+
+/// The bytes a key or a scalar of a jsonb is an element by, as `make_scalar_key` (jsonb_gin.c) keys it:
+/// its kind's flag, then its text, a number normalized as `numeric_normalize` leaves it; a string
+/// element of an array counting as a key. No long string is hashed.
+fn element_bytes(t: &Tok, as_key: bool) -> Vec<u8> {
+    let flagged = |flag: u8, s: &str| {
+        let mut out = Vec::with_capacity(s.len() + 1);
+        out.push(flag);
+        out.extend_from_slice(s.as_bytes());
+        out
+    };
+    match t {
+        Tok::Key(s) => flagged(0x01, s),
+        Tok::Null => flagged(0x02, ""),
+        Tok::Bool(b) => flagged(0x03, if *b { "t" } else { "f" }),
+        Tok::Num(n) => {
+            let text = n.to_string();
+            let bare = match text.contains('.') {
+                true => text.trim_end_matches('0').trim_end_matches('.'),
+                false => &text,
+            };
+            flagged(0x04, bare)
+        }
+        Tok::Str(s) => flagged(if as_key { 0x01 } else { 0x05 }, s),
+        _ => unreachable!("a key or a scalar is an element"),
+    }
+}
+
+/// A jsonb's elements under `jsonb_ops`, as `gin_extract_jsonb` walks them: every key and every
+/// scalar, at every depth, a string element of an array as a key, each as many times as it stands.
+pub fn gin_elements(doc: &str) -> Result<Vec<Vec<u8>>> {
+    let d = Doc::read(doc)?;
+    let mut out = Vec::new();
+    let mut arrays = Vec::new();
+    for t in &d.toks {
+        match t {
+            Tok::Array { .. } => arrays.push(true),
+            Tok::Object { .. } => arrays.push(false),
+            Tok::EndArray | Tok::EndObject => {
+                arrays.pop();
+            }
+            t => out.push(element_bytes(t, arrays.last() == Some(&true))),
+        }
+    }
+    Ok(out)
+}
+
+/// A jsonb's elements under `jsonb_path_ops`, as `gin_extract_jsonb_path` walks them: each scalar
+/// with the keys on its way down, written out where PostgreSQL hashes them, an array adding nothing
+/// to the path.
+pub fn gin_path_elements(doc: &str) -> Result<Vec<Vec<u8>>> {
+    let d = Doc::read(doc)?;
+    let mut out = Vec::new();
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    let mut path: Vec<u8> = Vec::new();
+    for t in &d.toks {
+        match t {
+            Tok::Array { .. } | Tok::Object { .. } => paths.push(path.clone()),
+            Tok::EndArray | Tok::EndObject => {
+                paths.pop();
+                path = paths.last().cloned().unwrap_or_default();
+            }
+            Tok::Key(k) => {
+                path.extend_from_slice(k.as_bytes());
+                path.push(0);
+            }
+            t => {
+                let mut whole = path.clone();
+                whole.extend(element_bytes(t, false));
+                out.push(whole);
+                path = paths.last().cloned().unwrap_or_default();
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A text as the key `jsonb_ops` holds it under: what `?`, `?|` and `?&` ask for.
+pub fn gin_key(key: &str) -> Vec<u8> {
+    element_bytes(&Tok::Key(key.to_string()), true)
+}
+
+/// A scalar a jsonpath compares with, as a jsonb holds it.
+pub(crate) enum GinScalar<'a> {
+    Null,
+    Bool(bool),
+    Num(&'a Numeric),
+    Str(&'a str),
+}
+
+/// The element a scalar is under `jsonb_ops`, a string as a key or as a value.
+pub(crate) fn gin_scalar(s: &GinScalar, as_key: bool) -> Vec<u8> {
+    let t = match s {
+        GinScalar::Null => Tok::Null,
+        GinScalar::Bool(b) => Tok::Bool(*b),
+        GinScalar::Num(n) => Tok::Num((*n).clone()),
+        GinScalar::Str(x) => Tok::Str(x.to_string()),
+    };
+    element_bytes(&t, as_key)
+}
+
+/// The element a scalar is under `jsonb_path_ops`, with the keys on its way down.
+pub(crate) fn gin_path_element(keys: &[&str], s: &GinScalar) -> Vec<u8> {
+    let mut out = Vec::new();
+    for k in keys {
+        out.extend_from_slice(k.as_bytes());
+        out.push(0);
+    }
+    out.extend(gin_scalar(s, false));
+    out
 }
 
 /// jsonb `?`, as `jsonb_exists` asks it: whether the key is a key of the object at the top, or a

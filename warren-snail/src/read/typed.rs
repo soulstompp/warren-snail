@@ -5,6 +5,7 @@
 //! not resolve is read as before, a row at a time.
 
 use crate::catalog::ColumnType;
+use crate::error::{FUNCTION_NOT_UNIQUE, NO_OPERATOR};
 use crate::{Error, Result};
 use sqlparser::ast::{
     BinaryOperator, CastKind, CeilFloorKind, DateTimeField, Expr, FunctionArg, FunctionArgExpr,
@@ -20,6 +21,55 @@ pub(super) type TypedColumn = (Option<String>, String, Option<ColumnType>);
 
 /// An unconstrained numeric, the type of what numeric's operators and functions return.
 pub(super) const NUMERIC: ColumnType = ColumnType::NumericText(None);
+
+thread_local! {
+    /// The domain each column of the step being typed is of, by its place, where its table's DDL
+    /// gives it one.
+    static DOMAINS: std::cell::RefCell<Vec<Option<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The domains of a step's columns, held while it is typed.
+pub(super) struct Domains(Vec<Option<String>>);
+
+/// Holds the domains of the columns of the step about to be typed.
+pub(super) fn domains_held(domains: Vec<Option<String>>) -> Domains {
+    Domains(DOMAINS.with(|d| d.replace(domains)))
+}
+
+impl Drop for Domains {
+    fn drop(&mut self) {
+        let before = std::mem::take(&mut self.0);
+        DOMAINS.with(|d| *d.borrow_mut() = before);
+    }
+}
+
+/// The domain the value of an expression over a step's columns is of: a column's of a domain, or a
+/// cast to one; none for anything else.
+pub(super) fn domain_in(e: &Expr, columns: &[TypedColumn]) -> Option<String> {
+    match e {
+        Expr::Nested(x) => return domain_in(x, columns),
+        Expr::Cast { data_type, .. } => {
+            return super::handed::domain_named(data_type).map(|(d, _)| d.name)
+        }
+        _ => {}
+    }
+    let (q, n) = super::pipeline::column_of(e)?;
+    let found = super::pipeline::naming(
+        columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str())),
+        q.as_deref(),
+        &n,
+    );
+    let [i] = found.as_slice() else {
+        return None;
+    };
+    DOMAINS.with(|d| {
+        let d = d.borrow();
+        match d.len() == columns.len() {
+            true => d[*i].clone(),
+            false => None,
+        }
+    })
+}
 
 /// What the typing of a step reads: its columns, and the release whose functions it resolves.
 pub(super) struct Typing<'a> {
@@ -50,7 +100,7 @@ fn arg_of(t: Option<ColumnType>) -> Arg {
 }
 
 /// The name an argument's type is written under in PostgreSQL's errors.
-fn arg_name(t: Option<ColumnType>) -> String {
+pub(super) fn arg_name(t: Option<ColumnType>) -> String {
     match t {
         None => "unknown".into(),
         Some(ColumnType::NumericText(_) | ColumnType::Numeric { .. }) => "numeric".into(),
@@ -64,10 +114,13 @@ fn arg_name(t: Option<ColumnType>) -> String {
     }
 }
 
-/// PostgreSQL's refusal of a call no form of the function takes.
+pub(super) use crate::error::NO_FUNCTION;
+
+/// PostgreSQL's refusal of a call no form of the function takes, the function named as the call
+/// names it.
 pub(super) fn no_form(name: &str, args: &[Option<ColumnType>]) -> Error {
     Error::new(format!(
-        "function {name}({}) does not exist",
+        "function {name}({}) does not exist{NO_FUNCTION}",
         args.iter()
             .map(|t| arg_name(*t))
             .collect::<Vec<_>>()
@@ -75,8 +128,25 @@ pub(super) fn no_form(name: &str, args: &[Option<ColumnType>]) -> Error {
     ))
 }
 
+/// PostgreSQL's refusal of an operator no form of it takes, each side by its type's name.
+pub(super) fn no_operator(left: &str, op: &str, right: &str) -> Error {
+    crate::error::no_operator(Some(left), op, right)
+}
+
+/// A refusal of a call no form of a function takes, the function named as the call writes it, in
+/// its schema where it names one; any other refusal as it is.
+fn named_as_written(e: Error, name: &str, written: &str) -> Error {
+    let bare = format!("function {name}(");
+    match e.0.strip_prefix(&bare) {
+        Some(rest) if written != name && e.sqlstate() == Some("42883") => {
+            Error::new(format!("function {written}({rest}"))
+        }
+        _ => e,
+    }
+}
+
 /// The wider of two integers, as PostgreSQL's operators across integer widths return.
-fn wider(a: ColumnType, b: ColumnType) -> ColumnType {
+pub(super) fn wider(a: ColumnType, b: ColumnType) -> ColumnType {
     let rank = |t: ColumnType| match t {
         ColumnType::Int2 => 0,
         ColumnType::Int4 => 1,
@@ -124,8 +194,9 @@ fn arithmetic(a: Option<ColumnType>, b: Option<ColumnType>) -> Option<ColumnType
 /// The type PostgreSQL's select_common_type finds for expressions read together, `context` naming
 /// them in its refusal: an untyped literal takes the others' type, text where every one is untyped;
 /// of two numbers, or two instants, the one the other is implicitly cast to; of two strings, the
-/// first's; any other two only where they are one. Types that differ only in their modifier take
-/// none.
+/// first's, but `name` over a varchar or a bpchar, which casts to it unasked where it casts back only
+/// on assignment; any other two only where they are one. Types that differ only in their modifier
+/// take none.
 pub(super) fn common_type(ts: &[Option<ColumnType>], context: &str) -> Result<ColumnType> {
     use ColumnType as C;
     let place = |t: ColumnType| -> Option<(u8, u8)> {
@@ -160,6 +231,26 @@ pub(super) fn common_type(ts: &[Option<ColumnType>], context: &str) -> Result<Co
         if p == t {
             continue;
         }
+        if t == C::Name && matches!(p, C::Text(Some(_)) | C::Bpchar(_)) {
+            out = Some(t);
+            continue;
+        }
+        // An oid is the preferred type its integers are cast to.
+        if p == C::Oid && t.is_integer() {
+            continue;
+        }
+        if t == C::Oid && p.is_integer() {
+            out = Some(t);
+            continue;
+        }
+        // A vector meets its elements' array as that array.
+        if crate::composed::array_type(p) == t {
+            out = Some(t);
+            continue;
+        }
+        if crate::composed::array_type(t) == p {
+            continue;
+        }
         match (place(p), place(t)) {
             (Some((a, x)), Some((b, y))) if a == b && y > x => out = Some(unmodified(t)),
             (Some((a, x)), Some((b, y))) if a == b && (y < x || a == 1) => {
@@ -190,11 +281,26 @@ pub(crate) fn array_of(element: ColumnType) -> ColumnType {
 pub(crate) fn element_of(ty: ColumnType) -> Option<ColumnType> {
     match ty {
         ColumnType::Composed(r) => match r.def() {
-            crate::composed::Composed::Array { element, .. } => Some(*element),
+            crate::composed::Composed::Array { element, .. }
+            | crate::composed::Composed::Vector { element } => Some(*element),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// The element a fixed-length type's subscript gives, as PostgreSQL's raw subscripting gives it:
+/// a point's or a line's double precision, an lseg's or a box's point, a name's `"char"`.
+pub(crate) fn raw_element_of(ty: ColumnType) -> Option<ColumnType> {
+    use crate::geo::GeoKind;
+    Some(match ty {
+        ColumnType::Geometric(GeoKind::Point | GeoKind::Line) => ColumnType::Float8,
+        ColumnType::Geometric(GeoKind::Lseg | GeoKind::Box) => {
+            ColumnType::Geometric(GeoKind::Point)
+        }
+        ColumnType::Name => ColumnType::Char,
+        _ => return None,
+    })
 }
 
 /// The arguments of a call as expressions; none where they are not plain.
@@ -216,15 +322,23 @@ fn call_args(f: &sqlparser::ast::Function) -> Option<Vec<&Expr>> {
 impl Typing<'_> {
     fn column(&self, e: &Expr) -> Option<ColumnType> {
         let (q, n) = super::pipeline::column_of(e)?;
-        let mut found = self
-            .columns
-            .iter()
-            .filter(|(cq, cn, _)| *cn == n && (q.is_none() || cq.as_deref() == q.as_deref()));
-        let first = found.next()?;
-        if found.next().is_some() {
-            return None;
+        match super::pipeline::naming(
+            self.columns
+                .iter()
+                .map(|(cq, cn, _)| (cq.as_deref(), cn.as_str())),
+            q.as_deref(),
+            &n,
+        )
+        .as_slice()
+        {
+            [i] => self.columns.get(*i)?.2,
+            _ => None,
         }
-        first.2
+    }
+
+    /// The domain a column an expression names is of, where its table's DDL gives it one.
+    fn domain(&self, e: &Expr) -> Option<String> {
+        domain_in(e, self.columns)
     }
 
     /// An expression's type, where the snail resolves it, each sub-expression's recorded.
@@ -236,11 +350,135 @@ impl Typing<'_> {
         Ok(t)
     }
 
+    /// An expression standing where a truth stands, typed as PostgreSQL's coerce_to_boolean types
+    /// it, `clause` naming where: a quoted literal read by boolean's input before any row, refused
+    /// where it reads as none; an expression of another type refused in PostgreSQL's words.
+    pub fn condition(&mut self, e: &Expr, clause: &str) -> Result<()> {
+        if let Some(Some(s)) = untyped(e) {
+            return match super::question::truth(s) {
+                Some(_) => Ok(()),
+                None => Err(Error::new(format!(
+                    "invalid input syntax for type boolean: \"{s}\""
+                ))),
+            };
+        }
+        match self.type_of(e)? {
+            Some(t) if t != ColumnType::Boolean => Err(Error::new(format!(
+                "argument of {clause} must be type boolean, not type {}",
+                type_name(t)
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// A subscripted column's assignment (`image::ASSIGNED`), its column's type: the value taken by
+    /// assignment as an element of a type PostgreSQL subscripts from 0, or as the type itself for a
+    /// slice; each subscript an integer.
+    fn assigned(&mut self, parts: Vec<&Expr>) -> Result<Option<ColumnType>> {
+        let [column, value, subs @ ..] = parts.as_slice() else {
+            return Ok(None);
+        };
+        let ty = self.type_of(column)?;
+        let given = self.type_of(value)?;
+        let mut sliced = false;
+        for s in subs {
+            let bounds = match s {
+                Expr::Function(f) if super::pipeline::function_name(f) == super::image::SLICED => {
+                    sliced = true;
+                    super::pipeline::parts_of(s)
+                }
+                s => vec![*s],
+            };
+            for b in bounds {
+                match self.type_of(b)? {
+                    Some(t) if !t.is_integer() && !crate::catalog::assignable(t, ColumnType::Int4) => {
+                        return Err(Error::coded("42804", "array subscript must have type integer"))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(ty) = ty else {
+            return Ok(None);
+        };
+        let named = super::pipeline::column_of(column).map(|(_, n)| n).unwrap_or_default();
+        let wanted = match (raw_element_of(ty), element_of(ty)) {
+            (Some(el), _) => match sliced {
+                true => ty,
+                false => el,
+            },
+            (None, Some(_)) => {
+                return Err(Error::new(format!(
+                    "an element of the array \"{named}\" assigned is not read"
+                )))
+            }
+            (None, None) => {
+                return Err(Error::coded(
+                    "42804",
+                    format!(
+                        "cannot subscript type {} because it does not support subscripting",
+                        type_name(ty)
+                    ),
+                ))
+            }
+        };
+        if let Some(g) = given.filter(|&g| g != wanted && !crate::catalog::assignable(g, wanted)) {
+            return Err(Error::coded(
+                "42804",
+                format!(
+                    "subscripted assignment to \"{named}\" requires type {} but expression is of \
+                     type {}\nHINT:  You will need to rewrite or cast the expression.",
+                    type_name(wanted),
+                    type_name(g)
+                ),
+            ));
+        }
+        Ok(Some(ty))
+    }
+
     fn resolve(&mut self, e: &Expr) -> Result<Option<ColumnType>> {
         Ok(match e {
+            // A scalar subquery's type is its column's, given before the step is typed; EXISTS, and
+            // IN, ANY or ALL over a subquery, are truths.
+            Expr::Subquery(_) => self.types.get(&(e as *const Expr)).copied(),
+            Expr::Exists { .. } => Some(ColumnType::Boolean),
+            Expr::InSubquery { expr, .. } => {
+                self.type_of(expr)?;
+                Some(ColumnType::Boolean)
+            }
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. }
+                if super::image::marked(right).is_some() =>
+            {
+                let (name, array) = super::image::marked(right).unwrap();
+                super::image::ordered(name)?;
+                let (a, b) = (self.type_of(left)?, self.type_of(array)?);
+                super::image::over_array_operands(name, a, b, left, array)?;
+                Some(ColumnType::Boolean)
+            }
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. }
+                if matches!(right.as_ref(), Expr::Subquery(_)) =>
+            {
+                self.type_of(left)?;
+                Some(ColumnType::Boolean)
+            }
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                self.type_of(left)?;
+                self.type_of(right)?;
+                Some(ColumnType::Boolean)
+            }
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => self.column(e),
             Expr::Nested(x) => self.type_of(x)?,
-            Expr::Collate { expr, .. } => self.type_of(expr)?,
+            // A COLLATE over a type no collation orders is refused as it is typed, before the
+            // collation's name is looked up; an untyped literal is let go.
+            Expr::Collate { expr, .. } => match self.type_of(expr)? {
+                Some(t) if !super::collate::collatable(t) => {
+                    let named = self.domain(expr).unwrap_or_else(|| type_name(t));
+                    return Err(Error::new(format!(
+                        "collations are not supported by type {named}"
+                    )));
+                }
+                t => t,
+            },
             Expr::Value(v) => match &v.value {
                 SqlValue::Number(s, _) => Some(number_type(s)),
                 SqlValue::Boolean(_) => Some(ColumnType::Boolean),
@@ -255,7 +493,9 @@ impl Typing<'_> {
                 let from = self.type_of(expr)?;
                 let to = crate::catalog::held_type(data_type)
                     .ok()
-                    .or_else(|| crate::composed::resolve(data_type));
+                    .or_else(|| crate::composed::resolve(data_type))
+                    .or_else(|| super::handed::domain_named(data_type).and_then(|(d, _)| d.base_type))
+                    .or_else(|| super::prng::is_void(data_type).then_some(super::prng::VOID));
                 if to != from && to != Some(ColumnType::Bytes) {
                     written(from)?;
                 }
@@ -263,6 +503,36 @@ impl Typing<'_> {
             }
             Expr::TypedString(t) => crate::catalog::held_type(&t.data_type).ok(),
             Expr::Interval(_) => Some(super::calls::full_interval()),
+            // A field of a composite by its name.
+            Expr::CompoundFieldAccess { root, access_chain }
+                if matches!(
+                    access_chain.as_slice(),
+                    [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(_))]
+                ) =>
+            {
+                let t = self.type_of(root)?;
+                let [sqlparser::ast::AccessExpr::Dot(Expr::Identifier(i))] = access_chain.as_slice()
+                else {
+                    unreachable!()
+                };
+                match t {
+                    Some(ColumnType::Composed(r)) => match r.def() {
+                        crate::composed::Composed::Record { name, fields } => {
+                            let n = crate::catalog::ident(i);
+                            match fields.iter().find(|f| f.name == n) {
+                                Some(f) => Some(f.ty),
+                                None => {
+                                    return Err(Error::new(format!(
+                                        "column \"{n}\" not found in data type {name}"
+                                    )))
+                                }
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
             // An element of an array by its subscripts; a slice among them, the array.
             Expr::CompoundFieldAccess { root, access_chain }
                 if access_chain
@@ -270,6 +540,15 @@ impl Typing<'_> {
                     .all(|a| matches!(a, sqlparser::ast::AccessExpr::Subscript(_))) =>
             {
                 let t = self.type_of(root)?;
+                // Each subscript is coerced to integer by assignment: refused before any row where
+                // its type has no such cast, as PostgreSQL's parser refuses it.
+                for x in super::pipeline::subscripts(access_chain) {
+                    if self.type_of(x)?.is_some_and(|s| {
+                        !(s.is_integer() || s.is_numeric() || s.is_float() || s.is_oid())
+                    }) {
+                        return Err(Error::new("array subscript must have type integer"));
+                    }
+                }
                 let sliced = access_chain.iter().any(|a| {
                     matches!(
                         a,
@@ -278,10 +557,11 @@ impl Typing<'_> {
                         )
                     )
                 });
-                match t.and_then(element_of) {
-                    Some(_) if sliced => t,
-                    Some(e) => Some(e),
-                    None => None,
+                match (t.and_then(element_of), t.and_then(raw_element_of)) {
+                    (Some(e), _) if sliced => Some(array_of(e)),
+                    (Some(e), _) => Some(e),
+                    (None, Some(_)) if sliced => t,
+                    (None, raw) => raw,
                 }
             }
             // An ARRAY's elements take one type; an array among them is a dimension of it.
@@ -294,7 +574,8 @@ impl Typing<'_> {
                     None
                 } else {
                     let t = common_type(&ts, "ARRAY")?;
-                    Some(if element_of(t).is_some() {
+                    // A vector among them is an element, as PostgreSQL's parser takes it.
+                    Some(if element_of(t).is_some() && !crate::composed::is_vector(t) {
                         t
                     } else {
                         array_of(t)
@@ -316,7 +597,19 @@ impl Typing<'_> {
                 Some(number_type(&format!("-{s}")))
             }
             Expr::UnaryOp {
-                op: UnaryOperator::Minus | UnaryOperator::Plus,
+                op:
+                    op @ (UnaryOperator::Plus
+                    | UnaryOperator::PGAbs
+                    | UnaryOperator::PGSquareRoot
+                    | UnaryOperator::PGCubeRoot
+                    | UnaryOperator::BitwiseNot),
+                expr,
+            } => {
+                let t = self.type_of(expr)?;
+                super::ops::prefix_type(op, t, expr)?
+            }
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
                 expr,
             } => {
                 let t = self.type_of(expr)?;
@@ -327,22 +620,53 @@ impl Typing<'_> {
                 op: UnaryOperator::Not,
                 expr,
             } => {
-                self.type_of(expr)?;
+                self.condition(expr, "NOT")?;
                 Some(ColumnType::Boolean)
             }
-            Expr::IsNull(x)
-            | Expr::IsNotNull(x)
-            | Expr::IsTrue(x)
+            Expr::IsNull(x) | Expr::IsNotNull(x) => {
+                self.type_of(x)?;
+                Some(ColumnType::Boolean)
+            }
+            Expr::IsTrue(x)
             | Expr::IsNotTrue(x)
             | Expr::IsFalse(x)
             | Expr::IsNotFalse(x)
             | Expr::IsUnknown(x)
             | Expr::IsNotUnknown(x) => {
-                self.type_of(x)?;
+                let clause = match e {
+                    Expr::IsTrue(_) => "IS TRUE",
+                    Expr::IsNotTrue(_) => "IS NOT TRUE",
+                    Expr::IsFalse(_) => "IS FALSE",
+                    Expr::IsNotFalse(_) => "IS NOT FALSE",
+                    Expr::IsUnknown(_) => "IS UNKNOWN",
+                    _ => "IS NOT UNKNOWN",
+                };
+                self.condition(x, clause)?;
                 Some(ColumnType::Boolean)
             }
             Expr::InList { expr, list, .. } => {
                 let t = self.type_of(expr)?;
+                // A row IN a list as PostgreSQL's parser refuses it, where it is not written as the
+                // OR of its rows' comparisons (`spelled::rows_in`).
+                if super::pipeline::row_parts(expr).is_some() {
+                    super::spelled::rows_in_refused(e, &mut |x, with| {
+                        let u = self.type_of(x)?;
+                        match (with, u) {
+                            (Some((op, field)), u) => {
+                                let f = self.type_of(field)?;
+                                compared(&op.to_string(), (f, field), (u, x))
+                            }
+                            (None, _) if super::image::unknown(x) => Err(Error::new(
+                                "input of anonymous composite types is not implemented",
+                            )),
+                            (None, Some(u)) => Err(Error::new(format!(
+                                "operator does not exist: record = {}{NO_OPERATOR}",
+                                type_name(u)
+                            ))),
+                            (None, None) => Ok(()),
+                        }
+                    })?;
+                }
                 for x in list {
                     let u = self.type_of(x)?;
                     statistics_operator("=", t, u)?;
@@ -388,11 +712,23 @@ impl Typing<'_> {
                     (true, true) => "!~~*",
                 };
                 statistics_operator(op, t, u)?;
+                super::ops::like_form(op, t, u, expr, pattern)?;
                 Some(ColumnType::Boolean)
             }
             Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
                 let (t, u) = (self.type_of(a)?, self.type_of(b)?);
+                // Two rows of one length are compared column by column, as the statement is
+                // written before it is typed (`spelled::between_written`); of two lengths, refused
+                // as make_row_distinct_op refuses them.
+                if let (Some(Ok(x)), Some(Ok(y))) =
+                    (super::pipeline::row_parts(a), super::pipeline::row_parts(b))
+                {
+                    if x.len() != y.len() {
+                        return Err(Error::new("unequal number of entries in row expressions"));
+                    }
+                }
                 statistics_operator("=", t, u)?;
+                compared("=", (t, a), (u, b))?;
                 Some(ColumnType::Boolean)
             }
             // Untyped NULL beside ends of more than one type leaves PostgreSQL more than one form.
@@ -416,13 +752,58 @@ impl Typing<'_> {
                     .collect();
                 if ends.iter().any(Option::is_none) && known.windows(2).any(|w| w[0] != w[1]) {
                     return Err(Error::new(format!(
-                        "function pg_catalog.overlaps({}) is not unique",
+                        "function pg_catalog.overlaps({}) is not unique{FUNCTION_NOT_UNIQUE}",
                         ends.iter()
                             .map(|t| arg_name(*t))
                             .collect::<Vec<_>>()
                             .join(", ")
                     )));
                 }
+                Some(ColumnType::Boolean)
+            }
+            Expr::BinaryOp { left, op, right } if super::image::operator(op).is_some() => {
+                let name = super::image::operator(op).unwrap_or_default();
+                super::image::ordered(name)?;
+                if let (Some(l), Some(r)) = (
+                    super::pipeline::row_parts(left),
+                    super::pipeline::row_parts(right),
+                ) {
+                    let (l, r) = (l?, r?);
+                    super::image::rows_agree(l.len(), r.len())?;
+                    for (x, y) in l.iter().zip(&r) {
+                        let (a, b) = (self.type_of(x)?, self.type_of(y)?);
+                        super::image::operands(name, a, b, x, y)?;
+                    }
+                } else {
+                    let (a, b) = (self.type_of(left)?, self.type_of(right)?);
+                    super::image::operands(name, a, b, left, right)?;
+                }
+                Some(ColumnType::Boolean)
+            }
+            // `@@@`, which sqlparser reads as `@@` and a prefix `@`: the match `@@` is, its prefix
+            // `@` none of its own.
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::AtAt,
+                right,
+            } if super::spelled::right_of_three_ats(right).is_some() => {
+                self.type_of(left)?;
+                if let Some(inner) = super::spelled::right_of_three_ats(right) {
+                    self.type_of(inner)?;
+                }
+                Some(ColumnType::Boolean)
+            }
+            Expr::BinaryOp {
+                left,
+                op: op @ (BinaryOperator::And | BinaryOperator::Or),
+                right,
+            } => {
+                let clause = match op {
+                    BinaryOperator::And => "AND",
+                    _ => "OR",
+                };
+                self.condition(left, clause)?;
+                self.condition(right, clause)?;
                 Some(ColumnType::Boolean)
             }
             Expr::BinaryOp { left, op, right } => {
@@ -433,20 +814,44 @@ impl Typing<'_> {
                 if let Some(t) = range_operator(&op.to_string(), a, b)? {
                     return Ok(Some(t));
                 }
+                if let Some(t) = super::ops::binary_type(op, a, b, left, right)? {
+                    return Ok(Some(t));
+                }
+                if *op == BinaryOperator::StringConcat {
+                    return concatenated(a, b, left, right);
+                }
                 match op {
                     BinaryOperator::Plus
                     | BinaryOperator::Minus
                     | BinaryOperator::Multiply
                     | BinaryOperator::Divide
                     | BinaryOperator::Modulo => arithmetic(a, b),
-                    BinaryOperator::And
-                    | BinaryOperator::Or
-                    | BinaryOperator::Eq
+                    BinaryOperator::Eq
                     | BinaryOperator::NotEq
                     | BinaryOperator::Lt
                     | BinaryOperator::LtEq
                     | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
+                    | BinaryOperator::GtEq => {
+                        // Two rows compared, of two widths or of none, as make_row_comparison_op
+                        // refuses them.
+                        // Two rows of one width, each pair by the operator.
+                        if let (Some(l), Some(r)) = (
+                            super::pipeline::row_parts(left),
+                            super::pipeline::row_parts(right),
+                        ) {
+                            let (l, r) = (l?, r?);
+                            super::image::rows_agree(l.len(), r.len())?;
+                            for (x, y) in l.iter().zip(&r) {
+                                let (t, u) = (self.type_of(x)?, self.type_of(y)?);
+                                compared(&op.to_string(), (t, *x), (u, *y))?;
+                            }
+                            return Ok(Some(ColumnType::Boolean));
+                        }
+                        compared(&op.to_string(), (a, left), (b, right))?;
+                        Some(ColumnType::Boolean)
+                    }
+                    BinaryOperator::And
+                    | BinaryOperator::Or
                     | BinaryOperator::Overlaps
                     | BinaryOperator::PGRegexMatch
                     | BinaryOperator::PGRegexIMatch
@@ -461,18 +866,26 @@ impl Typing<'_> {
                 else_result,
                 ..
             } => {
-                if let Some(o) = operand {
-                    self.type_of(o)?;
-                }
-                let mut t = None;
+                let compared_to = match operand {
+                    Some(o) => self.type_of(o)?,
+                    None => None,
+                };
+                let mut arms = Vec::with_capacity(conditions.len() + 1);
                 for c in conditions {
-                    self.type_of(&c.condition)?;
-                    t = t.or(self.type_of(&c.result)?);
+                    match operand {
+                        None => self.condition(&c.condition, "CASE/WHEN")?,
+                        // Each WHEN is the operand's `=`, which void has none of.
+                        Some(_) => {
+                            let t = self.type_of(&c.condition)?;
+                            void_compared(compared_to, t)?;
+                        }
+                    }
+                    arms.push((&c.result, self.type_of(&c.result)?));
                 }
                 if let Some(x) = else_result {
-                    t = t.or(self.type_of(x)?);
+                    arms.push((x.as_ref(), self.type_of(x)?));
                 }
-                t
+                case_type(&arms, else_result.is_some())?
             }
             Expr::Extract { expr, .. } => {
                 self.type_of(expr)?;
@@ -494,72 +907,317 @@ impl Typing<'_> {
                 };
                 numbers(name, &[t])?.flatten()
             }
+            Expr::Tuple(_) | Expr::Function(_) if super::pipeline::row_parts(e).is_some() => {
+                let parts = super::pipeline::row_parts(e).unwrap()?;
+                let mut types = Vec::with_capacity(parts.len());
+                for x in &parts {
+                    types.push(self.type_of(x)?);
+                }
+                // A relation's whole row, its type given before the step is typed.
+                if let (Expr::Tuple(_), Some(&t)) = (e, self.types.get(&(e as *const Expr))) {
+                    return Ok(Some(t));
+                }
+                let domains: Vec<Option<String>> = parts.iter().map(|x| self.domain(x)).collect();
+                super::image::field_types(&parts, &types)
+                    .map(|f| super::image::anonymous_of(&f, &domains))
+            }
+            Expr::Function(f) if super::pipeline::function_name(f) == super::image::ASSIGNED => {
+                self.assigned(super::pipeline::parts_of(e))?
+            }
             Expr::Function(f) => {
                 let name = super::pipeline::function_name(f);
+                // GROUPING (…): an integer, a bit for each argument.
+                if super::pipeline::is_grouping_call(f) {
+                    for a in super::pipeline::parts_of(e) {
+                        self.type_of(a)?;
+                    }
+                    return Ok(Some(ColumnType::Int4));
+                }
                 if let Some(e) = type_keyword(f) {
                     return Err(e);
                 }
-                let Some(args) = call_args(f) else {
+                // A function named in a schema that stands nowhere, refused as PostgreSQL's lookup
+                // refuses it, before its arguments.
+                if let [sqlparser::ast::ObjectNamePart::Identifier(s), _] = f.name.0.as_slice() {
+                    let s = crate::catalog::ident(s);
+                    if s != "pg_catalog" {
+                        crate::regs::schema_found(&s)?;
+                    }
+                }
+                // An aggregate's FILTER stands where a truth stands.
+                if let Some(w) = &f.filter {
+                    self.condition(w, "FILTER")?;
+                }
+                // count(*) counts rows, a bigint, as an aggregate and as a window.
+                if name == "count" && f.args_star() {
+                    return Ok(Some(ColumnType::Int8));
+                }
+                // A function of the file's, its arguments by place or by name.
+                if let Some(t) = super::own::typed(f, &mut |x| self.type_of(x))? {
+                    return Ok(Some(t));
+                }
+                // A built-in called by its parameters' names: its arguments in their places, or
+                // refused where no form takes them.
+                let placed = match super::named::is_named(f) {
+                    true => match super::named::positional(f, self.release)? {
+                        Some(args) => Some(args),
+                        None => {
+                            let mut written = Vec::new();
+                            for a in super::named::written_args(f) {
+                                written.push(self.type_of(a)?);
+                            }
+                            return Err(super::named::no_form(f, &written));
+                        }
+                    },
+                    false => None,
+                };
+                let Some(args) = placed.or_else(|| call_args(f)) else {
                     return Ok(None);
                 };
                 let mut types = Vec::with_capacity(args.len());
                 for a in &args {
                     types.push(self.type_of(a)?);
                 }
-                if WRITING.contains(&name.as_str()) {
-                    for t in &types {
-                        written(*t)?;
+                // A call named in a schema calls a function of that schema: PostgreSQL's own only in
+                // pg_catalog, and there only of a name it defines a function of.
+                let as_written = crate::catalog::object_name(&f.name);
+                if let [sqlparser::ast::ObjectNamePart::Identifier(s), _] = f.name.0.as_slice() {
+                    let built_in = match crate::catalog::ident(s).as_str() {
+                        "pg_catalog" => super::own::built_in_name(&name),
+                        "information_schema" => true,
+                        _ => false,
+                    };
+                    if !built_in && !super::handed::is_handed(f) {
+                        return Err(no_form(&as_written, &types));
                     }
                 }
-                if f.over.is_none() && !f.within_group.is_empty() {
-                    let mut within = Vec::with_capacity(f.within_group.len());
-                    for o in &f.within_group {
-                        within.push(self.type_of(&o.expr)?);
+                // A bare name of no function: none of PostgreSQL's, no word of its grammar, none
+                // handed in.
+                if let [sqlparser::ast::ObjectNamePart::Identifier(_)] = f.name.0.as_slice() {
+                    let word = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                    if word
+                        && !super::own::built_in_name(&name)
+                        && !super::calls::reserved().contains(name.as_str())
+                        && !super::handed::is_handed(f)
+                    {
+                        return Err(no_form(&as_written, &types));
                     }
-                    return ordered_set(&name, &types, &within);
                 }
-                if f.over.is_none() && super::pipeline::is_aggregate(&name) {
-                    return aggregate(&name, &types, f.args_star());
-                }
-                if f.over.is_some() {
-                    return window(&name, &types, f.args_star());
-                }
-                if let Some(t) = super::rest::typed(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = numbers(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = time(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = super::tsearch::typed(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = super::ranges::typed(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = strings(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = regexps(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = arrays(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = super::arrays::typed(&name, &types)? {
-                    return Ok(t);
-                }
-                if let Some(t) = super::json::typed(&name, &types)? {
-                    return Ok(t);
-                }
-                crate::functions::refuse_server(&name, self.release)?;
-                None
+                // Its refusals of no form name the function as the call writes it.
+                let typed = (|| -> Result<Option<ColumnType>> {
+                    if WRITING.contains(&name.as_str()) {
+                        for t in &types {
+                            written(*t)?;
+                        }
+                    }
+                    if super::handed::is_handed(f) {
+                        if let Some(t) = super::handed::typed(f, &types)? {
+                            return Ok(Some(t));
+                        }
+                    }
+                    if let Some(t) = super::populate::typed(&name, &types, self.release)? {
+                        return Ok(t);
+                    }
+                    if f.name.0.len() == 1 && f.over.is_none() {
+                        if let Some(t) = chosen(&name, &args, &types)? {
+                            return Ok(Some(t));
+                        }
+                    }
+                    if f.over.is_none() && !f.within_group.is_empty() {
+                        let mut within = Vec::with_capacity(f.within_group.len());
+                        for o in &f.within_group {
+                            within.push(self.type_of(&o.expr)?);
+                        }
+                        return ordered_set(&name, &types, &within);
+                    }
+                    if f.over.is_none() && super::pipeline::is_aggregate(&name) {
+                        return aggregate(&name, &types, f.args_star());
+                    }
+                    if f.over.is_some() {
+                        return window(&name, &types, f.args_star());
+                    }
+                    if let Some(t) = super::rest::typed(&name, &types)? {
+                        return Ok(t);
+                    }
+                    if let Some(t) = numbers(&name, &types)? {
+                        return Ok(t);
+                    }
+                    // generate_series names its zone from 16 on; the abbreviations' function is
+                    // pg_timezone_abbrevs before 18, and from 18 on the set's and the zone's apart.
+                    if name == "generate_series" && types.len() == 4 && self.release < 16 {
+                        return Err(no_form(&name, &types));
+                    }
+                    let abbreviations = match name.as_str() {
+                        "pg_timezone_abbrevs" => Some(self.release < 18),
+                        "pg_timezone_abbrevs_abbrevs" | "pg_timezone_abbrevs_zone" => {
+                            Some(self.release >= 18)
+                        }
+                        _ => None,
+                    };
+                    if abbreviations == Some(false) {
+                        return Err(no_form(&name, &types));
+                    }
+                    if let Some(t) = time(&name, &types)? {
+                        return Ok(t);
+                    }
+                    if name == super::settings::ROWS && types.is_empty() {
+                        return Ok(Some(super::settings::record()));
+                    }
+                    if let Some(t) = super::tsearch::typed(&name, &types)? {
+                        return Ok(t);
+                    }
+                    if let Some(t) = super::ranges::typed(&name, &types)? {
+                        return Ok(t);
+                    }
+                    if let Some(t) = strings(&name, &types)? {
+                        return Ok(t);
+                    }
+                    if let Some(t) = regexps(&name, &types)? {
+                        return Ok(t);
+                    }
+                    // unnest of a quoted literal or a NULL: an array's, a multirange's and a
+                    // tsvector's forms all take it.
+                    let literal = |e: &Expr| {
+                        matches!(untyped(e), Some(Some(_)))
+                            || matches!(e, Expr::Value(v) if v.value == SqlValue::Null)
+                    };
+                    if name == "unnest" && types == [None] && literal(args[0]) {
+                        return Err(Error::new(format!(
+                            "function {name}({}) is not unique{FUNCTION_NOT_UNIQUE}",
+                            arg_name(None)
+                        )));
+                    }
+                    if let Some(t) = arrays(&name, &types)? {
+                        return Ok(t);
+                    }
+                    if let Some(t) = super::arrays::typed(&name, &types)? {
+                        return Ok(t);
+                    }
+                    if let Some(t) = super::json::typed(&name, &types)? {
+                        return Ok(t);
+                    }
+                    if let Some(t) = super::updatable::typed(&name) {
+                        return Ok(Some(t));
+                    }
+                    if let Some(t) = super::sequences::typed(&name) {
+                        return Ok(Some(t));
+                    }
+                    if let Some(t) = super::prepared::typed(&name, self.release) {
+                        if !types.is_empty() {
+                            return Err(no_form(&name, &types));
+                        }
+                        return Ok(Some(t));
+                    }
+                    if let Some(t) = crate::deparse::typed(&name) {
+                        return Ok(Some(t));
+                    }
+                    if crate::regs::visibility_kind(&name).is_some() {
+                        return Ok(Some(ColumnType::Boolean));
+                    }
+                    if name == "obj_description" || name == "col_description" {
+                        return Ok(Some(ColumnType::Text(None)));
+                    }
+                    crate::functions::refuse_server(&name, self.release)?;
+                    Ok(None)
+                })();
+                typed.map_err(|e| named_as_written(e, &name, &as_written))?
             }
             _ => None,
         })
     }
+}
+
+/// A side written as a quoted literal, NULL or a parameter, of no type yet: the literal's text, where
+/// it has one. None where the side is written any other way.
+pub(super) fn untyped(e: &Expr) -> Option<Option<&str>> {
+    match e {
+        Expr::Nested(e) => untyped(e),
+        Expr::Value(v) => match &v.value {
+            SqlValue::SingleQuotedString(s) | SqlValue::EscapedStringLiteral(s) => Some(Some(s)),
+            SqlValue::DollarQuotedString(d) => Some(Some(&d.value)),
+            SqlValue::Null | SqlValue::Placeholder(_) => Some(None),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The form of `||` a type has of its own, where it has one: what that form returns.
+pub(super) fn concat_form(t: ColumnType) -> Option<ColumnType> {
+    use crate::textual::Textual;
+    match t {
+        ColumnType::Bytes
+        | ColumnType::Textual(Textual::Jsonb | Textual::Tsvector | Textual::Tsquery) => Some(t),
+        ColumnType::Bit(_) | ColumnType::Varbit(_) => Some(ColumnType::Varbit(None)),
+        t if element_of(t).is_some() => Some(crate::composed::array_type(t)),
+        _ => None,
+    }
+}
+
+/// The type `||` returns over its sides, as PostgreSQL resolves its forms: beside a literal, a
+/// type's own form with the literal read in that type before any row, else text's; two arrays, or an
+/// array and an element, in the array of their common type; two of one type's own form, that form;
+/// a string beside anything else, text's. `"char"` casts to text unasked, so where text's form and a
+/// string's both take it PostgreSQL cannot choose. Refused where no form takes them; none where a
+/// side is not resolved.
+fn concatenated(
+    a: Option<ColumnType>,
+    b: Option<ColumnType>,
+    left: &Expr,
+    right: &Expr,
+) -> Result<Option<ColumnType>> {
+    use ColumnType as C;
+    let (l, r) = (untyped(left), untyped(right));
+    if (a.is_none() && l.is_none()) || (b.is_none() && r.is_none()) {
+        return Ok(None);
+    }
+    let refused = |why: &str| {
+        Err(Error::new(format!(
+            "operator {why}: {} || {}{}",
+            arg_name(a),
+            arg_name(b),
+            super::ops::hint_of(why, crate::error::NO_OPERATOR)
+        )))
+    };
+    Ok(Some(match (a, b) {
+        (Some(t), None) | (None, Some(t)) => {
+            if t == C::Char {
+                return refused("is not unique");
+            }
+            match concat_form(t) {
+                Some(form) => {
+                    if let Some(Some(s)) = l.or(r) {
+                        super::pipeline::part_of(
+                            form,
+                            super::pipeline::Value::Text(s.to_string()),
+                            true,
+                        )?;
+                    }
+                    form
+                }
+                None => C::Text(None),
+            }
+        }
+        (Some(x), Some(y)) => {
+            let (ex, ey) = (element_of(x), element_of(y));
+            if ex.is_some() || ey.is_some() {
+                return match common_type(&[ex.or(a), ey.or(b)], "||") {
+                    Ok(t) => Ok(Some(array_of(t))),
+                    Err(_) => refused("does not exist"),
+                };
+            }
+            let string = |t: ColumnType| t.is_string() || t == C::Char;
+            match (concat_form(x), concat_form(y)) {
+                (Some(p), Some(q)) if p == q => p,
+                _ if string(x) && string(y) && (x == C::Char || y == C::Char) => {
+                    return refused("is not unique")
+                }
+                _ if string(x) || string(y) => C::Text(None),
+                _ => return refused("does not exist"),
+            }
+        }
+        (None, None) => C::Text(None),
+    }))
 }
 
 /// Whether a call is `f(*)`.
@@ -623,7 +1281,19 @@ fn aggregate(name: &str, args: &[Option<ColumnType>], star: bool) -> Result<Opti
             | ColumnType::Xid
             | ColumnType::Cid
             | ColumnType::Bit(_)
-            | ColumnType::Varbit(_) => return refused(),
+            | ColumnType::Varbit(_)
+            | ColumnType::Macaddr
+            | ColumnType::Macaddr8
+            | ColumnType::Geometric(_)
+            | ColumnType::Textual(
+                crate::textual::Textual::Json
+                | crate::textual::Textual::Jsonb
+                | crate::textual::Textual::Jsonpath
+                | crate::textual::Textual::Xml
+                | crate::textual::Textual::Tsvector
+                | crate::textual::Textual::Tsquery
+                | crate::textual::Textual::Aclitem,
+            ) => return refused(),
             // An array or a row of a type with no order is refused only where two are compared.
             ColumnType::Composed(r)
                 if matches!(
@@ -705,6 +1375,28 @@ pub(super) fn numbers(
         | "dround" | "dtrunc" | "dexp" | "dlog1" | "dlog10" => return doubles(1),
         "atan2" | "atan2d" => return doubles(2),
         "pi" | "random" if args.is_empty() => Some(Some(C::Float8)),
+        // random's forms of two integers, two bigints and two numerics, found as gcd's are.
+        "random" if args.len() == 2 => match a.as_slice() {
+            [Arg::Unknown, Arg::Unknown]
+            | [Arg::Int(C::Int2), Arg::Int(C::Int2) | Arg::Unknown]
+            | [Arg::Unknown, Arg::Int(C::Int2)] => {
+                return Err(Error::new(format!(
+                    "function {name}({}, {}) is not unique{FUNCTION_NOT_UNIQUE}",
+                    arg_name(args[0]),
+                    arg_name(args[1])
+                )))
+            }
+            [Arg::Int(x), Arg::Int(y)] => Some(Some(wider(*x, *y).max_int4())),
+            [Arg::Int(x), Arg::Unknown] | [Arg::Unknown, Arg::Int(x)] => Some(Some(x.max_int4())),
+            [Arg::Numeric, Arg::Int(_) | Arg::Numeric | Arg::Unknown]
+            | [Arg::Int(_) | Arg::Unknown, Arg::Numeric] => Some(Some(NUMERIC)),
+            _ => return refused(),
+        },
+        "random_normal" if args.len() <= 2 => return doubles(args.len()),
+        "setseed" if args.len() == 1 && a.iter().all(numberish) => {
+            Some(Some(C::Internal(crate::textual::Internal::Void)))
+        }
+        "random" | "random_normal" | "setseed" => return refused(),
         "ceil" | "ceiling" | "floor" | "sign" | "sqrt" | "exp" | "ln" | "log10" => {
             return either(1)
         }
@@ -736,14 +1428,16 @@ pub(super) fn numbers(
             [Arg::Numeric, Arg::Int(_) | Arg::Numeric | Arg::Unknown]
             | [Arg::Int(_) | Arg::Unknown, Arg::Numeric] => Some(Some(NUMERIC)),
             [Arg::Unknown, Arg::Unknown] => {
-                return Err(Error::new("function mod(unknown, unknown) is not unique"))
+                return Err(Error::new(format!(
+                    "function mod(unknown, unknown) is not unique{FUNCTION_NOT_UNIQUE}"
+                )))
             }
             _ => return refused(),
         },
         "gcd" | "lcm" => match a.as_slice() {
             [Arg::Int(C::Int2), Arg::Int(C::Int2)] => {
                 return Err(Error::new(format!(
-                    "function {name}(smallint, smallint) is not unique"
+                    "function {name}(smallint, smallint) is not unique{FUNCTION_NOT_UNIQUE}"
                 )))
             }
             [Arg::Int(x), Arg::Int(y)] => Some(Some(wider(*x, *y).max_int4())),
@@ -767,7 +1461,7 @@ pub(super) fn numbers(
         "to_hex" | "to_oct" | "to_bin" => match a.as_slice() {
             [Arg::Int(C::Int2) | Arg::Unknown] => {
                 return Err(Error::new(format!(
-                    "function {name}({}) is not unique",
+                    "function {name}({}) is not unique{FUNCTION_NOT_UNIQUE}",
                     arg_name(args[0])
                 )))
             }
@@ -775,8 +1469,43 @@ pub(super) fn numbers(
             _ => return refused(),
         },
         "num_nulls" | "num_nonnulls" => Some(Some(C::Int4)),
+        // generate_series of numbers: numeric where an argument is one, else the widest integer;
+        // its forms of time are time's.
+        "generate_series" if matches!(args.len(), 2 | 3) && !args.iter().any(|t| of_time(*t)) => {
+            if !a.iter().all(|x| matches!(x, Arg::Int(_) | Arg::Numeric | Arg::Unknown)) {
+                return refused();
+            }
+            if a.contains(&Arg::Numeric) {
+                return Ok(Some(Some(NUMERIC)));
+            }
+            let widest = a
+                .iter()
+                .filter_map(|x| match x {
+                    Arg::Int(t) => Some(*t),
+                    _ => None,
+                })
+                .reduce(wider);
+            match widest {
+                Some(t) if t != C::Int2 => Some(Some(t)),
+                _ => {
+                    return Err(Error::new(format!(
+                        "function {name}({}) is not unique{FUNCTION_NOT_UNIQUE}",
+                        args.iter().map(|t| arg_name(*t)).collect::<Vec<_>>().join(", ")
+                    )))
+                }
+            }
+        }
         _ => None,
     })
+}
+
+/// Whether a type is a date, a timestamp, a timestamptz or an interval.
+fn of_time(t: Option<ColumnType>) -> bool {
+    use ColumnType as C;
+    matches!(
+        t.map(super::clock::base),
+        Some(C::Date | C::Timestamp(_) | C::Timestamptz | C::Interval { .. })
+    )
 }
 
 trait AtLeastInt4 {
@@ -803,7 +1532,7 @@ pub(super) fn time(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Opt
     let interval = super::calls::full_interval();
     let not_unique = || {
         Err(Error::new(format!(
-            "function {name}({}) is not unique",
+            "function {name}({}) is not unique{FUNCTION_NOT_UNIQUE}",
             args.iter()
                 .map(|t| arg_name(*t))
                 .collect::<Vec<_>>()
@@ -827,10 +1556,19 @@ pub(super) fn time(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Opt
             [],
         ) => C::Timestamptz,
         ("timeofday", []) => C::Text(None),
+        ("pg_timezone_names", []) => super::clock::zones_record(true),
+        ("pg_timezone_abbrevs" | "pg_timezone_abbrevs_abbrevs" | "pg_timezone_abbrevs_zone", []) => {
+            super::clock::zones_record(false)
+        }
         ("current_date", []) => C::Date,
         ("localtimestamp", []) => C::Timestamp(None),
         ("current_time", []) => C::Timetz(None),
         ("localtime", []) => C::Time(None),
+        // With a precision.
+        ("current_timestamp", [_]) => C::Timestamptz,
+        ("localtimestamp", [_]) => C::Timestamp(None),
+        ("current_time", [_]) => C::Timetz(None),
+        ("localtime", [_]) => C::Time(None),
         ("date_part", [_, t]) => match base(*t) {
             None => return not_unique(),
             Some(
@@ -886,6 +1624,36 @@ pub(super) fn time(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Opt
         ("date_add" | "date_subtract", [_, _]) => C::Timestamptz,
         ("timestamp", [_, _]) => C::Timestamp(None),
         ("timestamptz", [_, _]) => C::Timestamptz,
+        // generate_series of instants: a timestamp where its bounds are more timestamps than
+        // timestamptzs and it names no zone, else a timestamptz, a date read as one.
+        ("generate_series", [s, e, step, zone @ ..]) if zone.len() <= 1 => {
+            let named = zone.iter().all(|z| {
+                matches!(
+                    z.map(super::clock::base),
+                    None | Some(C::Text(_) | C::Bpchar(_) | C::Name)
+                )
+            });
+            if !instant(*s)
+                || !instant(*e)
+                || !matches!(base(*step), Some(C::Interval { .. }) | None)
+                || !named
+            {
+                return refused();
+            }
+            let count = |want: fn(&ColumnType) -> bool| {
+                [*s, *e]
+                    .iter()
+                    .filter(|t| base(**t).as_ref().is_some_and(want))
+                    .count()
+            };
+            let plain = count(|t| matches!(t, C::Timestamp(_)));
+            let zoned = count(|t| matches!(t, C::Timestamptz));
+            match zone.is_empty() && plain > zoned {
+                true => C::Timestamp(None),
+                false => C::Timestamptz,
+            }
+        }
+        ("generate_series", _) => return refused(),
         _ => return Ok(None),
     })))
 }
@@ -1006,6 +1774,13 @@ pub(super) fn strings(
     args: &[Option<ColumnType>],
 ) -> Result<Option<Option<ColumnType>>> {
     use ColumnType as C;
+    if matches!(name, "upper" | "lower") {
+        return match args {
+            [None] => Ok(Some(Some(C::Text(None)))),
+            [Some(t)] if t.is_string() || *t == C::Char => Ok(Some(Some(C::Text(None)))),
+            _ => Err(no_form(name, args)),
+        };
+    }
     if !super::calls::is_string_function(name) {
         return Ok(None);
     }
@@ -1114,20 +1889,30 @@ pub(super) fn multirange_range(ty: ColumnType) -> Option<ColumnType> {
     }
 }
 
+/// An `=` of two values, refused as PostgreSQL's parser refuses it where either is void.
+fn void_compared(a: Option<ColumnType>, b: Option<ColumnType>) -> Result<()> {
+    if [a, b].contains(&Some(super::prng::VOID)) {
+        statistics_operator("=", a, b)?;
+    }
+    Ok(())
+}
+
 /// The type a comparison, a pattern or `||` returns beside a value of the planner's statistics
 /// types, as PostgreSQL resolves it: they have no operator of their own, and each casts implicitly
 /// to text, through its output, and to bytea, as its bytes. Beside bytea, bytea's form; beside a
 /// string or an untyped literal, text's for a comparison or a pattern, `||` no unique one; beside
 /// another of them, no unique form; beside any other type, none. Their kin that hold only NULL
-/// cast to neither, and have no comparison. None where neither side is one, or the operator is
-/// none of these.
+/// cast to neither, and have no comparison, nor has void, what a function of no value answers.
+/// None where neither side is one, or the operator is none of these.
 pub(super) fn statistics_operator(
     op: &str,
     a: Option<ColumnType>,
     b: Option<ColumnType>,
 ) -> Result<Option<ColumnType>> {
     let statistics = |t: Option<ColumnType>| match t {
-        Some(ColumnType::Internal(i)) if i.is_bytes() => Some(i),
+        Some(ColumnType::Internal(i)) if i.is_bytes() || i == crate::textual::Internal::Void => {
+            Some(i)
+        }
         _ => None,
     };
     let (x, y) = (statistics(a), statistics(b));
@@ -1140,9 +1925,10 @@ pub(super) fn statistics_operator(
     let concat = op == "||";
     let refused = |why: &str| {
         Err(Error::new(format!(
-            "operator {why}: {} {op} {}",
+            "operator {why}: {} {op} {}{}",
             arg_name(a),
-            arg_name(b)
+            arg_name(b),
+            super::ops::hint_of(why, crate::error::NO_OPERATOR)
         )))
     };
     if !s.casts() {
@@ -1207,7 +1993,7 @@ fn written(t: Option<ColumnType>) -> Result<()> {
 }
 
 /// A type without its modifier, as PostgreSQL's polymorphic forms match it.
-fn unmodified(ty: ColumnType) -> ColumnType {
+pub(super) fn unmodified(ty: ColumnType) -> ColumnType {
     match super::clock::base(ty) {
         t if t.is_numeric() => NUMERIC,
         ColumnType::Text(Some(_)) => ColumnType::Text(Some(ColumnType::VARCHAR)),
@@ -1257,11 +2043,7 @@ pub(super) fn range_operator(
         _ => false,
     };
     if !fits {
-        return Err(Error::new(format!(
-            "operator does not exist: {} {op} {}",
-            arg_name(a),
-            arg_name(b)
-        )));
+        return Err(no_operator(&arg_name(a), op, &arg_name(b)));
     }
     let comparison = ["=", "<>", "<", "<=", ">", ">="].contains(&op);
     Ok(Some(if truth || comparison {
@@ -1316,4 +2098,135 @@ fn type_keyword(f: &sqlparser::ast::Function) -> Option<Error> {
              no function"
         ))
     })
+}
+
+/// A type's name as PostgreSQL's format_type_be writes it in an error: without its modifier.
+pub(crate) fn type_name(t: ColumnType) -> String {
+    let element = match t {
+        ColumnType::Composed(r) => match r.def() {
+            crate::composed::Composed::Array {
+                element,
+                domain: None,
+            } => Some(*element),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (t, element) {
+        (ColumnType::Bit(_), _) => "bit".into(),
+        (_, Some(e)) => format!("{}[]", type_name(e)),
+        _ => unmodified(t).pg_name(),
+    }
+}
+
+/// A comparison typed as PostgreSQL's parser chooses its operator: a quoted literal beside a number
+/// or a truth read by that type's input, and a string compared with a number, which PostgreSQL has
+/// no operator for and casts neither to the other of unasked, refused in its words; each before any
+/// row. Any other two types are left to the comparison.
+fn compared(
+    op: &str,
+    (a, left): (Option<ColumnType>, &Expr),
+    (b, right): (Option<ColumnType>, &Expr),
+) -> Result<()> {
+    let number = |t: ColumnType| t.is_integer() || t.is_numeric() || t.is_float();
+    // A quoted literal beside a number or a truth is read by that type's input as the operator is
+    // chosen, each side in turn.
+    for (t, other) in [(a, right), (b, left)] {
+        if let (Some(t), Some(Some(s))) = (t, untyped(other)) {
+            if number(t) || t == ColumnType::Boolean {
+                super::pipeline::part_of(
+                    unmodified(t),
+                    super::pipeline::Value::Text(s.to_string()),
+                    true,
+                )?;
+            }
+        }
+    }
+    match (a, b) {
+        (Some(x), Some(y)) if x.is_string() && number(y) || number(x) && y.is_string() => {
+            Err(Error::new(format!(
+                "operator does not exist: {} {op} {}{NO_OPERATOR}",
+                type_name(x),
+                type_name(y)
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A CASE's type, as transformCaseExpr gives it: its arms' as select_common_type finds it, each
+/// quoted literal among them read in it before any row and refused here where it reads as none; its
+/// modifier kept only where it has an ELSE and every arm is of that type and modifier, as exprTypmod
+/// reads a CASE. None where no arm is typed; the first typed arm's where the arms' types are not
+/// matched here.
+fn case_type(arms: &[(&Expr, Option<ColumnType>)], has_else: bool) -> Result<Option<ColumnType>> {
+    let types: Vec<Option<ColumnType>> = arms.iter().map(|(_, t)| *t).collect();
+    let Some(first) = types.iter().flatten().next().copied() else {
+        return Ok(None);
+    };
+    let Ok(t) = common_type(&types, "CASE") else {
+        return Ok(Some(first));
+    };
+    let t = match has_else && types.iter().all(|a| *a == Some(t)) {
+        true => t,
+        false => unmodified(t),
+    };
+    if !t.is_string() && !matches!(t, ColumnType::Composed(_)) {
+        for (x, ty) in arms {
+            if let (None, Some(Some(s))) = (ty, untyped(x)) {
+                super::pipeline::part_of(t, super::pipeline::Value::Text(s.to_string()), true)?;
+            }
+        }
+    }
+    Ok(Some(t))
+}
+
+/// The type COALESCE, LEAST, GREATEST and NULLIF take, as PostgreSQL's parser types them: the
+/// first three their arguments' as select_common_type finds it, its modifier kept only where every
+/// argument is of that type and modifier, as exprTypmod reads them; NULLIF the type of the left side
+/// of the = it compares by, its first argument's, a number promoted to the other's where it is wider
+/// in kind. A quoted literal among them is read in that type, refused here where it reads as none.
+/// None for any other call.
+fn chosen(name: &str, args: &[&Expr], types: &[Option<ColumnType>]) -> Result<Option<ColumnType>> {
+    // NULLIF compares by `=`, which void has none of.
+    if let ("nullif", [a, b]) = (name, types) {
+        void_compared(*a, *b)?;
+    }
+    let ty = match (name, types) {
+        ("coalesce" | "least" | "greatest", _) => {
+            let t = common_type(types, &name.to_uppercase())?;
+            match types.iter().all(|a| *a == Some(t)) {
+                true => t,
+                false => unmodified(t),
+            }
+        }
+        ("nullif", [a, b]) => match (*a, *b) {
+            (Some(x), Some(y))
+                if x == y
+                    || (x.is_integer() && y.is_integer())
+                    || (x.is_float() && y.is_float()) =>
+            {
+                x
+            }
+            (Some(x), None) => x,
+            (None, Some(y)) => y,
+            (None, None) => ColumnType::Text(None),
+            (Some(x), Some(y)) => common_type(&[Some(x), Some(y)], "NULLIF").map_err(|_| {
+                Error::new(format!(
+                    "operator does not exist: {} = {}{NO_OPERATOR}",
+                    arg_name(Some(x)),
+                    arg_name(Some(y))
+                ))
+            })?,
+        },
+        _ => return Ok(None),
+    };
+    for (a, t) in args.iter().zip(types) {
+        if let (None, Expr::Value(v)) = (t, a) {
+            if let SqlValue::SingleQuotedString(s) = &v.value {
+                super::pipeline::part_of(ty, super::pipeline::Value::Text(s.clone()), true)?;
+            }
+        }
+    }
+    Ok(Some(ty))
 }

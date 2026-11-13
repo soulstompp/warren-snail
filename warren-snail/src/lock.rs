@@ -4,7 +4,6 @@
 
 use crate::{Error, Result};
 use std::fs::File;
-use std::os::unix::io::AsRawFd;
 
 /// The byte whose lock is a commit's turn at the root.
 const ROOT_TURN: u64 = 1 << 60;
@@ -40,23 +39,27 @@ enum Kind {
 }
 
 fn flock(kind: libc::c_short, start: u64, len: u64) -> libc::flock {
-    // SAFETY: flock is plain data; every field the call reads is set below.
-    let mut f: libc::flock = unsafe { std::mem::zeroed() };
-    f.l_type = kind;
-    f.l_whence = libc::SEEK_SET as libc::c_short;
-    f.l_start = start as libc::off_t;
-    f.l_len = len as libc::off_t;
-    f
+    libc::flock {
+        l_type: kind,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: start as libc::off_t,
+        l_len: len as libc::off_t,
+        l_pid: 0,
+    }
 }
 
+/// An open file description's lock taken, let go or tested, as `fcntl` does it.
 fn fcntl(file: &File, cmd: libc::c_int, f: &mut libc::flock) -> std::io::Result<()> {
-    // SAFETY: the descriptor is open for the life of `file`, and `f` is a valid flock.
-    let r = unsafe { libc::fcntl(file.as_raw_fd(), cmd, f as *mut libc::flock) };
-    if r == -1 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    use nix::fcntl::FcntlArg;
+    let arg = match cmd {
+        libc::F_OFD_SETLK => FcntlArg::F_OFD_SETLK(f),
+        libc::F_OFD_SETLKW => FcntlArg::F_OFD_SETLKW(f),
+        libc::F_OFD_GETLK => FcntlArg::F_OFD_GETLK(f),
+        _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+    };
+    nix::fcntl::fcntl(file, arg)
+        .map(|_| ())
+        .map_err(std::io::Error::from)
 }
 
 /// Takes a lock on bytes `start..start + len`, waiting for it where `wait`. Returns false where it
@@ -172,12 +175,21 @@ pub fn block_byte(key: &impl std::hash::Hash) -> u64 {
     BLOCKS + BuildHasherDefault::<Fnv>::default().hash_one(key) % BLOCK_BYTES
 }
 
-/// The byte of a block's lock from its table's and order's places in the catalog and its first
-/// key's bytes, the same in every build of this version.
-pub(crate) fn block_byte_of(table: usize, order: usize, key: &[crate::places::KeyValue]) -> u64 {
+/// The key a table a writer made, which no other writer names until it commits, is locked by in
+/// that writer's slot: by its name, past every key a table the file holds is locked by.
+pub(crate) fn made_table_key(slot: u64, name: &str) -> u64 {
     use std::hash::Hasher;
     let mut h = Fnv::default();
-    h.write(&(table as u64).to_le_bytes());
+    h.write(name.as_bytes());
+    (1 << 40) + (slot << 24) + (h.finish() & 0xff_ffff)
+}
+
+/// The byte of a block's lock from its table's key (`Snail::lock_key`), its order's place in the
+/// table and its first key's bytes, the same in every build of this version.
+pub(crate) fn block_byte_of(table: u64, order: usize, key: &[crate::places::KeyValue]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = Fnv::default();
+    h.write(&table.to_le_bytes());
     h.write(&(order as u64).to_le_bytes());
     for v in key {
         match v {
@@ -205,6 +217,67 @@ pub(crate) fn block_byte_of(table: usize, order: usize, key: &[crate::places::Ke
     BLOCKS + h.finish() % BLOCK_BYTES
 }
 
+/// The byte a transaction of one snapshot holds for a key of a unique order it writes or takes: it
+/// falls among the block bytes, apart from any block's.
+pub(crate) fn key_byte(table: u64, order: usize, key: &[crate::places::KeyValue]) -> u64 {
+    block_byte(&(table, order as u64, "key", key))
+}
+
+/// The byte a writer holds alone, to its transaction's end, for a key of one of the catalog's unique
+/// indexes that an object it makes takes, by the index and the key's names: it falls among the block
+/// bytes, apart from any block's.
+pub(crate) fn name_byte(index: &str, names: &str) -> u64 {
+    block_byte(&("name", index, names))
+}
+
+/// The byte a serializable round marks for what lands between the keys of the block of lock byte
+/// `block`: apart from the block's own, which stands for its rows and its gaps at once.
+pub(crate) fn gap_byte(block: u64) -> u64 {
+    block_byte(&(block, "gap"))
+}
+
+/// The byte a serializable round marks for one row, by its key on the table's order: apart from any
+/// block's and any gap's, and moved by no cut.
+pub(crate) fn row_byte(table: u64, order: usize, key: &[crate::places::KeyValue]) -> u64 {
+    block_byte(&(table, order as u64, "row", key))
+}
+
+/// The two bytes of a row's lock, its key's and the rest's, from its table's key (`Snail::lock_key`)
+/// and its key's bytes, the same in every build of this version; they fall among the block bytes.
+pub(crate) fn row_bytes(table: u64, key: &[u8]) -> (u64, u64) {
+    use std::hash::Hasher;
+    let mut h = Fnv::default();
+    h.write(b"row");
+    h.write(&table.to_le_bytes());
+    h.write(&(key.len() as u64).to_le_bytes());
+    h.write(key);
+    let k = BLOCKS + (h.finish() % (BLOCK_BYTES / 2)) * 2;
+    (k, k + 1)
+}
+
+/// The byte a table's lockers hold, shared: rows of it are locked by a question, so its writers
+/// name the rows they change.
+pub(crate) fn lockers_byte(table: u64) -> u64 {
+    block_byte(&(table, "lockers"))
+}
+
+/// The byte a table's writers hold, shared, while rows they changed are not named by their own
+/// bytes.
+pub(crate) fn unnamed_byte(table: u64) -> u64 {
+    block_byte(&(table, "unnamed"))
+}
+
+/// Takes a lock on one byte, shared or alone, waiting for it where `wait`. Returns false where it
+/// does not wait and another file holds a lock in its way.
+pub(crate) fn lock_as(file: &File, byte: u64, shared: bool, wait: bool) -> Result<bool> {
+    let kind = if shared { Kind::Shared } else { Kind::Alone };
+    take(file, kind, byte, 1, wait)
+}
+
+/// Whether another file holds a lock on `byte`, shared or alone. It never waits.
+pub(crate) fn held_by_other(file: &File, byte: u64) -> Result<bool> {
+    Ok(held_at(file, byte, 1)?.is_some())
+}
 /// Takes a slot for a writer open on the file, held until the file is closed: the first slot no
 /// other writer holds.
 pub(crate) fn take_slot(file: &File) -> Result<u64> {
@@ -351,7 +424,7 @@ pub(crate) fn mark_waiting(file: &File, slot: u64, byte: u64, waits: bool) -> Re
 
 /// The first of another file's locks on `start..start + len`, as its first byte's place in the run.
 fn first_held(file: &File, start: u64, len: u64) -> Result<Option<u64>> {
-    Ok(held_at(file, start, len)?.map(|(at, _)| at - start))
+    Ok(held_at(file, start, len)?.map(|(at, _)| at.max(start) - start))
 }
 
 /// The first of another file's locks on `start..start + len`, by its first byte and its length.
@@ -362,9 +435,37 @@ fn held_at(file: &File, start: u64, len: u64) -> Result<Option<(u64, u64)>> {
     Ok((f.l_type != libc::F_UNLCK as libc::c_short).then(|| (f.l_start as u64, f.l_len as u64)))
 }
 
+#[cfg(test)]
 /// The slot of the other writer that holds the block of lock byte `byte`, if one does.
 pub(crate) fn holder(file: &File, byte: u64) -> Result<Option<u64>> {
     first_held(file, HOLDS + ((byte - BLOCKS) << 16), WRITER_SLOTS)
+}
+
+/// The slots of the other writers that hold the block or row of lock byte `byte`: one where it is
+/// held alone, any number where it is shared.
+pub(crate) fn holders(file: &File, byte: u64) -> Result<Vec<u64>> {
+    let start = HOLDS + ((byte - BLOCKS) << 16);
+    let mut out = Vec::new();
+    all_held(file, start, WRITER_SLOTS, &mut |at| out.push(at - start))?;
+    Ok(out)
+}
+
+/// Every lock another file holds on `start..start + len`, by its first byte: the kernel answers with
+/// any one of them, so the run is asked again on each side of it.
+fn all_held(file: &File, start: u64, len: u64, each: &mut dyn FnMut(u64)) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let Some((at, n)) = held_at(file, start, len)? else {
+        return Ok(());
+    };
+    let at = at.max(start);
+    let end = at.saturating_add(n.max(1)).min(start + len);
+    all_held(file, start, at - start, each)?;
+    for byte in at..end {
+        each(byte);
+    }
+    all_held(file, end, start + len - end, each)
 }
 
 /// The lock byte of the block the writer in another file's `slot` waits for, if it waits.
@@ -382,6 +483,47 @@ pub fn unlock_block(file: &File, byte: u64) -> Result<()> {
     give(file, byte, 1)
 }
 
+/// The bytes of the relations' locks LOCK TABLE, the writers and DDL take: for each relation, by its
+/// OID, a run of a byte a slot for each pair of its modes that conflict, and one for each mode that
+/// conflicts with itself. They lie past the serializable marks' runs, so that no block's read mark
+/// falls on a relation's run.
+const TABLES: u64 = (1 << 62) + (1 << 60) + (12 << 56);
+const TABLE_RUNS: u64 = 32;
+
+/// The first byte of the `run`th run of the relation `key` names: its OID, or, for a table the file
+/// gave none, a number past every OID.
+pub(crate) fn table_run(key: u64, run: u64) -> u64 {
+    TABLES + ((key * TABLE_RUNS + run) << 16)
+}
+
+/// Takes a lock on a table's run, shared, but for the byte of `slot`, which is the writer's own,
+/// waiting for it where `wait`. Returns false where it does not wait and another file holds a byte
+/// of it alone.
+pub(crate) fn lock_run_shared(file: &File, start: u64, slot: u64, wait: bool) -> Result<bool> {
+    if slot > 0 && !take(file, Kind::Shared, start, slot, wait)? {
+        return Ok(false);
+    }
+    if !take(
+        file,
+        Kind::Shared,
+        start + slot + 1,
+        WRITER_SLOTS - slot - 1,
+        wait,
+    )? {
+        give(file, start, slot)?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Lets go of a table's run taken shared but for the byte of `slot`.
+pub(crate) fn unlock_run_shared(file: &File, start: u64, slot: u64) -> Result<()> {
+    if slot > 0 {
+        give(file, start, slot)?;
+    }
+    give(file, start + slot + 1, WRITER_SLOTS - slot - 1)
+}
+
 /// Waits for the root's turn, the one commit at a time.
 pub fn take_root_turn(file: &File) -> Result<()> {
     take(file, Kind::Alone, ROOT_TURN, 1, true).map(|_| ())
@@ -389,6 +531,176 @@ pub fn take_root_turn(file: &File) -> Result<()> {
 
 pub fn give_root_turn(file: &File) -> Result<()> {
     give(file, ROOT_TURN, 1)
+}
+
+/// The bytes of a serializable transaction's marks, a run each: what it has read and who it is, the
+/// edges it found and the transactions it doomed. Each goes with the file that holds it.
+const SERIAL: u64 = (1 << 62) + (1 << 60);
+/// A byte for each block and slot: the transaction in that slot read the block, gaps and all.
+const READ_MARKS: u64 = SERIAL;
+/// A byte for each slot and transaction: the serializable transaction in that slot.
+const SERIAL_OF: u64 = SERIAL + (1 << 56);
+/// A byte for each slot and number: where the snapshot of the transaction in that slot stands on the
+/// records' clock, its low bits here and the rest in `SNAPSHOT_HIGH`.
+const SERIAL_SNAPSHOT: u64 = SERIAL + (2 << 56);
+/// A byte for each slot: the transaction in that slot was not declared READ ONLY.
+const SERIAL_WRITES: u64 = SERIAL + (3 << 56);
+/// A byte for each slot and transaction: the transaction in that slot read what the other wrote.
+const EDGE_OUT: u64 = SERIAL + (4 << 56);
+/// A byte for each slot and transaction: the other read what the transaction in that slot wrote.
+const EDGE_IN: u64 = SERIAL + (5 << 56);
+/// A byte for each slot and transaction: the transaction in that slot doomed the other.
+const DOOMS: u64 = SERIAL + (6 << 56);
+/// A byte for each slot and number: the transaction in that slot passed its commit's test, and its
+/// commit stands so on the records' clock, its low bits here and the rest in `PREPARED_HIGH`.
+const SERIAL_PREPARED: u64 = SERIAL + (7 << 56);
+/// The byte whose lock is the turn at the marks: an edge and its test, a commit's test, and a
+/// transaction's end, one at a time.
+const SERIAL_TURN: u64 = SERIAL + (8 << 56);
+/// A byte for each block and slot: the transaction in that slot wrote the block, its lock taken or not.
+const WROTE_MARKS: u64 = SERIAL + (9 << 56);
+const SNAPSHOT_HIGH: u64 = SERIAL + (10 << 56);
+const PREPARED_HIGH: u64 = SERIAL + (11 << 56);
+/// The low bits of a place on the clock the run of `SERIAL_SNAPSHOT` or `SERIAL_PREPARED` holds.
+const ORDER_LOW: u64 = 1 << 24;
+const SERIAL_NAMES: u64 = 1 << 40;
+
+/// The byte of an order's own mark, which a read holds for all of it and a writer of any of it.
+pub(crate) fn order_byte(table: u64, order: usize) -> u64 {
+    block_byte(&(table, order as u64, "order"))
+}
+
+/// A serializable transaction's mark among those of every process now running: its process and its
+/// count there.
+pub(crate) fn serial_id() -> u64 {
+    static BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ((u64::from(std::process::id()) << 18) | (n & 0x3_ffff)) % SERIAL_NAMES
+}
+
+/// Takes or lets go of a mark on one byte.
+fn mark(file: &File, byte: u64, on: bool) -> Result<()> {
+    match on {
+        true => take(file, Kind::Alone, byte, 1, false).map(|_| ()),
+        false => give(file, byte, 1),
+    }
+}
+
+/// Marks that the transaction in `slot` read the block of lock byte `byte`, or no longer does.
+pub(crate) fn mark_read(file: &File, slot: u64, byte: u64, on: bool) -> Result<()> {
+    mark(file, READ_MARKS + ((byte - BLOCKS) << 16) + slot, on)
+}
+
+/// The slots of the other transactions that read the block of lock byte `byte`.
+pub(crate) fn readers(file: &File, byte: u64) -> Result<Vec<u64>> {
+    let start = READ_MARKS + ((byte - BLOCKS) << 16);
+    let mut out = Vec::new();
+    all_held(file, start, WRITER_SLOTS, &mut |at| out.push(at - start))?;
+    Ok(out)
+}
+
+/// Marks that the transaction in `slot` wrote the block or the order of lock byte `byte`, or no longer
+/// does.
+pub(crate) fn mark_wrote(file: &File, slot: u64, byte: u64, on: bool) -> Result<()> {
+    mark(file, WROTE_MARKS + ((byte - BLOCKS) << 16) + slot, on)
+}
+
+/// The slots of the other transactions that wrote the block or the order of lock byte `byte`.
+pub(crate) fn writers(file: &File, byte: u64) -> Result<Vec<u64>> {
+    let start = WROTE_MARKS + ((byte - BLOCKS) << 16);
+    let mut out = Vec::new();
+    all_held(file, start, WRITER_SLOTS, &mut |at| out.push(at - start))?;
+    Ok(out)
+}
+
+/// Marks the serializable transaction `id` in `slot`, or lets it go.
+pub(crate) fn mark_serial(file: &File, slot: u64, id: u64, on: bool) -> Result<()> {
+    mark(file, SERIAL_OF + (slot << 40) + id, on)
+}
+
+/// Every other serializable transaction running on the file: its slot and its mark.
+pub(crate) fn serials(file: &File) -> Result<Vec<(u64, u64)>> {
+    let mut out = Vec::new();
+    all_held(file, SERIAL_OF, WRITER_SLOTS << 40, &mut |at| {
+        out.push(((at - SERIAL_OF) >> 40, (at - SERIAL_OF) % SERIAL_NAMES))
+    })?;
+    Ok(out)
+}
+
+/// Marks where the transaction in `slot` stands on the records' clock, or lets it go: its commit,
+/// where `commit`, once it passed its commit's test; else its snapshot.
+pub(crate) fn mark_order(file: &File, slot: u64, commit: bool, at: u64, on: bool) -> Result<()> {
+    let (low, high) = order_runs(commit);
+    mark(file, low + (slot << 40) + at % ORDER_LOW, on)?;
+    mark(file, high + (slot << 40) + at / ORDER_LOW, on)
+}
+
+fn order_runs(commit: bool) -> (u64, u64) {
+    match commit {
+        true => (SERIAL_PREPARED, PREPARED_HIGH),
+        false => (SERIAL_SNAPSHOT, SNAPSHOT_HIGH),
+    }
+}
+
+/// Where the transaction in another file's `slot` stands on the records' clock: its commit, where
+/// `commit` and it passed its test; else its snapshot.
+pub(crate) fn order_of(file: &File, slot: u64, commit: bool) -> Result<Option<u64>> {
+    let (low, high) = order_runs(commit);
+    let Some(l) = first_held(file, low + (slot << 40), ORDER_LOW)? else {
+        return Ok(None);
+    };
+    let h = first_held(file, high + (slot << 40), SERIAL_NAMES)?.unwrap_or(0);
+    Ok(Some(h * ORDER_LOW + l))
+}
+
+/// Marks that the transaction in `slot` was not declared READ ONLY, or lets it go.
+pub(crate) fn mark_writes(file: &File, slot: u64, on: bool) -> Result<()> {
+    mark(file, SERIAL_WRITES + slot, on)
+}
+
+/// Whether the transaction in another file's `slot` was not declared READ ONLY.
+pub(crate) fn writes_in(file: &File, slot: u64) -> Result<bool> {
+    Ok(first_held(file, SERIAL_WRITES + slot, 1)?.is_some())
+}
+
+/// Marks an edge the transaction in `slot` found, out to or in from the transaction `other`, or lets
+/// it go.
+pub(crate) fn mark_edge(file: &File, slot: u64, out: bool, other: u64, on: bool) -> Result<()> {
+    let run = if out { EDGE_OUT } else { EDGE_IN };
+    mark(file, run + (slot << 40) + other, on)
+}
+
+/// The transactions another file's `slot` found edges with, out to them or in from them.
+pub(crate) fn edges_in_slot(file: &File, slot: u64, out: bool) -> Result<Vec<u64>> {
+    let start = (if out { EDGE_OUT } else { EDGE_IN }) + (slot << 40);
+    let mut found = Vec::new();
+    all_held(file, start, SERIAL_NAMES, &mut |at| found.push(at - start))?;
+    Ok(found)
+}
+
+/// Whether another file's `slot` found an edge with the transaction `other`, out to it or in from it.
+pub(crate) fn edge_with(file: &File, slot: u64, out: bool, other: u64) -> Result<bool> {
+    let run = if out { EDGE_OUT } else { EDGE_IN };
+    Ok(first_held(file, run + (slot << 40) + other, 1)?.is_some())
+}
+
+/// Marks that the transaction in `slot` doomed the transaction `other`, or lets it go.
+pub(crate) fn mark_doom(file: &File, slot: u64, other: u64, on: bool) -> Result<()> {
+    mark(file, DOOMS + (slot << 40) + other, on)
+}
+
+/// Whether another file's `slot` doomed the transaction `other`.
+pub(crate) fn doomed_by(file: &File, slot: u64, other: u64) -> Result<bool> {
+    Ok(first_held(file, DOOMS + (slot << 40) + other, 1)?.is_some())
+}
+
+/// Waits for the turn at the marks, as short as an edge's test or a commit's.
+pub(crate) fn take_serial_turn(file: &File) -> Result<()> {
+    take(file, Kind::Alone, SERIAL_TURN, 1, true).map(|_| ())
+}
+
+pub(crate) fn give_serial_turn(file: &File) -> Result<()> {
+    give(file, SERIAL_TURN, 1)
 }
 
 #[cfg(test)]
@@ -455,6 +767,28 @@ mod tests {
     }
 
     #[test]
+    fn a_relation_s_lock_and_a_serializable_read_mark_never_meet() {
+        let (path, a, b) = file("tables-marks");
+        // A block whose lock byte falls on the number of a relation's run, read by one writer at
+        // SERIALIZABLE while another takes the relation's lock in that run.
+        let key = 16_384;
+        for run in 0..TABLE_RUNS {
+            let block = BLOCKS + key * TABLE_RUNS + run;
+            let at = table_run(key, run);
+            assert!(lock_run_shared(&b, at, 2, false).unwrap(), "run {run}");
+            assert!(lock_as(&b, at + 2, false, false).unwrap(), "run {run}");
+            assert_eq!(readers(&a, block).unwrap(), Vec::<u64>::new(), "run {run}: no reader");
+            unlock_run_shared(&b, at, 2).unwrap();
+            unlock_block(&b, at + 2).unwrap();
+            mark_read(&a, 1, block, true).unwrap();
+            assert!(lock_run_shared(&b, at, 2, false).unwrap(), "run {run}: no wait");
+            unlock_run_shared(&b, at, 2).unwrap();
+            mark_read(&a, 1, block, false).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_block_locked_by_one_writer_is_refused_to_another_until_let_go() {
         let (path, a, b) = file("blocks");
         let x = block_byte(&(0usize, 1usize, "x"));
@@ -463,6 +797,64 @@ mod tests {
         assert!(lock_block(&b, block_byte(&(0usize, 1usize, "y")), false).unwrap());
         unlock_block(&a, x).unwrap();
         assert!(lock_block(&b, x, false).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn every_lock_on_a_run_is_found_whichever_file_holds_it_and_however_it_lies() {
+        let (path, a, b) = file("all");
+        let seen = File::open(&path).unwrap();
+        let (x, y) = (
+            block_byte(&(0usize, 1usize, "x")),
+            block_byte(&(0usize, 1usize, "y")),
+        );
+        mark_held(&a, 9, x, true).unwrap();
+        mark_held(&b, 3, x, true).unwrap();
+        mark_held(&a, 2, x, true).unwrap();
+        mark_held(&a, 10, x, true).unwrap();
+        mark_held(&a, 4, y, true).unwrap();
+        let mut slots = holders(&seen, x).unwrap();
+        slots.sort_unstable();
+        assert_eq!(slots, [2, 3, 9, 10]);
+        mark_read(&b, 9, x, true).unwrap();
+        mark_read(&a, 3, x, true).unwrap();
+        let mut slots = readers(&seen, x).unwrap();
+        slots.sort_unstable();
+        assert_eq!(slots, [3, 9]);
+        mark_serial(&a, 7, 77, true).unwrap();
+        mark_serial(&b, 2, 22, true).unwrap();
+        let mut running = serials(&seen).unwrap();
+        running.sort_unstable();
+        assert_eq!(running, [(2, 22), (7, 77)]);
+        assert_eq!(serials(&a).unwrap(), [(2, 22)], "a file's own marks");
+        drop(b);
+        assert_eq!(
+            serials(&seen).unwrap(),
+            [(7, 77)],
+            "a closed file's marks go"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_place_on_the_clock_is_read_back_whole_and_a_mark_beside_another_is_found() {
+        let (path, a, b) = file("orders");
+        let at = (1u64 << 51) + 123_456_789;
+        assert_eq!(order_of(&b, 7, false).unwrap(), None);
+        mark_order(&a, 7, false, at, true).unwrap();
+        mark_order(&a, 7, true, at + 1, true).unwrap();
+        assert_eq!(order_of(&b, 7, false).unwrap(), Some(at));
+        assert_eq!(order_of(&b, 7, true).unwrap(), Some(at + 1));
+        mark_order(&a, 7, true, at + 1, false).unwrap();
+        assert_eq!(order_of(&b, 7, true).unwrap(), None);
+        // Two marks side by side are one lock, its first byte before the second's.
+        mark_edge(&a, 3, true, 40, true).unwrap();
+        mark_edge(&a, 3, true, 41, true).unwrap();
+        assert!(edge_with(&b, 3, true, 41).unwrap());
+        assert!(!edge_with(&b, 3, true, 42).unwrap());
+        let mut found = edges_in_slot(&b, 3, true).unwrap();
+        found.sort_unstable();
+        assert_eq!(found, [40, 41]);
         std::fs::remove_file(path).unwrap();
     }
 

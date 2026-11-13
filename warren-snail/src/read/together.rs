@@ -3,14 +3,18 @@
 //! hold, and priced from their directories alone, no column page read.
 
 use super::across::{carried_root, Snails};
-use super::join::{ask_join_across, core_of, needed_of, read_order, reading};
-use super::question;
+use super::join::{self, ask_join_within, core_of, needed_of, read_order, reading};
+use super::pipeline::{self, batch_of, relation_of, Relation};
+use super::spill::{rows_width, Handed, Rows, Run};
 use super::walk::Want;
-use super::{Round, Snail};
+use super::{computed, question, relations, row_bytes, spelled, subqueries, Round, Snail};
 use crate::catalog::Table;
 use crate::file::Root;
-use crate::Result;
+use crate::room::{Room, Sizes};
+use crate::{Error, Result};
 use arrow::array::RecordBatch;
+use std::collections::VecDeque;
+use std::rc::Rc;
 
 /// The file a snail was opened on, as a refusal names it.
 fn shown(snails: &[&Snail], i: usize) -> String {
@@ -101,8 +105,259 @@ pub fn answer_together(snails: &[&Snail], sql: &str) -> Result<(RecordBatch, Rou
     read.dedup();
     match read.as_slice() {
         [one] => snails[*one].answer(sql, None),
-        _ => ask_join_across(snails, &at, &q),
+        _ => ask_join_within(snails, &at, &q, false, None),
     }
+}
+
+/// What a round makes of its answer, as it makes it: the batches its room holds, and the rows past it
+/// written, or those a pipeline left lying in the room and past it.
+struct Lying {
+    room: Rc<Room>,
+    batches: VecDeque<(RecordBatch, u64)>,
+    past: Option<Run>,
+    rows: Option<Rows>,
+    names: Vec<String>,
+}
+
+impl Lying {
+    /// A batch of the answer: held where the room has room for it and no row before it was written;
+    /// its rows written otherwise.
+    fn take(&mut self, b: RecordBatch) -> Result<()> {
+        if b.num_rows() == 0 {
+            return Ok(());
+        }
+        if self.names.is_empty() {
+            self.names = b
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+        }
+        let bytes = b.get_array_memory_size() as u64;
+        if self.past.is_none() && self.room.hold(bytes) {
+            self.batches.push_back((b, bytes));
+            return Ok(());
+        }
+        let run = self.past.get_or_insert_with(Run::past);
+        for row in relation_of(&b)?.rows {
+            run.push(row)?;
+        }
+        Ok(())
+    }
+
+    /// Those rows written, ready to read back after the batches held.
+    fn done(mut self) -> Result<Answers> {
+        let mut rows = self.rows.take();
+        if let Some(run) = self.past.take() {
+            run.seal()?;
+            rows = Some(Rows::one(run));
+        }
+        Ok(Answers {
+            batches: self.batches,
+            rows: rows.map(Rows::handed),
+            names: self.names,
+        })
+    }
+}
+
+/// A round's answer once it is made: the batches its room holds, then its rows in the room and past
+/// it, a chunk at a time.
+struct Answers {
+    batches: VecDeque<(RecordBatch, u64)>,
+    rows: Option<Handed>,
+    names: Vec<String>,
+}
+
+/// A round's answer handed out a batch at a time, its reads done: `next_batch` hands out each, read
+/// back from what the round's room holds and from what it wrote past it, and `round` says what it has
+/// read and written so far. The round's spill closes as this goes.
+#[non_exhaustive]
+pub struct Answering {
+    room: Rc<Room>,
+    round: Round,
+    answers: Answers,
+    in_hand: u64,
+}
+
+impl Answering {
+    /// The next batch of the answer; none once every row has come.
+    pub fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        self.room.landed(std::mem::take(&mut self.in_hand));
+        if let Some((b, bytes)) = self.answers.batches.pop_front() {
+            self.room.let_go(bytes);
+            self.room.handed(bytes);
+            self.in_hand = bytes;
+            return Ok(Some(b));
+        }
+        let Some(rows) = self.answers.rows.as_mut() else {
+            return Ok(None);
+        };
+        let Some(rows) = rows.next_chunk()? else {
+            return Ok(None);
+        };
+        self.in_hand = rows_width(&rows);
+        self.room.handed(self.in_hand);
+        batch_of(&Relation {
+            names: self.answers.names.clone(),
+            rows,
+            order: None,
+        })
+        .map(Some)
+    }
+
+    /// The rest of the answer as one batch, for a caller that holds its answer whole.
+    pub fn whole(&mut self) -> Result<RecordBatch> {
+        let Some(first) = self.next_batch()? else {
+            return batch_of(&Relation {
+                names: self.answers.names.clone(),
+                rows: Vec::new(),
+                order: None,
+            });
+        };
+        let Some(second) = self.next_batch()? else {
+            return Ok(first);
+        };
+        let mut whole = relation_of(&first)?;
+        whole.rows.extend(relation_of(&second)?.rows);
+        while let Some(b) = self.next_batch()? {
+            whole.rows.extend(relation_of(&b)?.rows);
+        }
+        batch_of(&whole)
+    }
+
+    /// What the round has read, the most it has held, and the pages it has written past its room and
+    /// read back.
+    pub fn round(&self) -> Round {
+        let mut round = self.round.clone();
+        round.bytes_held = self.room.most();
+        (round.spill_pages_written, round.spill_pages_read) = self.room.spill_pages();
+        round
+    }
+}
+
+/// A question on the tables of snails read together, on the roots they hold: one round in a room of
+/// its own that `sizes` gives, read whole before this returns, what it holds of its answer counted in
+/// that room and the rest written past it. A second round may begin while its answer is handed out.
+pub fn begin_together(snails: &[&Snail], sql: &str, sizes: Sizes) -> Result<Answering> {
+    let room = Room::new(sizes);
+    room.hold_answer();
+    let _rooms = InRoom::of(snails, &room);
+    let entered = crate::room::entered(&room);
+    let mut lying = Lying {
+        room: room.clone(),
+        batches: VecDeque::new(),
+        past: None,
+        rows: None,
+        names: Vec::new(),
+    };
+    let round = answer_lying(snails, sql, &mut lying)?;
+    let answers = lying.done()?;
+    room.let_go_pages();
+    drop(entered);
+    Ok(Answering {
+        room,
+        round,
+        answers,
+        in_hand: 0,
+    })
+}
+
+/// While it lives, snails read in a room given: each its own again as it goes.
+struct InRoom<'s>(Vec<(&'s Snail, Rc<Room>)>);
+
+impl<'s> InRoom<'s> {
+    fn of(snails: &[&'s Snail], room: &Rc<Room>) -> InRoom<'s> {
+        InRoom(
+            snails
+                .iter()
+                .map(|&s| {
+                    let own = s.reader.room();
+                    s.reader.hold_rounds_in(room.clone());
+                    (s, own)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for InRoom<'_> {
+    fn drop(&mut self) {
+        for (s, own) in self.0.drain(..) {
+            s.reader.hold_rounds_in(own);
+        }
+    }
+}
+
+/// A question read as the snail reads it, its answer laid in `lying`. Where it reads as a round on its
+/// tables' orders it is read so, a join's rows laid out a block's at a time, and a grouping's stopping
+/// should its groups pass the room; what it does not read so, and what stops, a pipeline over the
+/// snails' relations reads.
+fn answer_lying(snails: &[&Snail], sql: &str, lying: &mut Lying) -> Result<Round> {
+    let sql = &*spelled::scanned(sql, snails[0].catalog.release)?;
+    question::unlocked_words(sql)?;
+    relations::unread_clauses(sql)?;
+    let sql = &*spelled::spelled(sql)?;
+    let parsed = super::image::parse_sql(sql)?;
+    let [sqlparser::ast::Statement::Query(asked)] = parsed.as_slice() else {
+        return Err(Error::new("a question is one SELECT"));
+    };
+    question::unlocked(asked)?;
+    let (catalog, tables_at) = Snails::merged(snails, &|i| shown(snails, i))?;
+    let by_pipeline = computed(&catalog, asked)?.is_some()
+        || subqueries::held(asked)
+        || pipeline::is_pipeline(asked)
+        || relations::is_set_operation(asked)
+        || relations::is_values(asked)
+        || pipeline::tests_composite_null(&catalog, asked)
+        || pipeline::reads_per_row(&catalog, asked)
+        || relations::names_a_view(&catalog, asked);
+    if let (false, Ok(q)) = (by_pipeline, question::parse(&catalog, sql)) {
+        let grouped = matches!(q.select, question::Select::Groups { .. });
+        if grouped || (q.order.is_empty() && q.sides.len() > 1) {
+            let at: Vec<(usize, usize)> = q.sides.iter().map(|s| tables_at[s.table]).collect();
+            match read_lying(snails, &at, q, grouped, lying) {
+                Err(e) if join::past_the_room(&e) => {}
+                done => return done,
+            }
+        }
+    }
+    let written = pipeline::windows::written(&spelled::between_written(asked))?;
+    let written = computed(&catalog, &written)?.unwrap_or(written);
+    let across = relations::Across {
+        snails: snails.to_vec(),
+        at: &tables_at,
+        catalog: &catalog,
+    };
+    let (rows, names, round) = relations::answer_rows(&across, &written, &[])?;
+    lying.rows = Some(rows);
+    lying.names = names;
+    Ok(round)
+}
+
+/// A grouping, or a join's rows, read along its tables' orders: a join's rows laid out as they are
+/// made, a grouping's one batch once its groups are made.
+fn read_lying(
+    snails: &[&Snail],
+    at: &[(usize, usize)],
+    mut q: question::Question,
+    grouped: bool,
+    lying: &mut Lying,
+) -> Result<Round> {
+    let (batch, round) = match (grouped, q.sides.len()) {
+        (true, 1) => {
+            let (snail, table) = at[0];
+            q.sides[0].table = table;
+            snails[snail].ask_one(&q, None)?
+        }
+        (true, _) => ask_join_within(snails, at, &q, true, None)?,
+        (false, _) => {
+            let mut lay = |b: RecordBatch| lying.take(b);
+            ask_join_within(snails, at, &q, true, Some(&mut lay))?
+        }
+    };
+    lying.take(batch)?;
+    Ok(round)
 }
 
 /// One table's part of a round priced from its directory alone: the order it would be read along
@@ -123,6 +378,8 @@ pub struct TablePrice {
     /// Whether it is kept to the keys of a table read before it, its walk narrowed by them.
     pub kept: bool,
     pub directory_pages: u64,
+    /// The directory pages a round goes on to read of the maps of the blocks it reaches.
+    pub map_pages: u64,
     pub column_pages_low: u64,
     pub column_pages_high: u64,
     pub column_pages_estimate: u64,
@@ -133,6 +390,9 @@ pub struct TablePrice {
     pub rows_high: u64,
     pub rows_estimate: u64,
     pub table_rows: u64,
+    /// The bytes a round holds of it at most: the most rows, each at its columns' held widths, or the
+    /// bytes they take in the pages it reads where those are more; none where it reads no column page.
+    pub held_bytes: u64,
 }
 
 /// A question on the tables of snails read together, priced from their directories alone, on the
@@ -148,6 +408,11 @@ impl Priced {
     /// column pages.
     pub fn directory_pages(&self) -> u64 {
         self.tables.iter().map(|t| t.directory_pages).sum()
+    }
+
+    /// The directory pages a round goes on to read of the maps of the blocks it reaches.
+    pub fn map_pages(&self) -> u64 {
+        self.tables.iter().map(|t| t.map_pages).sum()
     }
 
     pub fn column_pages(&self) -> (u64, u64, u64) {
@@ -187,6 +452,7 @@ pub fn price_together(snails: &[&Snail], sql: &str) -> Result<Priced> {
                 order: p.order,
                 kept: false,
                 directory_pages: p.directory_pages,
+                map_pages: p.map_pages,
                 column_pages_low: p.column_pages,
                 column_pages_high: p.column_pages,
                 column_pages_estimate: p.column_pages,
@@ -195,6 +461,7 @@ pub fn price_together(snails: &[&Snail], sql: &str) -> Result<Priced> {
                 rows_high: p.rows_high,
                 rows_estimate: p.rows_estimate,
                 table_rows: p.table_rows,
+                held_bytes: p.rows_high.saturating_mul(p.row_bytes),
             }],
         });
     }
@@ -242,8 +509,14 @@ pub fn price_together(snails: &[&Snail], sql: &str) -> Result<Priced> {
             }
             _ => None,
         };
+        // Its element strands, where a round reads them first, then the rows by their keys.
+        let strand = match (&point, snail.along_elements(&q, &want, None)?) {
+            (None, super::elements::Along::Strands(c)) => c.strand_pages(),
+            _ => 0,
+        };
         let (low, estimate) = match &point {
             Some((by, one, _)) => (0, rows[*by].saturating_mul(*one).min(own)),
+            None if strand > 0 => (strand.min(own), own),
             None => (own, own),
         };
         out.push(TablePrice {
@@ -256,15 +529,126 @@ pub fn price_together(snails: &[&Snail], sql: &str) -> Result<Priced> {
             },
             kept: point.is_some(),
             directory_pages: snail.touched() - before,
+            map_pages: part.plan.map_pages,
             column_pages_low: low,
-            column_pages_high: own,
+            column_pages_high: own + strand,
             column_pages_estimate: estimate,
             key_column_pages: point.as_ref().map(|p| p.1),
             rows_low: part.rows.0,
             rows_high: part.rows.1,
             rows_estimate: rows[side],
             table_rows: part.table_rows,
+            held_bytes: part.rows.1.saturating_mul(row_bytes(
+                &part.plan,
+                table,
+                r.columns.iter().map(|c| c.0),
+            )),
         });
     }
     Ok(Priced { tables: out })
+}
+
+/// The most a round priced so reads in a room, and the directory pages this pricing read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stopped {
+    pub column_pages_most: u64,
+    pub directory_pages: u64,
+}
+
+/// What a question on the tables of snails read together reads at most in a room of `room` bytes, where
+/// its round may stop for that room: each table it may read before it stops, at the most `priced` gives;
+/// then each table as the pipeline taking it up reads it, by the columns the question names and its own
+/// conditions where no outer join may leave it NULL, at the most its orders' tops give. The last table a
+/// join meets as it reads is never read before a stop, where the round is no grouping. Where the room
+/// holds what the counts say the round may hold, its pages are `priced`'s; a question the pipeline reads
+/// from the first is no stop, but reads as the pipeline does.
+pub fn price_stopped(snails: &[&Snail], sql: &str, priced: &Priced, room: u64) -> Result<Stopped> {
+    let (catalog, tables_at) = Snails::merged(snails, &|i| shown(snails, i))?;
+    let q = question::parse(&catalog, sql)?;
+    let at: Vec<(usize, usize)> = q.sides.iter().map(|s| tables_at[s.table]).collect();
+    let tables: Vec<&Table> = at
+        .iter()
+        .map(|&(s, t)| &snails[s].catalog.tables[t])
+        .collect();
+    let order = read_order(&q, &tables);
+    let (_, stream) = core_of(&q, &order);
+    let last = *order.last().unwrap();
+    let many = q.sides.len() > 1;
+    let groups = match &q.select {
+        question::Select::Groups { keys, items } => Some(32 * (keys.len() + items.len()) as u64),
+        _ => None,
+    };
+    let before_a_stop = groups.is_some() || (q.order.is_empty() && many);
+    let (rows, held) = priced.tables.iter().fold((1u64, 0u64), |(r, h), t| {
+        (
+            r.saturating_mul(t.rows_high.max(1)),
+            h.saturating_add(t.held_bytes),
+        )
+    });
+    let may_stop = q.sides.len() > 2
+        || (many && !stream)
+        || held.saturating_mul(2) > room
+        || groups.is_some_and(|g| rows.saturating_mul(g) > room);
+    let high = priced.column_pages().1;
+    if before_a_stop && !may_stop {
+        return Ok(Stopped {
+            column_pages_most: high,
+            directory_pages: 0,
+        });
+    }
+    let mut most = 0u64;
+    if before_a_stop {
+        for t in &priced.tables {
+            if !(stream && many && groups.is_none() && t.side == last) {
+                most += t.column_pages_high;
+            }
+        }
+    }
+    let parsed = super::image::parse_sql(&spelled::spelled(sql)?)?;
+    let named = relations::Named::of(
+        &parsed
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let mut directory_pages = 0;
+    for (side, &(s, t)) in at.iter().enumerate() {
+        let snail = snails[s];
+        let table = &snail.catalog.tables[t];
+        let mut own = q.sides[side].clone();
+        own.table = t;
+        if q.nullable(side) {
+            own = question::Side {
+                table: t,
+                goes_by: own.goes_by,
+                conds: Vec::new(),
+                texts: Vec::new(),
+                nulls: Vec::new(),
+                empty: false,
+                ops: Vec::new(),
+            };
+        }
+        let mut columns: Vec<usize> = relations::stored(table)
+            .filter(|&c| named.names(Some(&q.sides[side].goes_by), &table.columns[c].name))
+            .collect();
+        if columns.is_empty() {
+            columns.extend(relations::stored(table).next());
+        }
+        let want = Want {
+            table,
+            side: &own,
+            columns,
+            countable: None,
+            keys: None,
+        };
+        let (pages, read) = snail.most_at_tops(&want)?;
+        directory_pages += read;
+        most += pages;
+    }
+    Ok(Stopped {
+        column_pages_most: most.max(high),
+        directory_pages,
+    })
 }

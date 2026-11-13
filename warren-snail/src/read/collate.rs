@@ -120,6 +120,15 @@ impl Derived {
         }
     }
 
+    /// The collation a call over it is made under: its own, implicit or explicit; none where two
+    /// implicit ones conflict or it carries none.
+    pub(super) fn under(&self) -> Option<&str> {
+        match self.strength {
+            Strength::Implicit | Strength::Explicit => self.collation.as_deref(),
+            Strength::None | Strength::Conflict => None,
+        }
+    }
+
     /// The collations it names: its own, and the second of two in conflict.
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
         self.collation
@@ -210,13 +219,20 @@ impl Deriving<'_> {
         let Some((q, n)) = super::pipeline::column_of(e) else {
             return Derived::none();
         };
-        let mut found = self
-            .columns
-            .iter()
-            .filter(|(cq, cn, _)| *cn == n && (q.is_none() || cq.as_deref() == q.as_deref()));
-        match (found.next(), found.next()) {
-            (Some((_, _, Carried::Named(c))), None) => Derived::of(Strength::Implicit, c),
-            (Some((_, _, Carried::Unsettled)), None) => Derived {
+        let found = super::pipeline::naming(
+            self.columns
+                .iter()
+                .map(|(cq, cn, _)| (cq.as_deref(), cn.as_str())),
+            q.as_deref(),
+            &n,
+        );
+        let carried = match found.as_slice() {
+            [i] => self.columns.get(*i).map(|c| &c.2),
+            _ => None,
+        };
+        match carried {
+            Some(Carried::Named(c)) => Derived::of(Strength::Implicit, c),
+            Some(Carried::Unsettled) => Derived {
                 unsettled: true,
                 ..Derived::none()
             },
@@ -342,6 +358,10 @@ impl Deriving<'_> {
                 }
                 (Derived::none(), input)
             }
+            // Its two comparisons' sides read together.
+            Expr::Between {
+                expr, low, high, ..
+            } => (Derived::none(), self.merged(&[expr, low, high])?),
             Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
                 (Derived::none(), self.merged(&[a, b])?)
             }

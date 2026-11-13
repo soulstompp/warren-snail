@@ -5,6 +5,7 @@ use super::pipeline::{eval_on, Casings, Value};
 use super::statement::{Datum, Row};
 use crate::catalog::{ColumnType, Table};
 use crate::numeric::Numeric;
+use crate::error::NOT_ASSIGNED;
 use crate::{Error, Result};
 
 /// An instant as PostgreSQL writes a timestamptz under TimeZone UTC and DateStyle ISO.
@@ -69,6 +70,9 @@ pub(crate) fn text_of(d: &Datum, from: ColumnType) -> Option<String> {
         }
         (Datum::Text(s), _) => s.clone(),
         (Datum::Bytes(k), ty) if ty.is_bits() => crate::strings::bits_text(k),
+        (Datum::Bytes(b), ColumnType::Geometric(k)) => {
+            crate::geo::geo_out(&crate::geo::geo_of_bytes(k, b).ok()?)
+        }
         (Datum::Bytes(b), _) => Value::Bytes(b.clone()).text().unwrap_or_default(),
         (Datum::Wide(k), _) => crate::scalars::uuid_text(*k),
         (Datum::Float4(b), _) => crate::scalars::float_text(u64::from(*b), false),
@@ -122,10 +126,10 @@ pub fn assign(d: Datum, from: ColumnType, to: ColumnType, what: &str) -> Result<
     }
     let refused = || {
         Error::new(format!(
-            "column \"{what}\" is of type {} but expression is of type {}",
-            to.pg_name(),
-            // PostgreSQL names the expression's type without its modifier.
-            from.pg_name().split('(').next().unwrap_or_default()
+            "column \"{what}\" is of type {} but expression is of type {}{NOT_ASSIGNED}",
+            // PostgreSQL names both types without their modifiers.
+            super::typed::type_name(to),
+            super::typed::type_name(from)
         ))
     };
     let out_of_range = || Error::new(format!("{} out of range", to.pg_name()));
@@ -248,6 +252,47 @@ pub fn assign(d: Datum, from: ColumnType, to: ColumnType, what: &str) -> Result<
         | (Money(_), Money(_))
         | (Tid, Tid) => d,
         (Composed(a), Composed(b)) if a == b => d,
+        // An array or a vector to an array, each element by its own assignment, its shape kept.
+        (Composed(_), Composed(_)) => {
+            let (Datum::Compound(c), Some(x), Some(y)) = (
+                &d,
+                super::typed::element_of(from),
+                super::typed::element_of(to),
+            ) else {
+                return Err(refused());
+            };
+            let crate::composed::Item::Array {
+                elements,
+                dims,
+                lower,
+            } = &c.item
+            else {
+                return Err(refused());
+            };
+            let elements = elements
+                .iter()
+                .map(|e| {
+                    Ok(match assign(crate::composed::datum_of(x, e), x, y, what)? {
+                        Datum::Null => crate::composed::Item::Null,
+                        Datum::Compound(c) => c.item.clone(),
+                        d => crate::composed::Item::Scalar(d),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (dims, lower) = if elements.is_empty() && x != y {
+                (Vec::new(), Vec::new())
+            } else {
+                (dims.clone(), lower.clone())
+            };
+            Datum::Compound(std::sync::Arc::new(crate::composed::Compound::new(
+                to,
+                crate::composed::Item::Array {
+                    elements,
+                    dims,
+                    lower,
+                },
+            )))
+        }
         // A reg* type is an oid to PostgreSQL's casts: from and to one, binary-coercible, as are a
         // function's two and an operator's two to each other.
         (Oid | Reg(..), Oid | Reg(..))
@@ -483,6 +528,168 @@ pub fn generate(table: &Table, row: &mut Row) -> Result<()> {
     Ok(())
 }
 
+/// The value an UPDATE sets column `c` of a row to: its expression read on the row's old values in
+/// the types `set_typed` gave it, the table's columns named as `by` names them or by their names
+/// alone, assigned to the column.
+pub fn set_to(
+    table: &Table,
+    row: &Row,
+    c: usize,
+    e: &sqlparser::ast::Expr,
+    by: &str,
+    types: &super::typed::Types,
+) -> Result<Datum> {
+    let col = &table.columns[c];
+    let columns = table
+        .columns
+        .iter()
+        .map(|c| (Some(by.to_string()), c.name.clone()))
+        .collect();
+    assign_value(
+        super::pipeline::eval_typed(
+            e,
+            columns,
+            &values(table, row),
+            table.release,
+            &Casings::of_table(table, &[]),
+            types,
+        )?,
+        col.ty,
+        &col.name,
+    )
+}
+
+/// The value an UPDATE sets column `c` of a row to, as `set_to` reads it, a call of the file's
+/// function whose body reads relations asking `reads`.
+pub(super) fn set_to_reading(
+    table: &Table,
+    row: &Row,
+    c: usize,
+    e: &sqlparser::ast::Expr,
+    by: &str,
+    types: &super::typed::Types,
+    reads: &dyn super::relations::Reads,
+) -> Result<Datum> {
+    let col = &table.columns[c];
+    let columns = table
+        .columns
+        .iter()
+        .map(|c| (Some(by.to_string()), c.name.clone()))
+        .collect();
+    assign_value(
+        super::pipeline::eval_typed_reading(
+            e,
+            columns,
+            &values(table, row),
+            table.release,
+            &Casings::of_table(table, &[]),
+            types,
+            reads,
+        )?,
+        col.ty,
+        &col.name,
+    )
+}
+
+/// The types of an UPDATE's SET expression and each expression in it, before any row is read, as
+/// PostgreSQL's parser types it over the table's columns named as `by` names them.
+pub fn set_typed(
+    table: &Table,
+    e: &sqlparser::ast::Expr,
+    by: &str,
+) -> Result<super::typed::Types> {
+    let columns: Vec<super::typed::TypedColumn> = table
+        .columns
+        .iter()
+        .map(|c| (Some(by.to_string()), c.name.clone(), Some(c.ty)))
+        .collect();
+    super::pipeline::typed_on(e, &columns, table.release)
+}
+
+/// A new row written through a view held to its CHECK OPTION: refused unless the view's condition
+/// is true of it, a NULL failing it, as PostgreSQL's WITH CHECK OPTION refuses it.
+pub fn check_option(
+    table: &Table,
+    row: &Row,
+    view: &str,
+    condition: &sqlparser::ast::Expr,
+) -> Result<()> {
+    let full = with_virtual(table, row)?;
+    match eval_on(
+        condition,
+        &names(table),
+        &values(table, &full),
+        table.release,
+        &Casings::of_table(table, &[]),
+    )? {
+        Value::Bool(true) => Ok(()),
+        _ => Err(Error::new(format!(
+            "new row violates check option for view \"{view}\": Failing row contains {}.",
+            failing_row(table, row)
+        ))),
+    }
+}
+
+/// An expression of ON CONFLICT DO UPDATE, read on the row the table holds, by the name `by` reads
+/// it, and on the row proposed, as `excluded`.
+pub fn on_conflict(
+    table: &Table,
+    held: &Row,
+    proposed: &Row,
+    e: &sqlparser::ast::Expr,
+    by: &str,
+) -> Result<Value> {
+    // The table named with its schema reads the row held, as its own name does.
+    let mut e = super::spelled::expr_written(e);
+    let _ = sqlparser::ast::visit_expressions_mut(&mut e, |x| {
+        if let sqlparser::ast::Expr::CompoundIdentifier(parts) = x {
+            if let [s, t, c] = parts.as_slice() {
+                let named = format!("{}.{}", crate::catalog::ident(s), crate::catalog::ident(t));
+                if named == table.name {
+                    *x = sqlparser::ast::Expr::CompoundIdentifier(vec![
+                        sqlparser::ast::Ident::new(by),
+                        c.clone(),
+                    ]);
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let e = &e;
+    let mut columns = Vec::new();
+    let mut row = Vec::new();
+    for (q, r) in [(by, held), ("excluded", proposed)] {
+        let r = with_virtual(table, r)?;
+        for (c, d) in table.columns.iter().zip(&r) {
+            columns.push((Some(q.to_string()), c.name.clone(), Some(c.ty)));
+            row.push(value_of(d, c.ty));
+        }
+    }
+    let types = super::pipeline::typed_on(e, &columns, table.release)?;
+    super::pipeline::eval_typed(
+        e,
+        columns.into_iter().map(|(q, n, _)| (q, n)).collect(),
+        &row,
+        table.release,
+        &Casings::of_table(table, &[]),
+        &types,
+    )
+}
+
+/// A column's value set by ON CONFLICT DO UPDATE: its expression read on the row held and the row
+/// proposed, assigned to the column's type.
+pub fn on_conflict_set(
+    table: &Table,
+    held: &Row,
+    proposed: &Row,
+    c: usize,
+    e: &sqlparser::ast::Expr,
+    by: &str,
+) -> Result<Datum> {
+    let col = &table.columns[c];
+    assign_value(on_conflict(table, held, proposed, e, by)?, col.ty, &col.name)
+}
+
 /// The row with its virtual columns computed, as a read gives it.
 pub fn with_virtual(table: &Table, row: &Row) -> Result<Row> {
     let mut out = row.clone();
@@ -513,6 +720,16 @@ pub fn with_virtual(table: &Table, row: &Row) -> Result<Row> {
 /// enforced CHECKs, as PostgreSQL's ExecConstraints checks them. A CHECK whose condition is NULL
 /// passes, as in PostgreSQL. Its virtual columns are computed for the CHECKs that read them.
 pub fn check(table: &Table, row: &Row) -> Result<()> {
+    check_reading(table, row, None)
+}
+
+/// Refuses a row as `check` does, a call of the file's function whose body reads relations asking
+/// `reads`, the snail the statement writes.
+pub(super) fn check_reading(
+    table: &Table,
+    row: &Row,
+    reads: Option<&dyn super::relations::Reads>,
+) -> Result<()> {
     not_null(table, row)?;
     if table.checks.iter().all(|k| !k.enforced) {
         return Ok(());
@@ -521,18 +738,21 @@ pub fn check(table: &Table, row: &Row) -> Result<()> {
     let names = names(table);
     let vals = values(table, &full);
     for k in table.checks.iter().filter(|k| k.enforced) {
-        match eval_on(
+        match super::pipeline::eval_on_reading(
             &k.expr,
             &names,
             &vals,
             table.release,
             &Casings::of_table(table, &[]),
+            reads,
         )? {
             Value::Bool(false) => {
                 return Err(Error::new(format!(
-                    "new row for relation \"{}\" violates check constraint \"{}\"",
+                    "new row for relation \"{}\" violates check constraint \"{}\": Failing row \
+                     contains {}.",
                     table.name.rsplit('.').next().unwrap_or(&table.name),
-                    k.name
+                    k.name,
+                    failing_row(table, row)
                 )))
             }
             Value::Bool(true) | Value::Null => {}
@@ -548,8 +768,18 @@ pub fn check(table: &Table, row: &Row) -> Result<()> {
 }
 
 /// Refuses a row whose period of a key WITHOUT OVERLAPS is empty, as PostgreSQL refuses it where
-/// the row enters the key's index.
+/// the row enters the key's index; and a shape a GiST strand does not take.
 pub fn without_overlaps(table: &Table, row: &Row) -> Result<()> {
+    for o in table.orders.iter().filter(|o| o.predicate.is_none()) {
+        for l in &o.levels {
+            let ty = table.columns[l.column()].ty;
+            if let (true, Datum::Bytes(b)) = (crate::plane::on_plane(ty), &row[l.column()]) {
+                if let Some(g) = crate::plane::of_bytes(ty, b) {
+                    crate::plane::taken(o, &g)?;
+                }
+            }
+        }
+    }
     for o in table.orders.iter().filter(|o| o.without_overlaps()) {
         let c = o.levels[o.levels.len() - 1].column();
         if matches!(
@@ -606,7 +836,7 @@ fn not_null(table: &Table, row: &Row) -> Result<()> {
 pub(crate) fn failing_row(table: &Table, row: &Row) -> String {
     const LONGEST: usize = 64;
     let values: Vec<String> = table
-        .columns
+        .own_columns()
         .iter()
         .zip(row)
         .map(|(col, d)| {
@@ -656,7 +886,7 @@ pub(super) fn check_holds(
         &["value".to_string()],
         &[value_of(d, ty)],
         table.release,
-        &Casings::under(table.monetary),
+        &Casings::under(table),
     )?;
     Ok(!matches!(v, Value::Bool(false)))
 }
@@ -670,11 +900,12 @@ fn meets_domain(
     d: &Datum,
     release: u8,
     casings: &Casings,
+    reads: Option<&dyn super::relations::Reads>,
 ) -> Result<()> {
     let Some(dom) = domains.iter().find(|x| x.name == name) else {
         return Ok(());
     };
-    meets_domain(domains, &dom.base, ty, d, release, casings)?;
+    meets_domain(domains, &dom.base, ty, d, release, casings, reads)?;
     if dom.not_null && *d == Datum::Null {
         return Err(Error::new(format!(
             "domain {} does not allow null values",
@@ -684,7 +915,7 @@ fn meets_domain(
     let names = ["value".to_string()];
     let value = [value_of(d, ty)];
     for k in &dom.checks {
-        match eval_on(&k.check, &names, &value, release, casings)? {
+        match super::pipeline::eval_on_reading(&k.check, &names, &value, release, casings, reads)? {
             Value::Bool(false) => {
                 return Err(Error::new(format!(
                     "value for domain {} violates check constraint \"{}\"",
@@ -711,6 +942,7 @@ fn meets_parts(
     item: &crate::composed::Item,
     release: u8,
     casings: &Casings,
+    reads: Option<&dyn super::relations::Reads>,
 ) -> Result<()> {
     use crate::composed::{datum_of, Composed, Item};
     let ColumnType::Composed(r) = ty else {
@@ -727,17 +959,18 @@ fn meets_parts(
                         &datum_of(*element, e),
                         release,
                         casings,
+                        reads,
                     )?;
                 }
-                meets_parts(domains, *element, e, release, casings)?;
+                meets_parts(domains, *element, e, release, casings, reads)?;
             }
         }
         (Composed::Record { fields, .. }, Item::Record(values)) => {
             for (f, v) in fields.iter().zip(values) {
                 if let Some(d) = &f.domain {
-                    meets_domain(domains, d, f.ty, &datum_of(f.ty, v), release, casings)?;
+                    meets_domain(domains, d, f.ty, &datum_of(f.ty, v), release, casings, reads)?;
                 }
-                meets_parts(domains, f.ty, v, release, casings)?;
+                meets_parts(domains, f.ty, v, release, casings, reads)?;
             }
         }
         _ => {}
@@ -749,13 +982,24 @@ fn meets_parts(
 /// an array's element or a composite's field names does not. A domain's CHECK reads its money
 /// under the file's lc_monetary.
 pub fn check_domains(domains: &[crate::catalog::Domain], table: &Table, row: &Row) -> Result<()> {
-    let casings = Casings::under(table.monetary);
+    check_domains_reading(domains, table, row, None)
+}
+
+/// Refuses a row as `check_domains` does, a call of the file's function whose body reads relations
+/// asking `reads`, the snail the statement writes.
+pub(super) fn check_domains_reading(
+    domains: &[crate::catalog::Domain],
+    table: &Table,
+    row: &Row,
+    reads: Option<&dyn super::relations::Reads>,
+) -> Result<()> {
+    let casings = Casings::under(table);
     for (col, d) in table.columns.iter().zip(row) {
         if let Some(name) = &col.domain {
-            meets_domain(domains, name, col.ty, d, table.release, &casings)?;
+            meets_domain(domains, name, col.ty, d, table.release, &casings, reads)?;
         }
         if let Datum::Compound(c) = d {
-            meets_parts(domains, col.ty, &c.item, table.release, &casings)?;
+            meets_parts(domains, col.ty, &c.item, table.release, &casings, reads)?;
         }
     }
     Ok(())

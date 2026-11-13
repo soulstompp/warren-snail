@@ -117,35 +117,79 @@ impl Widths {
 /// run of them that fills a page is a block of its own. A run that fills none joins the block before
 /// it in the place, or the block after it where it comes first, unless that would pass a row group.
 pub fn cut(keys: &Keys, sublevels: &Sublevels, widths: &Widths) -> Vec<Block> {
+    cut_within(keys, sublevels, widths, ROW_GROUP_ROWS)
+}
+
+/// The cut `cut` makes, a row group `group` rows.
+pub(crate) fn cut_within(
+    keys: &Keys,
+    sublevels: &Sublevels,
+    widths: &Widths,
+    group: usize,
+) -> Vec<Block> {
     let mut out = Vec::new();
     if keys.is_empty() {
         return out;
     }
     let mut place = Vec::new();
-    go(
+    let c = Cutting {
         keys,
         sublevels,
         widths,
-        0,
-        keys.len(),
-        0,
-        &mut place,
-        &mut out,
-    );
+        group,
+    };
+    go(&c, 0, keys.len(), 0, &mut place, &mut out);
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn go(
-    keys: &Keys,
-    sublevels: &Sublevels,
-    widths: &Widths,
+/// What a cut reads: the rows' keys, the sublevels, each leaf's widths, and a row group's rows.
+struct Cutting<'a> {
+    keys: &'a Keys,
+    sublevels: &'a Sublevels,
+    widths: &'a Widths,
+    group: usize,
+}
+
+fn go(c: &Cutting, start: usize, end: usize, r: usize, place: &mut Vec<i64>, out: &mut Vec<Block>) {
+    let Cutting {
+        keys,
+        sublevels,
+        widths,
+        ..
+    } = *c;
+    // Rows that all lie on one part that fills are that part: the place goes on down unsplit, a
+    // single row's to its end at once.
+    let (held, mut r) = (place.len(), r);
+    if end - start == 1 && widths.fill(start, end) {
+        place.extend_from_slice(&sublevels.all(keys.row(start))[r..]);
+        r = sublevels.len();
+    }
+    while r < sublevels.len() {
+        let v = sublevels.value(keys.row(start), r);
+        if sublevels.value(keys.row(end - 1), r) != v || !widths.fill(start, end) {
+            break;
+        }
+        place.push(v);
+        r += 1;
+    }
+    split(c, start, end, r, place, out);
+    place.truncate(held);
+}
+
+fn split(
+    c: &Cutting,
     start: usize,
     end: usize,
     r: usize,
     place: &mut Vec<i64>,
     out: &mut Vec<Block>,
 ) {
+    let Cutting {
+        keys,
+        sublevels,
+        widths,
+        group,
+    } = *c;
     if r == sublevels.len() {
         out.push(Block {
             place: place.clone(),
@@ -166,7 +210,7 @@ fn go(
         i = j;
     }
     let splits = parts.iter().any(|&(_, a, b)| widths.fill(a, b));
-    if !splits && end - start <= ROW_GROUP_ROWS {
+    if !splits && end - start <= group {
         out.push(Block {
             place: place.clone(),
             start,
@@ -180,16 +224,16 @@ fn go(
     for (v, a, b) in parts {
         if widths.fill(a, b) {
             if let Some(t) = thin.take() {
-                if !join_before(out, first, place, t, a) {
+                if !join_before(out, first, place, t, a, group) {
                     after = Some(t);
                 }
             }
             let at = out.len();
             place.push(v);
-            go(keys, sublevels, widths, a, b, r + 1, place, out);
+            go(c, a, b, r + 1, place, out);
             place.pop();
             if let Some(t) = after.take() {
-                if out[at].rows() + (a - t) <= ROW_GROUP_ROWS {
+                if out[at].rows() + (a - t) <= group {
                     out[at].start = t;
                     out[at].place = place.clone();
                 } else {
@@ -216,7 +260,7 @@ fn go(
         }
     }
     if let Some(t) = thin {
-        if !join_before(out, first, place, t, end) {
+        if !join_before(out, first, place, t, end, group) {
             out.push(Block {
                 place: place.clone(),
                 start: t,
@@ -228,9 +272,16 @@ fn go(
 
 /// Joins the thin rows `t..a` to the block before them, where one lies in the place starting at
 /// block `first` and stays within a row group.
-fn join_before(out: &mut [Block], first: usize, place: &[i64], t: usize, a: usize) -> bool {
+fn join_before(
+    out: &mut [Block],
+    first: usize,
+    place: &[i64],
+    t: usize,
+    a: usize,
+    group: usize,
+) -> bool {
     match out[first..].last_mut() {
-        Some(last) if last.rows() + (a - t) <= ROW_GROUP_ROWS => {
+        Some(last) if last.rows() + (a - t) <= group => {
             last.end = a;
             last.place = place.to_vec();
             true
@@ -287,13 +338,31 @@ pub fn largest_place(
     table: &Table,
     widths: &Widths,
 ) -> Vec<u64> {
+    let mut most = vec![0u64; widths.0.len()];
+    for b in largest_places(keys, blocks, order, table, widths) {
+        for (m, x) in most.iter_mut().zip(b) {
+            *m = (*m).max(x);
+        }
+    }
+    most
+}
+
+/// The most plain bytes one place takes, as `largest_place` reads it, in each block on its own.
+pub fn largest_places(
+    keys: &Keys,
+    blocks: &[Block],
+    order: &Order,
+    table: &Table,
+    widths: &Widths,
+) -> Vec<Vec<u64>> {
     let prefix = order
         .levels
         .iter()
         .take_while(|&&l| by_equality(l, table))
         .count();
-    let mut most = vec![0u64; widths.0.len()];
+    let mut out = Vec::with_capacity(blocks.len());
     for b in blocks {
+        let mut most = vec![0u64; widths.0.len()];
         let mut i = b.start;
         while i < b.end {
             let mut j = i + 1;
@@ -309,8 +378,9 @@ pub fn largest_place(
             }
             i = j;
         }
+        out.push(most);
     }
-    most
+    out
 }
 
 #[cfg(test)]
@@ -320,7 +390,7 @@ mod tests {
     use crate::places::{ints, KeyValue};
 
     fn int_order() -> Catalog {
-        Catalog::parse("CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a));").unwrap()
+        Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a));").unwrap()
     }
 
     #[test]
@@ -378,32 +448,35 @@ mod tests {
 
     #[test]
     fn thin_parts_in_a_row_that_fill_a_page_are_a_block_of_their_own() {
-        let c = Catalog::parse("CREATE TABLE s.t (s text NOT NULL, PRIMARY KEY (s));").unwrap();
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (d date NOT NULL, PRIMARY KEY (d));").unwrap();
         let t = &c.tables[0];
-        let sublevels = Sublevels::new(&t.orders[0], t, &[6]);
-        // Each value takes 9 bytes written plain. Under `a` 2,000 values fill four pages; under each
-        // of `b`, `c` and `d` 200 fill none, and the three together fill one; `e` fills two alone.
-        let mut text: Vec<String> = (0..2000).map(|i| format!("a{i:04}")).collect();
-        for p in ["b", "c", "d"] {
-            text.extend((0..200).map(|i| format!("{p}{i:04}")));
+        let sublevels = Sublevels::new(&t.orders[0], t, &[0]);
+        // A date is cut on its year, its month and its day; each value takes 9 bytes here. In 2000,
+        // January's 2,000 values fill four pages, a thousand on each of its first two days; under
+        // each of February, March and April 200 fill none, and the three together fill one; May's
+        // thousand, on its first day, fill two alone. Days since 1970.
+        let (jan, feb, mar, apr, may) = (10_957, 10_988, 11_017, 11_048, 11_078);
+        let mut days: Vec<i64> = [jan, jan + 1]
+            .iter()
+            .flat_map(|&d| std::iter::repeat_n(d, 1000))
+            .collect();
+        for d in [feb, mar, apr] {
+            days.extend(std::iter::repeat_n(d, 200));
         }
-        text.extend((0..1000).map(|i| format!("e{i:04}")));
+        days.extend(std::iter::repeat_n(may, 1000));
         let keys = Keys {
             stride: 1,
-            data: text
-                .iter()
-                .map(|s| KeyValue::Text(s.as_str().into()))
-                .collect(),
+            data: days.iter().map(|&d| KeyValue::Int(d)).collect(),
         };
         let widths = Widths(vec![Width::Varying(
             std::iter::once(0)
-                .chain((1..=text.len() as u64).map(|n| n * 9))
+                .chain((1..=days.len() as u64).map(|n| n * 9))
                 .collect(),
         )]);
         let blocks = cut(&keys, &sublevels, &widths);
         let rows: Vec<usize> = blocks.iter().map(|b| b.rows()).collect();
         assert_eq!(rows, [1000, 1000, 600, 1000]);
-        assert_eq!(blocks[2].place, Vec::<i64>::new());
+        assert_eq!(blocks[2].place, [2000]);
     }
 
     #[test]
@@ -427,7 +500,7 @@ mod tests {
 
     #[test]
     fn text_narrower_than_the_integers_decides_the_cut() {
-        let c = Catalog::parse("CREATE TABLE s.t (a bigint NOT NULL, b text, PRIMARY KEY (a));")
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (a bigint NOT NULL, b text, PRIMARY KEY (a));")
             .unwrap();
         let t = &c.tables[0];
         let sublevels = Sublevels::new(&t.orders[0], t, &[0]);
@@ -453,7 +526,7 @@ mod tests {
     #[test]
     fn the_largest_place_is_measured_in_bytes_column_by_column() {
         let c = Catalog::parse(
-            "CREATE TABLE s.t (a integer NOT NULL, b text); CREATE INDEX o ON s.t (a); ALTER TABLE s.t CLUSTER ON o;",
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b text); CREATE INDEX o ON s.t (a); ALTER TABLE s.t CLUSTER ON o;",
         )
         .unwrap();
         let t = &c.tables[0];

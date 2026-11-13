@@ -4,7 +4,7 @@
 
 use crate::cut::PAGE;
 #[cfg(feature = "standalone")]
-use crate::held::{Held, UNTAGGED};
+use crate::held::Held;
 use crate::{Error, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,220 +14,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 const MAGIC: [u8; 8] = *b"wsnail\0\x01";
-/// The format a snail is made in, and the two before it, each read and written as it is: format 8,
-/// 0.1.1's, and format 7, 0.1.0's, whose page maps each lie in pages of their own.
+/// The format a snail is made in, and the one this build opens.
 pub(crate) const FORMAT: u32 = 9;
-pub(crate) const FORMAT_EIGHT: u32 = 8;
-pub(crate) const FORMAT_SEVEN: u32 = 7;
-
-/// Whether this build reads and writes a snail of `format`.
-fn reads(format: u32) -> bool {
-    format == FORMAT || format == FORMAT_EIGHT || format == FORMAT_SEVEN
-}
-
-/// Refuses a table whose columns a snail of `format` cannot hold: formats 7 and 8 hold the types
-/// 0.1.x held, and no other.
-pub(crate) fn holds(format: u32, table: &crate::catalog::Table) -> crate::Result<()> {
-    if format >= FORMAT {
-        return Ok(());
-    }
-    let way = format!(
-        "which a snail of format {format} cannot hold: put the snail `out` and `write` it afresh, in \
-         format {FORMAT}"
-    );
-    if let Some(c) = table
-        .columns
-        .iter()
-        .find(|c| c.default.is_some() || c.generated.is_some() || c.identity.is_some())
-    {
-        return Err(crate::Error::new(format!(
-            "{}.{} has a DEFAULT, a generation or an identity, {way}",
-            table.name, c.name
-        )));
-    }
-    if let Some(k) = table.checks.first() {
-        return Err(crate::Error::new(format!(
-            "{}: the CHECK {}, {way}",
-            table.name, k.name
-        )));
-    }
-    if let Some(o) = table.orders.iter().find(|o| o.without_overlaps()) {
-        return Err(crate::Error::new(format!(
-            "{}: the key WITHOUT OVERLAPS {}, {way}",
-            table.name, o.name
-        )));
-    }
-    if let Some(o) = table
-        .orders
-        .iter()
-        .find(|o| o.constraint.as_ref().is_some_and(|k| !k.primary))
-    {
-        return Err(crate::Error::new(format!(
-            "{}: the UNIQUE {}, {way}",
-            table.name, o.name
-        )));
-    }
-    // 0.1.x refuses any index but a B-tree in the DDL it reads.
-    if let Some(o) = table
-        .orders
-        .iter()
-        .find(|o| o.method != crate::catalog::Method::Btree)
-    {
-        return Err(crate::Error::new(format!(
-            "{}: the {} index {}, {way}",
-            table.name,
-            o.method.name(),
-            o.name
-        )));
-    }
-    if let Some(o) = table.orders.iter().find(|o| o.predicate.is_some()) {
-        return Err(crate::Error::new(format!(
-            "{}: the partial index {}, {way}",
-            table.name, o.name
-        )));
-    }
-    if let Some(o) = table.orders.iter().find(|o| o.exclusion.is_some()) {
-        return Err(crate::Error::new(format!(
-            "{}: the EXCLUDE {}, {way}",
-            table.name, o.name
-        )));
-    }
-    // 0.1.x refuses a FOREIGN KEY in the DDL it reads.
-    if let Some(k) = table.foreign_keys.first() {
-        return Err(crate::Error::new(format!(
-            "{}: the FOREIGN KEY {}, {way}",
-            table.name, k.name
-        )));
-    }
-    // Formats 7 and 8 key a level by a number or text alone.
-    if let Some((o, c)) = table.orders.iter().find_map(|o| {
-        o.levels
-            .iter()
-            .map(|l| &table.columns[l.column()])
-            .find(|c| c.ty == crate::catalog::ColumnType::Bytes)
-            .map(|c| (o, c))
-    }) {
-        return Err(crate::Error::new(format!(
-            "{}: {} is a bytea level of {}, {way}",
-            table.name, c.name, o.name
-        )));
-    }
-    // Formats 7 and 8 compare text by its bytes alone.
-    if let Some(c) = table.columns.iter().find(|c| c.library.is_some()) {
-        return Err(crate::Error::new(format!(
-            "{}.{} is under the collation {}, {way}",
-            table.name,
-            c.name,
-            c.collation.as_deref().unwrap_or_default()
-        )));
-    }
-    // Formats 7 and 8 hold a column as one leaf.
-    if let Some(i) = (0..table.columns.len()).find(|&i| table.leaf_count(i) > 1) {
-        let c = &table.columns[i];
-        let leaves: Vec<String> = table
-            .column_leaves(i)
-            .iter()
-            .map(|l| l.name(&c.name))
-            .collect();
-        return Err(crate::Error::new(format!(
-            "{}.{} is {}, a group of {} leaves, {}, {way}",
-            table.name,
-            c.name,
-            c.ty.name(),
-            leaves.len(),
-            leaves.join(" and ")
-        )));
-    }
-    match table.columns.iter().find(|c| !c.ty.held_by_0_1()) {
-        Some(c) => Err(crate::Error::new(format!(
-            "{}.{} is {}, which a snail of format {format} cannot hold: put the snail `out` and \
-             `write` it afresh, in format {FORMAT}",
-            table.name,
-            c.name,
-            c.ty.name()
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Refuses a catalog's types, domains, sequences and collations in a snail of `format`: 0.1.x reads
-/// none, and a sequence's state lies in format 9's root.
-pub(crate) fn holds_catalog(format: u32, catalog: &crate::catalog::Catalog) -> crate::Result<()> {
-    if format >= FORMAT {
-        return Ok(());
-    }
-    let what = if let Some(t) = catalog.types.first() {
-        format!("the type {}", t.name)
-    } else if let Some(d) = catalog.domains.first() {
-        format!("the domain {}", d.name)
-    } else if let Some(s) = catalog.sequences.first() {
-        format!("the sequence {}", s.name)
-    } else if let Some(k) = catalog.collations.first() {
-        format!("the collation {}", k.name)
-    } else {
-        return Ok(());
-    };
-    Err(crate::Error::new(format!(
-        "{what}, which a snail of format {format} cannot hold: put the snail `out` and `write` it \
-         afresh, in format {FORMAT}"
-    )))
-}
-
-/// Refuses a numeric column's NaN in a snail of `format`: 0.1.x would read the integer that stands
-/// for it as a number.
-pub(crate) fn holds_nan(
-    format: u32,
-    table: &crate::catalog::Table,
-    column: usize,
-) -> crate::Result<()> {
-    if format >= FORMAT {
-        return Ok(());
-    }
-    Err(crate::Error::new(format!(
-        "{}.{} holds NaN, which a snail of format {format} cannot hold: put the snail `out` and \
-         `write` it afresh, in format {FORMAT}",
-        table.name, table.columns[column].name
-    )))
-}
-
-/// Refuses a NULL on a level of `order` in a snail of `format`: no key of formats 7 and 8 holds one.
-pub(crate) fn keys_null(
-    format: u32,
-    table: &crate::catalog::Table,
-    order: &crate::catalog::Order,
-) -> crate::Result<()> {
-    if format >= FORMAT {
-        return Ok(());
-    }
-    Err(crate::Error::new(format!(
-        "{}: a level of {} holds NULL, which a snail of format {format} cannot hold: put the snail \
-         `out` and `write` it afresh, in format {FORMAT}",
-        table.name, order.name
-    )))
-}
-
-/// Refuses an infinite instant in column `column` of `table` in a snail of `format` where a level
-/// of an order holds the column or its month: no key of formats 7 and 8 holds one, nor their twelve
-/// counts of a month.
-pub(crate) fn instant_ends(
-    format: u32,
-    table: &crate::catalog::Table,
-    column: usize,
-) -> crate::Result<()> {
-    if format >= FORMAT
-        || !table
-            .orders
-            .iter()
-            .any(|o| o.levels.iter().any(|l| l.column() == column))
-    {
-        return Ok(());
-    }
-    Err(crate::Error::new(format!(
-        "{}.{} holds an infinite instant on a level, which a snail of format {format} cannot hold: \
-         put the snail `out` and `write` it afresh, in format {FORMAT}",
-        table.name, table.columns[column].name
-    )))
-}
+/// The formats warren-snail 0.1.0 and 0.1.1 made: a file of either is refused by name, with the way
+/// across.
+const MADE_BY_0_1: [u32; 2] = [7, 8];
 
 /// The pages a file holds before the next begins, unless the snail is made with another span: 1 GiB.
 pub const FILE_PAGES: u64 = 1 << 18;
@@ -361,30 +152,82 @@ pub struct Root {
     /// every run reused after generation `reused_from`.
     pub reused: Vec<(u64, u64, u64)>,
     pub reused_from: u64,
-    /// Where each sequence stands that has handed out a value since the DDL made or restarted it:
-    /// format 9 only.
+    /// Where each sequence stands that has handed out a value since the DDL made or restarted it.
     pub sequences: Extent,
-    /// The PostgreSQL release the file's OIDs came from: format 9 only, 19 in formats 7 and 8,
-    /// which hold no reg* value.
+    /// The PostgreSQL release the file's OIDs came from.
     pub release: u8,
-    /// Each money column's `lc_monetary`: its table, its column and the locale; format 9 only, as
-    /// formats 7 and 8 hold no money.
+    /// Each money column's `lc_monetary`: its table, its column and the locale.
     pub monetary: Vec<(String, String, String)>,
-    /// The file's own default collation, as a database's, which jsonb's strings sort under: format 9
-    /// only; libc C.UTF-8 where it names none.
+    /// The file's own default collation, as a database's, which jsonb's strings sort under; libc
+    /// C.UTF-8 where it names none.
     pub collation: String,
+    /// The file's `default_text_search_config`; `pg_catalog.simple` where it names none.
+    pub text_search: String,
     /// The transactions across snails this root's writes decided, each until a round across them
-    /// finds every other snail's root written: format 9 only.
+    /// finds every other snail's root written.
     pub decided: Vec<Decision>,
     /// Where this copy of the root was written before another snail's root decided its
-    /// transaction: it is taken only once a round across them finds that root written. Format 9
-    /// only.
+    /// transaction: it is taken only once a round across them finds that root written.
     pub pending: Option<Pending>,
     /// The tag of the host's transaction this root was written for, where its host tags them: it
     /// is taken only where the host says that transaction committed, or where a root of the next
-    /// generation lies beside it; a round with no host to ask reads the copy beside it. Format 9
-    /// only.
+    /// generation lies beside it; a round with no host to ask reads the copy beside it.
     pub host: Option<u64>,
+    /// The source the snail is a replica of, where it is marked one: every writer but the applier
+    /// presenting that source is refused while the mark stands.
+    pub replica: Option<String>,
+    /// The serializable transactions' records: each committed one's marks and edges, kept while a
+    /// round older than its commit runs.
+    pub serial: Extent,
+    /// Where the last of them stands on the clock the records of snails opened together share, so that
+    /// commits have one order: 0 where none has been.
+    pub clock: u64,
+    /// The next OID a writer of the file takes, where it is past where the catalog's text goes on:
+    /// a transaction's taken and not yet committed, or one's rolled back; 0 where the text's own is
+    /// next.
+    pub next_oid: u32,
+    /// The statements of the catalog's text whose OIDs depart from its order, each by its place and
+    /// its first OID (`oids::Record`); none where every statement's follow the text.
+    pub oids: Extent,
+    /// Where what grows with the schema lies once the root would not hold it.
+    pub(crate) cut: Option<Cut>,
+}
+
+/// What a root cut into pages once it would not hold it: the tables' orders and money
+/// columns, a list whose top the root holds; the catalog's text, a list whose top page `catalog`
+/// names; and the sequences, a list whose top page `sequences` names. A root once cut stays cut.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cut {
+    pub(crate) tables: crate::listing::Shape,
+    /// The generation that wrote the catalog's top page; none where `catalog` holds the text itself,
+    /// as a declaration stages it.
+    pub(crate) catalog_at: Option<u64>,
+    /// The generation that wrote the sequences' top page.
+    pub(crate) sequences_at: u64,
+}
+
+/// The count of orders a root names that says it is cut.
+const CUT: u32 = u32::MAX;
+
+/// The runs of reused pages the root names, at most.
+pub(crate) const REUSED_KEPT: usize = 64;
+
+/// What a commit adds to its root once its pages are written: its host's tag, and a pending mark
+/// naming the table that decides a transaction across snails, by PostgreSQL's two names of 63 bytes
+/// at most.
+const MARGIN: usize = 9 + 4 + 2 * 63 + 1 + 8;
+
+/// The tables' list: an order's top under its table, and a money column's lc_monetary.
+const ORDER: u8 = 1;
+const MONEY: u8 = 2;
+
+fn listed_key(table: &str, kind: u8, name: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(table.len() + 2 + name.len());
+    k.extend_from_slice(table.as_bytes());
+    k.push(0);
+    k.push(kind);
+    k.extend_from_slice(name.as_bytes());
+    k
 }
 
 /// The default collation a file names where it names none: libc C.UTF-8, which orders text by its
@@ -392,6 +235,21 @@ pub struct Root {
 pub const COLLATION: &str = "C.UTF-8";
 
 impl Root {
+    /// The file's `default_text_search_config`: `pg_catalog.simple` where it names none.
+    pub fn text_search(&self) -> &str {
+        if self.text_search.is_empty() {
+            TEXT_SEARCH
+        } else {
+            &self.text_search
+        }
+    }
+
+    /// Whether what grows with the schema lies in pages the root names, the root no longer holding
+    /// it.
+    pub fn is_cut(&self) -> bool {
+        self.cut.is_some()
+    }
+
     /// The file's own default collation.
     pub fn collation(&self) -> &str {
         if self.collation.is_empty() {
@@ -448,6 +306,9 @@ pub struct Pending {
 
 /// The `lc_monetary` money is written under where nothing names another.
 pub const MONETARY: &str = "C";
+
+/// The `default_text_search_config` a file reads under where nothing names another.
+pub const TEXT_SEARCH: &str = "pg_catalog.simple";
 
 /// Each column of a catalog holding money, with its `lc_monetary`: the one `had` records for it, or
 /// for a column it does not, the file's: the one `had` records for a column the catalog holds, C
@@ -532,31 +393,42 @@ pub fn decode_sequences(buf: &[u8]) -> Result<Vec<SequenceState>> {
         .collect()
 }
 
-/// The free map as a snail of the current format holds it: its runs, then each page of packed page
-/// maps some of whose maps a commit has stopped naming, with how many. A snail of format 7 holds the
-/// runs alone.
-pub(crate) fn encode_free(runs: &[Run], spent: &[(u64, u32)], format: u32) -> Vec<u8> {
-    let mut bytes = encode_runs(runs);
-    if format != FORMAT_SEVEN {
-        let mut o = Out::default();
-        o.u32(spent.len() as u32);
-        for &(page, n) in spent {
-            o.u64(page);
-            o.u32(n);
-        }
-        bytes.extend_from_slice(&o.0);
+/// The root's record of the statements whose OIDs depart from the text's order: each one's place
+/// and first OID.
+pub(crate) fn encode_record(record: &crate::oids::Record) -> Vec<u8> {
+    let mut o = Out::default();
+    o.u32(record.len() as u32);
+    for (place, first) in record {
+        o.u32(*place);
+        o.u32(*first);
     }
+    o.0
+}
+
+pub(crate) fn decode_record(buf: &[u8]) -> Result<Vec<(u32, u32)>> {
+    let mut i = In::new(buf);
+    (0..i.u32()?).map(|_| Ok((i.u32()?, i.u32()?))).collect()
+}
+
+/// The free map: its runs, then each page of packed page maps some of whose maps a commit has
+/// stopped naming, with how many.
+pub(crate) fn encode_free(runs: &[Run], spent: &[(u64, u32)]) -> Vec<u8> {
+    let mut bytes = encode_runs(runs);
+    let mut o = Out::default();
+    o.u32(spent.len() as u32);
+    for &(page, n) in spent {
+        o.u64(page);
+        o.u32(n);
+    }
+    bytes.extend_from_slice(&o.0);
     bytes
 }
 
 /// Each page of packed page maps some of whose maps a commit has stopped naming, with how many.
 pub(crate) type Spent = Vec<(u64, u32)>;
 
-pub(crate) fn decode_free(buf: &[u8], format: u32) -> Result<(Vec<Run>, Spent)> {
+pub(crate) fn decode_free(buf: &[u8]) -> Result<(Vec<Run>, Spent)> {
     let runs = decode_runs(buf)?;
-    if format == FORMAT_SEVEN {
-        return Ok((runs, Vec::new()));
-    }
     let mut i = In::new(&buf[4 + 24 * runs.len()..]);
     let spent = (0..i.u32()?)
         .map(|_| Ok((i.u64()?, i.u32()?)))
@@ -565,97 +437,232 @@ pub(crate) fn decode_free(buf: &[u8], format: u32) -> Result<(Vec<Run>, Spent)> 
 }
 
 impl Root {
-    pub(crate) fn encode(&self, format: u32) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        if let Some(cut) = &self.cut {
+            if cut.tables.read() && cut.tables.entries() != self.listed()? {
+                return Err(Error::new(
+                    "the root's tables changed since their list was written: settle it first",
+                ));
+            }
+        }
+        let bytes = self.encoded(false, None)?;
+        if bytes.len() > PAGE {
+            return Err(Error::new("the root does not fit one page"));
+        }
+        Ok(bytes)
+    }
+
+    /// Whether a root not cut holds what grows with the schema, with its reused runs at their most
+    /// and room for what its commit adds after its pages.
+    pub(crate) fn fits_uncut(&self) -> Result<bool> {
+        Ok(self.encoded(true, None)?.len() + MARGIN <= PAGE)
+    }
+
+    /// The bytes a cut root has for the top of its tables' list, its reused runs at their most and
+    /// room left for what its commit adds after its pages.
+    pub(crate) fn top_room(&self) -> Result<usize> {
+        let empty = crate::listing::Node::default();
+        let rest = self.encoded(true, Some(&empty))?.len() - empty.bytes();
+        Ok(PAGE.saturating_sub(rest + MARGIN))
+    }
+
+    /// The entries of the tables' list: each order's top and each money column's lc_monetary, under
+    /// its table, in their keys' order.
+    pub(crate) fn listed(&self) -> Result<Vec<crate::listing::Item>> {
+        let mut out = Vec::with_capacity(self.orders.len() + self.monetary.len());
+        for (t, o, e) in &self.orders {
+            let mut v = Out::default();
+            v.extent(*e);
+            out.push((listed_key(t, ORDER, o), v.0));
+        }
+        for (t, c, l) in &self.monetary {
+            out.push((listed_key(t, MONEY, c), l.as_bytes().to_vec()));
+        }
+        out.sort();
+        if let Some(w) = out.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(Error::new(format!(
+                "the root names {} twice",
+                String::from_utf8_lossy(&w[0].0).replace(['\0', '\u{1}', '\u{2}'], " ")
+            )));
+        }
+        Ok(out)
+    }
+
+    /// The orders and money columns the tables' list holds.
+    fn unlist(&mut self, entries: &[crate::listing::Item]) -> Result<()> {
+        let bad = || Error::new("the root's list of tables holds an entry of no table");
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| bad());
+        self.orders.clear();
+        self.monetary.clear();
+        for (k, v) in entries {
+            let at = k.iter().position(|&b| b == 0).ok_or_else(bad)?;
+            let (table, name) = (text(&k[..at])?, text(k.get(at + 2..).ok_or_else(bad)?)?);
+            match k.get(at + 1) {
+                Some(&ORDER) => {
+                    let mut i = In::new(v);
+                    self.orders.push((table, name, i.extent()?));
+                }
+                Some(&MONEY) => self.monetary.push((table, name, text(v)?)),
+                _ => return Err(bad()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The catalog as the root names it: its extent, and the generation that wrote it where it is
+    /// a list.
+    pub(crate) fn catalog_named(&self) -> (Extent, u64) {
+        (
+            self.catalog,
+            self.cut.as_ref().and_then(|c| c.catalog_at).unwrap_or(0),
+        )
+    }
+
+    /// The root's bytes: `full` with its reused runs at their most, and with `top` in place of its
+    /// tables' list's top where it is cut.
+    fn encoded(&self, full: bool, top: Option<&crate::listing::Node>) -> Result<Vec<u8>> {
         let mut o = Out::default();
         o.0.extend_from_slice(&MAGIC);
-        o.u32(format);
+        o.u32(FORMAT);
         o.u64(self.generation);
         o.u64(self.pages);
         o.u64(self.span);
         o.extent(self.catalog);
-        o.u32(self.orders.len() as u32);
-        for (t, n, e) in &self.orders {
-            o.str(t);
-            o.str(n);
-            o.extent(*e);
+        match &self.cut {
+            None => {
+                o.u32(self.orders.len() as u32);
+                for (t, n, e) in &self.orders {
+                    o.str(t);
+                    o.str(n);
+                    o.extent(*e);
+                }
+            }
+            Some(cut) => {
+                o.u32(CUT);
+                o.u64(cut.catalog_at.unwrap_or(0));
+                o.u64(cut.sequences_at);
+                top.unwrap_or(&cut.tables.top).encode(&mut o);
+            }
         }
         o.extent(self.free);
         o.u64(self.reused_from);
-        o.u32(self.reused.len() as u32);
-        for &(g, s, p) in &self.reused {
+        let reused = if full {
+            self.reused.len().max(REUSED_KEPT)
+        } else {
+            self.reused.len()
+        };
+        o.u32(reused as u32);
+        for i in 0..reused {
+            let (g, s, p) = self.reused.get(i).copied().unwrap_or_default();
             o.u64(g);
             o.u64(s);
             o.u64(p);
         }
-        if format >= FORMAT {
-            o.extent(self.sequences);
-            o.u8(self.release);
-            o.u32(self.monetary.len() as u32);
-            for (t, c, l) in &self.monetary {
-                o.str(t);
-                o.str(c);
-                o.str(l);
+        o.extent(self.sequences);
+        o.u8(self.release);
+        let monetary: &[(String, String, String)] = match self.cut {
+            None => &self.monetary,
+            Some(_) => &[],
+        };
+        o.u32(monetary.len() as u32);
+        for (t, c, l) in monetary {
+            o.str(t);
+            o.str(c);
+            o.str(l);
+        }
+        o.str(self.collation());
+        o.u32(self.decided.len() as u32);
+        for d in &self.decided {
+            o.u64(d.at);
+            o.extent(d.carried);
+            o.u32(d.roots.len() as u32);
+            for w in &d.roots {
+                o.str(&w.holds);
+                o.u64(w.generation);
+                o.u32(w.crc);
             }
-            o.str(self.collation());
-            o.u32(self.decided.len() as u32);
-            for d in &self.decided {
-                o.u64(d.at);
-                o.extent(d.carried);
-                o.u32(d.roots.len() as u32);
-                for w in &d.roots {
-                    o.str(&w.holds);
-                    o.u64(w.generation);
-                    o.u32(w.crc);
+        }
+        // Whether a transaction across snails is pending, and whether the serializable
+        // transactions' records follow.
+        let searched = self.text_search() != TEXT_SEARCH;
+        let records = u8::from(self.serial.bytes > 0) * 2
+            + u8::from(self.clock > 0) * 4
+            + u8::from(searched) * 8
+            + u8::from(self.next_oid > 0) * 16
+            + u8::from(self.oids.bytes > 0) * 32;
+        match &self.pending {
+            None => o.u8(records),
+            Some(p) => {
+                o.u8(1 + records);
+                o.str(&p.decider);
+                o.u64(p.at);
+            }
+        }
+        if self.serial.bytes > 0 {
+            o.extent(self.serial);
+        }
+        if self.clock > 0 {
+            o.u64(self.clock);
+        }
+        if searched {
+            o.str(self.text_search());
+        }
+        if self.next_oid > 0 {
+            o.u32(self.next_oid);
+        }
+        if self.oids.bytes > 0 {
+            o.extent(self.oids);
+        }
+        // A root marked a replica carries its source, then whether its host tagged it.
+        match &self.replica {
+            None => {
+                if let Some(tag) = self.host {
+                    o.u64(tag);
                 }
             }
-            match &self.pending {
-                None => o.u8(0),
-                Some(p) => {
-                    o.u8(1);
-                    o.str(&p.decider);
-                    o.u64(p.at);
+            Some(source) => {
+                o.str(source);
+                match self.host {
+                    None => o.u8(0),
+                    Some(tag) => {
+                        o.u8(1);
+                        o.u64(tag);
+                    }
                 }
             }
-            if let Some(tag) = self.host {
-                o.u64(tag);
-            }
-        } else if self.host.is_some() {
-            return Err(Error::new(format!(
-                "a snail of format {format} is written through no host that tags its roots: `out`, \
-                 then `write`"
-            )));
-        } else if !self.decided.is_empty() || self.pending.is_some() {
-            return Err(Error::new(format!(
-                "a snail of format {format} is written by no transaction across snails: `out`, \
-                 then `write`"
-            )));
         }
         let crc = crc32fast::hash(&o.0);
         o.u32(crc);
-        if o.0.len() > PAGE {
-            return Err(Error::new("the root does not fit one page"));
-        }
         Ok(o.0)
     }
 
-    /// A copy of the root and its format, where it is whole and of a format this build reads.
-    pub(crate) fn decode(page: &[u8]) -> Option<(Root, u32)> {
+    /// A copy of the root, where it is whole and of the format this build reads.
+    pub(crate) fn decode(page: &[u8]) -> Option<Root> {
         let mut i = In::new(page);
-        if i.take(8).ok()? != MAGIC {
-            return None;
-        }
-        let format = i.u32().ok()?;
-        if !reads(format) {
+        if i.take(8).ok()? != MAGIC || i.u32().ok()? != FORMAT {
             return None;
         }
         let generation = i.u64().ok()?;
         let pages = i.u64().ok()?;
         let span = i.u64().ok()?;
         let catalog = i.extent().ok()?;
-        let n = i.u32().ok()? as usize;
-        let mut orders = Vec::with_capacity(n);
-        for _ in 0..n {
-            orders.push((i.str().ok()?, i.str().ok()?, i.extent().ok()?));
+        let n = i.u32().ok()?;
+        let mut orders = Vec::new();
+        let mut cut = None;
+        if n == CUT {
+            let catalog_at = i.u64().ok()?;
+            let sequences_at = i.u64().ok()?;
+            let top = crate::listing::Node::decode(&mut i).ok()?;
+            cut = Some(Cut {
+                tables: crate::listing::Shape::of(top),
+                catalog_at: (catalog_at > 0).then_some(catalog_at),
+                sequences_at,
+            });
+        } else {
+            orders.reserve((n as usize).min(256));
+            for _ in 0..n {
+                orders.push((i.str().ok()?, i.str().ok()?, i.extent().ok()?));
+            }
         }
         let free = i.extent().ok()?;
         let reused_from = i.u64().ok()?;
@@ -664,32 +671,27 @@ impl Root {
         for _ in 0..m {
             reused.push((i.u64().ok()?, i.u64().ok()?, i.u64().ok()?));
         }
-        let (sequences, release, monetary) = if format >= FORMAT {
-            let sequences = i.extent().ok()?;
-            let release = i.u8().ok()?;
-            let n = i.u32().ok()? as usize;
-            let mut monetary = Vec::with_capacity(n.min(256));
-            for _ in 0..n {
-                monetary.push((i.str().ok()?, i.str().ok()?, i.str().ok()?));
-            }
-            (sequences, release, monetary)
-        } else {
-            (Extent::default(), crate::regs::LATEST, Vec::new())
-        };
-        // A root written before format 9 named its default collation ends here, its CRC next; one
-        // written before it held decisions across snails ends after its collation.
-        let ended = |i: &In| {
-            let at = i.at();
+        let sequences = i.extent().ok()?;
+        let release = i.u8().ok()?;
+        let n = i.u32().ok()? as usize;
+        let mut monetary = Vec::with_capacity(n.min(256));
+        for _ in 0..n {
+            monetary.push((i.str().ok()?, i.str().ok()?, i.str().ok()?));
+        }
+        // A root written before roots named a default collation ends here, its CRC next; one
+        // written before they held decisions across snails ends after its collation.
+        let ended_at = |at: usize| {
             page.get(at..at + 4).is_some_and(|c| {
                 u32::from_le_bytes(c.try_into().unwrap()) == crc32fast::hash(&page[..at])
             })
         };
-        let collation = if format >= FORMAT && !ended(&i) {
+        let ended = |i: &In| ended_at(i.at());
+        let collation = if !ended(&i) {
             i.str().ok()?
         } else {
             String::new()
         };
-        let (decided, pending) = if format >= FORMAT && !ended(&i) {
+        let ((decided, pending, serial, clock, text_search), (next_oid, oids)) = if !ended(&i) {
             let n = i.u32().ok()? as usize;
             let mut decided = Vec::with_capacity(n.min(256));
             for _ in 0..n {
@@ -706,53 +708,105 @@ impl Root {
                 }
                 decided.push(Decision { at, roots, carried });
             }
-            let pending = match i.u8().ok()? {
+            let marks = i.u8().ok()?;
+            let pending = match marks & 1 {
                 0 => None,
                 _ => Some(Pending {
                     decider: i.str().ok()?,
                     at: i.u64().ok()?,
                 }),
             };
-            (decided, pending)
+            let serial = match marks & 2 {
+                0 => Extent::default(),
+                _ => i.extent().ok()?,
+            };
+            let clock = match marks & 4 {
+                0 => 0,
+                _ => i.u64().ok()?,
+            };
+            let text_search = match marks & 8 {
+                0 => String::new(),
+                _ => i.str().ok()?,
+            };
+            let next_oid = match marks & 16 {
+                0 => 0,
+                _ => i.u32().ok()?,
+            };
+            let oids = match marks & 32 {
+                0 => Extent::default(),
+                _ => i.extent().ok()?,
+            };
+            (
+                (decided, pending, serial, clock, text_search),
+                (next_oid, oids),
+            )
         } else {
-            (Vec::new(), None)
+            (
+                (Vec::new(), None, Extent::default(), 0, String::new()),
+                (0, Extent::default()),
+            )
         };
-        // A root its host tagged carries the tag last.
-        let host = if format >= FORMAT && !ended(&i) {
-            Some(i.u64().ok()?)
+        // A root its host tagged carries the tag last; one marked a replica carries its source,
+        // then whether its host tagged it.
+        let (replica, host) = if ended(&i) {
+            (None, None)
+        } else if ended_at(i.at() + 8) {
+            (None, Some(i.u64().ok()?))
         } else {
-            None
+            let source = i.str().ok()?;
+            let host = match i.u8().ok()? {
+                0 => None,
+                _ => Some(i.u64().ok()?),
+            };
+            (Some(source), host)
         };
         let end = i.at();
         let crc = i.u32().ok()?;
-        (crc32fast::hash(&page[..end]) == crc).then_some((
-            Root {
-                generation,
-                pages,
-                span,
-                catalog,
-                orders,
-                free,
-                reused,
-                reused_from,
-                sequences,
-                release,
-                monetary,
-                collation,
-                decided,
-                pending,
-                host,
-            },
-            format,
-        ))
+        if crc32fast::hash(&page[..end]) != crc {
+            return None;
+        }
+        let mut root = Root {
+            generation,
+            pages,
+            span,
+            catalog,
+            orders,
+            free,
+            reused,
+            reused_from,
+            sequences,
+            release,
+            monetary,
+            collation,
+            text_search,
+            decided,
+            pending,
+            host,
+            replica,
+            serial,
+            clock,
+            next_oid,
+            oids,
+            cut,
+        };
+        // A list of tables its top holds whole is read with the root.
+        if let Some(entries) = root
+            .cut
+            .as_ref()
+            .filter(|c| c.tables.read())
+            .map(|c| c.tables.entries())
+        {
+            root.unlist(&entries).ok()?;
+        }
+        Some(root)
     }
 
     /// The checksum a root's encoding ends with, as the root it stands for once taken: its pending
     /// mark left out.
-    pub(crate) fn crc(&self, format: u32) -> Result<u32> {
+    pub(crate) fn crc(&self) -> Result<u32> {
         let mut taken = self.clone();
         taken.pending = None;
-        let bytes = taken.encode(format)?;
+        let bytes = taken.encode()?;
         Ok(u32::from_le_bytes(
             bytes[bytes.len() - 4..].try_into().unwrap(),
         ))
@@ -760,7 +814,6 @@ impl Root {
 }
 
 /// The pages that hold the root's two copies, read afresh by every round and never held.
-#[cfg(feature = "standalone")]
 const ROOT_PAGES: u64 = 2;
 
 /// The first number of a page staged in memory, far past any page a file holds.
@@ -829,8 +882,6 @@ pub(crate) struct Files {
     pub(crate) first: File,
     rest: RefCell<Vec<Option<File>>>,
     pub(crate) span: Cell<u64>,
-    /// The format the root names, once read.
-    pub(crate) format: Cell<u32>,
     write: bool,
     /// The files written since they last reached the disk.
     dirty: RefCell<BTreeSet<u64>>,
@@ -849,7 +900,6 @@ impl Files {
             first,
             rest: RefCell::new(Vec::new()),
             span: Cell::new(0),
-            format: Cell::new(FORMAT),
             write,
             dirty: RefCell::new(BTreeSet::new()),
         })
@@ -977,11 +1027,26 @@ pub struct Reader {
     unseen: Cell<Option<u64>>,
     #[cfg(feature = "standalone")]
     held: RefCell<Held>,
-    #[cfg(feature = "standalone")]
     hits: Cell<u64>,
-    #[cfg(feature = "standalone")]
     tag: Cell<u32>,
+    /// The room of the reader's rounds, which keeps the pages a round has read for its later reads,
+    /// and the reader's name there.
+    room: RefCell<Rc<crate::room::Room>>,
+    id: u64,
+    /// The pages of the lists a cut root names that the reader read last: the tables', the
+    /// catalog's and the sequences'.
+    listed: RefCell<[crate::listing::Read; 3]>,
 }
+
+/// The lists a cut root names, as a reader keeps the pages it read of each.
+const TABLES: usize = 0;
+const CATALOG: usize = 1;
+const SEQUENCES: usize = 2;
+
+static READERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The tag of a page read under none.
+const NO_TAG: u32 = u32::MAX;
 
 impl Reader {
     /// The file the reader was opened on.
@@ -1004,10 +1069,11 @@ impl Reader {
             unseen: Cell::new(None),
             #[cfg(feature = "standalone")]
             held: RefCell::new(Held::new(0)),
-            #[cfg(feature = "standalone")]
             hits: Cell::new(0),
-            #[cfg(feature = "standalone")]
-            tag: Cell::new(UNTAGGED),
+            tag: Cell::new(NO_TAG),
+            room: RefCell::new(crate::room::Room::new(Default::default())),
+            id: READERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            listed: Default::default(),
         })
     }
 
@@ -1025,12 +1091,25 @@ impl Reader {
         self.pages.get()
     }
 
-    /// The pages found held, rather than read from the file.
+    /// The pages found held, rather than read from the file: held between rounds, or kept by the
+    /// round for its later reads.
     pub fn pages_held(&self) -> u64 {
-        #[cfg(feature = "standalone")]
-        return self.hits.get();
-        #[cfg(not(feature = "standalone"))]
-        0
+        self.hits.get()
+    }
+
+    /// The room of the reader's rounds.
+    pub fn room(&self) -> Rc<crate::room::Room> {
+        self.room.borrow().clone()
+    }
+
+    /// Holds the reader's rounds in `room`, which several readers may share.
+    pub fn hold_rounds_in(&self, room: Rc<crate::room::Room>) {
+        *self.room.borrow_mut() = room;
+    }
+
+    /// The room of the round under way, where it is the reader's.
+    fn round_room(&self) -> Option<Rc<crate::room::Room>> {
+        crate::room::current().filter(|r| Rc::ptr_eq(r, &self.room.borrow()))
     }
 
     /// A place that stages pages in this reader's memory, where its reads find them.
@@ -1048,14 +1127,22 @@ impl Reader {
         self.staged.borrow().next
     }
 
-    /// Drops the pages staged since `mark`.
+    /// Drops the pages staged since `mark`, numbering the pages staged after them afresh, as a
+    /// statement run again stages them.
     pub(crate) fn staged_back_to(&self, mark: u64) {
         let mut s = self.staged.borrow_mut();
         s.pages.split_off(&(STAGED + mark));
         s.next = mark;
     }
 
+    /// Drops the pages staged since `mark`, as a savepoint rolled back drops them: the pages staged
+    /// after them never take their numbers.
+    pub(crate) fn staged_drop_since(&self, mark: u64) {
+        self.staged.borrow_mut().pages.split_off(&(STAGED + mark));
+    }
+
     pub fn read(&self, start: u64, pages: u64) -> Result<Vec<u8>> {
+        crate::read::settings::in_time()?;
         let mut buf = vec![0u8; pages as usize * PAGE];
         if start >= STAGED {
             // Pages staged in memory: read from no file, so counted as found held.
@@ -1067,98 +1154,112 @@ impl Reader {
                     .ok_or_else(|| Error::new("a page staged is missing"))?;
                 buf[i as usize * PAGE..(i as usize + 1) * PAGE].copy_from_slice(page);
             }
-            #[cfg(feature = "standalone")]
             self.hits.set(self.hits.get() + pages);
             return Ok(buf);
         }
+        // A page is found held between rounds, or kept by the round under way; the rest are read,
+        // and kept so where they fit.
+        let room = self.round_room();
         #[cfg(feature = "standalone")]
-        {
-            let mut held = self.held.borrow_mut();
-            let mut missing = Vec::new();
-            for i in 0..pages as usize {
+        let mut held = self.held.borrow_mut();
+        let mut missing = Vec::new();
+        for i in 0..pages as usize {
+            let n = start + i as u64;
+            let page = &mut buf[i * PAGE..(i + 1) * PAGE];
+            #[cfg(feature = "standalone")]
+            if let Some(p) = held.touch(n) {
+                page.copy_from_slice(p);
+                self.hits.set(self.hits.get() + 1);
+                continue;
+            }
+            match room.as_ref().is_some_and(|r| r.page(self.id, n, page)) {
+                true => self.hits.set(self.hits.get() + 1),
+                false => missing.push(i),
+            }
+        }
+        let mut k = 0;
+        while k < missing.len() {
+            let mut z = k + 1;
+            while z < missing.len() && missing[z] == missing[z - 1] + 1 {
+                z += 1;
+            }
+            let (a, b) = (missing[k], missing[z - 1] + 1);
+            self.files
+                .read_at(&mut buf[a * PAGE..b * PAGE], start + a as u64)?;
+            self.pages.set(self.pages.get() + (b - a) as u64);
+            for i in a..b {
                 let n = start + i as u64;
-                match held.touch(n) {
-                    Some(page) => {
-                        buf[i * PAGE..(i + 1) * PAGE].copy_from_slice(page);
-                        self.hits.set(self.hits.get() + 1);
-                    }
-                    None => missing.push(i),
+                if n < ROOT_PAGES {
+                    continue;
                 }
-            }
-            let mut k = 0;
-            while k < missing.len() {
-                let mut z = k + 1;
-                while z < missing.len() && missing[z] == missing[z - 1] + 1 {
-                    z += 1;
-                }
-                let (a, b) = (missing[k], missing[z - 1] + 1);
-                self.files
-                    .read_at(&mut buf[a * PAGE..b * PAGE], start + a as u64)?;
-                self.pages.set(self.pages.get() + (b - a) as u64);
-                for i in a..b {
-                    let n = start + i as u64;
-                    if n >= ROOT_PAGES {
-                        held.keep(n, &buf[i * PAGE..(i + 1) * PAGE], self.tag.get());
+                let page = &buf[i * PAGE..(i + 1) * PAGE];
+                #[cfg(feature = "standalone")]
+                {
+                    held.keep(n, page, self.tag.get());
+                    if held.holds(n) {
+                        continue;
                     }
                 }
-                k = z;
+                if let Some(r) = &room {
+                    r.keep_page(self.id, n, page, self.tag.get());
+                }
             }
-            Ok(buf)
+            k = z;
         }
-        #[cfg(not(feature = "standalone"))]
-        {
-            self.files.read_at(&mut buf, start)?;
-            self.pages.set(self.pages.get() + pages);
-            Ok(buf)
-        }
+        Ok(buf)
     }
 
     /// Tags the pages read from now on, until tagged otherwise; `None` leaves them untagged.
     pub fn tag_reads(&self, tag: Option<u32>) {
-        #[cfg(feature = "standalone")]
-        self.tag.set(tag.unwrap_or(UNTAGGED));
-        #[cfg(not(feature = "standalone"))]
-        let _ = tag;
+        self.tag.set(tag.unwrap_or(NO_TAG));
     }
 
-    /// The pages held that were read under `tag`.
+    /// The pages held that were read under `tag`: between rounds, and kept by the round.
     pub fn held_under(&self, tag: u32) -> u64 {
+        let kept = self.round_room().map_or(0, |r| r.tagged(self.id, tag));
         #[cfg(feature = "standalone")]
-        return self.held.borrow().tagged(tag);
+        return self.held.borrow().tagged(tag) + kept;
         #[cfg(not(feature = "standalone"))]
-        {
-            let _ = tag;
-            0
-        }
+        kept
     }
 
     /// Of these pages, those held, their use left as it was.
     pub fn held_among(&self, pages: impl Iterator<Item = u64>) -> u64 {
+        let room = self.round_room();
+        let kept = |n: u64| room.as_ref().is_some_and(|r| r.keeps(self.id, n));
         #[cfg(feature = "standalone")]
-        {
-            let held = self.held.borrow();
-            pages.filter(|&n| n >= STAGED || held.holds(n)).count() as u64
-        }
+        let held = self.held.borrow();
+        #[cfg(feature = "standalone")]
+        let between = |n: u64| held.holds(n);
         #[cfg(not(feature = "standalone"))]
-        {
-            let _ = pages;
-            0
-        }
+        let between = |_: u64| false;
+        pages
+            .filter(|&n| n >= STAGED || between(n) || kept(n))
+            .count() as u64
     }
 
-    /// Of the pages a round will read, those held, which the round now keeps until it ends.
+    /// Of the pages a read will read, those held, which the round now keeps until the read ends.
     pub fn keep_for_round(&self, pages: impl Iterator<Item = u64>) -> u64 {
+        let room = self.round_room();
+        let kept = |n: u64| {
+            room.as_ref()
+                .is_some_and(|r| r.pin(self.id, std::iter::once(n)) == 1)
+        };
         #[cfg(feature = "standalone")]
-        {
-            let mut held = self.held.borrow_mut();
-            pages
-                .filter(|&n| n >= STAGED || (n >= ROOT_PAGES && held.touch(n).is_some()))
-                .count() as u64
-        }
+        let mut held = self.held.borrow_mut();
+        #[cfg(feature = "standalone")]
+        let mut between = |n: u64| held.touch(n).is_some();
         #[cfg(not(feature = "standalone"))]
-        {
-            let _ = pages;
-            0
+        let between = |_: u64| false;
+        pages
+            .filter(|&n| n >= STAGED || (n >= ROOT_PAGES && (between(n) || kept(n))))
+            .count() as u64
+    }
+
+    /// Lets the pages a read kept go with the round's room again, the read done.
+    pub fn read_done(&self) {
+        if let Some(r) = self.round_room() {
+            r.unpin();
         }
     }
 
@@ -1184,20 +1285,19 @@ impl Reader {
         crate::lock::hold_generations_from(&self.files.first, from)?;
         let Copies {
             root,
-            format,
             pending,
             copy,
             waiting,
             unseen,
         } = self.copies()?;
         self.files.span.set(root.span);
-        self.files.format.set(format);
         crate::lock::keep_generation(&self.files.first, from, root.generation)?;
         self.unseen.set(unseen);
         self.round.set(Some(root.generation));
         self.forget_reused(&root);
         self.generation.set(root.generation);
-        *self.spare.borrow_mut() = pending;
+        let root = self.expanded(root)?;
+        *self.spare.borrow_mut() = pending.map(|p| self.expanded(p)).transpose()?;
         self.copy.set(copy);
         self.waiting.set(waiting);
         Ok(root)
@@ -1209,21 +1309,330 @@ impl Reader {
     pub fn peek_root(&self) -> Result<Root> {
         let Copies {
             root,
-            format,
             pending,
             copy,
             waiting,
             ..
         } = self.copies()?;
         self.files.span.set(root.span);
-        self.files.format.set(format);
         self.forget_reused(&root);
-        *self.spare.borrow_mut() = pending;
+        let root = self.expanded(root)?;
+        *self.spare.borrow_mut() = pending.map(|p| self.expanded(p)).transpose()?;
         self.copy.set(copy);
         self.waiting.set(waiting);
         Ok(root)
     }
 
+    /// The root with the tables' list it cut into pages read: a page the reader read before, by its
+    /// page and the generation that wrote it, taken as it read it.
+    pub(crate) fn expanded(&self, mut root: Root) -> Result<Root> {
+        let Some(top) = root
+            .cut
+            .as_ref()
+            .filter(|c| !c.tables.read())
+            .map(|c| c.tables.top.clone())
+        else {
+            return Ok(root);
+        };
+        self.listed.borrow_mut()[TABLES].begin();
+        let shape = crate::listing::walk(top, &mut |n, at| self.list_page(TABLES, n, at))?;
+        let entries = shape.entries();
+        root.cut.as_mut().unwrap().tables = shape;
+        root.unlist(&entries)?;
+        Ok(root)
+    }
+
+    /// A page of one of the lists a cut root names, read where the reader has not read it.
+    fn list_page(&self, list: usize, page: u64, at: u64) -> Result<Rc<crate::listing::Node>> {
+        if let Some(n) = self.listed.borrow_mut()[list].found(page, at) {
+            return Ok(n);
+        }
+        let buf = self.read(page, 1)?;
+        let node = Rc::new(crate::listing::Node::decode(&mut In::new(&buf))?);
+        self.listed.borrow_mut()[list].keep(page, at, node.clone());
+        Ok(node)
+    }
+
+    /// A list whose top page lies at `top`, written at generation `at`.
+    fn paged_list(&self, list: usize, top: Extent, at: u64) -> Result<crate::listing::Shape> {
+        self.listed.borrow_mut()[list].begin();
+        let node = self.list_page(list, top.start, at)?;
+        crate::listing::walk(node, &mut |n, a| self.list_page(list, n, a))
+    }
+
+    /// The catalog's text, as the root names it.
+    pub(crate) fn catalog_text(&self, root: &Root) -> Result<Vec<u8>> {
+        match root.cut.as_ref().and_then(|c| c.catalog_at) {
+            None => self.read_extent(root.catalog),
+            Some(at) => Ok(self
+                .paged_list(CATALOG, root.catalog, at)?
+                .entries()
+                .into_iter()
+                .flat_map(|(_, v)| v)
+                .collect()),
+        }
+    }
+
+    /// The statements of the catalog's text whose OIDs depart from its order, as the root records
+    /// them.
+    pub(crate) fn oid_record(&self, root: &Root) -> Result<Vec<(u32, u32)>> {
+        if root.oids.bytes == 0 {
+            return Ok(Vec::new());
+        }
+        decode_record(&self.read_extent(root.oids)?)
+    }
+
+    /// The record of the statements whose OIDs depart from the text's order, written over the one
+    /// `root` names: in pages of its own, none where it is empty.
+    pub(crate) fn put_oid_record(
+        &self,
+        root: &mut Root,
+        record: &crate::oids::Record,
+        w: &mut dyn Place,
+        gone: &mut Vec<Extent>,
+    ) -> Result<()> {
+        if root.oids.bytes > 0 {
+            gone.push(root.oids);
+        }
+        root.oids = match record.is_empty() {
+            true => Extent::default(),
+            false => w.place(&encode_record(record))?,
+        };
+        Ok(())
+    }
+
+    /// Where each sequence stands that has handed out a value, as the root names them.
+    pub(crate) fn sequence_states(&self, root: &Root) -> Result<Vec<SequenceState>> {
+        if root.sequences.bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(cut) = &root.cut else {
+            return decode_sequences(&self.read_extent(root.sequences)?);
+        };
+        let bad = || Error::new("a sequence's place in the file is not whole");
+        self.paged_list(SEQUENCES, root.sequences, cut.sequences_at)?
+            .entries()
+            .into_iter()
+            .map(|(k, v)| {
+                let mut i = In::new(&v);
+                let state = (
+                    String::from_utf8(k).map_err(|_| bad())?,
+                    i.i64()?,
+                    i.u8()? != 0,
+                );
+                Ok(state)
+            })
+            .collect()
+    }
+
+    /// The pages of the lists a cut root names: none where it is not cut.
+    pub(crate) fn listed_pages(&self, root: &Root) -> Result<Vec<Extent>> {
+        let Some(cut) = &root.cut else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<Extent> = self
+            .expanded(root.clone())?
+            .cut
+            .unwrap()
+            .tables
+            .pages()
+            .map(crate::listing::Paged::extent)
+            .collect();
+        let paged = [
+            (CATALOG, root.catalog, cut.catalog_at.unwrap_or(0)),
+            (SEQUENCES, root.sequences, cut.sequences_at),
+        ];
+        for (list, top, at) in paged {
+            if top.bytes > 0 && at > 0 {
+                out.push(top);
+                let shape = self.paged_list(list, top, at)?;
+                out.extend(shape.pages().map(crate::listing::Paged::extent));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The catalog's text written over the one `root` names, at generation `at`: in its own pages
+    /// where the root is not cut, else as a list.
+    pub(crate) fn put_catalog(
+        &self,
+        root: &mut Root,
+        text: &[u8],
+        at: u64,
+        w: &mut dyn Place,
+        gone: &mut Vec<Extent>,
+    ) -> Result<()> {
+        let Some(cut) = &root.cut else {
+            gone.push(root.catalog);
+            root.catalog = w.place(text)?;
+            return Ok(());
+        };
+        let old = match cut.catalog_at {
+            Some(a) => Some((root.catalog, a, self.paged_list(CATALOG, root.catalog, a)?)),
+            None => {
+                if root.catalog.bytes > 0 && root.catalog.start < STAGED {
+                    gone.push(root.catalog);
+                }
+                None
+            }
+        };
+        let (top, a) = crate::listing::settle_paged(
+            old.as_ref().map(|(e, a, s)| (*e, *a, s)),
+            crate::listing::chunks(text),
+            at,
+            &mut |b| w.place(b),
+            gone,
+        )?;
+        root.catalog = top;
+        root.cut.as_mut().unwrap().catalog_at = Some(a);
+        Ok(())
+    }
+
+    /// Where each sequence stands, written over the states `root` names, at generation `at`: in
+    /// their own pages where the root is not cut, else as a list, none where no sequence has handed
+    /// out a value.
+    pub(crate) fn put_sequences(
+        &self,
+        root: &mut Root,
+        states: &[SequenceState],
+        at: u64,
+        w: &mut dyn Place,
+        gone: &mut Vec<Extent>,
+    ) -> Result<()> {
+        let Some(cut) = &root.cut else {
+            if root.sequences.bytes > 0 {
+                gone.push(root.sequences);
+            }
+            root.sequences = w.place(&encode_sequences(states))?;
+            return Ok(());
+        };
+        let old = match root.sequences.bytes > 0 && cut.sequences_at > 0 {
+            true => Some((
+                root.sequences,
+                cut.sequences_at,
+                self.paged_list(SEQUENCES, root.sequences, cut.sequences_at)?,
+            )),
+            false => None,
+        };
+        let (top, a) = crate::listing::settle_paged(
+            old.as_ref().map(|(e, a, s)| (*e, *a, s)),
+            sequence_entries(states),
+            at,
+            &mut |b| w.place(b),
+            gone,
+        )?;
+        root.sequences = top;
+        root.cut.as_mut().unwrap().sequences_at = a;
+        Ok(())
+    }
+
+    /// The commit's last step before its free map, at generation `at`: what grows with the schema
+    /// cut into pages where the root would hold it no longer, its catalog and sequences moved out
+    /// of their own pages; and each page of a cut root's tables' list whose entries changed written
+    /// afresh. The pages replaced are added to `gone`.
+    pub(crate) fn settle(
+        &self,
+        root: &mut Root,
+        at: u64,
+        w: &mut dyn Place,
+        gone: &mut Vec<Extent>,
+    ) -> Result<()> {
+        if root.cut.is_none() {
+            if root.fits_uncut()? {
+                return Ok(());
+            }
+            let text = self.read_extent(root.catalog)?;
+            let states = self.sequence_states(root)?;
+            cut_afresh(root, &text, &states, at, w, gone)?;
+        }
+        settle_tables(root, at, w, gone)
+    }
+}
+
+/// A root not cut, cut at generation `at`: its catalog's text and its sequences' states written as
+/// lists, the pages that held them added to `gone`.
+pub(crate) fn cut_afresh(
+    root: &mut Root,
+    text: &[u8],
+    states: &[SequenceState],
+    at: u64,
+    w: &mut dyn Place,
+    gone: &mut Vec<Extent>,
+) -> Result<()> {
+    if root.catalog.start > 0 {
+        gone.push(root.catalog);
+    }
+    if root.sequences.bytes > 0 {
+        gone.push(root.sequences);
+    }
+    root.catalog = Extent::default();
+    root.sequences = Extent::default();
+    root.cut = Some(Cut::default());
+    let (top, a) = crate::listing::settle_paged(
+        None,
+        crate::listing::chunks(text),
+        at,
+        &mut |b| w.place(b),
+        gone,
+    )?;
+    root.catalog = top;
+    root.cut.as_mut().unwrap().catalog_at = Some(a);
+    if !states.is_empty() {
+        let (top, a) = crate::listing::settle_paged(
+            None,
+            sequence_entries(states),
+            at,
+            &mut |b| w.place(b),
+            gone,
+        )?;
+        root.sequences = top;
+        root.cut.as_mut().unwrap().sequences_at = a;
+    }
+    Ok(())
+}
+
+/// The sequences' states as the entries of their list, by name.
+fn sequence_entries(states: &[SequenceState]) -> Vec<crate::listing::Item> {
+    let mut entries: Vec<crate::listing::Item> = states
+        .iter()
+        .map(|(name, last, called)| {
+            let mut v = Out::default();
+            v.i64(*last);
+            v.u8(*called as u8);
+            (name.as_bytes().to_vec(), v.0)
+        })
+        .collect();
+    entries.sort();
+    entries.dedup_by(|a, b| a.0 == b.0);
+    entries
+}
+
+/// Each page of a cut root's tables' list whose entries changed written afresh at generation
+/// `at`, levels standing above them until the root holds the top.
+pub(crate) fn settle_tables(
+    root: &mut Root,
+    at: u64,
+    w: &mut dyn Place,
+    gone: &mut Vec<Extent>,
+) -> Result<()> {
+    if root.cut.is_none() {
+        return Ok(());
+    }
+    let entries = root.listed()?;
+    let room = root.top_room()?;
+    let cut = root.cut.as_mut().unwrap();
+    cut.tables = crate::listing::settle(
+        &cut.tables,
+        entries,
+        at,
+        &|b| b <= room,
+        &mut |b| w.place(b),
+        gone,
+    )?;
+    Ok(())
+}
+
+impl Reader {
     /// The root's two copies read, and the root taken from them as the reader's judge, where it has
     /// one, decides the roots a host tagged, or the root it hands.
     fn copies(&self) -> Result<Copies> {
@@ -1290,8 +1699,17 @@ impl Reader {
                 }
             }
         }
-        #[cfg(not(feature = "standalone"))]
-        let _ = root;
+        let last = self.generation.get();
+        let room = self.room.borrow();
+        if last < root.reused_from {
+            room.forget_file(self.id);
+        } else {
+            for &(g, start, pages) in &root.reused {
+                if g > last {
+                    room.forget(self.id, start, pages);
+                }
+            }
+        }
     }
 
     /// Drops the held copies of the pages in `start..start + pages`, which are about to be written
@@ -1299,8 +1717,7 @@ impl Reader {
     pub fn forget(&self, start: u64, pages: u64) {
         #[cfg(feature = "standalone")]
         self.held.borrow_mut().forget(start, pages);
-        #[cfg(not(feature = "standalone"))]
-        let _ = (start, pages);
+        self.room.borrow().forget(self.id, start, pages);
     }
 
     /// The first file the reader reads, whose locks its round holds.
@@ -1308,23 +1725,22 @@ impl Reader {
         &self.files.first
     }
 
-    /// The format the root last read names.
+    /// The format the root names: this build's, the one format it opens.
     pub fn format(&self) -> u32 {
-        self.files.format.get()
+        FORMAT
     }
 }
 
-/// The newer of the root's two copies, given as the file's first two pages, that is whole, and its
-/// format. A file whose root names a format this build does not read is refused by that format. A
-/// pending copy is never taken.
-pub(crate) fn newer(both: &[u8]) -> Result<(Root, u32)> {
-    copies(both, None).map(|c| (c.root, c.format))
+/// The newer of the root's two copies, given as the file's first two pages, that is whole. A file
+/// whose root names another format than this build's is refused by that format, one 0.1.x made
+/// with the way across. A pending copy is never taken.
+pub(crate) fn newer(both: &[u8]) -> Result<Root> {
+    copies(both, None).map(|c| c.root)
 }
 
 /// The root a round takes from the root's two copies, and what lies beside it.
 pub(crate) struct Copies {
     pub(crate) root: Root,
-    pub(crate) format: u32,
     /// The other copy, where it is a pending one written for the generation after the root.
     pub(crate) pending: Option<Root>,
     /// The copy, 0 or 1, the root lies in.
@@ -1347,7 +1763,7 @@ pub(crate) fn copies(both: &[u8], judge: Option<&dyn crate::carry::Judge>) -> Re
     let decoded = [Root::decode(&both[..PAGE]), Root::decode(&both[PAGE..])];
     let mut settled = [false; 2];
     for c in 0..2 {
-        let Some((r, _)) = &decoded[c] else {
+        let Some(r) = &decoded[c] else {
             continue;
         };
         settled[c] = match r.host {
@@ -1355,7 +1771,7 @@ pub(crate) fn copies(both: &[u8], judge: Option<&dyn crate::carry::Judge>) -> Re
             Some(tag) => {
                 decoded[1 - c]
                     .as_ref()
-                    .is_some_and(|(o, _)| o.host.is_some() && o.generation == r.generation + 1)
+                    .is_some_and(|o| o.host.is_some() && o.generation == r.generation + 1)
                     || match judge {
                         Some(j) => j.taken(tag)?,
                         None => false,
@@ -1367,28 +1783,26 @@ pub(crate) fn copies(both: &[u8], judge: Option<&dyn crate::carry::Judge>) -> Re
         .filter_map(|c| {
             decoded[c as usize]
                 .as_ref()
-                .filter(|(r, _)| r.pending.is_none() && settled[c as usize])
+                .filter(|r| r.pending.is_none() && settled[c as usize])
                 .map(|d| (c, d))
         })
-        .max_by_key(|(c, (r, _))| (r.generation, std::cmp::Reverse(*c)));
-    if let Some((copy, (root, format))) = taken {
+        .max_by_key(|(c, r)| (r.generation, std::cmp::Reverse(*c)));
+    if let Some((copy, root)) = taken {
         let pending = decoded
             .iter()
             .flatten()
-            .map(|(r, _)| r)
             .find(|r| r.pending.is_some() && r.generation == root.generation + 1)
             .cloned();
         let waiting = decoded[1 - copy as usize]
             .as_ref()
-            .filter(|(r, _)| r.generation == root.generation + 1)
-            .and_then(|(r, _)| r.host);
+            .filter(|r| r.generation == root.generation + 1)
+            .and_then(|r| r.host);
         // The root holds its own commit and its parent's: the tag of either the judge's round does
         // not see.
         let mut unseen = None;
         if let Some(j) = judge {
             let parent = decoded[1 - copy as usize]
                 .as_ref()
-                .map(|(r, _)| r)
                 .filter(|r| r.generation + 1 == root.generation);
             let tags = [Some(root), parent]
                 .into_iter()
@@ -1403,21 +1817,18 @@ pub(crate) fn copies(both: &[u8], judge: Option<&dyn crate::carry::Judge>) -> Re
         }
         return Ok(Copies {
             root: root.clone(),
-            format: *format,
             pending,
             copy,
             waiting,
             unseen,
         });
     }
-    if let Some((copy, (root, format))) =
-        (0..2u64).find_map(|c| decoded[c as usize].as_ref().map(|d| (c, d)))
+    if let Some((copy, root)) = (0..2u64).find_map(|c| decoded[c as usize].as_ref().map(|d| (c, d)))
     {
         let mut root = root.clone();
         root.pending = None;
         return Ok(Copies {
             root,
-            format: *format,
             pending: None,
             copy,
             waiting: None,
@@ -1427,9 +1838,15 @@ pub(crate) fn copies(both: &[u8], judge: Option<&dyn crate::carry::Judge>) -> Re
     for copy in [&both[..PAGE], &both[PAGE..]] {
         if copy[..8] == MAGIC {
             let format = u32::from_le_bytes(copy[8..12].try_into().unwrap());
-            if !reads(format) {
+            if MADE_BY_0_1.contains(&format) {
                 return Err(Error::new(format!(
-                    "the snail is of format {format}, and this warren-snail reads formats {FORMAT_SEVEN}, {FORMAT_EIGHT} and {FORMAT}"
+                    "the snail is of format {format}, made by 0.1.x: `out` it with 0.1.x and \
+                     `write` it afresh with 0.2.0"
+                )));
+            }
+            if format != FORMAT {
+                return Err(Error::new(format!(
+                    "the snail is of format {format}, and this warren-snail reads format {FORMAT}"
                 )));
             }
         }
@@ -1446,7 +1863,7 @@ pub(crate) fn handed(both: &[u8], page: &[u8]) -> Result<Copies> {
     }
     let mut page = page.to_vec();
     page.resize(PAGE, 0);
-    let (root, format) = Root::decode(&page).ok_or_else(whole)?;
+    let root = Root::decode(&page).ok_or_else(whole)?;
     let copy = (0..2usize)
         .find(|&c| both[c * PAGE..(c + 1) * PAGE] == page[..])
         .ok_or_else(|| {
@@ -1456,13 +1873,11 @@ pub(crate) fn handed(both: &[u8], page: &[u8]) -> Result<Copies> {
             ))
         })?;
     let other = Root::decode(&both[(1 - copy) * PAGE..(2 - copy) * PAGE])
-        .map(|(r, _)| r)
         .filter(|r| r.generation == root.generation + 1);
     Ok(Copies {
         pending: other.clone().filter(|r| r.pending.is_some()),
         waiting: other.and_then(|r| r.host),
         root,
-        format,
         copy: copy as u64,
         unseen: None,
     })
@@ -1502,6 +1917,18 @@ impl Writer {
         if span < 2 {
             return Err(Error::new("a file holds at least the root's two pages"));
         }
+        // A snail marked a replica is written by its source's applier alone, and never afresh.
+        if let Some(source) = Reader::open(path)
+            .and_then(|r| r.root())
+            .ok()
+            .and_then(|r| r.replica)
+        {
+            return Err(Error::new(format!(
+                "{}: the snail there is marked a replica of '{source}', which only its applier \
+                 writes; a new snail is written where no file is yet",
+                path.display()
+            )));
+        }
         let files = Files::open(path, true, true)?;
         files.span.set(span);
         files.first.write_all_at(&vec![0u8; 2 * PAGE], 0)?;
@@ -1522,9 +1949,8 @@ impl Writer {
         let files = Files::open(path, true, false)?;
         let mut both = vec![0u8; 2 * PAGE];
         files.first.read_exact_at(&mut both, 0)?;
-        let (root, format) = newer(&both)?;
+        let root = newer(&both)?;
         files.span.set(root.span);
-        files.format.set(format);
         Ok((
             Writer {
                 files,
@@ -1579,14 +2005,9 @@ impl Writer {
         &self.files.first
     }
 
-    /// The format the snail is written in: a new snail's, or the one its root names.
+    /// The format the snail is written in: this build's, the one format it writes.
     pub fn format(&self) -> u32 {
-        self.files.format.get()
-    }
-
-    /// Makes a new snail in another format this build writes.
-    pub(crate) fn set_format(&mut self, format: u32) {
-        self.files.format.set(format);
+        FORMAT
     }
 
     /// Whether `pages` pages from `at` lie in one file. A run longer than a file lies across files.
@@ -1741,7 +2162,7 @@ impl Writer {
         root.pages = self.next;
         root.span = self.files.span.get();
         self.files.sync()?;
-        root.encode(self.files.format.get())
+        root.encode()
     }
 
     /// A root's bytes written to `copy`, 0 or 1, of the root's two, and on the disk.
@@ -1755,6 +2176,24 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_names_its_configuration_only_where_it_is_another() {
+        let r = Root {
+            text_search: "pg_catalog.english".into(),
+            ..Default::default()
+        };
+        let mut bytes = r.encode().unwrap();
+        bytes.resize(PAGE, 0);
+        let back = Root::decode(&bytes).unwrap();
+        assert_eq!(back.text_search(), "pg_catalog.english");
+        let plain = Root::default().encode().unwrap();
+        let simple = Root {
+            text_search: TEXT_SEARCH.into(),
+            ..Default::default()
+        };
+        assert_eq!(simple.encode().unwrap(), plain);
+    }
 
     #[test]
     fn the_newer_whole_root_is_read_and_a_torn_one_is_not() {
@@ -1789,28 +2228,27 @@ mod tests {
             collation: "und-x-icu".into(),
             ..Default::default()
         };
-        let mut a = r.encode(FORMAT).unwrap();
+        let mut a = r.encode().unwrap();
         a.resize(PAGE, 0);
-        let (back, format) = Root::decode(&a).unwrap();
-        assert_eq!(format, FORMAT);
+        let back = Root::decode(&a).unwrap();
         assert_eq!(back.collation(), "und-x-icu");
         // A root that names no default collation names C.UTF-8, and so does one written before
-        // format 9 named one, its CRC right after its money columns.
+        // roots named one, its CRC right after its money columns.
         let plain = Root {
             collation: String::new(),
             ..r.clone()
         };
-        let full = plain.encode(FORMAT).unwrap();
+        let full = plain.encode().unwrap();
         let mut p = full.clone();
         p.resize(PAGE, 0);
-        assert_eq!(Root::decode(&p).unwrap().0.collation(), COLLATION);
+        assert_eq!(Root::decode(&p).unwrap().collation(), COLLATION);
         // The decisions across snails come after the collation: no decision is a count and a flag.
         let none = 4 + 1;
         let mut old = full[..full.len() - 4 - none - (4 + COLLATION.len())].to_vec();
         let crc = crc32fast::hash(&old);
         old.extend_from_slice(&crc.to_le_bytes());
         old.resize(PAGE, 0);
-        let (was, _) = Root::decode(&old).unwrap();
+        let was = Root::decode(&old).unwrap();
         assert_eq!((was.collation.as_str(), was.collation()), ("", COLLATION));
         assert_eq!(was.monetary, r.monetary);
         // A root written before it held decisions across snails ends after its collation.
@@ -1818,7 +2256,7 @@ mod tests {
         let crc = crc32fast::hash(&old);
         old.extend_from_slice(&crc.to_le_bytes());
         old.resize(PAGE, 0);
-        let (was, _) = Root::decode(&old).unwrap();
+        let was = Root::decode(&old).unwrap();
         assert_eq!(
             (was.collation(), was.decided.len(), was.pending.is_none()),
             (COLLATION, 0, true)
@@ -1850,30 +2288,28 @@ mod tests {
         assert_eq!(decode_runs(&encode_runs(&runs)).unwrap(), runs);
         let spent = [(12, 2), (40, 1)];
         assert_eq!(
-            decode_free(&encode_free(&runs, &spent, FORMAT), FORMAT).unwrap(),
+            decode_free(&encode_free(&runs, &spent)).unwrap(),
             (runs.to_vec(), spent.to_vec())
         );
-        assert_eq!(
-            decode_free(&encode_free(&runs, &[], FORMAT_SEVEN), FORMAT_SEVEN).unwrap(),
-            (runs.to_vec(), Vec::new())
-        );
-        assert_eq!(
-            decode_free(&encode_free(&runs, &spent, FORMAT_EIGHT), FORMAT_EIGHT).unwrap(),
-            (runs.to_vec(), spent.to_vec())
-        );
-        // A root of format 7 or 8 is read as one; of another format, the file is refused by its
-        // format.
-        for old in [FORMAT_SEVEN, FORMAT_EIGHT] {
-            let mut page = r.encode(old).unwrap();
-            page.resize(PAGE, 0);
-            assert_eq!(Root::decode(&page).unwrap().1, old);
+        // A root of another format is no root this build reads: the file is refused by its format,
+        // one of 0.1.x's with the way across.
+        let way = "made by 0.1.x: `out` it with 0.1.x and `write` it afresh with 0.2.0";
+        for (other, says) in [
+            (7, way),
+            (8, way),
+            (10, "and this warren-snail reads format 9"),
+        ] {
+            let mut page = a.clone();
+            page[8..12].copy_from_slice(&u32::to_le_bytes(other));
+            assert!(Root::decode(&page).is_none());
+            let mut both = page.clone();
+            both.extend_from_slice(&page);
+            let e = newer(&both).unwrap_err().to_string();
+            assert!(
+                e.starts_with(&format!("the snail is of format {other}, ")) && e.ends_with(says),
+                "{e}"
+            );
         }
-        let mut ten = r.encode(10).unwrap();
-        ten.resize(PAGE, 0);
-        let mut both = ten.clone();
-        both.extend_from_slice(&ten);
-        let e = newer(&both).unwrap_err().to_string();
-        assert!(e.contains("format 10"), "{e}");
         a[20] ^= 1;
         assert!(Root::decode(&a).is_none());
     }
@@ -1887,7 +2323,7 @@ mod tests {
     #[test]
     fn a_pending_copy_of_the_root_is_never_taken_and_is_found_beside_the_root() {
         let page = |r: &Root| {
-            let mut p = r.encode(FORMAT).unwrap();
+            let mut p = r.encode().unwrap();
             p.resize(PAGE, 0);
             p
         };
@@ -1915,7 +2351,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let (back, _) = Root::decode(&page(&pending)).unwrap();
+        let back = Root::decode(&page(&pending)).unwrap();
         assert_eq!(back.pending, pending.pending);
         // The copies lie at their generations' places: the pending one, newer, is not taken.
         let mut both = page(&root);
@@ -1946,9 +2382,9 @@ mod tests {
         // Taken, it is the root it was written for: its checksum leaves the mark out.
         let mut landed = pending.clone();
         landed.pending = None;
-        let bytes = landed.encode(FORMAT).unwrap();
+        let bytes = landed.encode().unwrap();
         assert_eq!(
-            pending.crc(FORMAT).unwrap().to_le_bytes(),
+            pending.crc().unwrap().to_le_bytes(),
             bytes[bytes.len() - 4..]
         );
         // Written over its parent, it is taken, and the pending copy beside it is no longer one.
@@ -1968,8 +2404,6 @@ mod tests {
         });
         both.extend_from_slice(&page(&pending));
         assert!(copies(&both, None).unwrap().pending.is_none());
-        // Formats 7 and 8 hold no decision.
-        assert!(root.encode(FORMAT_EIGHT).is_err());
     }
 
     /// A judge that takes the tags it is given.
@@ -1987,7 +2421,7 @@ mod tests {
             host,
             ..Default::default()
         }
-        .encode(FORMAT)
+        .encode()
         .unwrap();
         p.resize(PAGE, 0);
         p
@@ -2027,9 +2461,9 @@ mod tests {
 
     #[test]
     fn a_root_its_host_tagged_is_taken_only_where_its_host_says_it_committed() {
-        let (back, _) = Root::decode(&tagged(5, Some(1 << 40 | 7))).unwrap();
+        let back = Root::decode(&tagged(5, Some(1 << 40 | 7))).unwrap();
         assert_eq!(back.host, Some(1 << 40 | 7));
-        assert_eq!(Root::decode(&tagged(5, None)).unwrap().0.host, None);
+        assert_eq!(Root::decode(&tagged(5, None)).unwrap().host, None);
         let yes = Committed(vec![9]);
         let no = Committed(vec![]);
         // Generation 5 tagged 9 beside its parent: taken where the judge says 9 committed; a round
@@ -2068,13 +2502,90 @@ mod tests {
         let mut torn = tagged(6, None);
         torn[20] ^= 1;
         assert_eq!(taken_of(torn, tagged(5, Some(9)), None), (5, None));
-        // Formats 7 and 8 hold no tag.
-        assert!(Root {
-            host: Some(9),
-            ..Default::default()
+    }
+
+    #[test]
+    fn a_root_marked_a_replica_reads_back_its_source_with_its_tag_or_none() {
+        let marked = |replica: Option<&str>, host: Option<u64>| {
+            let mut p = Root {
+                generation: 5,
+                host,
+                replica: replica.map(str::to_string),
+                ..Default::default()
+            }
+            .encode()
+            .unwrap();
+            p.resize(PAGE, 0);
+            Root::decode(&p).map(|r| (r.replica, r.host))
+        };
+        for host in [None, Some(0), Some(9), Some(1 << 40 | 7)] {
+            for replica in [None, Some("mysql-1"), Some("a"), Some("primário 3306")] {
+                assert_eq!(
+                    marked(replica, host),
+                    Some((replica.map(str::to_string), host)),
+                    "{replica:?} {host:?}"
+                );
+            }
         }
-        .encode(FORMAT_EIGHT)
-        .is_err());
+        // A root marked no replica is written as before the mark was: its tag, where it has one,
+        // last before its checksum.
+        let bare = |host: Option<u64>| {
+            Root {
+                generation: 5,
+                host,
+                ..Default::default()
+            }
+            .encode()
+            .unwrap()
+        };
+        let (untagged, tagged_9) = (bare(None), bare(Some(9)));
+        assert_eq!(tagged_9.len(), untagged.len() + 8);
+        assert_eq!(
+            tagged_9[..untagged.len() - 4],
+            untagged[..untagged.len() - 4]
+        );
+        assert_eq!(
+            tagged_9[untagged.len() - 4..untagged.len() + 4],
+            9u64.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn a_root_reads_back_its_oid_counter_and_record() {
+        let record = Extent {
+            start: 40,
+            bytes: 24,
+        };
+        for (next_oid, oids) in [(0, Extent::default()), (16400, Extent::default()), (0, record), (16400, record)] {
+            for (replica, host) in [(None, None), (Some("mysql-1"), Some(9)), (None, Some(7))] {
+                let mut p = Root {
+                    generation: 5,
+                    text_search: "pg_catalog.english".into(),
+                    next_oid,
+                    oids,
+                    host,
+                    replica: replica.map(str::to_string),
+                    ..Default::default()
+                }
+                .encode()
+                .unwrap();
+                p.resize(PAGE, 0);
+                let r = Root::decode(&p).unwrap();
+                assert_eq!(
+                    (r.next_oid, r.oids, r.text_search.as_str(), r.replica.as_deref(), r.host),
+                    (next_oid, oids, "pg_catalog.english", replica, host)
+                );
+            }
+        }
+        // A root whose counter and record are the text's own is written as before them.
+        let plain = Root::default().encode().unwrap();
+        let counted = Root {
+            next_oid: 16400,
+            ..Default::default()
+        };
+        assert_eq!(counted.encode().unwrap().len(), plain.len() + 4);
+        let back = decode_record(&encode_record(&[(3, 16391), (7, 16384)])).unwrap();
+        assert_eq!(back, [(3, 16391), (7, 16384)]);
     }
 
     #[test]

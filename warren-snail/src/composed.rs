@@ -9,7 +9,9 @@
 //! an array its elements as one list in storage order, its dimensions and lower bounds beside them
 //! where it is not one-dimensional from 1; a composite a leaf a field; a range its two bounds in the
 //! subtype's own form and its flags; a multirange a list of its ranges. An enum is its label, keyed
-//! by its rank among the labels its DDL declares.
+//! by its rank among the labels its DDL declares. A vector, int2vector or oidvector, is an array of
+//! one dimension counted from 0 and no NULLs, its text its elements between blanks, its page form the
+//! list of its elements alone.
 
 use crate::catalog::ColumnType;
 use crate::read::statement::Datum;
@@ -26,14 +28,15 @@ impl std::fmt::Debug for TypeRef {
     }
 }
 
-/// One field of a composite: its name, its type, and the domain it names, whose constraints its
-/// values meet.
+/// One field of a composite: its name, its type, the domain it names, whose constraints its values
+/// meet, and the library collation its text is ordered and compared under, where it names one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Field {
     pub name: String,
     pub ty: ColumnType,
     pub domain: Option<String>,
+    pub collation: Option<u16>,
 }
 
 impl Field {
@@ -43,6 +46,7 @@ impl Field {
             name: name.into(),
             ty,
             domain: None,
+            collation: None,
         }
     }
 }
@@ -69,6 +73,9 @@ pub enum Composed {
     Multirange { name: String, range: ColumnType },
     /// An enum: its labels in the order its DDL gives them.
     Enum { name: String, labels: Vec<String> },
+    /// A vector: int2vector, of smallints, or oidvector, of oids. One dimension counted from 0, and
+    /// no NULLs.
+    Vector { element: ColumnType },
     /// No composed type: the tree of leaves a type held as a tree of its own is held as, a path's,
     /// a polygon's or a snapshot's, by which its column's leaves are found as a composed column's
     /// are. A column is never of it.
@@ -134,6 +141,9 @@ pub const BUILT_IN_RANGES: [(&str, &str, ColumnType, bool); 6] = [
 /// A range type built in, by its name or its multirange's.
 pub fn built_in(name: &str) -> Option<ColumnType> {
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    if let Some(element) = vector_element(name) {
+        return Some(type_of(Composed::Vector { element }));
+    }
     BUILT_IN_RANGES
         .iter()
         .find_map(|&(r, m, subtype, discrete)| {
@@ -153,6 +163,34 @@ pub fn built_in(name: &str) -> Option<ColumnType> {
                 None
             }
         })
+}
+
+/// A vector's element, by the vector's name.
+fn vector_element(name: &str) -> Option<ColumnType> {
+    match name {
+        "int2vector" => Some(ColumnType::Int2),
+        "oidvector" => Some(ColumnType::Oid),
+        _ => None,
+    }
+}
+
+/// Whether a type is a vector.
+pub fn is_vector(ty: ColumnType) -> bool {
+    matches!(ty, ColumnType::Composed(r) if matches!(r.def(), Composed::Vector { .. }))
+}
+
+/// The array type a function of arrays finds for a vector, its elements'; any other type as it is.
+pub fn array_type(ty: ColumnType) -> ColumnType {
+    match ty {
+        ColumnType::Composed(r) => match r.def() {
+            Composed::Vector { element } => type_of(Composed::Array {
+                element: *element,
+                domain: None,
+            }),
+            _ => ty,
+        },
+        _ => ty,
+    }
 }
 
 /// The multirange type whose ranges are of a range type: a built-in range's, or one the DDL
@@ -184,6 +222,8 @@ impl Composed {
             | Composed::Range { name, .. }
             | Composed::Multirange { name, .. }
             | Composed::Enum { name, .. } => name.clone(),
+            Composed::Vector { element: ColumnType::Oid } => "oidvector".into(),
+            Composed::Vector { .. } => "int2vector".into(),
             Composed::Held(ty) => ty.pg_name(),
         }
     }
@@ -192,6 +232,8 @@ impl Composed {
     pub fn default_opclass(&self) -> &'static str {
         match self {
             Composed::Array { .. } => "array_ops",
+            Composed::Vector { element: ColumnType::Oid } => "oidvector_ops",
+            Composed::Vector { .. } => "array_ops",
             Composed::Record { .. } => "record_ops",
             Composed::Range { .. } => "range_ops",
             Composed::Multirange { .. } => "multirange_ops",
@@ -380,31 +422,36 @@ fn key_into(out: &mut Vec<u8>, ty: ColumnType, item: &Item) {
                 dims,
                 lower,
             },
-        ) => {
+        ) => array_key(out, *element, elements, dims, lower),
+        // btoidvectorcmp's order: its length first, then its elements.
+        (Some(Composed::Vector { element: element @ ColumnType::Oid }), Item::Array { elements, .. }) => {
+            key32(out, elements.len() as i32);
             for e in elements {
-                if e.is_null() {
-                    out.push(2);
-                } else {
-                    out.push(1);
-                    key_into(out, *element, e);
-                }
-            }
-            out.push(0);
-            out.push(dims.len() as u8);
-            for &d in dims {
-                key32(out, d);
-            }
-            for &l in lower {
-                key32(out, l);
+                key_into(out, *element, e);
             }
         }
+        // int2vector has no comparison of its own: it is compared as an array.
+        (
+            Some(Composed::Vector { element }),
+            Item::Array {
+                elements,
+                dims,
+                lower,
+            },
+        ) => array_key(out, *element, elements, dims, lower),
         (Some(Composed::Record { fields, .. }), Item::Record(values)) => {
             for (f, v) in fields.iter().zip(values) {
                 if v.is_null() {
                     out.push(2);
                 } else {
                     out.push(1);
-                    key_into(out, f.ty, v);
+                    // Text under a library collation by the collation's key, as its field orders it.
+                    match (f.collation, v) {
+                        (Some(id), Item::Scalar(Datum::Text(s))) => {
+                            ended(out, &crate::collations::get(id).key(s.as_bytes()))
+                        }
+                        _ => key_into(out, f.ty, v),
+                    }
                 }
             }
         }
@@ -435,6 +482,152 @@ fn key_into(out: &mut Vec<u8>, ty: ColumnType, item: &Item) {
             debug_assert!(false, "{other:?} is not a value of {}", ty.pg_name());
         }
     }
+}
+
+/// An array's key: each element marked, an ended value first, then its shape.
+fn array_key(out: &mut Vec<u8>, element: ColumnType, elements: &[Item], dims: &[i32], lower: &[i32]) {
+    for e in elements {
+        if e.is_null() {
+            out.push(2);
+        } else {
+            out.push(1);
+            key_into(out, element, e);
+        }
+    }
+    out.push(0);
+    out.push(dims.len() as u8);
+    for &d in dims {
+        key32(out, d);
+    }
+    for &l in lower {
+        key32(out, l);
+    }
+}
+
+/// The key a vector or an array is compared by as an array, whichever comparison its own type has:
+/// what min and max order it by.
+pub fn array_order_key(ty: ColumnType, c: &Compound) -> Vec<u8> {
+    match (ty, &c.item) {
+        (
+            ColumnType::Composed(r),
+            Item::Array {
+                elements,
+                dims,
+                lower,
+            },
+        ) if matches!(r.def(), Composed::Vector { .. }) => {
+            let mut out = Vec::new();
+            if let Composed::Vector { element } = r.def() {
+                array_key(&mut out, *element, elements, dims, lower);
+            }
+            out
+        }
+        _ => c.key.to_vec(),
+    }
+}
+
+/// A value of a type keyed by bytes from those bytes, as `scalar_key` and a level of the type key
+/// it: a string's text, bytea's or a bit string's bytes, a numeric's, a jsonb's, an inet's or a
+/// cidr's text from its class's key; none for any other type held as its text, whose key is no text
+/// of it.
+pub fn scalar_of_key_bytes(ty: ColumnType, b: &[u8]) -> Option<Datum> {
+    use crate::textual::Textual;
+    match crate::values::Values::new(ty) {
+        crate::values::Values::Text(_) => Some(Datum::Text(match ty {
+            ColumnType::NumericText(_) => {
+                crate::numeric::text_of_class(std::str::from_utf8(b).ok()?)?
+            }
+            ColumnType::Textual(Textual::Jsonb) => crate::jsonb::jsonb_of_key(b)?,
+            ColumnType::Textual(t @ (Textual::Inet | Textual::Cidr)) => {
+                crate::inet::inet_of_key(b, t == Textual::Cidr)?
+            }
+            ColumnType::Textual(_) | ColumnType::Internal(_) => return None,
+            _ => String::from_utf8(b.to_vec()).ok()?,
+        })),
+        crate::values::Values::Utf8(_) if !matches!(ty, ColumnType::Geometric(_)) => {
+            Some(Datum::Bytes(b.to_vec()))
+        }
+        _ => None,
+    }
+}
+
+/// A value of an element type from its key at `at`, as `scalar_key` writes it, `at` moved past it;
+/// none where the key does not name one value of it.
+fn scalar_of_key(ty: ColumnType, key: &[u8], at: &mut usize) -> Option<Datum> {
+    use crate::values::Values;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let b = key.get(*at..*at + n)?;
+        *at += n;
+        Some(b)
+    };
+    let wide = |b: &[u8]| (u128::from_be_bytes(b.try_into().unwrap()) ^ (1 << 127)) as i128;
+    let narrow = |b: &[u8]| (u64::from_be_bytes(b.try_into().unwrap()) ^ (1 << 63)) as i64;
+    Some(match Values::new(ty) {
+        Values::Int(_) => Datum::Int(narrow(take(8)?)),
+        Values::Float4(_) => Datum::Float4(crate::scalars::float4_of_key(narrow(take(8)?))),
+        Values::Float8(_) => {
+            Datum::Float8(crate::places::float8_of_key(narrow(take(8)?)).to_bits())
+        }
+        Values::Wide(_) => Datum::Wide(wide(take(16)?)),
+        Values::Interval(_) => Datum::Interval(crate::times::Interval::of_total(wide(take(16)?))),
+        Values::Text(_) | Values::Utf8(_) => {
+            let (part, rest) = crate::places::split_varying(key.get(*at..)?);
+            *at = key.len() - rest.len();
+            scalar_of_key_bytes(ty, &part)?
+        }
+        _ => return None,
+    })
+}
+
+/// An array of `ty` from its key, as `key` writes it: its elements, each a value of an element type
+/// whose key names one value; none for any other composed value.
+pub fn item_of_key(ty: ColumnType, key: &[u8]) -> Option<Item> {
+    let ColumnType::Composed(r) = ty else {
+        return None;
+    };
+    let element = match r.def() {
+        Composed::Array { element, .. } => element,
+        Composed::Vector { element } if *element != ColumnType::Oid => element,
+        Composed::Vector { element } => {
+            let n = i32::from_be_bytes(key.get(..4)?.try_into().ok()?) ^ i32::MIN;
+            let mut at = 4;
+            let elements = (0..n)
+                .map(|_| scalar_of_key(*element, key, &mut at).map(Item::Scalar))
+                .collect::<Option<Vec<Item>>>()?;
+            return (at == key.len()).then_some(Item::Array {
+                elements,
+                dims: vec![n],
+                lower: vec![0],
+            });
+        }
+        _ => return None,
+    };
+    let mut at = 0;
+    let mut elements = Vec::new();
+    loop {
+        let mark = *key.get(at)?;
+        at += 1;
+        match mark {
+            0 => break,
+            1 => elements.push(Item::Scalar(scalar_of_key(*element, key, &mut at)?)),
+            2 => elements.push(Item::Null),
+            _ => return None,
+        }
+    }
+    let n = *key.get(at)? as usize;
+    at += 1;
+    let mut read = || -> Option<i32> {
+        let b = key.get(at..at + 4)?;
+        at += 4;
+        Some((u32::from_be_bytes(b.try_into().unwrap()) ^ (1 << 31)) as i32)
+    };
+    let dims = (0..n).map(|_| read()).collect::<Option<Vec<i32>>>()?;
+    let lower = (0..n).map(|_| read()).collect::<Option<Vec<i32>>>()?;
+    (at == key.len()).then_some(Item::Array {
+        elements,
+        dims,
+        lower,
+    })
 }
 
 fn range_key(
@@ -477,6 +670,204 @@ fn bounds_key(
             out.push(if flags & UB_INC != 0 { 1 } else { 0 });
         }
         _ => out.push(2),
+    }
+}
+
+/// Rung `want` of a value of `ty` cut on its structure, from its key, `at(i)` its i-th byte: each
+/// mark of the key one rung, each part on its own type's rungs, a part of varying length by the
+/// bits of its bytes; -1 past its last.
+pub fn structure_rung(ty: ColumnType, at: &dyn Fn(usize) -> Option<u8>, want: usize) -> i64 {
+    let mut w = Walk {
+        at,
+        pos: 0,
+        want,
+        seen: 0,
+        got: None,
+        all: None,
+    };
+    let _ = w.value(ty);
+    w.got.unwrap_or(-1)
+}
+
+/// The rungs a value of `ty` is cut on, from its key, `at(i)` its i-th byte.
+pub fn structure_rungs(ty: ColumnType, at: &dyn Fn(usize) -> Option<u8>) -> usize {
+    structure_all(ty, at).len()
+}
+
+/// Every rung of a value of `ty` cut on its structure, from its key, `at(i)` its i-th byte.
+pub fn structure_all(ty: ColumnType, at: &dyn Fn(usize) -> Option<u8>) -> Vec<i64> {
+    let mut w = Walk {
+        at,
+        pos: 0,
+        want: usize::MAX,
+        seen: 0,
+        got: None,
+        all: Some(Vec::new()),
+    };
+    let _ = w.value(ty);
+    w.all.unwrap_or_default()
+}
+
+/// A walk of a composed value's key, as `key_into` writes it, to the rung it wants.
+struct Walk<'a> {
+    at: &'a dyn Fn(usize) -> Option<u8>,
+    pos: usize,
+    want: usize,
+    seen: usize,
+    got: Option<i64>,
+    all: Option<Vec<i64>>,
+}
+
+impl Walk<'_> {
+    fn emit(&mut self, v: i64) -> Option<()> {
+        if let Some(all) = &mut self.all {
+            all.push(v);
+        }
+        if self.seen == self.want {
+            self.got = Some(v);
+            return None;
+        }
+        self.seen += 1;
+        Some(())
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        let b = (self.at)(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn mark(&mut self) -> Option<u8> {
+        let b = self.byte()?;
+        self.emit(b as i64)?;
+        Some(b)
+    }
+
+    fn fixed(&mut self, n: usize) -> Option<u128> {
+        let mut v = 0u128;
+        for _ in 0..n {
+            v = (v << 8) | self.byte()? as u128;
+        }
+        Some(v)
+    }
+
+    /// A part's own rungs, as a level of its type is cut.
+    fn rungs_of(&mut self, ty: ColumnType, key: crate::places::KeyValue) -> Option<()> {
+        for r in 0..crate::places::part_rungs(ty) {
+            self.emit(crate::places::part_rung(ty, &key, r))?;
+        }
+        Some(())
+    }
+
+    fn bits(&mut self, b: u8) -> Option<()> {
+        for i in 0..8 {
+            self.emit(((b >> (7 - i)) & 1) as i64)?;
+        }
+        Some(())
+    }
+
+    fn ended(&mut self) -> Option<()> {
+        loop {
+            let b = self.byte()?;
+            self.bits(b)?;
+            if b == 0 {
+                let n = self.byte()?;
+                self.bits(n)?;
+                if n == 0 {
+                    return Some(());
+                }
+            }
+        }
+    }
+
+    fn bounds(&mut self, subtype: ColumnType) -> Option<()> {
+        if self.mark()? == 1 {
+            self.value(subtype)?;
+            self.mark()?;
+        }
+        if self.mark()? == 1 {
+            self.value(subtype)?;
+            self.mark()?;
+        }
+        Some(())
+    }
+
+    fn value(&mut self, ty: ColumnType) -> Option<()> {
+        use crate::places::KeyValue;
+        let int = |v: u128| KeyValue::Int((v as u64 ^ (1 << 63)) as i64);
+        match ty {
+            ColumnType::Composed(r) => match r.def() {
+                Composed::Vector {
+                    element: element @ ColumnType::Oid,
+                } => {
+                    let n = (self.fixed(4)? as u32 ^ (1 << 31)) as i32;
+                    self.rungs_of(ColumnType::Int4, KeyValue::Int(n as i64))?;
+                    for _ in 0..n {
+                        self.value(*element)?;
+                    }
+                    Some(())
+                }
+                Composed::Array { element, .. } | Composed::Vector { element } => {
+                    loop {
+                        match self.mark()? {
+                            0 => break,
+                            1 => self.value(*element)?,
+                            _ => {}
+                        }
+                    }
+                    let dims = self.mark()?;
+                    for _ in 0..2 * dims as usize {
+                        let v = (self.fixed(4)? as u32 ^ (1 << 31)) as i32;
+                        self.rungs_of(ColumnType::Int4, KeyValue::Int(v as i64))?;
+                    }
+                    Some(())
+                }
+                Composed::Record { fields, .. } => {
+                    for f in fields {
+                        if self.mark()? == 1 {
+                            self.value(f.ty)?;
+                        }
+                    }
+                    Some(())
+                }
+                Composed::Range { subtype, .. } => {
+                    if self.mark()? == 1 {
+                        self.bounds(*subtype)?;
+                    }
+                    Some(())
+                }
+                Composed::Multirange { range, .. } => {
+                    let subtype = range_of(*range).map_or(ColumnType::Int4, |r| r.0);
+                    while self.mark()? == 1 {
+                        self.bounds(subtype)?;
+                    }
+                    Some(())
+                }
+                Composed::Held(t) => self.value(*t),
+                Composed::Enum { .. } => {
+                    let v = self.fixed(8)?;
+                    self.rungs_of(ty, int(v))
+                }
+            },
+            ColumnType::Text(_)
+            | ColumnType::Bpchar(_)
+            | ColumnType::Name
+            | ColumnType::Bytes
+            | ColumnType::Bit(_)
+            | ColumnType::Varbit(_)
+            | ColumnType::Geometric(_)
+            | ColumnType::Textual(_)
+            | ColumnType::Internal(_)
+            | ColumnType::NumericText(_) => self.ended(),
+            t if t.is_wide() => {
+                let v = self.fixed(16)?;
+                self.rungs_of(ty, KeyValue::Wide((v ^ (1 << 127)) as i128))
+            }
+            _ => {
+                let v = self.fixed(8)?;
+                self.rungs_of(ty, int(v))
+            }
+        }
     }
 }
 
@@ -555,6 +946,29 @@ pub fn int_in(s: &str, bits: u32) -> Result<i64> {
     }
 }
 
+/// The first field of a composite `record_cmp` reaches with no comparison function for it: one all
+/// the fields before which are equal in the two, a pair of NULLs among them; none where the two part
+/// before any, or where the type is no composite.
+pub fn compare_reaches(ty: ColumnType, a: &Item, b: &Item) -> Option<ColumnType> {
+    let (ColumnType::Composed(r), Item::Record(x), Item::Record(y)) = (ty, a, b) else {
+        return None;
+    };
+    let Composed::Record { fields, .. } = r.def() else {
+        return None;
+    };
+    for ((f, x), y) in fields.iter().zip(x).zip(y) {
+        if !f.ty.ordered() {
+            return Some(f.ty);
+        }
+        match (x.is_null(), y.is_null()) {
+            (true, true) => {}
+            (false, false) if key(f.ty, x) == key(f.ty, y) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// A value of an element type read from its text, as the type's input function reads it.
 pub fn scalar_in(ty: ColumnType, s: &str) -> Result<Datum> {
     Ok(match ty {
@@ -595,6 +1009,8 @@ pub fn scalar_in(ty: ColumnType, s: &str) -> Result<Datum> {
         // A type held as its text, by its input.
         ColumnType::Textual(t) => Datum::Text(crate::textual::text_in(t, s)?),
         ColumnType::Geometric(k) => Datum::Bytes(crate::geo::geo_bytes(&crate::geo::geo_in(k, s)?)),
+        // One only a server makes: no input reads it.
+        ColumnType::Internal(t) => return Err(t.refusal()),
         ColumnType::Interval { range, precision } => Datum::Interval(crate::times::interval_in(
             s,
             range,
@@ -653,8 +1069,9 @@ pub fn datum_of(ty: ColumnType, item: &Item) -> Datum {
     }
 }
 
+/// PostgreSQL's refusal of a literal its type's input cannot read, with its DETAIL.
 fn malformed(kind: &str, s: &str, why: &str) -> Error {
-    Error::new(format!("malformed {kind} literal: \"{s}\" ({why})"))
+    Error::new(format!("malformed {kind} literal: \"{s}\"\nDETAIL:  {why}"))
 }
 
 /// A composed value read from its text, as its type's input function reads it.
@@ -667,6 +1084,7 @@ pub fn text_in(ty: ColumnType, s: &str) -> Result<Item> {
     };
     match r.def() {
         Composed::Array { element, .. } => array_in(*element, s),
+        Composed::Vector { element } => vector_in(*element, s),
         Composed::Record { fields, .. } => record_in(fields, s),
         Composed::Range {
             subtype, discrete, ..
@@ -675,6 +1093,34 @@ pub fn text_in(ty: ColumnType, s: &str) -> Result<Item> {
         Composed::Enum { .. } => Ok(Item::Scalar(scalar_in(ty, s)?)),
         Composed::Held(t) => Ok(Item::Scalar(scalar_in(*t, s)?)),
     }
+}
+
+/// A vector's text as `int2vectorin` and `oidvectorin` read it: its elements with white space before
+/// each; an int2vector's each in base 10 and followed by a blank or nothing, an oidvector's as `oidin`
+/// reads its number, followed by anything.
+fn vector_in(element: ColumnType, s: &str) -> Result<Item> {
+    let b = s.as_bytes();
+    let mut at = 0;
+    let mut elements = Vec::new();
+    loop {
+        while at < b.len() && is_space(b[at]) {
+            at += 1;
+        }
+        if at == b.len() {
+            break;
+        }
+        let (value, end) = match element {
+            ColumnType::Oid => crate::scalars::oid_prefix(&s[at..])?,
+            _ => crate::scalars::int2_prefix(&s[at..])?,
+        };
+        elements.push(Item::Scalar(Datum::Int(value)));
+        at += end;
+    }
+    Ok(Item::Array {
+        dims: vec![elements.len() as i32],
+        lower: vec![0],
+        elements,
+    })
 }
 
 /// An array's text read as `array_in` reads it: its dimensions written `[l:u]` before `=`, or found
@@ -1469,6 +1915,11 @@ pub fn text_out(ty: ColumnType, item: &Item) -> String {
             nest(&mut out, &texts, dims, delimiter(*element) as char);
             out
         }
+        (Composed::Vector { element }, Item::Array { elements, .. }) => elements
+            .iter()
+            .map(|e| part_text(*element, e))
+            .collect::<Vec<String>>()
+            .join(" "),
         (Composed::Record { fields, .. }, Item::Record(values)) => {
             let mut out = String::from("(");
             for (i, (f, v)) in fields.iter().zip(values).enumerate() {
@@ -1621,7 +2072,7 @@ impl Node {
         }
         let def = match ty {
             ColumnType::Composed(r) => r.def(),
-            // A value held as a group of leaves, a tid, a timetz, an interval or a bit varying: a group
+            // A value held as a group of leaves, a tid, a timetz or a bit varying: a group
             // of its own.
             _ if ty.leaf_count() > 1 => {
                 return Node::Group {
@@ -1663,6 +2114,11 @@ impl Node {
                         element: Box::new(leaf("element", ColumnType::Int4, false, true)),
                     },
                 ],
+            },
+            Composed::Vector { element } => Node::List {
+                name: name.into(),
+                optional,
+                element: Box::new(Node::of("element", *element, false)),
             },
             // A composite of no fields holds one leaf, a boolean always NULL, which carries the
             // composite's own NULL in its levels: Parquet has no group of no fields.
@@ -2074,6 +2530,9 @@ fn tree_of(ty: ColumnType, item: &Item) -> Tree {
                 if plain { Tree::Null } else { ints(lower) },
             ])
         }
+        (Some(Composed::Vector { element }), Item::Array { elements, .. }) => {
+            Tree::List(elements.iter().map(|e| tree_of(*element, e)).collect())
+        }
         (Some(Composed::Record { fields, .. }), Item::Record(_)) if fields.is_empty() => {
             Tree::Group(vec![Tree::Null])
         }
@@ -2146,6 +2605,11 @@ fn item_of(ty: ColumnType, t: Tree) -> Item {
                 lower,
             }
         }
+        (Some(Composed::Vector { element }), Tree::List(v)) => Item::Array {
+            dims: vec![v.len() as i32],
+            lower: vec![0],
+            elements: v.into_iter().map(|e| item_of(*element, e)).collect(),
+        },
         (Some(Composed::Record { fields, .. }), Tree::Group(parts)) => Item::Record(
             fields
                 .iter()
@@ -2818,7 +3282,8 @@ fn leaf_arrow(ty: ColumnType) -> arrow::datatypes::DataType {
         | ColumnType::Name
         | ColumnType::NumericText(_)
         | ColumnType::Textual(_) => A::Utf8,
-        ColumnType::Bytes | ColumnType::Composed(_) => A::Binary,
+        ColumnType::Internal(t) if !t.is_bytes() => A::Utf8,
+        ColumnType::Bytes | ColumnType::Composed(_) | ColumnType::Internal(_) => A::Binary,
         ColumnType::Bit(_) => crate::strings::string_arrow(ty),
         ColumnType::Numeric { precision, scale } => A::Decimal128(precision, scale as i8),
         ColumnType::Uuid => A::FixedSizeBinary(16),
@@ -2953,6 +3418,12 @@ impl Node {
             Node::Leaf { ty, .. } => Tree::Leaf(leaf_at(*ty, a, r)?),
             Node::Group { children, .. } => {
                 let s = a.as_any().downcast_ref::<StructArray>()?;
+                // A group of other fields is another type's: a row type's of another release.
+                if s.num_columns() != children.len()
+                    || s.column_names().iter().zip(children).any(|(n, c)| *n != c.name())
+                {
+                    return None;
+                }
                 Tree::Group(
                     children
                         .iter()
@@ -3024,7 +3495,16 @@ fn leaf_array(ty: ColumnType, values: Vec<Option<&Datum>>) -> Result<arrow::arra
                 })
                 .collect::<StringArray>(),
         ),
-        ColumnType::Bytes => Arc::new(
+        ColumnType::Internal(t) if !t.is_bytes() => Arc::new(
+            values
+                .iter()
+                .map(|d| match d {
+                    Some(Datum::Text(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<StringArray>(),
+        ),
+        ColumnType::Bytes | ColumnType::Internal(_) => Arc::new(
             values
                 .iter()
                 .map(|d| match d {
@@ -3081,6 +3561,12 @@ fn leaf_array(ty: ColumnType, values: Vec<Option<&Datum>>) -> Result<arrow::arra
                 })
                 .collect::<Float64Array>(),
         ),
+        ColumnType::Interval { .. } => {
+            crate::scalars::interval_array(values.iter().map(|d| match d {
+                Some(Datum::Interval(i)) => Some(*i),
+                _ => None,
+            }))
+        }
         ty => crate::scalars::scalar_array(ty, values.iter().map(int)),
     })
 }
@@ -3093,6 +3579,11 @@ fn leaf_at(ty: ColumnType, a: &dyn arrow::array::Array, r: usize) -> Option<Datu
     };
     let any = a.as_any();
     Some(match ty {
+        // As an answer holds it, or as arrow's Parquet reader gives its one leaf of 16 bytes.
+        ColumnType::Interval { .. } => match any.downcast_ref::<FixedSizeBinaryArray>() {
+            Some(b) => Datum::Interval(crate::times::Interval::from_bytes(b.value(r))?),
+            None => Datum::Interval(crate::scalars::interval_at(a, r)?),
+        },
         ColumnType::Int2 => Datum::Int(any.downcast_ref::<Int16Array>()?.value(r) as i64),
         ColumnType::Int4 => Datum::Int(any.downcast_ref::<Int32Array>()?.value(r) as i64),
         ColumnType::Int8 => Datum::Int(any.downcast_ref::<Int64Array>()?.value(r)),
@@ -3107,7 +3598,12 @@ fn leaf_at(ty: ColumnType, a: &dyn arrow::array::Array, r: usize) -> Option<Datu
         | ColumnType::Textual(_) => {
             Datum::Text(any.downcast_ref::<StringArray>()?.value(r).to_string())
         }
-        ColumnType::Bytes => Datum::Bytes(any.downcast_ref::<BinaryArray>()?.value(r).to_vec()),
+        ColumnType::Internal(t) if !t.is_bytes() => {
+            Datum::Text(any.downcast_ref::<StringArray>()?.value(r).to_string())
+        }
+        ColumnType::Bytes | ColumnType::Internal(_) => {
+            Datum::Bytes(any.downcast_ref::<BinaryArray>()?.value(r).to_vec())
+        }
         ColumnType::Bit(_) => Datum::Bytes(crate::strings::bits_key_at(ty, a, r)?),
         ColumnType::Composed(_) => {
             let b = any.downcast_ref::<BinaryArray>()?.value(r);
@@ -3244,8 +3740,8 @@ pub fn enum_array(
 }
 
 /// The composed type a data type names outside a DDL, as a cast names it: an array of a type held,
-/// a range built in, or a type a DDL this process read declares, by its name, where one alone has
-/// it.
+/// a range built in, the row type of a table the pipeline under way reads, or a type a DDL this
+/// process read declares, by its name, where one alone has it.
 pub fn resolve(dt: &sqlparser::ast::DataType) -> Option<ColumnType> {
     use sqlparser::ast::{ArrayElemTypeDef, DataType};
     match dt {
@@ -3271,6 +3767,16 @@ pub fn resolve(dt: &sqlparser::ast::DataType) -> Option<ColumnType> {
         DataType::Custom(name, args) if args.is_empty() => {
             let n = crate::catalog::object_name(name);
             if let Some(t) = built_in(&n) {
+                return Some(t);
+            }
+            // A built-in type's name is the built-in type, as PostgreSQL searches pg_catalog first.
+            if crate::catalog::held_type(dt).is_ok_and(|t| !matches!(t, ColumnType::Composed(_))) {
+                return None;
+            }
+            if crate::rowtypes::is_row_type(&n) {
+                return crate::rowtypes::row_type_at(&n, crate::read::handed::release_held()).ok();
+            }
+            if let Some(t) = crate::read::handed::table_row(&n) {
                 return Some(t);
             }
             let all = held().read().unwrap();
@@ -3304,6 +3810,24 @@ pub fn compared(ty: ColumnType, e: &sqlparser::ast::Expr) -> Result<Datum> {
     literal(ty, e)
 }
 
+/// Whether a constructor's parts name a column.
+fn names_column(e: &sqlparser::ast::Expr) -> bool {
+    use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Nested(x) | Expr::Cast { expr: x, .. } => names_column(x),
+        Expr::Array(a) => a.elem.iter().any(names_column),
+        Expr::Tuple(xs) => xs.iter().any(names_column),
+        Expr::Function(f) => match &f.args {
+            FunctionArguments::List(l) => l.args.iter().any(|a| {
+                matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) if names_column(x))
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether an expression writes out a value of type `ty` by its constructor: an array as
 /// `ARRAY[…]`, a composite as `ROW(…)` or `(…)`, a range or a multirange as its type's function of
 /// its name.
@@ -3312,6 +3836,10 @@ pub fn constructs(ty: ColumnType, e: &sqlparser::ast::Expr) -> bool {
     let ColumnType::Composed(r) = ty else {
         return false;
     };
+    // One that names a column is an expression a row at a time.
+    if names_column(e) {
+        return false;
+    }
     match (r.def(), e) {
         (_, Expr::Nested(x)) | (_, Expr::Cast { expr: x, .. }) => constructs(ty, x),
         (Composed::Array { .. }, Expr::Array(_)) => true,
@@ -3999,7 +4527,7 @@ fn element_keys(element: ColumnType, a: &Item) -> Vec<Option<Vec<u8>>> {
 /// An array operator on two arrays of type `ty`: `@>`, `<@` and `&&`, as `array_contains`,
 /// `array_contained` and `arrayoverlap` answer them, a NULL element matching nothing.
 pub fn array_op(ty: ColumnType, op: &str, a: &Item, b: &Item) -> Result<bool> {
-    let Some(Composed::Array { element, .. }) = (match ty {
+    let Some(Composed::Array { element, .. } | Composed::Vector { element }) = (match ty {
         ColumnType::Composed(r) => Some(r.def()),
         _ => None,
     }) else {
@@ -4079,25 +4607,34 @@ pub fn concat(
     let _ = ty;
     let (ea, da, la) = shape(a);
     let (eb, db, lb) = shape(b);
-    if ea.is_empty() {
+    // As array_cat takes them: an array of no dimensions gives way; a vector of no elements has one.
+    if da.is_empty() {
         return Ok(b.cloned().unwrap_or(Item::Array {
             elements: eb,
             dims: db,
             lower: lb,
         }));
     }
-    if eb.is_empty() {
+    if db.is_empty() {
         return Ok(a.cloned().unwrap_or(Item::Array {
             elements: ea,
             dims: da,
             lower: la,
         }));
     }
+    let incompatible = |why: String| {
+        Error::new(format!(
+            "cannot concatenate incompatible arrays\nDETAIL:  {why} not compatible for \
+             concatenation."
+        ))
+    };
     let mut elements = ea.clone();
     elements.extend(eb.iter().cloned());
     if da.len() == db.len() {
         if da[1..] != db[1..] || la[1..] != lb[1..] {
-            return Err(Error::new("cannot concatenate incompatible arrays"));
+            return Err(incompatible(
+                "Arrays with differing element dimensions are".into(),
+            ));
         }
         let mut dims = da.clone();
         dims[0] += db[0];
@@ -4107,25 +4644,29 @@ pub fn concat(
             lower: la,
         });
     }
-    if da.len() == db.len() + 1 && da[1..] == db[..] {
-        let mut dims = da.clone();
-        dims[0] += 1;
-        return Ok(Item::Array {
-            elements,
-            dims,
-            lower: la,
-        });
+    // An array of one dimension fewer is an element of the other, before or after its own: its
+    // dimensions and lower bounds those of the other's elements.
+    let (outer, inner, outer_lower, inner_lower) = match da.len() > db.len() {
+        true => (&da, &db, &la, &lb),
+        false => (&db, &da, &lb, &la),
+    };
+    if outer.len() != inner.len() + 1 {
+        return Err(incompatible(format!(
+            "Arrays of {} and {} dimensions are",
+            da.len(),
+            db.len()
+        )));
     }
-    if db.len() == da.len() + 1 && db[1..] == da[..] {
-        let mut dims = db.clone();
-        dims[0] += 1;
-        return Ok(Item::Array {
-            elements,
-            dims,
-            lower: lb,
-        });
+    if outer[1..] != inner[..] || outer_lower[1..] != inner_lower[..] {
+        return Err(incompatible("Arrays with differing dimensions are".into()));
     }
-    Err(Error::new("cannot concatenate incompatible arrays"))
+    let mut dims = outer.clone();
+    dims[0] += 1;
+    Ok(Item::Array {
+        elements,
+        dims,
+        lower: outer_lower.clone(),
+    })
 }
 
 /// An array's element at the subscripts given, each counted from its dimension's lower bound; NULL
@@ -4213,6 +4754,6 @@ pub fn replace(ty: ColumnType, from: ColumnType, to: ColumnType) -> ColumnType {
             name,
             range: replace(range, from, to),
         },
-        e @ (Composed::Enum { .. } | Composed::Held(_)) => e,
+        e @ (Composed::Enum { .. } | Composed::Held(_) | Composed::Vector { .. }) => e,
     })
 }

@@ -1,5 +1,5 @@
-//! Zones other than UTC, read only under the feature `zones`: without it, a zone other than UTC
-//! is refused by name.
+//! Zones other than UTC, read only under the feature `zones`, on by default: a build without it
+//! refuses a zone other than UTC by name.
 //!
 //! A zone is read as PostgreSQL reads one: its compiled file found in a directory by a name matched
 //! without regard to case, its transitions and their local time types, and past the last of them
@@ -59,45 +59,351 @@ pub(crate) fn utc_offset(name: &str, utc: i64) -> Result<i32> {
 }
 
 /// The names of the zone files whose zone is UTC itself, with no change ever: read so without a
-/// file.
-const UTC_NAMES: [&str; 17] = [
-    "UTC",
-    "ETC/UTC",
-    "UCT",
-    "ETC/UCT",
-    "UNIVERSAL",
-    "ETC/UNIVERSAL",
-    "ZULU",
-    "ETC/ZULU",
-    "ETC/GMT",
-    "GMT0",
-    "GMT+0",
-    "GMT-0",
-    "ETC/GMT0",
-    "ETC/GMT+0",
-    "ETC/GMT-0",
-    "GREENWICH",
-    "ETC/GREENWICH",
+/// file. Each is spelled as PostgreSQL's directory spells it, beside the abbreviation its file
+/// gives.
+const UTC_NAMES: [(&str, &str); 17] = [
+    ("UTC", "UTC"),
+    ("Etc/UTC", "UTC"),
+    ("UCT", "UTC"),
+    ("Etc/UCT", "UTC"),
+    ("Universal", "UTC"),
+    ("Etc/Universal", "UTC"),
+    ("Zulu", "UTC"),
+    ("Etc/Zulu", "UTC"),
+    ("Etc/GMT", "GMT"),
+    ("GMT0", "GMT"),
+    ("GMT+0", "GMT"),
+    ("GMT-0", "GMT"),
+    ("Etc/GMT0", "GMT"),
+    ("Etc/GMT+0", "GMT"),
+    ("Etc/GMT-0", "GMT"),
+    ("Greenwich", "GMT"),
+    ("Etc/Greenwich", "GMT"),
 ];
+
+/// A name of UTC itself, as the directory spells it, and its abbreviation.
+fn utc_named(name: &str) -> Option<(&'static str, &'static str)> {
+    if name.eq_ignore_ascii_case("GMT") {
+        return Some(("GMT", "GMT"));
+    }
+    UTC_NAMES
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .copied()
+}
 
 /// The offset east of UTC, in seconds, of a name that needs no zone file: `GMT`, which PostgreSQL
 /// reads without one, a name of UTC itself, and a POSIX TZ string whose zone never changes (`UTC+3`,
 /// `<+03>-03`, `+02`, `EST5`); none for any other.
 pub fn fixed_offset(name: &str) -> Option<i32> {
+    fixed(name).map(|(east, _)| east)
+}
+
+/// A name that needs no zone file, as `fixed_offset` reads it, with the abbreviation its zone
+/// gives.
+fn fixed(name: &str) -> Option<(i32, String)> {
     if name.len() > TZ_STRLEN_MAX {
         return None;
     }
-    let upper = name.to_ascii_uppercase();
-    if upper == "GMT" || UTC_NAMES.contains(&upper.as_str()) {
-        return Some(0);
+    if let Some((_, abbrev)) = utc_named(name) {
+        return Some((0, abbrev.to_string()));
     }
+    let upper = name.to_ascii_uppercase();
     if upper.starts_with(':') {
         return None;
     }
     let st = State::parse(upper.as_bytes(), false)?;
     match (st.ttis.as_slice(), st.ats.len()) {
-        ([one], 0) => Some(one.utoff as i32),
+        ([one], 0) => Some((
+            one.utoff as i32,
+            String::from_utf8_lossy(cstr(&st.chars, one.desigidx)).into_owned(),
+        )),
         _ => None,
+    }
+}
+
+/// The zone a session's TimeZone is set to, as PostgreSQL's pg_tzset finds it: its name as SHOW
+/// writes it back, the directory's spelling where a file has the name, a POSIX TZ string's upper
+/// case where none does; none where no zone has the name. A zone keeping leap seconds is refused in
+/// PostgreSQL's words, and a build without the feature `zones` refuses by name any name it cannot
+/// read without a file.
+pub(crate) fn set_name(name: &str) -> Result<Option<String>> {
+    if name.is_empty() || name.len() > TZ_STRLEN_MAX {
+        return Ok(None);
+    }
+    #[cfg(feature = "zones")]
+    {
+        let Ok(zone) = read::zone(name) else {
+            return Ok(None);
+        };
+        // PostgreSQL's pg_tz_acceptable: midnight UTC of 2000-01-01 must fall on a whole minute.
+        let t2000 = 946_684_800;
+        if zone
+            .state
+            .utc_offset(t2000)
+            .is_none_or(|east| (t2000 + east).rem_euclid(60) != 0)
+        {
+            return Err(Error::new(format!(
+                "time zone \"{name}\" appears to use leap seconds: PostgreSQL does not support \
+                 leap seconds."
+            )));
+        }
+        Ok(Some(zone.canonical.clone()))
+    }
+    #[cfg(not(feature = "zones"))]
+    {
+        if let Some((spelled, _)) = utc_named(name.strip_prefix(':').unwrap_or(name)) {
+            return Ok(Some(spelled.to_string()));
+        }
+        match fixed(name) {
+            Some(_) => Ok(Some(name.to_ascii_uppercase())),
+            None => Err(refused(name)),
+        }
+    }
+}
+
+/// The zone PostgreSQL's pg_tzset_offset names for an offset of `west` seconds west of UTC: a
+/// POSIX TZ string of that offset alone, `<+05:30>-05:30`; none where PostgreSQL reads no such
+/// string.
+pub(crate) fn offset_name(west: i64) -> Option<String> {
+    let abs = west.unsigned_abs();
+    let mut text = format!("{:02}", abs / 3600);
+    let rest = abs % 3600;
+    if rest != 0 {
+        text.push_str(&format!(":{:02}", rest / 60));
+        if !rest.is_multiple_of(60) {
+            text.push_str(&format!(":{:02}", rest % 60));
+        }
+    }
+    let name = match west > 0 {
+        true => format!("<-{text}>+{text}"),
+        false => format!("<+{text}>-{text}"),
+    };
+    fixed(&name).map(|_| name)
+}
+
+/// The zone a statement reads under, its session's TimeZone: none for UTC.
+#[derive(Clone, Debug)]
+pub(crate) enum Session {
+    /// A zone that never changes: its offset east of UTC and its abbreviation.
+    Fixed(i32, String),
+    /// A zone read from its file, or a POSIX TZ string with its rules, by its name.
+    Named(String),
+}
+
+std::thread_local! {
+    static SESSION: std::cell::RefCell<Option<Session>> = const { std::cell::RefCell::new(None) };
+    /// Whether a statement reads its zone's own abbreviations before PostgreSQL's set, as
+    /// PostgreSQL does from 18 on.
+    static ZONE_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// The zone a statement reads under, held while it runs; the one before it put back after, and
+/// how it read abbreviations, where it says.
+pub(crate) struct InZone(Option<Session>, Option<bool>);
+
+impl InZone {
+    /// The zone held for a statement of release `release`, whose own abbreviations are read before
+    /// PostgreSQL's set from 18 on.
+    pub(crate) fn of_release(mut self, release: u8) -> InZone {
+        self.1 = Some(ZONE_FIRST.with(|f| f.replace(release >= 18)));
+        self
+    }
+}
+
+/// Whether the statement reads its zone's own abbreviations before PostgreSQL's set.
+pub(crate) fn zone_abbreviations_first() -> bool {
+    ZONE_FIRST.with(|f| f.get())
+}
+
+/// Holds the zone a session's TimeZone names, as SHOW writes it, for a statement: UTC where none.
+pub(crate) fn in_zone(name: Option<&str>) -> InZone {
+    let session = name.filter(|n| *n != "UTC").and_then(|n| match fixed(n) {
+        Some((0, abbrev)) if abbrev == "UTC" => None,
+        Some((east, abbrev)) => Some(Session::Fixed(east, abbrev)),
+        None => Some(Session::Named(n.to_string())),
+    });
+    handed(session)
+}
+
+/// Holds a zone a statement reads under on a thread it runs a part of on.
+pub(crate) fn handed(session: Option<Session>) -> InZone {
+    InZone(SESSION.with(|s| s.replace(session)), None)
+}
+
+impl Drop for InZone {
+    fn drop(&mut self) {
+        SESSION.with(|s| *s.borrow_mut() = self.0.take());
+        if let Some(first) = self.1 {
+            ZONE_FIRST.with(|f| f.set(first));
+        }
+    }
+}
+
+/// The zone the statement reads under, to hand to a thread it runs a part of on.
+pub(crate) fn session() -> Option<Session> {
+    SESSION.with(|s| s.borrow().clone())
+}
+
+/// Whether the statement reads under UTC itself.
+pub(crate) fn session_is_utc() -> bool {
+    SESSION.with(|s| s.borrow().is_none())
+}
+
+/// The offset east of UTC, in seconds, that the statement's zone gives the instant `utc` seconds
+/// after 1970-01-01 00:00 UTC.
+pub(crate) fn session_utc_offset(utc: i64) -> Result<i32> {
+    SESSION.with(|s| match &*s.borrow() {
+        None => Ok(0),
+        Some(Session::Fixed(east, _)) => Ok(*east),
+        Some(Session::Named(n)) => utc_offset(n, utc),
+    })
+}
+
+/// The offset east of UTC, in seconds, that the statement's zone gives a time `local` seconds after
+/// 1970-01-01 00:00 on its own clock, as PostgreSQL's DetermineTimeZoneOffset resolves a local
+/// time: UTC for a day outside the Julian days PostgreSQL counts.
+pub(crate) fn session_local_offset(local: i64) -> Result<i32> {
+    SESSION.with(|s| match &*s.borrow() {
+        None => Ok(0),
+        Some(Session::Fixed(east, _)) => {
+            let day = local.div_euclid(SECSPERDAY);
+            Ok(match (FIRST_JULIAN_DAY..END_JULIAN_DAY).contains(&day) {
+                true => *east,
+                false => 0,
+            })
+        }
+        Some(Session::Named(n)) => local_offset(n, local),
+    })
+}
+
+/// The abbreviation the statement's zone gives the instant `utc` seconds after 1970-01-01 00:00
+/// UTC, as to_char's TZ writes it.
+pub(crate) fn session_abbrev(utc: i64) -> Result<String> {
+    SESSION.with(|s| match &*s.borrow() {
+        None => Ok("UTC".to_string()),
+        Some(Session::Fixed(_, abbrev)) => Ok(abbrev.clone()),
+        Some(Session::Named(n)) => abbrev_at(n, utc),
+    })
+}
+
+/// The abbreviation zone `name` gives the instant `utc` seconds after 1970-01-01 00:00 UTC.
+fn abbrev_at(name: &str, utc: i64) -> Result<String> {
+    #[cfg(feature = "zones")]
+    {
+        let zone = read::zone(name)?;
+        zone.state
+            .abbrev(utc)
+            .ok_or_else(|| Error::new("timestamp out of range"))
+    }
+    #[cfg(not(feature = "zones"))]
+    {
+        let _ = utc;
+        fixed(name).map(|(_, a)| a).ok_or_else(|| refused(name))
+    }
+}
+
+/// A zone that never changes, as its one local time type and abbreviation.
+fn fixed_state(east: i32, abbrev: &str) -> State {
+    let mut chars = abbrev.as_bytes().to_vec();
+    chars.extend([0, 0]);
+    State {
+        ttis: vec![Ttinfo::new(i64::from(east), false, 0)],
+        chars,
+        ..State::default()
+    }
+}
+
+/// Zone `name`'s rules, as `f` reads them: its file's under the feature `zones`; without it, those
+/// of a name that needs no file alone.
+fn with_state<T>(name: &str, f: impl FnOnce(&State) -> T) -> Result<T> {
+    #[cfg(feature = "zones")]
+    {
+        let zone = read::zone(name)?;
+        Ok(f(&zone.state))
+    }
+    #[cfg(not(feature = "zones"))]
+    {
+        match fixed(name) {
+            Some((east, abbrev)) => Ok(f(&fixed_state(east, &abbrev))),
+            None => Err(refused(name)),
+        }
+    }
+}
+
+/// The statement zone's rules, as `f` reads them: UTC's where it reads under UTC.
+fn with_session_state<T>(f: impl FnOnce(&State) -> T) -> Result<T> {
+    match session() {
+        None => Ok(f(&fixed_state(0, "UTC"))),
+        Some(Session::Fixed(east, abbrev)) => Ok(f(&fixed_state(east, &abbrev))),
+        Some(Session::Named(n)) => with_state(&n, f),
+    }
+}
+
+/// Whether the statement's zone gives the abbreviation `abbrev`, in upper case, to any of its local
+/// time types, and where all give it one meaning, that meaning: its offset east of UTC and whether
+/// it is daylight time (PostgreSQL's pg_timezone_abbrev_is_known); none where it gives it none.
+pub(crate) fn session_abbrev_known(abbrev: &str) -> Result<Option<Option<(i32, bool)>>> {
+    with_session_state(|st| {
+        st.abbrev_known(abbrev.as_bytes())
+            .map(|m| m.map(|(east, dst)| (east as i32, dst)))
+    })
+}
+
+/// Whether zone `name` keeps daylight time at the instant `utc` seconds after 1970-01-01 00:00 UTC.
+pub(crate) fn dst_at(name: &str, utc: i64) -> Result<bool> {
+    with_state(name, |st| st.type_at(utc).is_some_and(|(i, _)| st.ttis[i].isdst))
+}
+
+/// The statement zone's name, where it is a zone read by its rules.
+pub(crate) fn session_named() -> Option<String> {
+    match session() {
+        Some(Session::Named(n)) => Some(n),
+        _ => None,
+    }
+}
+
+/// The meaning zone `name` gives the abbreviation `abbrev`, in upper case, at the instant `utc`
+/// seconds after 1970-01-01 00:00 UTC (PostgreSQL's pg_interpret_timezone_abbrev); none where it
+/// gives it none.
+pub(crate) fn abbrev_meaning(name: &str, abbrev: &str, utc: i64) -> Result<Option<(i32, bool)>> {
+    with_state(name, |st| {
+        st.abbrev_meaning(abbrev.as_bytes(), utc)
+            .map(|(east, dst)| (east as i32, dst))
+    })
+}
+
+/// Each abbreviation of letters alone the statement's zone gives, with its meaning at the instant
+/// `utc`, in the order its list holds them (PostgreSQL's pg_timezone_abbrevs_zone).
+pub(crate) fn session_abbrevs_at(utc: i64) -> Result<Vec<(String, i32, bool)>> {
+    with_session_state(|st| {
+        st.abbrevs()
+            .into_iter()
+            .filter(|a| a.bytes().all(|b| b.is_ascii_uppercase()))
+            .filter_map(|a| {
+                let (east, dst) = st.abbrev_meaning(a.as_bytes(), utc)?;
+                Some((a, east as i32, dst))
+            })
+            .collect()
+    })
+}
+
+/// Every zone the directory holds as PostgreSQL's pg_tzenumerate walks it, each with its
+/// abbreviation, offset east of UTC and daylight time at the instant `utc`: a file read as a zone,
+/// by its path below the directory, one keeping leap seconds or of an abbreviation past 31 bytes
+/// left out. Read only under the feature `zones`.
+pub(crate) fn every_zone_at(utc: i64) -> Result<Vec<(String, String, i32, bool)>> {
+    #[cfg(feature = "zones")]
+    {
+        read::every_zone_at(utc)
+    }
+    #[cfg(not(feature = "zones"))]
+    {
+        let _ = utc;
+        Err(Error::new(
+            "pg_timezone_names lists the zones compiled beside a server, read only under the \
+             feature zones",
+        ))
     }
 }
 
@@ -568,6 +874,82 @@ impl State {
     /// The offset east of UTC that the zone gives the instant `t`, leap seconds taken off; none
     /// where a time far outside its transitions cannot be brought inside them.
     fn utc_offset(&self, t: i64) -> Option<i64> {
+        let (i, at) = self.type_at(t)?;
+        Some(self.ttis[i].utoff - self.leapcorr(at))
+    }
+
+    /// The abbreviation the zone gives the instant `t`.
+    #[cfg_attr(not(feature = "zones"), allow(dead_code))]
+    fn abbrev(&self, t: i64) -> Option<String> {
+        let (i, _) = self.type_at(t)?;
+        Some(String::from_utf8_lossy(cstr(&self.chars, self.ttis[i].desigidx)).into_owned())
+    }
+
+    /// The abbreviations the zone lists, in its list's order.
+    fn abbrevs(&self) -> Vec<String> {
+        let count = self.chars.len().saturating_sub(1);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < count {
+            let a = cstr(&self.chars, at);
+            out.push(String::from_utf8_lossy(a).into_owned());
+            at += a.len() + 1;
+        }
+        out
+    }
+
+    /// Where the zone's list holds the abbreviation `abbrev`.
+    fn abbrev_index(&self, abbrev: &[u8]) -> Option<usize> {
+        let count = self.chars.len().saturating_sub(1);
+        let mut at = 0;
+        while at < count {
+            let a = cstr(&self.chars, at);
+            if a == abbrev {
+                return Some(at);
+            }
+            at += a.len() + 1;
+        }
+        None
+    }
+
+    /// Whether a local time type gives the abbreviation `abbrev`, and where every one giving it
+    /// gives it the same offset and daylight time, those.
+    fn abbrev_known(&self, abbrev: &[u8]) -> Option<Option<(i64, bool)>> {
+        let at = self.abbrev_index(abbrev)?;
+        let mut found = None;
+        for t in self.ttis.iter().filter(|t| t.desigidx == at) {
+            match found {
+                None => found = Some((t.utoff, t.isdst)),
+                Some(m) if m != (t.utoff, t.isdst) => return Some(None),
+                Some(_) => {}
+            }
+        }
+        found.map(Some)
+    }
+
+    /// The offset and daylight time the abbreviation `abbrev` means at the instant `t`: the last
+    /// type giving it before `t`, else the type of a time before the first transition, else the
+    /// first giving it after `t`.
+    fn abbrev_meaning(&self, abbrev: &[u8], t: i64) -> Option<(i64, bool)> {
+        let at = self.abbrev_index(abbrev)?;
+        let of = |i: usize| {
+            self.ttis
+                .get(i)
+                .filter(|x| x.desigidx == at)
+                .map(|x| (x.utoff, x.isdst))
+        };
+        let cutoff = self.ats.partition_point(|&a| a <= t);
+        let types = |r: std::ops::Range<usize>| r.map(|i| self.types[i] as usize);
+        types(0..cutoff)
+            .rev()
+            .find_map(of)
+            .or_else(|| of(self.defaulttype))
+            .or_else(|| types(cutoff..self.ats.len()).find_map(of))
+    }
+
+    /// The local time type in force at the instant `t`, and the instant it was read at: `t`, or a
+    /// time 400 years apart inside the transitions where `t` lies far outside them.
+    fn type_at(&self, t: i64) -> Option<(usize, i64)> {
         let n = self.ats.len();
         if (self.goback && t < self.ats[0]) || (self.goahead && t > self.ats[n - 1]) {
             let seconds = if t < self.ats[0] {
@@ -585,7 +967,7 @@ impl State {
             if newt < self.ats[0] || newt > self.ats[n - 1] {
                 return None;
             }
-            return self.utc_offset(newt);
+            return self.type_at(newt);
         }
         let i = if n == 0 || t < self.ats[0] {
             self.defaulttype
@@ -601,7 +983,7 @@ impl State {
             }
             self.types[lo - 1] as usize
         };
-        Some(self.ttis[i].utoff - self.leapcorr(t))
+        Some((i, t))
     }
 
     /// The type in force at `t`, and where the zone next changes after it with the type it
@@ -717,6 +1099,14 @@ pub use read::{canonical, digest, transitions};
 #[cfg(feature = "zones")]
 pub use read::{directory, set_directory};
 
+/// The tests that set the directory zones are read from, or read a zone through it, one at a time,
+/// as it is the process's.
+#[cfg(all(test, feature = "zones"))]
+pub(crate) fn directory_held() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(feature = "zones")]
 mod read {
     use super::*;
@@ -778,6 +1168,70 @@ mod read {
     /// The zone's name as PostgreSQL's lookup finds it, case and all.
     pub fn canonical(name: &str) -> Result<String> {
         Ok(zone(name)?.canonical.clone())
+    }
+
+    /// Every zone the directory holds, walked as PostgreSQL's pg_tzenumerate walks it: each entry
+    /// in the order the directory gives it, a hidden one passed over, a directory entered where it
+    /// stands, a file read as a zone file or passed over; with each zone's abbreviation, offset and
+    /// daylight time at the instant `utc`.
+    pub(super) fn every_zone_at(utc: i64) -> Result<Vec<(String, String, i32, bool)>> {
+        let base = directory();
+        let mut out = Vec::new();
+        let mut stack = vec![std::fs::read_dir(&base).map_err(|e| {
+            Error::new(format!("could not open directory \"{}\": {e}", base.display()))
+        })?];
+        while let Some(dir) = stack.last_mut() {
+            let Some(entry) = dir.next() else {
+                stack.pop();
+                continue;
+            };
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                if stack.len() >= 10 {
+                    return Err(Error::new("timezone directory stack overflow"));
+                }
+                stack.push(std::fs::read_dir(&path).map_err(|e| {
+                    Error::new(format!("could not open directory \"{}\": {e}", path.display()))
+                })?);
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(state) = load_file(&bytes[..bytes.len().min(FILE_BYTES)]) else {
+                continue;
+            };
+            // PostgreSQL's pg_tz_acceptable: midnight UTC of 2000-01-01 on a whole minute.
+            let t2000 = 946_684_800;
+            if state
+                .utc_offset(t2000)
+                .is_none_or(|east| (t2000 + east).rem_euclid(60) != 0)
+            {
+                continue;
+            }
+            let Some((i, at)) = state.type_at(utc) else {
+                continue;
+            };
+            let tt = state.ttis[i];
+            let abbrev = String::from_utf8_lossy(cstr(&state.chars, tt.desigidx)).into_owned();
+            if abbrev.len() > 31 {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&base)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let east = tt.utoff - state.leapcorr(at);
+            out.push((rel, abbrev, east as i32, tt.isdst));
+        }
+        Ok(out)
     }
 
     /// The zone `name` names, read once for each directory and kept.
@@ -879,7 +1333,7 @@ mod read {
     /// A compiled zone file, as PostgreSQL's `tzloadbody` reads one: its 32-bit part, then where the
     /// file has one its 64-bit part, then its footer's rule extending its transitions; none for a
     /// file it refuses.
-    fn load_file(file: &[u8]) -> Option<State> {
+    pub(super) fn load_file(file: &[u8]) -> Option<State> {
         let mut buf: &[u8] = file;
         if buf.len() < TZHEAD {
             return None;
@@ -1036,8 +1490,9 @@ mod read {
         Some(sp)
     }
 
-    /// The footer's rule, `\n<POSIX TZ string>\n`, extending a zone's transitions past its last,
-    /// where its abbreviations fit beside the file's.
+    /// The footer's rule, `\n<POSIX TZ string>\n`, extending a zone's transitions from the last the
+    /// file writes, where its abbreviations fit beside the file's. A slim file's last transition
+    /// may change nothing: it marks where the rule begins.
     fn extend(sp: &mut State, footer: &[u8]) {
         let n = footer.len();
         if !(n > 2
@@ -1083,15 +1538,18 @@ mod read {
         }
         sp.chars.truncate(charcnt);
         sp.chars.push(0);
+        // Where the file's transitions end, the rule begins.
+        let written = sp.ats.last().copied();
         // Trailing transitions that change nothing are passed over.
         while sp.ats.len() > 1 && sp.types[sp.types.len() - 1] == sp.types[sp.types.len() - 2] {
             sp.ats.pop();
             sp.types.pop();
         }
+        // The rule's transitions past the last the file keeps, none before the file's end.
         let mut i = 0;
         while i < ts.ats.len() {
             let at = ts.ats[i] + sp.leapcorr(ts.ats[i]);
-            if sp.ats.last().is_none_or(|&last| last < at) {
+            if sp.ats.last().is_none_or(|&last| last < at) && written.is_none_or(|end| end <= at) {
                 break;
             }
             i += 1;
@@ -1184,10 +1642,6 @@ mod tests {
         assert_eq!(local_offset("Etc/UTC", 123).unwrap(), 0);
     }
 
-    /// The tests that set the directory, one at a time, as it is the process's.
-    #[cfg(feature = "zones")]
-    static DIRECTORY_SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[cfg(feature = "zones")]
     fn pg_directory() -> std::path::PathBuf {
         std::path::PathBuf::from(std::env::var("HOME").unwrap())
@@ -1197,7 +1651,7 @@ mod tests {
     #[cfg(feature = "zones")]
     #[test]
     fn a_zone_reads_as_postgresql_19_reads_its_own_copy() {
-        let _one = DIRECTORY_SET.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::directory_held();
         set_directory(pg_directory());
         // Measured on 19 RC1: Lisbon's spring change of 2024 at 01:00 UTC, its clock from 01:00 to
         // 02:00; 1900 on its local mean time.
@@ -1232,7 +1686,7 @@ mod tests {
     #[cfg(feature = "zones")]
     #[test]
     fn a_short_or_malformed_zone_file_is_refused_by_name_never_read() {
-        let _one = DIRECTORY_SET.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::directory_held();
         let dir = std::env::temp_dir().join(format!("zones-malformed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let good = std::fs::read(pg_directory().join("Europe/Lisbon")).unwrap();
@@ -1261,5 +1715,100 @@ mod tests {
         }
         set_directory(pg_directory());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The fixtures' compiled files: IANA's 2026c (public domain), the bytes jiff-tzdb 0.1.8 holds,
+    /// as warren-sling writes its zones' directory from them. A newer zic than 18.6's wrote them
+    /// slim: past where a zone last changes its rules, the rule written once in the footer, and
+    /// that instant marked, where the clock does not change at it, by a transition that changes
+    /// nothing.
+    #[cfg(feature = "zones")]
+    fn slim_directory() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/zones-slim")
+    }
+
+    /// PostgreSQL 18.6's own compiled files of the same release, by its own zic: slim too, the
+    /// rule's first change written out where a newer zic writes one that changes nothing.
+    #[cfg(feature = "zones")]
+    fn pg18_directory() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".pgrx/18.6/pgrx-install/share/postgresql/timezone")
+    }
+
+    /// The instants where two reads of a zone part, and how many were asked: from the zone's first
+    /// transition, or 1970 where it has none, to the end of 2100, each transition either read lays,
+    /// the microsecond before it (read at its second), and mid-January and mid-July of every year;
+    /// at each, its offset, daylight time and abbreviation, and the offset its local time takes on
+    /// the clock before it and on the clock after.
+    #[cfg(feature = "zones")]
+    fn parted(a: &State, b: &State) -> (usize, Vec<i64>) {
+        use crate::times::{date2j, j2date, UNIX_EPOCH_JDATE};
+        let day = |y, m, d| (date2j(y, m, d) - UNIX_EPOCH_JDATE) * SECSPERDAY;
+        let end = day(2101, 1, 1) - 1;
+        let first = a.ats.first().or(b.ats.first()).copied().unwrap_or(0);
+        let mut asked = std::collections::BTreeSet::new();
+        for &t in a.ats.iter().chain(&b.ats) {
+            if (first..=end).contains(&t) {
+                asked.insert(t);
+                asked.insert(t - 1);
+            }
+        }
+        let year = j2date(first.div_euclid(SECSPERDAY) + UNIX_EPOCH_JDATE).0;
+        for y in year..=2100 {
+            for m in [1, 7] {
+                let t = day(y, m, 15) + 12 * SECSPERHOUR;
+                if t >= first {
+                    asked.insert(t);
+                }
+            }
+        }
+        let read = |s: &State, t: i64| {
+            let (i, _) = s.type_at(t)?;
+            let (east, before) = (s.utc_offset(t)?, s.utc_offset(t - 1)?);
+            Some((
+                east,
+                s.ttis[i].isdst,
+                s.abbrev(t)?,
+                s.local_offset(t + before),
+                s.local_offset(t + east),
+            ))
+        };
+        let parted = asked
+            .iter()
+            .copied()
+            .filter(|&t| read(a, t) != read(b, t))
+            .collect();
+        (asked.len(), parted)
+    }
+
+    #[cfg(feature = "zones")]
+    #[test]
+    fn a_slim_zone_file_reads_at_every_instant_as_postgresql_18_6_reads_its_own() {
+        let read = |dir: std::path::PathBuf, zone: &str| {
+            read::load_file(&std::fs::read(dir.join(zone)).unwrap()).unwrap()
+        };
+        // The three Baltic zones, each keeping EET with no summer time for a while before taking
+        // the EU's rules again, and Norfolk, a southern summer from 2019 on after none since 1975:
+        // each slim file's last transition changes nothing. Troll, its file one transition and its
+        // footer every change after; Santiago, a southern summer; Phoenix, no summer time.
+        for (zone, asked) in [
+            ("Europe/Vilnius", 934),
+            ("Europe/Riga", 946),
+            ("Europe/Tallinn", 940),
+            ("Pacific/Norfolk", 736),
+            ("Antarctica/Troll", 577),
+            ("America/Santiago", 992),
+            ("America/Phoenix", 456),
+        ] {
+            let (slim, own) = (read(slim_directory(), zone), read(pg18_directory(), zone));
+            assert_eq!(parted(&slim, &own), (asked, vec![]), "{zone}");
+        }
+        // Lithuania kept EET from 1999-10-31 to 2003-03-30: mid-July of 2000 two hours east.
+        let vilnius = read(slim_directory(), "Europe/Vilnius");
+        assert_eq!(vilnius.utc_offset(963_662_400), Some(7200));
+        // 18.6's own Nuuk ends on a transition that changes nothing, at 2023-10-29 01:00 UTC, the
+        // instant of one of the rule's changes: that change kept, as 18.6 keeps it.
+        let nuuk = read(pg18_directory(), "America/Nuuk");
+        assert!(nuuk.ats.contains(&1_698_541_200));
     }
 }

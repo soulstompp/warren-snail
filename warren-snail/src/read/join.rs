@@ -209,7 +209,7 @@ impl Tables<'_> {
     }
 
     fn ty(&self, side: usize, column: usize) -> ColumnType {
-        self.tables[side].columns[column].ty
+        self.tables[side].column_at(column).ty
     }
 
     /// The cell of a column of a table in a row met, NULL where the table stands NULL.
@@ -324,6 +324,38 @@ impl Snail {
     }
 }
 
+/// What a round says where a table it would hold in memory may not fit the room: the pipeline over
+/// several relations reads the question, its rows lying in the room and past it written.
+const PAST_THE_ROOM: &str = "a join's rows lie past the round's room";
+
+thread_local! {
+    /// The reads of a round that stopped so, for the round that takes it up.
+    static STOPPED: std::cell::RefCell<Option<Round>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What a round says where the rows it holds pass the room.
+pub(super) fn stopped_for_room() -> crate::Error {
+    crate::Error::new(PAST_THE_ROOM)
+}
+
+/// A round that stopped for its room, its reads so far kept for the round that takes it up.
+pub(super) fn stop_with(round: Round) {
+    if let Some(room) = crate::room::current() {
+        room.stop();
+    }
+    STOPPED.with(|s| *s.borrow_mut() = Some(round));
+}
+
+/// Whether a round stopped for its room.
+pub(super) fn past_the_room(e: &crate::Error) -> bool {
+    e.0 == PAST_THE_ROOM
+}
+
+/// The reads of the round that stopped for its room.
+pub(super) fn stopped_reads() -> Option<Round> {
+    STOPPED.with(|s| s.borrow_mut().take())
+}
+
 /// A question on several tables, each read from the snail that holds it: `at` names, for each of
 /// the question's tables, its snail among `snails` and its place among that snail's tables. One
 /// round, each snail's part of it in the round's `snails` where there is more than one.
@@ -331,6 +363,33 @@ pub(super) fn ask_join_across(
     snails: &[&Snail],
     at: &[(usize, usize)],
     q: &Question,
+) -> Result<(RecordBatch, Round)> {
+    ask_join_within(snails, at, q, true, None)
+}
+
+/// A question on several tables whose rows are read as a place of the pipeline: its rows go to `each`
+/// a block's at a time.
+pub(super) fn read_join(
+    snails: &[&Snail],
+    at: &[(usize, usize)],
+    q: &Question,
+    each: &mut dyn FnMut(Vec<Vec<super::pipeline::Value>>) -> Result<()>,
+) -> Result<Round> {
+    let mut hand = |b: RecordBatch| each(super::pipeline::relation_of(&b)?.rows);
+    let (last, round) = ask_join_within(snails, at, q, true, Some(&mut hand))?;
+    hand(last)?;
+    Ok(round)
+}
+
+/// The same, where `may_stop`, stopped by name before a table it would hold that its counts say may
+/// not fit the round's room. Where `each` is given, the rows it makes go to it as they are made, a
+/// block's at a time, and what it returns is the last of them.
+pub(super) fn ask_join_within(
+    snails: &[&Snail],
+    at: &[(usize, usize)],
+    q: &Question,
+    may_stop: bool,
+    each: Option<&mut dyn FnMut(RecordBatch) -> Result<()>>,
 ) -> Result<(RecordBatch, Round)> {
     let n = q.sides.len();
     let tables: Vec<&Table> = at
@@ -366,7 +425,30 @@ pub(super) fn ask_join_across(
         .iter()
         .map(|s| (s.walked.get(), s.taken.get()))
         .collect();
+    // A table that may stand NULL gives the answer NULLs, whatever its columns hold.
+    let shown: Vec<Table> = (0..n)
+        .map(|s| {
+            let mut table = tables[s].clone();
+            if q.nullable(s) {
+                for c in &mut table.columns {
+                    c.not_null = false;
+                }
+            }
+            table
+        })
+        .collect();
+    let shown: Vec<&Table> = shown.iter().collect();
     let mut answer = Answer::new(&q.select).typed(&tables);
+    let mut sides_held = crate::room::holding(0);
+    let mut hand_on = each.map(|each| {
+        let (select, order, tables, shown) = (&q.select, &q.order, &tables, &shown);
+        move |answer: &mut Answer| -> Result<()> {
+            let done = std::mem::replace(answer, Answer::new(select).typed(tables));
+            each(done.finish(shown, select, order)?)
+        }
+    });
+    // Rows a join holds are counted, a round that may stop stopping before they pass the room.
+    let room_over = || may_stop && crate::room::current().is_some_and(|r| r.over());
     for (i, &side) in order.iter().enumerate() {
         let (at_snail, _) = at[side];
         let snail = snails[at_snail];
@@ -398,6 +480,25 @@ pub(super) fn ask_join_across(
             )
         });
         t.columns[side] = columns.clone();
+        let mut keys = keys;
+        let mut _held_keys = None;
+        if keys.is_none() {
+            let alone = Want {
+                table,
+                side: &sides[side],
+                columns: columns.iter().map(|c| c.0).collect(),
+                countable: None,
+                keys: None,
+            };
+            if let super::elements::Along::Strands(c) = snail.along_elements(q, &alone, None)? {
+                let (found, strands, held) = snail.keys_of(table, &c)?;
+                keys = found;
+                _held_keys = Some(held);
+                round.add_table(&strands, &strands.order);
+                parts[at_snail].add_table(&strands, &strands.order);
+                names.push(strands.order);
+            }
+        }
         let want = Want {
             table,
             side: &sides[side],
@@ -408,14 +509,43 @@ pub(super) fn ask_join_across(
         let mut mine = Round::default();
         let (before, held_before) = (snail.touched(), snail.pages_held());
         let part = snail.part(&want, None)?;
+        snail.mark_read(want.side.table, &part.plan.walk)?;
+        let width: u64 = columns
+            .iter()
+            .map(|c| super::strands::held_width(table.column_at(c.0).ty))
+            .sum();
+        if may_stop && !streamed {
+            let free = crate::room::current().map_or(u64::MAX, |r| r.free_bytes());
+            if part.rows.1.saturating_mul(width) > free {
+                if snails.len() > 1 {
+                    round.snails = parts;
+                }
+                stop_with(round);
+                return Err(crate::Error::new(PAST_THE_ROOM));
+            }
+        }
         mine.directory_pages = snail.touched() - before;
         mine.directory_pages_held = snail.pages_held() - held_before;
-        mine.column_pages_held = snail.reader.keep_for_round(part.plan.disk_pages());
+        mine.directory_pages_predicted = mine.directory_pages + part.plan.map_pages;
+        snail.keep_held(&part.plan, &want)?;
         let mid = snail.reader.pages_read();
+        let mut read = Ok(());
         if streamed {
             let joined = meet_core(q, &t, &core[..core.len() - 1]);
+            sides_held.more(joined.rows.len() as u64 * 4);
+            if room_over() {
+                snail.reader.read_done();
+                if snails.len() > 1 {
+                    round.snails = parts;
+                }
+                stop_with(round);
+                return Err(crate::Error::new(PAST_THE_ROOM));
+            }
             let mut sink = Probe::new(q, &t, &joined, side, &probe, &inputs, &mut answer);
-            snail.read_plan(&part.plan, &want, &columns, &mut sink)?;
+            sink.hand_on = hand_on
+                .as_mut()
+                .map(|h| h as &mut dyn FnMut(&mut Answer) -> Result<()>);
+            read = snail.read_plan(&part.plan, &want, &columns, &mut sink);
         } else {
             let filters: Vec<Filter> = by
                 .iter()
@@ -458,9 +588,15 @@ pub(super) fn ask_join_across(
                 probe: Vec::new(),
             };
             snail.read_plan(&part.plan, &want, &columns, &mut sink)?;
+            sides_held.more(held.cells.len() as u64 * width);
             t.held[side] = held;
         }
-        mine.column_pages_read = snail.reader.pages_read() - mid;
+        snail.reader.read_done();
+        let maps = part.plan.maps_read();
+        mine.column_pages_read = snail.reader.pages_read() - mid - maps.file;
+        mine.column_pages_held = part.plan.held_read();
+        mine.directory_pages += maps.touched;
+        mine.directory_pages_held += maps.held;
         let w = &part.plan.walk;
         let name = table.orders[w.order].name.clone();
         mine.consulted = part.consulted;
@@ -474,10 +610,25 @@ pub(super) fn ask_join_across(
         mine.entries_may = w.statuses.1;
         mine.entries_must = w.statuses.2;
         mine.blocks_read = part.plan.blocks_read();
+        // Stopped for its room partway, the read counts what it read and no more.
+        let stopped = read.as_ref().err().is_some_and(past_the_room);
+        if stopped {
+            mine.column_pages_predicted = mine.column_pages_read;
+            mine.directory_pages_predicted = mine.directory_pages;
+        }
         for r in [&mut round, &mut parts[at_snail]] {
             r.add_table(&mine, &name);
         }
         names.push(name);
+        if let Err(e) = read {
+            if stopped {
+                if snails.len() > 1 {
+                    round.snails = parts;
+                }
+                stop_with(round);
+            }
+            return Err(e);
+        }
     }
     if !stream {
         let mut joined = if q.full {
@@ -500,6 +651,14 @@ pub(super) fn ask_join_across(
         for o in q.outer.iter().skip(q.full as usize) {
             joined = t.join(&joined, o.side, &o.meets, &o.tests, true);
         }
+        sides_held.more(joined.rows.len() as u64 * 4);
+        if room_over() {
+            if snails.len() > 1 {
+                round.snails = parts;
+            }
+            stop_with(round);
+            return Err(crate::Error::new(PAST_THE_ROOM));
+        }
         let mut cells = vec![Cell::Null; inputs.len()];
         for i in 0..joined.len() {
             let row = joined.row(i);
@@ -513,21 +672,23 @@ pub(super) fn ask_join_across(
                     .clone();
             }
             answer.add_times(&cells, joined.weights[i]);
-        }
-    }
-    // A table that may stand NULL gives the answer NULLs, whatever its columns hold.
-    let shown: Vec<Table> = (0..n)
-        .map(|s| {
-            let mut table = tables[s].clone();
-            if q.nullable(s) {
-                for c in &mut table.columns {
-                    c.not_null = false;
+            if i % 1024 == 1023 {
+                match &mut hand_on {
+                    Some(h) => h(&mut answer)?,
+                    None => {
+                        if let Err(e) = answer.within_room() {
+                            if snails.len() > 1 {
+                                round.snails = parts;
+                            }
+                            stop_with(round);
+                            return Err(e);
+                        }
+                    }
                 }
             }
-            table
-        })
-        .collect();
-    let shown: Vec<&Table> = shown.iter().collect();
+        }
+    }
+    drop(hand_on);
     let batch = answer.finish(&shown, &q.select, &q.order)?;
     round.order = names.join("+");
     round.rows = batch.num_rows() as u64;
@@ -643,6 +804,8 @@ struct Probe<'a> {
     dicts: Vec<Dict>,
     probe: Vec<Part>,
     cells: Vec<Cell>,
+    /// What hands the rows made so far on, at each block's end.
+    hand_on: Option<&'a mut dyn FnMut(&mut Answer) -> Result<()>>,
 }
 
 impl<'a> Probe<'a> {
@@ -694,6 +857,7 @@ impl<'a> Probe<'a> {
             dicts: Vec::new(),
             probe: Vec::new(),
             cells: vec![Cell::Null; inputs.len()],
+            hand_on: None,
         }
     }
 
@@ -703,6 +867,13 @@ impl<'a> Probe<'a> {
 }
 
 impl Sink for Probe<'_> {
+    fn block_end(&mut self) -> Result<()> {
+        match &mut self.hand_on {
+            Some(h) => h(self.answer),
+            None => self.answer.within_room(),
+        }
+    }
+
     fn dictionaries(&mut self, dicts: &[Dict]) {
         self.dicts = dicts.to_vec();
         let mine: Vec<Dict> = self
@@ -990,6 +1161,7 @@ fn fixed(table: &Table, side: &super::question::Side) -> bool {
     side.empty
         || side.conds.iter().any(|c| match c.shape {
             crate::catalog::Shape::MonthUtc(x) => on_level(Level::MonthUtc(x)),
+            crate::catalog::Shape::Scaled(x, k) => on_level(Level::Scaled(x, k)),
             crate::catalog::Shape::Column(x) | crate::catalog::Shape::Clock(x) => {
                 on_level(Level::Column(x))
             }

@@ -11,7 +11,7 @@ use crate::{Error, Result};
 use std::f64::consts::PI;
 
 /// The tolerance of PostgreSQL's fuzzy comparisons, geo_decls.h's `EPSILON`.
-const EPSILON: f64 = 1.0E-06;
+pub(crate) const EPSILON: f64 = 1.0E-06;
 
 /// What `lseg_crossing` answers where the segment holds the point.
 const POINT_ON_POLYGON: i32 = i32::MAX;
@@ -289,28 +289,63 @@ fn fp_ne(a: f64, b: f64) -> bool {
 }
 
 /// `FPlt`.
-fn fp_lt(a: f64, b: f64) -> bool {
+pub(crate) fn fp_lt(a: f64, b: f64) -> bool {
     a + EPSILON < b
 }
 
 /// `FPle`.
-fn fp_le(a: f64, b: f64) -> bool {
+pub(crate) fn fp_le(a: f64, b: f64) -> bool {
     a <= b + EPSILON
 }
 
 /// `FPgt`.
-fn fp_gt(a: f64, b: f64) -> bool {
+pub(crate) fn fp_gt(a: f64, b: f64) -> bool {
     a > b + EPSILON
 }
 
 /// `FPge`.
-fn fp_ge(a: f64, b: f64) -> bool {
+pub(crate) fn fp_ge(a: f64, b: f64) -> bool {
     a + EPSILON >= b
 }
 
-/// The C library's `hypot`, as geo_ops.c calls it.
-fn hypot(x: f64, y: f64) -> f64 {
-    x.hypot(y)
+thread_local! {
+    /// Whether a hypotenuse is computed as releases up to 18 compute it.
+    static OWN_HYPOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `f` comes to as a release computes it: up to 18 geo_ops.c's `pg_hypot`, from 19 the C library's.
+pub(crate) fn at_release<T>(release: u8, f: impl FnOnce() -> T) -> T {
+    let before = OWN_HYPOT.replace(release <= 18);
+    let out = f();
+    OWN_HYPOT.set(before);
+    out
+}
+
+/// `HYPOT`, as the release the value is read under computes it: `hypot`, or `pg_hypot`, which rounds
+/// otherwise and refuses what passes a double.
+fn hypot(x: f64, y: f64) -> Result<f64> {
+    if !OWN_HYPOT.get() {
+        return Ok(x.hypot(y));
+    }
+    if x.is_infinite() || y.is_infinite() {
+        return Ok(f64::INFINITY);
+    }
+    if x.is_nan() || y.is_nan() {
+        return Ok(f64::NAN);
+    }
+    let (x, y) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
+    if y == 0.0 {
+        return Ok(x);
+    }
+    let yx = y / x;
+    let result = x * (1.0 + yx * yx).sqrt();
+    if result.is_infinite() {
+        return Err(overflow());
+    }
+    if result == 0.0 {
+        return Err(underflow());
+    }
+    Ok(result)
 }
 
 /// White space as C's `isspace` takes it under the C locale.
@@ -815,7 +850,7 @@ fn point_eq_point(p1: &Point, p2: &Point) -> bool {
 fn point_dt(p1: &Point, p2: &Point) -> Result<f64> {
     let x = f8_mi(p1.x, p2.x)?;
     let y = f8_mi(p1.y, p2.y)?;
-    Ok(hypot(x, y))
+    hypot(x, y)
 }
 
 /// `point_sl`: Infinity where the x are equal, 0 where the y are.
@@ -1022,7 +1057,7 @@ fn line_distance(l1: &Line, l2: &Line) -> Result<f64> {
     } else {
         1.0
     };
-    f8_div(f8_mi(l1.c, f8_mul(ratio, l2.c)?)?.abs(), hypot(l1.a, l1.b))
+    f8_div(f8_mi(l1.c, f8_mul(ratio, l2.c)?)?.abs(), hypot(l1.a, l1.b)?)
 }
 
 fn lseg(p0: Point, p1: Point) -> Lseg {
@@ -1150,7 +1185,7 @@ fn box_construct(p1: &Point, p2: &Point) -> GeoBox {
 }
 
 /// `box_ov`.
-fn box_ov(b1: &GeoBox, b2: &GeoBox) -> bool {
+pub(crate) fn box_ov(b1: &GeoBox, b2: &GeoBox) -> bool {
     fp_le(b1.low.x, b2.high.x)
         && fp_le(b2.low.x, b1.high.x)
         && fp_le(b1.low.y, b2.high.y)
@@ -1158,11 +1193,75 @@ fn box_ov(b1: &GeoBox, b2: &GeoBox) -> bool {
 }
 
 /// `box_contain_box`: `inner` in `outer` or on its border.
-fn box_contain_box(outer: &GeoBox, inner: &GeoBox) -> bool {
+pub(crate) fn box_contain_box(outer: &GeoBox, inner: &GeoBox) -> bool {
     fp_ge(outer.high.x, inner.high.x)
         && fp_le(outer.low.x, inner.low.x)
         && fp_ge(outer.high.y, inner.high.y)
         && fp_le(outer.low.y, inner.low.y)
+}
+
+/// The greatest of a leaf that may hold a NaN, which sorts last: it stands for every value.
+fn past_nan(greatest: f64) -> f64 {
+    if greatest.is_nan() {
+        f64::INFINITY
+    } else {
+        greatest
+    }
+}
+
+/// Whether a box among those whose high x, high y, low x and low y lie within the least and greatest
+/// given may pass `box op q`, by the comparisons PostgreSQL's operator makes.
+pub(crate) fn box_may_hold(op: &str, leaves: [(f64, f64); 4], q: &GeoBox) -> bool {
+    let [hx, hy, lx, ly] = leaves;
+    let (hx_top, hy_top, lx_top, ly_top) = (
+        past_nan(hx.1),
+        past_nan(hy.1),
+        past_nan(lx.1),
+        past_nan(ly.1),
+    );
+    match op {
+        "&&" => {
+            fp_le(lx.0, q.high.x)
+                && fp_le(q.low.x, hx_top)
+                && fp_le(ly.0, q.high.y)
+                && fp_le(q.low.y, hy_top)
+        }
+        "<<" => fp_lt(hx.0, q.low.x),
+        "&<" => fp_le(hx.0, q.high.x),
+        ">>" => fp_gt(lx_top, q.high.x),
+        "&>" => fp_ge(lx_top, q.low.x),
+        "<<|" => fp_lt(hy.0, q.low.y),
+        "&<|" => fp_le(hy.0, q.high.y),
+        "|>>" => fp_gt(ly_top, q.high.y),
+        "|&>" => fp_ge(ly_top, q.low.y),
+        "@>" => {
+            fp_ge(hx_top, q.high.x)
+                && fp_le(lx.0, q.low.x)
+                && fp_ge(hy_top, q.high.y)
+                && fp_le(ly.0, q.low.y)
+        }
+        "<@" => {
+            fp_ge(q.high.x, hx.0)
+                && fp_le(q.low.x, lx_top)
+                && fp_ge(q.high.y, hy.0)
+                && fp_le(q.low.y, ly_top)
+        }
+        "~=" => {
+            let near = |(least, greatest): (f64, f64), v: f64| {
+                v.is_nan()
+                    || greatest.is_nan()
+                    || (least - 2.0 * EPSILON <= v && v <= greatest + 2.0 * EPSILON)
+            };
+            near(hx, q.high.x) && near(hy, q.high.y) && near(lx, q.low.x) && near(ly, q.low.y)
+        }
+        _ => true,
+    }
+}
+
+/// Whether a box among those whose leaves lie so may hold the point, as `box_may_hold` asks.
+pub(crate) fn box_may_hold_point(leaves: [(f64, f64); 4], p: &Point) -> bool {
+    let [hx, hy, lx, ly] = leaves;
+    past_nan(hx.1) >= p.x && lx.0 <= p.x && past_nan(hy.1) >= p.y && ly.0 <= p.y
 }
 
 /// `box_ar`.
@@ -2073,12 +2172,12 @@ pub fn geo_binary(op: &str, a: &Geo, b: &Geo) -> Option<Result<GeoValue>> {
         }),
         ("*", G::Circle(c), G::Point(p)) => run(|| {
             let center = point_mul(&c.center, p)?;
-            let radius = f8_mul(c.radius, hypot(p.x, p.y))?;
+            let radius = f8_mul(c.radius, hypot(p.x, p.y)?)?;
             Ok(V::Geo(G::Circle(Circle { center, radius })))
         }),
         ("/", G::Circle(c), G::Point(p)) => run(|| {
             let center = point_div(&c.center, p)?;
-            let radius = f8_div(c.radius, hypot(p.x, p.y))?;
+            let radius = f8_div(c.radius, hypot(p.x, p.y)?)?;
             Ok(V::Geo(G::Circle(Circle { center, radius })))
         }),
 
@@ -2329,6 +2428,123 @@ pub fn geo_function(name: &str, args: &[GeoArg]) -> Option<Result<GeoValue>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_distance_rounds_as_the_release_it_is_read_under_rounds_it() {
+        let at = |x, y| point_dt(&Point { x, y }, &Point { x: 0.0, y: 0.0 });
+        let of_18 = |x, y| at_release(18, || at(x, y));
+        // As 18.6 and 19 RC1 each answer it (28818, 28819, 2026-11-02).
+        assert_eq!(of_18(1e150, 1e150).unwrap(), 1.4142135623730951e150);
+        assert_eq!(at(1e150, 1e150).unwrap(), 1.414213562373095e150);
+        assert_eq!(at_release(19, || at(1e150, 1e150)).unwrap(), 1.414213562373095e150);
+        assert_eq!(of_18(3.0, 4.0).unwrap(), 5.0);
+        assert_eq!(of_18(f64::INFINITY, f64::NAN).unwrap(), f64::INFINITY);
+        assert!(of_18(f64::NAN, 1.0).unwrap().is_nan());
+        assert_eq!(of_18(1e308, 1e308).unwrap(), 1.4142135623730951e308);
+        assert!(of_18(1.7e308, 1.7e308).unwrap_err().to_string().contains("overflow"));
+        assert!(at(1.7e308, 1.7e308).unwrap().is_infinite());
+        // Past the call, as it was.
+        assert_eq!(at(1e150, 1e150).unwrap(), 1.414213562373095e150);
+    }
+
+    /// Boxes of the coordinates given, a coordinate each from the list, high above low unless a NaN.
+    fn box_of(v: [f64; 4]) -> GeoBox {
+        GeoBox {
+            high: Point {
+                x: v[0].max(v[2]),
+                y: v[1].max(v[3]),
+            },
+            low: Point {
+                x: v[0].min(v[2]),
+                y: v[1].min(v[3]),
+            },
+        }
+    }
+
+    #[test]
+    fn a_block_s_leaves_never_rule_out_a_box_an_operator_keeps() {
+        // PostgreSQL's fuzzy comparisons are held at their edge: a walk of coordinates either side of
+        // EPSILON, and past the ends, on blocks of two boxes and every operator.
+        let near = [
+            -1.0,
+            -EPSILON,
+            -EPSILON / 2.0,
+            0.0,
+            EPSILON / 2.0,
+            EPSILON,
+            1.0,
+        ];
+        let far = [f64::NEG_INFINITY, f64::INFINITY, 1e300, f64::NAN];
+        let all: Vec<f64> = near.iter().chain(&far).copied().collect();
+        // A seeded walk of the boxes: every quadruple would ask too many pairs.
+        let mut at = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            at ^= at << 13;
+            at ^= at >> 7;
+            at ^= at << 17;
+            all[(at % all.len() as u64) as usize]
+        };
+        let keep = |raw: [f64; 4]| -> GeoBox {
+            // A NaN stays where it is written, as box_in leaves it.
+            if raw.iter().any(|x| x.is_nan()) {
+                GeoBox {
+                    high: Point {
+                        x: raw[0],
+                        y: raw[1],
+                    },
+                    low: Point {
+                        x: raw[2],
+                        y: raw[3],
+                    },
+                }
+            } else {
+                box_of(raw)
+            }
+        };
+        let mut kept = 0u64;
+        for _ in 0..200_000 {
+            let mut draw = || keep([next(), next(), next(), next()]);
+            let (a, b, q) = (draw(), draw(), draw());
+            let of = |f: fn(&GeoBox) -> f64| {
+                let key = |x: f64| crate::scalars::float8_key(x.to_bits());
+                let (x, y) = (f(&a), f(&b));
+                let least = if key(x) <= key(y) { x } else { y };
+                let greatest = if key(x) >= key(y) { x } else { y };
+                (least, greatest)
+            };
+            let leaves = [
+                of(|b| b.high.x),
+                of(|b| b.high.y),
+                of(|b| b.low.x),
+                of(|b| b.low.y),
+            ];
+            for op in [
+                "<<", "&<", "&&", "&>", ">>", "~=", "@>", "<@", "&<|", "<<|", "|>>", "|&>",
+            ] {
+                for row in [&a, &b] {
+                    let held = geo_binary(op, &Geo::Box(row.clone()), &Geo::Box(q.clone()));
+                    if matches!(held, Some(Ok(GeoValue::Bool(true)))) {
+                        kept += 1;
+                        assert!(
+                            box_may_hold(op, leaves, &q),
+                            "{op}: {row:?} against {q:?} ruled out by {leaves:?}"
+                        );
+                    }
+                }
+            }
+            let p = Point {
+                x: q.high.x,
+                y: q.low.y,
+            };
+            for row in [&a, &b] {
+                if box_contain_point(row, &p) {
+                    assert!(box_may_hold_point(leaves, &p), "{row:?} {p:?}");
+                }
+            }
+        }
+        // A walk that kept nothing would hold nothing.
+        assert!(kept > 100_000, "{kept}");
+    }
 
     /// What PostgreSQL 19 answered, one question a line, tab separated: `in`, a type and a text
     /// read as it; `un`, a prefix operator, a type and a text; `cast`, a type, a text and the type

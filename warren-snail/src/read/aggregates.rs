@@ -50,6 +50,8 @@ pub(super) struct Direction {
     pub desc: bool,
     pub nulls_first: bool,
     pub under: Option<Casing>,
+    /// Whether it compares strings by their bytes, whatever their collation.
+    pub bytes: bool,
 }
 
 /// One aggregate past those the types carry, as it folds.
@@ -101,6 +103,12 @@ pub(super) enum Agg {
         rows: Vec<Vec<Value>>,
         by: Vec<Direction>,
         direct: Option<Vec<Value>>,
+    },
+    /// An aggregate a caller handed the snail: its form, and each row given it so far, its arguments
+    /// in the types its signature names, in the order they came.
+    Handed {
+        form: std::rc::Rc<super::handed::Function>,
+        rows: Vec<Vec<Value>>,
     },
 }
 
@@ -168,9 +176,21 @@ impl Agg {
         })
     }
 
+    /// Whether it keeps the rows it is given until its group ends.
+    pub(super) fn keeps_rows(&self) -> bool {
+        matches!(
+            self,
+            Agg::Collect { .. }
+                | Agg::Json(_)
+                | Agg::Handed { .. }
+                | Agg::Sorted { .. }
+                | Agg::RangeUnion(_)
+        )
+    }
+
     /// Whether it folds a NULL in as a value, as array_agg does.
     pub(super) fn keeps_nulls(&self) -> bool {
-        matches!(self, Agg::Collect { .. } | Agg::Json(_))
+        matches!(self, Agg::Collect { .. } | Agg::Json(_)) || matches!(self, Agg::Handed { .. })
     }
 
     /// Its direct arguments, the first time they are given.
@@ -183,9 +203,13 @@ impl Agg {
     /// Folds in one row's arguments, each compared under the collation `under` gives it.
     pub(super) fn add(&mut self, args: &[Value], under: &[Option<Casing>]) -> Result<()> {
         match self {
+            Agg::Handed { form, rows } => {
+                rows.push(super::handed::fold_row(form, args)?);
+                return Ok(());
+            }
             Agg::Sorted { of, rows, by, .. } => {
                 for (d, u) in by.iter_mut().zip(under) {
-                    d.under = *u;
+                    d.under = u.filter(|_| !d.bytes);
                 }
                 // The ordered-set aggregates pass over NULL; a hypothetical set sorts them too.
                 let hypothetical = !matches!(
@@ -312,7 +336,8 @@ impl Agg {
             | Agg::Sorted { .. }
             | Agg::Concat(_)
             | Agg::Collect { .. }
-            | Agg::Json(_) => {
+            | Agg::Json(_)
+            | Agg::Handed { .. } => {
                 unreachable!()
             }
         }
@@ -322,6 +347,7 @@ impl Agg {
     /// Its answer over the rows folded.
     pub(super) fn value(&self) -> Result<Value> {
         Ok(match self {
+            Agg::Handed { form, rows } => super::handed::folded(form, rows)?,
             Agg::Spread {
                 n,
                 sum,
@@ -927,6 +953,13 @@ fn collected(ty: Option<ColumnType>, arrays: bool, values: &[Value]) -> Result<V
                 Value::Composed(_, c) => stacked.push(&c.item)?,
                 _ => stacked.push(&crate::composed::Item::Null)?,
             }
+        }
+        // array_agg's result is of its argument's type, and two dimensions make no vector.
+        if crate::composed::is_vector(ty) {
+            return Err(Error::new(format!(
+                "array is not a valid {}",
+                ty.pg_name()
+            )));
         }
         return Ok(super::pipeline::composed(ty, stacked.finish()?));
     }

@@ -5,17 +5,60 @@
 use crate::catalog::{ColumnType, Method};
 use crate::composed::Composed;
 use crate::geo::GeoKind;
-use crate::textual::Textual;
+use crate::textual::{Internal, Textual};
+use crate::error::NO_OPERATOR;
 use crate::{Error, Result};
 
 /// Whether the snail holds an index of the method with a key of the operator class: a B-tree and a
-/// hash on any; a GiST or an SP-GiST on a range, a multirange, an inet, or text.
+/// hash and a BRIN on any; a GiST or an SP-GiST on a range, a multirange, an inet, text, or a shape on
+/// the plane; a key held as an element strand.
 pub fn held(method: Method, opclass: &str) -> bool {
     match method {
-        Method::Btree | Method::Hash => true,
-        Method::Gist => matches!(opclass, "range_ops" | "multirange_ops" | "inet_ops"),
-        Method::Spgist => matches!(opclass, "range_ops" | "inet_ops" | "text_ops"),
+        Method::Btree | Method::Hash | Method::Brin => true,
+        _ if holds_elements(method, opclass) => true,
+        Method::Gist => matches!(
+            opclass,
+            "range_ops"
+                | "multirange_ops"
+                | "inet_ops"
+                | "point_ops"
+                | "box_ops"
+                | "circle_ops"
+                | "poly_ops"
+        ),
+        Method::Spgist => matches!(
+            opclass,
+            "range_ops"
+                | "inet_ops"
+                | "text_ops"
+                | "quad_point_ops"
+                | "kd_point_ops"
+                | "box_ops"
+                | "poly_ops"
+        ),
         _ => false,
+    }
+}
+
+/// Whether a key of the operator class is held as an element strand: a GIN index's, and a GiST
+/// index's on a tsvector or a tsquery.
+pub fn holds_elements(method: Method, opclass: &str) -> bool {
+    method == Method::Gin
+        || (method == Method::Gist && matches!(opclass, "tsvector_ops" | "tsquery_ops"))
+}
+
+/// Why a GIN index on an array refuses its elements' type: it has no B-tree to order them.
+pub fn elements_refused(method: Method, opclass: &str, ty: ColumnType) -> Option<Error> {
+    match composed(ty) {
+        Some(Composed::Array { element, .. })
+            if method == Method::Gin && opclass == "array_ops" && !element.ordered() =>
+        {
+            Some(Error::new(format!(
+                "could not identify a comparison function for type {}",
+                bare_name(*element)
+            )))
+        }
+        _ => None,
     }
 }
 
@@ -35,14 +78,23 @@ fn is_multirange(ty: ColumnType) -> bool {
 }
 
 fn is_array(ty: ColumnType) -> bool {
-    matches!(composed(ty), Some(Composed::Array { .. }))
+    matches!(
+        composed(ty),
+        Some(Composed::Array { .. } | Composed::Vector { .. })
+    )
 }
 
-fn is_inet(ty: ColumnType) -> bool {
+pub(crate) fn is_inet(ty: ColumnType) -> bool {
     matches!(
         ty,
         ColumnType::Textual(Textual::Inet) | ColumnType::Textual(Textual::Cidr)
     )
+}
+
+/// Whether a key takes text's operator classes: text, and pg_node_tree, which PostgreSQL's catalog casts
+/// to text as its bytes.
+pub(crate) fn read_as_text(ty: ColumnType) -> bool {
+    ty.is_text() || ty == ColumnType::Internal(Internal::NodeTree)
 }
 
 fn geo(ty: ColumnType, kind: GeoKind) -> bool {
@@ -76,7 +128,7 @@ const SPGIST: [Class; 7] = [
     ("poly_ops", true, |t| geo(t, GeoKind::Polygon)),
     ("quad_point_ops", true, |t| geo(t, GeoKind::Point)),
     ("range_ops", true, is_range),
-    ("text_ops", true, |t| t.is_text()),
+    ("text_ops", true, read_as_text),
 ];
 
 const GIN: [Class; 4] = [
@@ -94,9 +146,9 @@ const GIN: [Class; 4] = [
 
 /// The hash operator classes besides each type's default: the pattern ones, varchar's, cidr's.
 const HASH_NAMED: [(&str, fn(ColumnType) -> bool); 5] = [
-    ("text_pattern_ops", |t| t.is_text()),
-    ("varchar_ops", |t| t.is_text()),
-    ("varchar_pattern_ops", |t| t.is_text()),
+    ("text_pattern_ops", read_as_text),
+    ("varchar_ops", read_as_text),
+    ("varchar_pattern_ops", read_as_text),
     ("bpchar_pattern_ops", |t| matches!(t, ColumnType::Bpchar(_))),
     ("cidr_ops", is_inet),
 ];
@@ -183,7 +235,10 @@ fn brin_prefix(ty: ColumnType) -> Option<&'static str> {
         ColumnType::Bit(_) => "bit",
         ColumnType::Varbit(_) => "varbit",
         ColumnType::Bpchar(_) => "bpchar",
-        ColumnType::Bytes => "bytea",
+        ColumnType::Bytes
+        | ColumnType::Internal(Internal::Ndistinct | Internal::Dependencies | Internal::McvList) => {
+            "bytea"
+        }
         ColumnType::Char => "char",
         ColumnType::Date => "date",
         ColumnType::Float4 => "float4",
@@ -199,7 +254,7 @@ fn brin_prefix(ty: ColumnType) -> Option<&'static str> {
         ColumnType::Numeric { .. } | ColumnType::NumericText(_) => "numeric",
         ColumnType::Oid | ColumnType::Reg(..) => "oid",
         ColumnType::PgLsn => "pg_lsn",
-        ColumnType::Text(_) => "text",
+        t if read_as_text(t) => "text",
         ColumnType::Tid => "tid",
         ColumnType::Time(_) => "time",
         ColumnType::Timestamp(_) => "timestamp",
@@ -252,8 +307,9 @@ fn brin(ty: ColumnType, named: Option<&str>) -> (bool, bool, Option<String>) {
 }
 
 /// The operator class a key of type `ty` takes in an index of `method`, other than the B-tree, as
-/// PostgreSQL's `ResolveOpClass` resolves it: the one named, or the type's default.
-pub fn opclass(method: Method, ty: ColumnType, named: Option<&str>) -> Result<String> {
+/// PostgreSQL's `ResolveOpClass` resolves it under `release`: the one named, or the type's default.
+/// GiST's `inet_ops` is inet's default from 19 on.
+pub fn opclass(method: Method, ty: ColumnType, named: Option<&str>, release: u8) -> Result<String> {
     let am = method.name();
     let (exists, takes, default) = match method {
         Method::Hash => {
@@ -277,7 +333,9 @@ pub fn opclass(method: Method, ty: ColumnType, named: Option<&str>) -> Result<St
             let takes = named.is_none_or(|n| classes.iter().any(|c| c.0 == n && (c.2)(ty)));
             let default = classes
                 .iter()
-                .find(|c| c.1 && (c.2)(ty))
+                .find(|c| {
+                    c.1 && (c.2)(ty) && !(method == Method::Gist && c.0 == "inet_ops" && release < 19)
+                })
                 .map(|c| c.0.to_string());
             (exists, takes, default)
         }
@@ -310,12 +368,16 @@ enum Param {
     Buffering,
 }
 
-/// A value as written in a parameter list: unquoted, its doubled quotes made one.
+/// A value as written in a parameter list: unquoted, its doubled quotes made one, a sign against its
+/// number.
 fn unquoted(v: &str) -> String {
     let v = v.trim();
     match v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
         Some(x) => x.replace("''", "'"),
-        None => v.to_string(),
+        None => match v.strip_prefix('-') {
+            Some(n) => format!("-{}", n.trim_start()),
+            None => v.to_string(),
+        },
     }
 }
 
@@ -431,6 +493,14 @@ pub fn opclass_params(method: Method, opclass: &str, written: &str) -> Result<()
     Ok(())
 }
 
+/// A parameter's value in an operator class's parameters as written, unquoted.
+pub(crate) fn opclass_param(written: &str, name: &str) -> Option<String> {
+    written.split(',').find_map(|p| {
+        let (n, v) = p.split_once('=')?;
+        (n.trim().eq_ignore_ascii_case(name)).then(|| unquoted(v))
+    })
+}
+
 /// A type as PostgreSQL's `format_type_be` names it in a refusal: without its modifier.
 pub(crate) fn bare_name(ty: ColumnType) -> String {
     match ty {
@@ -454,6 +524,9 @@ pub(crate) fn bare_name(ty: ColumnType) -> String {
 /// Whether an EXCLUDE's element may name an operator, as PostgreSQL's `ComputeIndexAttrs` asks:
 /// commutative, and of the element's operator class's family.
 pub fn exclusion_operator(method: Method, opclass: &str, ty: ColumnType, op: &str) -> Result<()> {
+    if crate::plane::on_plane(ty) {
+        return crate::plane::exclusion_operator(opclass, ty, op);
+    }
     let members: &[&str] = match (method, opclass) {
         (Method::Btree | Method::Hash, _) => &["="],
         (_, "range_ops" | "multirange_ops") => &["&&", "=", "-|-"],
@@ -469,6 +542,9 @@ pub fn exclusion_operator(method: Method, opclass: &str, ty: ColumnType, op: &st
     } else {
         bare_name(ty)
     };
+    if op == "@@" && matches!(opclass, "tsvector_ops" | "tsquery_ops") {
+        return Err(Error::new(format!("operator does not exist: {t} @@ {t}{NO_OPERATOR}")));
+    }
     if !["=", "<>", "&&", "-|-", "~="].contains(&op) {
         return Err(Error::new(format!(
             "operator {op}({t},{t}) is not commutative"
@@ -477,7 +553,7 @@ pub fn exclusion_operator(method: Method, opclass: &str, ty: ColumnType, op: &st
     if !members.contains(&op) {
         let family = match opclass {
             "int2_ops" | "int4_ops" | "int8_ops" => "integer_ops",
-            "inet_ops" => "network_ops",
+            "inet_ops" | "cidr_ops" => "network_ops",
             o => o,
         };
         return Err(Error::new(format!(

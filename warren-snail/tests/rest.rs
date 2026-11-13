@@ -13,7 +13,7 @@ use warren_snail::read::Snail;
 use warren_snail::write::Rows;
 use weather::{tmp, write};
 
-const DDL: &str = "CREATE TYPE s.mood AS ENUM ('sad', 'ok', 'happy'); \
+const DDL: &str = "CREATE SCHEMA s; CREATE TYPE s.mood AS ENUM ('sad', 'ok', 'happy'); \
     CREATE TABLE s.t (id integer NOT NULL, p point, q point, b box, c circle, pa path, sg lseg, \
     i inet, ci cidr, m macaddr, m8 macaddr8, a bit varying, bb bit varying, e s.mood, u uuid, \
     sn pg_snapshot, t tid, o oid, n integer, PRIMARY KEY (id));";
@@ -337,15 +337,16 @@ fn the_rest_and_the_forms_a_call_resolves_to() {
 
 #[test]
 fn a_setting_the_snail_does_not_hold_fixed_is_refused_by_name() {
-    // PostgreSQL answers each: work_mem's value, NULL for a missing one, the server's default.
+    // work_mem changes no answer, so it is read at PostgreSQL's boot value; a setting missing, where
+    // that is asked for, is NULL; TimeZone reset is UTC, where a session begins, and a named zone is
+    // read only under the feature zones, on by default: a build without it refuses one by name.
     let mut snail = snail("rest-refused");
-    for expr in [
-        "current_setting('work_mem')",
-        "current_setting('no_such', true)",
-        "set_config('TimeZone', NULL, false)",
-        "set_config('TimeZone', 'Europe/Lisbon', false)",
-    ] {
-        let got = answer(&mut snail, expr, 1);
-        assert!(got.contains("the snail answers under"), "{expr}: {got}");
+    assert_eq!(answer(&mut snail, "current_setting('work_mem')", 1), "4MB");
+    assert_eq!(answer(&mut snail, "current_setting('no_such', true)", 1), "NULL");
+    assert_eq!(answer(&mut snail, "set_config('TimeZone', NULL, false)", 1), "UTC");
+    #[cfg(not(feature = "zones"))]
+    {
+        let got = answer(&mut snail, "set_config('TimeZone', 'Europe/Lisbon', false)", 1);
+        assert!(got.contains("read only under the feature zones"), "{got}");
     }
 }

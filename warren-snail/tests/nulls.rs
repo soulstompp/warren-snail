@@ -27,7 +27,7 @@ fn s_of(a: i64) -> Option<String> {
     })
 }
 
-const DDL: &str = "CREATE TABLE s.t (a bigint NOT NULL, b integer, s text, PRIMARY KEY (a));
+const DDL: &str = "CREATE SCHEMA s; CREATE TABLE s.t (a bigint NOT NULL, b integer, s text, PRIMARY KEY (a));
 CREATE INDEX t_b ON s.t (b, a);
 CREATE INDEX t_bf ON s.t (b NULLS FIRST, a);
 CREATE INDEX t_s ON s.t (s, a);
@@ -354,7 +354,7 @@ fn an_answer_is_ordered_with_its_nulls_where_order_by_puts_them() {
     }
 }
 
-const TABLE: &str = "CREATE TABLE s.t (a bigint NOT NULL, b integer, s text, PRIMARY KEY (a));";
+const TABLE: &str = "CREATE SCHEMA s; CREATE TABLE s.t (a bigint NOT NULL, b integer, s text, PRIMARY KEY (a));";
 
 #[test]
 fn a_unique_index_takes_any_number_of_nulls_unless_they_are_not_distinct() {
@@ -378,7 +378,8 @@ fn a_unique_index_takes_any_number_of_nulls_unless_they_are_not_distinct() {
     .to_string();
     // Where b repeats and s is NULL, or both are NULL, the keys are one.
     assert!(
-        e.contains("two rows share the value [") && e.contains("NULL] of t_u, which is unique"),
+        e.contains("duplicate key value violates unique constraint \"t_u\": Key (b, s)=(")
+            && e.contains(", null) already exists."),
         "{e}"
     );
 }
@@ -422,7 +423,10 @@ fn a_statement_puts_a_null_beside_a_null_under_a_unique_index_unless_they_are_no
         .err()
         .unwrap()
         .to_string();
-    assert!(e.contains("two rows share the value [NULL] of t_u"), "{e}");
+    assert!(
+        e.contains("duplicate key value violates unique constraint \"t_u\": Key (b)=(null) already exists."),
+        "{e}"
+    );
     w.execute("INSERT INTO s.t (a, b, s) VALUES (2, 2, NULL)")
         .unwrap();
 }
@@ -487,7 +491,7 @@ fn a_null_on_a_level_is_inserted_updated_and_deleted_as_any_value_is() {
 fn a_join_kept_to_keys_finds_every_row_beside_a_level_s_nulls() {
     // c's pid is NULL on every eightieth row: on c_p its NULLs are too few to fill a page, so they
     // join the last block of values, and the keys at the end are found among them.
-    let ddl = "CREATE TABLE s.p (id bigint NOT NULL, PRIMARY KEY (id));
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.p (id bigint NOT NULL, PRIMARY KEY (id));
 CREATE TABLE s.c (id bigint NOT NULL, pid bigint, PRIMARY KEY (id));
 CREATE INDEX c_p ON s.c (pid, id);";
     let pid = |id: i64| (id % 80 != 0).then_some(id / 4);
@@ -552,60 +556,13 @@ CREATE INDEX c_p ON s.c (pid, id);";
     }
 }
 
-#[test]
-fn formats_seven_and_eight_refuse_a_null_on_a_level_by_name() {
-    let catalog = Catalog::parse(DDL).unwrap();
-    for name in ["seven", "eight"] {
-        let path = tmp(&format!("null-format-{name}.snail"));
-        let make = |rows: Rows| {
-            let tables = [("s.t".to_string(), rows)];
-            if name == "seven" {
-                warren_snail::write::write_format_seven(&path, &catalog, &tables, weather::span())
-            } else {
-                warren_snail::write::write_format_eight(&path, &catalog, &tables, weather::span())
-            }
-        };
-        let e = make(rows(64)).err().unwrap().to_string();
-        assert!(
-            e.contains("s.t: a level of t_b holds NULL, which a snail of format")
-                && e.contains("`out`"),
-            "{e}"
-        );
-        // A nullable level holding no NULL is written, and a statement putting a NULL on it is
-        // refused.
-        let full = Rows {
-            columns: vec![
-                Values::Int((0..64).map(Some).collect()),
-                Values::Int((0..64).map(Some).collect()),
-                Values::Text((0..64).map(|a| Some(a.to_string())).collect()),
-            ],
-        };
-        make(full).unwrap();
-        #[cfg(feature = "standalone")]
-        {
-            let mut w = Snail::open_writing(&path).unwrap();
-            let e = w
-                .execute("INSERT INTO s.t (a, b, s) VALUES (64, NULL, 'x')")
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(
-                e.contains("a level of t_b holds NULL, which a snail of format"),
-                "{e}"
-            );
-            w.execute("INSERT INTO s.t (a, b, s) VALUES (64, 64, 'x')")
-                .unwrap();
-        }
-    }
-}
-
 /// A table ordered on a unique index of a nullable key, `k`: 2, NULL, 1 and 3.
 fn window_snail(name: &str, index: &str) -> std::path::PathBuf {
     let path = tmp(&format!("{name}.snail"));
     write(
         &path,
         &Catalog::parse(&format!(
-            "CREATE TABLE s.w (k bigint, v bigint NOT NULL);
+            "CREATE SCHEMA s; CREATE TABLE s.w (k bigint, v bigint NOT NULL);
              CREATE UNIQUE INDEX w_k ON s.w {index};
              ALTER TABLE s.w CLUSTER ON w_k;"
         ))
@@ -641,11 +598,21 @@ fn counted_along(s: &mut Snail, nulls: &str) -> Result<Vec<Counted>, String> {
 fn a_window_is_read_along_an_order_only_where_every_row_is_its_own_peer() {
     // A window folds its rows one at a time along the table's order, each its own peer. Two NULL
     // keys are peers where the order takes them as distinct, and NULLs first are not where the
-    // window's ascending order puts them.
-    let taken = |s: &mut Snail| counted_along(s, "");
+    // window's ascending order puts them: there the window reads the rows whole, sorted on its own
+    // order, and counts the same.
+    let sorted = |mut v: Vec<Counted>| {
+        v.sort();
+        v
+    };
+    let last = [
+        (None, Some(4)),
+        (Some(1), Some(1)),
+        (Some(2), Some(2)),
+        (Some(3), Some(3)),
+    ];
     let mut s = Snail::open(&window_snail("null-window", "(k) NULLS NOT DISTINCT")).unwrap();
     assert_eq!(
-        taken(&mut s).unwrap(),
+        counted_along(&mut s, "").unwrap(),
         [
             (Some(1), Some(1)),
             (Some(2), Some(2)),
@@ -653,13 +620,18 @@ fn a_window_is_read_along_an_order_only_where_every_row_is_its_own_peer() {
             (None, Some(4))
         ]
     );
-    let e = counted_along(&mut s, " NULLS FIRST").err().unwrap();
-    assert!(e.contains("a window is read only along"), "{e}");
+    assert_eq!(
+        sorted(counted_along(&mut s, " NULLS FIRST").unwrap()),
+        [
+            (None, Some(1)),
+            (Some(1), Some(2)),
+            (Some(2), Some(3)),
+            (Some(3), Some(4))
+        ]
+    );
     for index in ["(k)", "(k NULLS FIRST) NULLS NOT DISTINCT"] {
-        let e = taken(&mut Snail::open(&window_snail("null-window-refused", index)).unwrap())
-            .err()
-            .unwrap();
-        assert!(e.contains("a window is read only along"), "{index}: {e}");
+        let mut s = Snail::open(&window_snail("null-window-whole", index)).unwrap();
+        assert_eq!(sorted(counted_along(&mut s, "").unwrap()), last, "{index}");
     }
 }
 
@@ -696,7 +668,7 @@ fn a_statement_that_waited_finds_its_rows_again_by_a_key_that_holds_no_null() {
     write(
         &path,
         &Catalog::parse(
-            "CREATE TABLE s.k (k bigint, v bigint NOT NULL, id bigint NOT NULL);
+            "CREATE SCHEMA s; CREATE TABLE s.k (k bigint, v bigint NOT NULL, id bigint NOT NULL);
              CREATE UNIQUE INDEX k_k ON s.k (k);
              ALTER TABLE s.k CLUSTER ON k_k;",
         )
@@ -744,7 +716,7 @@ fn a_level_s_null_run_is_no_place_of_it_for_the_counting_unit() {
     write(
         &path,
         &Catalog::parse(
-            "CREATE TABLE s.t (a bigint NOT NULL, b integer, PRIMARY KEY (a));
+            "CREATE SCHEMA s; CREATE TABLE s.t (a bigint NOT NULL, b integer, PRIMARY KEY (a));
              CREATE INDEX t_b1 ON s.t (b);",
         )
         .unwrap(),
@@ -779,7 +751,7 @@ fn a_text_level_whose_first_rows_are_null_takes_text_after_them() {
     write(
         &path,
         &Catalog::parse(
-            "CREATE TABLE s.b (id integer NOT NULL, k text, PRIMARY KEY (id)); CREATE INDEX b_k ON s.b (k);",
+            "CREATE SCHEMA s; CREATE TABLE s.b (id integer NOT NULL, k text, PRIMARY KEY (id)); CREATE INDEX b_k ON s.b (k);",
         )
         .unwrap(),
         &[],

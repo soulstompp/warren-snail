@@ -483,7 +483,7 @@ close_pl(point,line)		type	an operator's, a cast's or an index's
 close_ps(point,lseg)		type	an operator's, a cast's or an index's
 close_sb(lseg,box)		type	an operator's, a cast's or an index's
 close_sl(lseg,line)	14	type	an operator's, a cast's or an index's
-col_description(oid,integer)		server	the server's catalog
+col_description(oid,integer)		type	the file's catalog
 concat("any")		type	strings and formatting
 concat_ws(text,"any")		type	strings and formatting
 convert(bytea,name,name)		type	strings and formatting
@@ -1631,8 +1631,8 @@ numnode(tsquery)		type	text search
 numrange(numeric,numeric)		type	ranges and multiranges
 numrange(numeric,numeric,text)		type	ranges and multiranges
 numrange_subdiff(numeric,numeric)		type	ranges and multiranges
-obj_description(oid)		server	the server's catalog
-obj_description(oid,name)		server	the server's catalog
+obj_description(oid)		type	the file's catalog
+obj_description(oid,name)		type	the file's catalog
 octet_length(bit)		type	bit strings
 octet_length(bytea)		type	strings and formatting
 octet_length(character)		type	strings and formatting
@@ -1739,7 +1739,7 @@ pg_collation_actual_version(oid)		server	the server's catalog
 pg_collation_for("any")		type	collations
 pg_collation_is_visible(oid)		server	the server's catalog
 pg_column_compression("any")		server	statistics and sizes
-pg_column_is_updatable(regclass,smallint,boolean)		server	the server's catalog
+pg_column_is_updatable(regclass,smallint,boolean)		type	the file's catalog
 pg_column_size("any")		server	statistics and sizes
 pg_column_toast_chunk_id("any")	17-19	server	statistics and sizes
 pg_conf_load_time()		server	the server itself
@@ -1788,24 +1788,24 @@ pg_export_snapshot()		server	sessions
 pg_extension_config_dump(regclass,text)		server	the server's catalog
 pg_extension_update_paths(name)		server	the server's catalog
 pg_filenode_relation(oid,oid)		server	files and logs
-pg_function_is_visible(oid)		server	the server's catalog
+pg_function_is_visible(oid)		type	the file's catalog
 pg_get_acl(oid,oid,integer)	18-19	server	roles and privileges
 pg_get_aios()	18-19	server	the server itself
 pg_get_backend_memory_contexts()		server	the server itself
 pg_get_catalog_foreign_keys()		server	the server's catalog
-pg_get_constraintdef(oid)		server	the server's catalog
-pg_get_constraintdef(oid,boolean)		server	the server's catalog
+pg_get_constraintdef(oid)		type	the file's catalog
+pg_get_constraintdef(oid,boolean)		type	the file's catalog
 pg_get_dsm_registry_allocations()	19	server	the server itself
-pg_get_expr(pg_node_tree,oid)		server	the server's catalog
-pg_get_expr(pg_node_tree,oid,boolean)		server	the server's catalog
-pg_get_function_arg_default(oid,integer)		server	the server's catalog
-pg_get_function_arguments(oid)		server	the server's catalog
-pg_get_function_identity_arguments(oid)		server	the server's catalog
-pg_get_function_result(oid)		server	the server's catalog
-pg_get_function_sqlbody(oid)		server	the server's catalog
-pg_get_functiondef(oid)		server	the server's catalog
-pg_get_indexdef(oid)		server	the server's catalog
-pg_get_indexdef(oid,integer,boolean)		server	the server's catalog
+pg_get_expr(pg_node_tree,oid)		type	the file's catalog
+pg_get_expr(pg_node_tree,oid,boolean)		type	the file's catalog
+pg_get_function_arg_default(oid,integer)		type	the file's catalog
+pg_get_function_arguments(oid)		type	the file's catalog
+pg_get_function_identity_arguments(oid)		type	the file's catalog
+pg_get_function_result(oid)		type	the file's catalog
+pg_get_function_sqlbody(oid)		type	the file's catalog
+pg_get_functiondef(oid)		type	the file's catalog
+pg_get_indexdef(oid)		type	the file's catalog
+pg_get_indexdef(oid,integer,boolean)		type	the file's catalog
 pg_get_keywords()		type	the rest
 pg_get_loaded_modules()	18-19	server	the server itself
 pg_get_multixact_members(xid)		server	locks
@@ -1819,8 +1819,8 @@ pg_get_publication_tables(text[])	16-19	server	WAL and replication
 pg_get_publication_tables(text[],oid)	19	server	WAL and replication
 pg_get_replica_identity_index(regclass)		server	the server's catalog
 pg_get_replication_slots()		server	WAL and replication
-pg_get_ruledef(oid)		server	the server's catalog
-pg_get_ruledef(oid,boolean)		server	the server's catalog
+pg_get_ruledef(oid)		type	the file's catalog
+pg_get_ruledef(oid,boolean)		type	the file's catalog
 pg_get_sequence_data(regclass)	18-19	server	the server's catalog
 pg_get_serial_sequence(text,text)		type	sequences
 pg_get_shmem_allocations()		server	the server itself
@@ -1828,14 +1828,14 @@ pg_get_shmem_allocations_numa()	18-19	server	the server itself
 pg_get_statisticsobjdef(oid)		server	the server's catalog
 pg_get_statisticsobjdef_columns(oid)		server	the server's catalog
 pg_get_statisticsobjdef_expressions(oid)		server	the server's catalog
-pg_get_triggerdef(oid)		server	the server's catalog
-pg_get_triggerdef(oid,boolean)		server	the server's catalog
+pg_get_triggerdef(oid)		type	the file's catalog
+pg_get_triggerdef(oid,boolean)		type	the file's catalog
 pg_get_userbyid(oid)		server	roles and privileges
-pg_get_viewdef(oid)		server	the server's catalog
-pg_get_viewdef(oid,boolean)		server	the server's catalog
-pg_get_viewdef(oid,integer)		server	the server's catalog
-pg_get_viewdef(text)		server	the server's catalog
-pg_get_viewdef(text,boolean)		server	the server's catalog
+pg_get_viewdef(oid)		type	the file's catalog
+pg_get_viewdef(oid,boolean)		type	the file's catalog
+pg_get_viewdef(oid,integer)		type	the file's catalog
+pg_get_viewdef(text)		type	the file's catalog
+pg_get_viewdef(text,boolean)		type	the file's catalog
 pg_get_wait_events()	17-19	server	the server itself
 pg_get_wal_replay_pause_state()		server	WAL and replication
 pg_get_wal_resource_managers()	15-19	server	WAL and replication
@@ -1932,7 +1932,7 @@ pg_partition_ancestors(regclass)		server	the server's catalog
 pg_partition_root(regclass)		server	the server's catalog
 pg_partition_tree(regclass)		server	the server's catalog
 pg_postmaster_start_time()		server	the server itself
-pg_prepared_statement()		server	sessions
+pg_prepared_statement()		type	prepared statements
 pg_prepared_xact()		server	sessions
 pg_promote(boolean,integer)		server	WAL and replication
 pg_read_binary_file(text)		server	files and logs
@@ -1947,7 +1947,7 @@ pg_read_file_old(text,bigint,bigint)	14-16	server	files and logs
 pg_relation_filenode(regclass)		server	files and logs
 pg_relation_filepath(regclass)		server	files and logs
 pg_relation_is_publishable(regclass)		server	WAL and replication
-pg_relation_is_updatable(regclass,boolean)		server	the server's catalog
+pg_relation_is_updatable(regclass,boolean)		type	the file's catalog
 pg_relation_size(regclass)		server	statistics and sizes
 pg_relation_size(regclass,text)		server	statistics and sizes
 pg_reload_conf()		server	files and logs
@@ -1970,7 +1970,7 @@ pg_restore_relation_stats("any")	18-19	server	statistics and sizes
 pg_rotate_logfile()		server	files and logs
 pg_rotate_logfile_old()	14-16	server	files and logs
 pg_safe_snapshot_blocking_pids(integer)		server	locks
-pg_sequence_last_value(regclass)		server	the server's catalog
+pg_sequence_last_value(regclass)		type	sequences
 pg_sequence_parameters(oid)		server	the server's catalog
 pg_settings_get_flags(text)	15-19	server	the server itself
 pg_show_all_file_settings()		server	files and logs
@@ -2142,7 +2142,7 @@ pg_stop_backup(boolean,boolean)	14	server	WAL and replication
 pg_stop_making_pinned_objects()	15-19	server	the server's catalog
 pg_switch_wal()		server	WAL and replication
 pg_sync_replication_slots()	17-19	server	WAL and replication
-pg_table_is_visible(oid)		server	the server's catalog
+pg_table_is_visible(oid)		type	the file's catalog
 pg_table_size(regclass)		server	statistics and sizes
 pg_tablespace_databases(oid)		server	other databases
 pg_tablespace_location(oid)		server	files and logs
@@ -2167,7 +2167,7 @@ pg_ts_config_is_visible(oid)		server	the server's catalog
 pg_ts_dict_is_visible(oid)		server	the server's catalog
 pg_ts_parser_is_visible(oid)		server	the server's catalog
 pg_ts_template_is_visible(oid)		server	the server's catalog
-pg_type_is_visible(oid)		server	the server's catalog
+pg_type_is_visible(oid)		type	the file's catalog
 pg_typeof("any")		type	the rest
 pg_visible_in_snapshot(xid8,pg_snapshot)		type	the rest
 pg_wal_lsn_diff(pg_lsn,pg_lsn)		type	numbers

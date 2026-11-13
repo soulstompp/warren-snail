@@ -229,21 +229,43 @@ pub fn column_byte_key(column: &crate::catalog::Column, key: &[u8]) -> KeyValue 
 }
 
 /// The sublevels a level of a string type, bytea or a bit string is cut on so that a value keyed
-/// by `key` lies whole on them, at least `had`: one more than its bytes, or than a bit varying's
-/// bits; `BYTES_LEVEL` beside them for a level keyed by bytes, as `had` says of a string under a
-/// library collation.
+/// by `key` lies whole on them, at least `had`: one more than its bits, a bit a rung, or than a bit
+/// varying's bits; a composed value's on its structure, its key written as hex. `BYTES_LEVEL`
+/// beside them for a level keyed by bytes, as `had` says of a string under a library collation,
+/// and `BITS_LEVEL` where `had` holds it.
 pub fn rungs_for(ty: ColumnType, key: &[u8], had: u32) -> u32 {
+    use crate::directory::{BITS_LEVEL, BYTES_LEVEL};
     let n = match ty {
         ColumnType::Bit(n) => n,
         ColumnType::Varbit(_) => crate::strings::bits_of_key(key).0 + 1,
-        _ => key.len() as u32 + 1,
+        ColumnType::Composed(r) if crate::composed::is_nested(r) => {
+            crate::composed::structure_rungs(ty, &|i| hex_byte(key, i)) as u32 + 1
+        }
+        _ => 8 * key.len() as u32 + 1,
     };
-    let n = n.max(had & !crate::directory::BYTES_LEVEL);
-    if ty.keyed_by_bytes() || had & crate::directory::BYTES_LEVEL != 0 {
-        n | crate::directory::BYTES_LEVEL
+    let n = n.max(had & !(BYTES_LEVEL | BITS_LEVEL)) | (had & BITS_LEVEL);
+    if ty.keyed_by_bytes() || had & BYTES_LEVEL != 0 {
+        n | BYTES_LEVEL
     } else {
         n
     }
+}
+
+/// Byte `i` of a key written as hex, two digits a byte.
+fn hex_byte(hex: &[u8], i: usize) -> Option<u8> {
+    let d = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    let h = hex.get(2 * i..2 * i + 2)?;
+    Some(d(h[0]) << 4 | d(h[1]))
+}
+
+/// The rungs a part of a composed value of type `ty` is cut on, as a level of the type is.
+pub fn part_rungs(ty: ColumnType) -> usize {
+    sublevel_count(Level::Column(0), ty, 0)
+}
+
+/// Rung `r` of a part of a composed value of type `ty` keyed `key`, as a level of the type is cut.
+pub fn part_rung(ty: ColumnType, key: &KeyValue, r: usize) -> i64 {
+    sublevel_of(Level::Column(0), ty, key, r)
 }
 
 /// The value a numeric level keys, from its column's value.
@@ -251,7 +273,57 @@ pub fn key(level: Level, value: i64) -> KeyValue {
     match level {
         Level::Column(_) => KeyValue::Int(value),
         Level::MonthUtc(_) => KeyValue::Int(month_utc(value)),
+        Level::Scaled(_, k) => KeyValue::Int(scaled_key(value, k)),
     }
+}
+
+/// The key of a double precision keyed `class` (`scalars::float8_key`) times 10 to the `k`, floored,
+/// as PostgreSQL's float8mul and floor compute it.
+pub fn scaled_key(class: i64, k: u32) -> i64 {
+    let f = float8_of_key(class);
+    crate::scalars::float8_key((f * 10f64.powi(k as i32)).floor().to_bits())
+}
+
+/// The double precision a class key (`scalars::float8_key`) stands for, `-0` as `0`.
+pub fn float8_of_key(class: i64) -> f64 {
+    if class == 0x7ff0_0000_0000_0001 {
+        return f64::NAN;
+    }
+    let s = if class >= 0 {
+        class
+    } else {
+        class ^ 0x7fff_ffff_ffff_ffff
+    };
+    f64::from_bits(s as u64)
+}
+
+/// Rung `r` of a count of `k` places' units keyed `class`: the whole unit (a degree) first, then each
+/// place's digit as two rungs, its half of the ten and its place in that half; an infinity a place at
+/// either end, NaN past the top.
+fn scaled_rung(class: i64, k: u32, r: usize) -> i64 {
+    let f = float8_of_key(class);
+    if !f.is_finite() {
+        let at = if f.is_nan() {
+            i64::MAX
+        } else if f > 0.0 {
+            i64::MAX - 1
+        } else {
+            i64::MIN + 1
+        };
+        return if r == 0 { at } else { 0 };
+    }
+    let n = f as i128;
+    let unit = 10i128.pow(k);
+    if r == 0 {
+        return n.div_euclid(unit) as i64;
+    }
+    let place = (r - 1) / 2;
+    let digit = (n.rem_euclid(unit) / 10i128.pow(k - 1 - place as u32)) % 10;
+    (if (r - 1) % 2 == 0 {
+        digit / 5
+    } else {
+        digit % 5
+    }) as i64
 }
 
 /// The value level `li` of an order keys, from its column's value: an infinite instant's month is
@@ -267,6 +339,7 @@ pub fn level_key(order: &Order, li: usize, value: i64) -> KeyValue {
 pub fn by_equality(level: Level, table: &Table) -> bool {
     match level {
         Level::MonthUtc(_) => true,
+        Level::Scaled(..) => true,
         Level::Column(c) => !matches!(
             table.columns[c].ty,
             ColumnType::Timestamptz
@@ -281,6 +354,7 @@ pub fn by_equality(level: Level, table: &Table) -> bool {
 fn sublevel_count(level: Level, ty: ColumnType, text_sublevels: u32) -> usize {
     match level {
         Level::MonthUtc(_) => 2,
+        Level::Scaled(_, k) => 1 + 2 * k as usize,
         Level::Column(_) => match ty {
             ColumnType::Int2 => 16,
             ColumnType::Int4
@@ -308,7 +382,7 @@ fn sublevel_count(level: Level, ty: ColumnType, text_sublevels: u32) -> usize {
             ColumnType::Timetz(_) => 5,
             ColumnType::Interval { .. } => 6,
             ColumnType::Boolean => 1,
-            ColumnType::Uuid => 128,
+            ColumnType::Uuid | ColumnType::Geometric(_) => 128,
             ColumnType::Bit(n) => n as usize,
             ColumnType::Text(_)
             | ColumnType::Bpchar(_)
@@ -317,12 +391,14 @@ fn sublevel_count(level: Level, ty: ColumnType, text_sublevels: u32) -> usize {
             | ColumnType::Bytes
             | ColumnType::Varbit(_)
             | ColumnType::Textual(_)
-            | ColumnType::Internal(_)
-            | ColumnType::Geometric(_) => {
-                (text_sublevels & !crate::directory::BYTES_LEVEL) as usize
+            | ColumnType::Internal(_) => {
+                (text_sublevels & !(crate::directory::BYTES_LEVEL | crate::directory::BITS_LEVEL))
+                    as usize
             }
             // An enum by its rank's bits; any other composed type by its key written as text.
-            ColumnType::Composed(r) if crate::composed::is_nested(r) => text_sublevels as usize,
+            ColumnType::Composed(r) if crate::composed::is_nested(r) => {
+                (text_sublevels & !crate::directory::BITS_LEVEL) as usize
+            }
             ColumnType::Composed(_) => 32,
         },
     }
@@ -338,8 +414,19 @@ fn decimal_digit(k: i128, r: usize) -> i64 {
 }
 
 fn sublevel_of(level: Level, ty: ColumnType, key: &KeyValue, r: usize) -> i64 {
+    let bit = |b: &[u8]| {
+        b.get(r / 8)
+            .map_or(-1, |&x| ((x >> (7 - r % 8)) & 1) as i64)
+    };
     match key {
-        KeyValue::Text(s) => return s.as_bytes().get(r).map_or(-1, |&b| b as i64),
+        KeyValue::Text(s) => {
+            return match ty {
+                ColumnType::Composed(t) if crate::composed::is_nested(t) => {
+                    crate::composed::structure_rung(ty, &|i| hex_byte(s.as_bytes(), i), r)
+                }
+                _ => bit(s.as_bytes()),
+            }
+        }
         KeyValue::Null { first: true } => return i64::MIN,
         KeyValue::Null { first: false } => return i64::MAX,
         KeyValue::Wide(k) if ty.is_numeric() => return decimal_digit(*k, r),
@@ -348,9 +435,9 @@ fn sublevel_of(level: Level, ty: ColumnType, key: &KeyValue, r: usize) -> i64 {
         }
         KeyValue::Wide(k) => return ((k.wrapping_sub(i128::MIN) as u128 >> (127 - r)) & 1) as i64,
         // A bit string is cut by its bits, each a place of three, an ended one first; bytea by its
-        // bytes, as text is.
+        // bytes' bits, as text is.
         KeyValue::Bytes(b) if ty.is_bits() => return crate::strings::bit_of_key(b, r),
-        KeyValue::Bytes(b) => return b.get(r).map_or(-1, |&x| x as i64),
+        KeyValue::Bytes(b) => return bit(b),
         KeyValue::Int(_) => {}
     }
     let key = key.int();
@@ -359,6 +446,7 @@ fn sublevel_of(level: Level, ty: ColumnType, key: &KeyValue, r: usize) -> i64 {
             0 => (key - 1) / 6,
             _ => key,
         },
+        Level::Scaled(_, k) => scaled_rung(key, k, r),
         Level::Column(_) => match ty {
             ColumnType::Int2
             | ColumnType::Int4
@@ -491,7 +579,7 @@ pub struct Sublevels {
 }
 
 impl Sublevels {
-    /// `text_sublevels` holds, for each level, the sublevels a text level is cut on (its longest value's bytes
+    /// `text_sublevels` holds, for each level, the sublevels a text level is cut on (its longest value's bits
     /// and one more), and 0 for a numeric level, whose sublevels its type gives.
     pub fn new(order: &Order, table: &Table, text_sublevels: &[u32]) -> Sublevels {
         let levels: Vec<(Level, ColumnType)> = order
@@ -516,11 +604,46 @@ impl Sublevels {
         self.map.is_empty()
     }
 
+    /// Each level's sublevels, from its first to one past its last.
+    pub(crate) fn level_rungs(&self) -> Vec<(usize, usize)> {
+        let mut at = 0;
+        (0..self.levels.len())
+            .map(|i| {
+                let n = self.map.iter().filter(|m| m.0 == i).count();
+                at += n;
+                (at - n, at)
+            })
+            .collect()
+    }
+
     /// The value at sublevel `r` for a row whose levels key `key`.
     pub fn value(&self, key: &[KeyValue], r: usize) -> i64 {
         let (i, sub) = self.map[r];
         let (l, ty) = self.levels[i];
         sublevel_of(l, ty, &key[i], sub)
+    }
+
+    /// The values at every sublevel for a row whose levels key `key`, a composed level's read in one
+    /// walk of its key.
+    pub fn all(&self, key: &[KeyValue]) -> Vec<i64> {
+        let mut out = Vec::with_capacity(self.map.len());
+        for (r, &(i, sub)) in self.map.iter().enumerate() {
+            let (l, ty) = self.levels[i];
+            match (&key[i], ty) {
+                (KeyValue::Text(s), ColumnType::Composed(t))
+                    if sub == 0 && crate::composed::is_nested(t) =>
+                {
+                    let n = self.map[r..].iter().take_while(|m| m.0 == i).count();
+                    let mut walk =
+                        crate::composed::structure_all(ty, &|b| hex_byte(s.as_bytes(), b));
+                    walk.resize(n, -1);
+                    out.extend(walk);
+                }
+                (KeyValue::Text(_), ColumnType::Composed(t)) if crate::composed::is_nested(t) => {}
+                _ => out.push(sublevel_of(l, ty, &key[i], sub)),
+            }
+        }
+        out
     }
 }
 
@@ -557,7 +680,7 @@ mod tests {
 
     #[test]
     fn an_integer_is_cut_by_its_bits_top_first_and_keeps_its_order() {
-        let c = Catalog::parse("CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a));").unwrap();
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a));").unwrap();
         let t = &c.tables[0];
         let sublevels = Sublevels::new(&t.orders[0], t, &[0]);
         assert_eq!(sublevels.len(), 32);
@@ -577,7 +700,7 @@ mod tests {
 
     #[test]
     fn a_uuid_is_cut_by_its_128_bits_top_first_and_keeps_the_order_of_its_bytes() {
-        let c = Catalog::parse("CREATE TABLE s.t (a uuid NOT NULL, PRIMARY KEY (a));").unwrap();
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (a uuid NOT NULL, PRIMARY KEY (a));").unwrap();
         let t = &c.tables[0];
         let sublevels = Sublevels::new(&t.orders[0], t, &[0]);
         assert_eq!(sublevels.len(), 128);
@@ -610,7 +733,7 @@ mod tests {
     #[test]
     fn an_instant_is_cut_by_its_calendar_on_the_utc_clock() {
         let c = Catalog::parse(
-            "CREATE FUNCTION s.c(timestamptz) RETURNS timestamp LANGUAGE sql AS $$ SELECT $1 AT TIME ZONE 'UTC' $$;
+            "CREATE SCHEMA s; CREATE FUNCTION s.c(timestamptz) RETURNS timestamp LANGUAGE sql AS $$ SELECT $1 AT TIME ZONE 'UTC' $$;
              CREATE TABLE s.t (at timestamptz NOT NULL);
              CREATE INDEX m ON s.t ((extract(month FROM s.c(at))::smallint), at);
              ALTER TABLE s.t CLUSTER ON m;",
@@ -639,7 +762,7 @@ mod tests {
 
     #[test]
     fn every_date_s_calendar_rises_with_it_and_its_infinities_lie_at_the_ends() {
-        let ddl = "CREATE TABLE s.t (d date NOT NULL, PRIMARY KEY (d));";
+        let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (d date NOT NULL, PRIMARY KEY (d));";
         let c = Catalog::parse(ddl).unwrap();
         let t = &c.tables[0];
         let sublevels = Sublevels::new(&t.orders[0], t, &[0]);
@@ -696,8 +819,8 @@ mod tests {
     #[test]
     fn an_instant_s_infinities_lie_before_every_year_and_after_the_last() {
         for ddl in [
-            "CREATE TABLE s.t (at timestamptz NOT NULL, PRIMARY KEY (at));",
-            "CREATE TABLE s.t (at timestamp NOT NULL, PRIMARY KEY (at));",
+            "CREATE SCHEMA s; CREATE TABLE s.t (at timestamptz NOT NULL, PRIMARY KEY (at));",
+            "CREATE SCHEMA s; CREATE TABLE s.t (at timestamp NOT NULL, PRIMARY KEY (at));",
         ] {
             let first = crate::times::date2j(-4713, 11, 24) - crate::times::UNIX_EPOCH_JDATE;
             let low = rungs(ddl, KeyValue::Int(first * 86_400_000_000));
@@ -714,7 +837,7 @@ mod tests {
 
     #[test]
     fn a_time_is_cut_by_the_clock_its_hour_running_0_to_24() {
-        let ddl = "CREATE TABLE s.t (v time NOT NULL, PRIMARY KEY (v));";
+        let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (v time NOT NULL, PRIMARY KEY (v));";
         assert_eq!(rungs(ddl, KeyValue::Int(0)), [0, 0, 0, 0]);
         assert_eq!(
             rungs(ddl, KeyValue::Int(86_399_999_999)),
@@ -725,7 +848,7 @@ mod tests {
 
     #[test]
     fn a_timetz_sorts_and_is_cut_by_its_utc_clock_then_its_zone() {
-        let ddl = "CREATE TABLE s.t (v timetz NOT NULL, PRIMARY KEY (v));";
+        let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (v timetz NOT NULL, PRIMARY KEY (v));";
         let h = 3_600_000_000i64;
         // PostgreSQL's order of these (types/time-ranges-composed.md, timetz), each zone west of UTC.
         let sorted = [
@@ -768,7 +891,7 @@ mod tests {
     #[test]
     fn an_interval_sorts_and_is_cut_by_its_total_of_30_day_months() {
         use crate::times::Interval;
-        let ddl = "CREATE TABLE s.t (v interval NOT NULL, PRIMARY KEY (v));";
+        let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (v interval NOT NULL, PRIMARY KEY (v));";
         let (d, u) = (86_400_000_000i64, 3_600_000_000i64);
         let v = |months, days, micros| Interval {
             months,
@@ -860,7 +983,7 @@ mod tests {
             ]
         );
         let c = Catalog::parse(
-            "CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a));
+            "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a));
              CREATE INDEX f ON s.t (b NULLS FIRST, a);
              CREATE INDEX l ON s.t (b, a);",
         )
@@ -880,20 +1003,25 @@ mod tests {
     }
 
     #[test]
-    fn text_is_cut_by_its_bytes_and_an_ended_value_comes_first() {
-        let c = Catalog::parse("CREATE TABLE s.t (s text NOT NULL, PRIMARY KEY (s));").unwrap();
+    fn text_is_cut_by_its_bits_and_an_ended_value_comes_first() {
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (s text NOT NULL, PRIMARY KEY (s));").unwrap();
         let t = &c.tables[0];
-        let sublevels = Sublevels::new(&t.orders[0], t, &[4]);
-        assert_eq!(sublevels.len(), 4);
-        let bytes = |s: &str| {
-            (0..4)
+        // Three bytes and one more, a bit a rung.
+        let sublevels = Sublevels::new(&t.orders[0], t, &[25 | crate::directory::BITS_LEVEL]);
+        assert_eq!(sublevels.len(), 25);
+        let bits = |s: &str| {
+            (0..25)
                 .map(|r| sublevels.value(&[KeyValue::Text(s.into())], r))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(bytes("ab"), [97, 98, -1, -1]);
+        assert_eq!(
+            bits("ab")[..17],
+            [0, 1, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1, 0, -1]
+        );
+        assert!(bits("ab")[16..].iter().all(|&b| b == -1));
         let mut all: Vec<(Vec<i64>, &str)> = ["b", "ab", "abc", "", "a"]
             .iter()
-            .map(|s| (bytes(s), *s))
+            .map(|s| (bits(s), *s))
             .collect();
         all.sort();
         assert_eq!(
@@ -947,5 +1075,127 @@ mod tests {
             let (b, end) = split_varying(rest);
             assert_eq!((a.as_slice(), b.as_slice(), end), (x.0, x.1, &[][..]));
         }
+    }
+
+    /// Every rung of one level of type `ddl`'s column, cut on `text` rungs, for each value read from its
+    /// text.
+    fn rungs_of(ddl: &str, values: &[&str]) -> Vec<Vec<i64>> {
+        let c = Catalog::parse(ddl).unwrap();
+        let t = &c.tables[0];
+        let ty = t.columns[0].ty;
+        let keys: Vec<KeyValue> = values
+            .iter()
+            .map(|s| {
+                let item = crate::composed::text_in(ty, s).unwrap();
+                byte_key(ty, crate::composed::Compound::new(ty, item).hex.as_bytes())
+            })
+            .collect();
+        let text = keys
+            .iter()
+            .fold(crate::directory::BITS_LEVEL | 1, |had, k| match k {
+                KeyValue::Text(s) => rungs_for(ty, s.as_bytes(), had),
+                _ => had,
+            });
+        let sublevels = Sublevels::new(&t.orders[0], t, &[text]);
+        keys.iter()
+            .map(|k| {
+                (0..sublevels.len())
+                    .map(|r| sublevels.value(std::slice::from_ref(k), r))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_count_of_thousandths_rises_on_its_degree_then_each_place_in_halves_of_5() {
+        let key = |x: f64| crate::scalars::float8_key(x.to_bits());
+        let rungs = |x: f64| -> Vec<i64> { (0..7).map(|r| scaled_rung(key(x), 3, r)).collect() };
+        assert_eq!(rungs(51_507.0), [51, 1, 0, 0, 0, 1, 2]);
+        assert_eq!(rungs(-0.0), [0; 7]);
+        assert_eq!(rungs(-1.0), [-1, 1, 4, 1, 4, 1, 4]);
+        let mut all = vec![f64::NEG_INFINITY];
+        all.extend((-2_100..2_100).map(f64::from));
+        all.extend([f64::INFINITY, f64::NAN]);
+        let by_rungs: Vec<Vec<i64>> = all.iter().map(|&x| rungs(x)).collect();
+        assert!(by_rungs.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(
+            scaled_key(key(51.5074), 3),
+            key(51_507.0),
+            "floor(51.5074 * 1000)"
+        );
+    }
+
+    #[test]
+    fn a_text_of_format_nine_is_cut_a_bit_a_rung_an_ended_value_first() {
+        let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (a text NOT NULL, PRIMARY KEY (a));").unwrap();
+        let t = &c.tables[0];
+        let values = ["", "a", "a\u{1}", "ab", "b", "\u{7f}", "\u{80}"];
+        let text = values
+            .iter()
+            .fold(crate::directory::BITS_LEVEL | 1, |had, v| {
+                rungs_for(t.columns[0].ty, v.as_bytes(), had)
+            });
+        assert_eq!(text & !crate::directory::BITS_LEVEL, 8 * 2 + 1);
+        let sublevels = Sublevels::new(&t.orders[0], t, &[text]);
+        let rungs: Vec<Vec<i64>> = values
+            .iter()
+            .map(|v| {
+                (0..sublevels.len())
+                    .map(|r| sublevels.value(&[KeyValue::Text((*v).into())], r))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(rungs[1][..9], [0, 1, 1, 0, 0, 0, 0, 1, -1]);
+        assert!(rungs.windows(2).all(|w| w[0] < w[1]));
+        assert!(rungs.iter().flatten().all(|v| (-1..=1).contains(v)));
+    }
+
+    #[test]
+    fn a_range_is_cut_on_its_structure_its_bounds_each_on_its_own_rungs() {
+        // An int4range: its mark, its lower bound's mark, 32 bits and its mark, the upper's the same.
+        let ints = rungs_of(
+            "CREATE SCHEMA s; CREATE TABLE s.t (r int4range NOT NULL, PRIMARY KEY (r));",
+            &["empty", "(,3)", "[-2,3)", "[0,1)", "[0,7)", "[5,)"],
+        );
+        assert_eq!(ints[0][..2], [0, -1]);
+        assert_eq!(ints[3].len(), 1 + 2 * (1 + 32 + 1) + 1);
+        let bits =
+            |v: i64| (0..32).map(move |r| (((v as i128 + (1 << 31)) >> (31 - r)) & 1) as i64);
+        assert!(ints[3][2..34].iter().copied().eq(bits(0)));
+        assert!(ints[4][36..68].iter().copied().eq(bits(7)));
+        assert!(ints.windows(2).all(|w| w[0] < w[1]));
+        // A tstzrange's bounds on the calendar, year first.
+        let instants = rungs_of(
+            "CREATE SCHEMA s; CREATE TABLE s.t (r tstzrange NOT NULL, PRIMARY KEY (r));",
+            &[
+                "[-infinity,2019-06-01 00:00:00+00)",
+                "[2017-12-31 23:59:59.5+00,2018-01-01 00:00:00+00)",
+                "[2018-02-03 04:05:06.000007+00,infinity)",
+            ],
+        );
+        assert_eq!(instants[2][2..9], [2018, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(instants[1][11..14], [2018, 1, 1]);
+        assert!(instants.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn an_array_of_text_is_cut_by_the_bits_of_its_elements_bytes_in_postgresql_s_order() {
+        let arrays = rungs_of(
+            "CREATE SCHEMA s; CREATE TABLE s.t (a text[] NOT NULL, PRIMARY KEY (a));",
+            &["{}", "{a,b}", "{a,NULL}", "{ab}", "{b}", "{b,a}"],
+        );
+        // A mark, then the element's byte as eight bits, then the bits of its end.
+        assert_eq!(arrays[1][..9], [1, 0, 1, 1, 0, 0, 0, 0, 1]);
+        assert!(arrays.windows(2).all(|w| w[0] < w[1]));
+        let dates = rungs_of(
+            "CREATE SCHEMA s; CREATE TABLE s.t (a date[] NOT NULL, PRIMARY KEY (a));",
+            &[
+                "{2017-12-31}",
+                "{2018-01-01,1999-01-01}",
+                "{2018-01-01,2000-01-01}",
+            ],
+        );
+        assert_eq!(dates[1][..8], [1, 2018, 1, 1, 1, 1999, 1, 1]);
+        assert!(dates.windows(2).all(|w| w[0] < w[1]));
     }
 }

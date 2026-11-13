@@ -3,6 +3,8 @@
 //! writes it afresh under its collations' versions, reads a DDL as the snail reads it, lists the
 //! functions PostgreSQL defines, and holds it open. Everything it records is typed Parquet.
 
+#![deny(unsafe_code)]
+
 use arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{Field, Schema};
 use parquet::arrow::ArrowWriter;
@@ -14,8 +16,9 @@ use warren_snail::catalog::Catalog;
 use warren_snail::cut::PAGE;
 #[cfg(feature = "standalone")]
 use warren_snail::read::HELD_BYTES;
-use warren_snail::read::{Round, Snail, Snails};
-use warren_snail::write::write_parquet;
+use warren_snail::read::{begin_together, Round, Snail, Snails};
+use warren_snail::room::Sizes;
+use warren_snail::write::write_parquet_in;
 use warren_snail::{Error, Result};
 
 const USAGE: &str =
@@ -24,12 +27,15 @@ PostgreSQL's SQL. It runs on Linux.
 
 usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--file-pages <n>]
                           [--release <14..19>] [--lc-monetary <locale>]
-                          [--written <written.parquet>]
+                          [--text-search-config <name>]
+                          [--written <written.parquet>] [--room <bytes>]
        warren-snail exec <file> <statements.sql> --out <done.parquet> [--with <file>]...
-                         [--host <command> --host-server <name>]
+                         [--host <command> --host-server <name>] [--applier <source>]
+                         [--param <value>]... [--answers <dir>] [--go-on]
+       warren-snail replica <file> [--of <source> | --clear]
        warren-snail read <file> <question.sql> --out <answer.parquet> [--order <name>]
-                         [--param <value>]... [--rounds <n>] [--hold <MiB>]
-                         [--round <round.parquet>] [--text] [--with <file>]...
+                         [--param <value>]... [--rounds <n>] [--hold <MiB>] [--room <bytes>]
+                         [--handed] [--round <round.parquet>] [--text] [--with <file>]...
        warren-snail out <file> --dir <directory>
        warren-snail blocks <file> --out <blocks.parquet>
        warren-snail census <file>
@@ -51,26 +57,53 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
           money was written under, which the snail reads and prints its money under, are those
           the files name, as `out` names them; where they name none, --release and --lc-monetary
           give them, 19 and C unless given, any locale but C and POSIX through glibc, with the
-          feature collations. A flag naming another than the files name is refused. --written
-          records each order's columns as Parquet.
+          feature collations. A flag naming another than the files name is refused. The
+          default_text_search_config every round answers under, the configuration a call naming
+          none reads, is likewise what the files name, else --text-search-config, else
+          pg_catalog.simple: a configuration the snail reads, simple or english, any other refused
+          by name. --written
+          records each order's columns as Parquet. A table is written one order at a time, its
+          rows read from its files a batch at a time, each block written as it closes; --room
+          gives the rows of an order that many bytes (128 MB unless given), the rows past them
+          written once and read back once.
   exec    each statement in turn, on the snail open to write: INSERT, UPDATE and DELETE; BEGIN,
-          COMMIT, ROLLBACK and SET CONSTRAINTS; and the DDL `write` reads, a table's columns and
-          indexes changed only while it holds no rows. Outside a transaction each statement
-          commits. --out records each statement as Parquet: its rows, its generation, and the
-          pages it read, wrote and reused. Each --with opens one more snail with <file>, as one
-          writer of them all: a statement writes the snail that holds its table, and a
-          transaction's COMMIT commits every snail it wrote, one root deciding.
+          COMMIT, ROLLBACK and SET CONSTRAINTS; READ COMMITTED, and READ UNCOMMITTED run as it,
+          named by BEGIN, START TRANSACTION, SET TRANSACTION and SET SESSION CHARACTERISTICS; and
+          the DDL `write` reads, a table's columns and indexes changed only while it holds no
+          rows. Outside a transaction each statement commits. --out records each statement as
+          Parquet: its rows, its generation, and the pages it read, wrote and reused. Each --with
+          opens one more snail with <file>, as one writer of them all: a statement writes the
+          snail that holds its table, and a transaction's COMMIT commits every snail it wrote,
+          one root deciding.
+          Its session is PostgreSQL's: SAVEPOINT, ROLLBACK TO and RELEASE; COMMIT AND CHAIN and
+          ROLLBACK AND CHAIN; LOCK TABLE; SET, RESET and SHOW; PREPARE, EXECUTE and DEALLOCATE;
+          cursors; COPY, the rows of COPY … FROM STDIN after it up to a line \\., as psql reads
+          them from a file; and EXPLAIN. Each --param gives the next of $1, $2 and on, as text,
+          to every statement. --answers writes each statement's answer to <dir>/<n>.parquet and
+          the bytes of COPY … TO STDOUT to <dir>/<n>.copy. --go-on records a statement's refusal
+          in --out's error column and goes on to the next, as psql does without ON_ERROR_STOP.
           A snail PostgreSQL writes through its WAL is written only through PostgreSQL, its host:
           --host names the command that carries each commit to it, psql for one, read a
           statement at a time; the statements run as one transaction of the host's, under the
           writers' lock PostgreSQL's writers take, the server warren_snail_pg names the snail
           by --host-server handing it the root it takes, logging the commit and writing its
           root.
+          A snail marked a replica is written only by its source's applier: --applier writes as
+          the applier of <source>, under --host presenting it to the host too.
+  replica the source the snail is marked a replica of, or none. --of marks it a replica of
+          <source>, a commit of its own: while the mark stands every writer is refused but the
+          one exec's --applier names that source's applier. --clear clears it, at cutover or once
+          the applier is gone for good. A snail marked a replica of another source is refused a
+          mark until it is cleared. A snail PostgreSQL writes through its WAL is marked through
+          PostgreSQL, by warren_snail_mark_replica and warren_snail_clear_replica.
   read    the question's answer, as Parquet. Prints each round: the order it read along, and the
           pages it predicted and read. --order names the order to read along; each --param gives
           the next of $1, $2 and on, as text. --rounds asks it again on the one open snail, which
-          holds the pages its rounds read, --hold MiB of them (128 unless given). --round records
-          each round as Parquet. --text writes each value of a time type, a scalar's and an
+          holds the pages its rounds read, --hold MiB of them (128 unless given). --room gives each
+          round that many bytes for its rows and the pages it keeps (128 MB unless given), the rows
+          past them written once and read back once. --handed reads it as a host hands it: what it
+          holds of its answer counted in that room, the round read whole before its answer comes,
+          --order and --param refused. --round records each round as Parquet. --text writes each value of a time type, a scalar's and an
           interval's, as PostgreSQL's output writes it, text exactly as the value. Each --with
           opens one more snail with <file>, each holding --hold MiB: every round reads one moment
           of them all, and a join of their tables reads each table from its own snail.
@@ -98,8 +131,9 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
           each; --out records each as Parquet: its name, family, whether the snail holds it, its
           refusal and the statements it was probed by.
   operators every operator PostgreSQL defines, as types lists the types: held where a pipeline's
-          step answers it over columns of its operands' types, in a snail written for the probe
-          among the system's temporary files and removed after. --setup writes the statements that
+          step, a plain question and a WHERE each answer it over columns of its operands' types,
+          in a snail written for the probe among the system's temporary files and removed after.
+          --setup writes the statements that
           make that table whole, a column and a value of each type, as PostgreSQL may be given them.
   opclasses every operator class PostgreSQL defines, as types lists the types: held where the snail
           takes an index of its method and it on a column of its key's type.
@@ -107,8 +141,8 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
 
   A command given --help, or -h, prints its own usage and what it does.
 
-  Built with the feature zones, SNAIL_ZONES names the directory compiled zones are read from: the
-  machine's /usr/share/zoneinfo unless given.";
+  Under the feature zones, on by default, SNAIL_ZONES names the directory compiled zones are read
+  from: the machine's /usr/share/zoneinfo unless given.";
 
 fn save(path: &str, batch: &RecordBatch) -> Result<()> {
     let mut w = ArrowWriter::try_new(
@@ -394,13 +428,15 @@ impl warren_snail::carry::Judge for Asked {
 /// The statements run as one transaction of the host's, on a snail its host writes: the host's
 /// command takes the writers' lock in a transaction of its own and hands the snail the root it
 /// takes, the snail choosing its pages from that root's free map, and its one commit is handed to
-/// it, the host writing the root; then the host's transaction commits. Each statement's account, the
+/// it, the host writing the root; then the host's transaction commits. A writer that is a source's
+/// applier presents itself so to the host as it takes the lock. Each statement's account, the
 /// commit's last.
 fn exec_hosted(
     file: &str,
     statements: &[String],
     command: &str,
     server: &str,
+    applier: Option<&str>,
 ) -> Result<Vec<(warren_snail::read::Done, u64)>> {
     for (i, st) in statements.iter().enumerate() {
         let word = st
@@ -431,11 +467,12 @@ fn exec_hosted(
     let path = std::fs::canonicalize(file).map_err(|e| Error::new(format!("{file}: {e}")))?;
     let carrier = Arc::new(std::sync::Mutex::new(Carrier::start(command)?));
     carrier.lock().unwrap().run("BEGIN")?;
+    let presented = applier.map_or(String::new(), |a| format!(", {}", literal(a)));
     let tag: u64 = carrier
         .lock()
         .unwrap()
         .one(&format!(
-            "SELECT warren_snail_writer({}, {})",
+            "SELECT warren_snail_writer({}, {}{presented})",
             literal(server),
             literal(&path.to_string_lossy())
         ))?
@@ -451,6 +488,9 @@ fn exec_hosted(
         server: server.to_string(),
     });
     let mut snail = Snail::open_carried(Path::new(file), Box::new(host), judge)?;
+    if let Some(a) = applier {
+        snail.applying(a)?;
+    }
     let handed = || carrier.lock().unwrap().written;
     let mut done = Vec::with_capacity(statements.len() + 1);
     snail.execute("BEGIN")?;
@@ -478,9 +518,32 @@ fn cmd_exec(args: &[String]) -> Result<()> {
     let sql = args.get(1).ok_or_else(|| Error::new(USAGE))?;
     let out = flag(args, "--out").ok_or_else(|| Error::new(USAGE))?;
     let text = std::fs::read_to_string(sql).map_err(|e| Error::new(format!("{sql}: {e}")))?;
-    // Each statement as written: the snail reads itself what sqlparser does not.
-    let statements = warren_snail::read::statement::split(&text)?;
+    // Each statement as written: the snail reads itself what sqlparser does not. The rows of a
+    // COPY … FROM STDIN follow it, up to a line `\.`, as psql reads them from a file.
+    let (statements, copied) = with_copy_rows(&text)?;
+    let params: Vec<String> = args
+        .windows(2)
+        .filter(|w| w[0] == "--param")
+        .map(|w| w[1].clone())
+        .collect();
+    let answers = flag(args, "--answers");
+    let go_on = args.iter().any(|a| a == "--go-on");
+    if let Some(dir) = answers {
+        std::fs::create_dir_all(dir).map_err(|e| Error::new(format!("{dir}: {e}")))?;
+    }
     let others = withs(args);
+    if !params.is_empty() && !others.is_empty() {
+        return Err(Error::new(
+            "--param gives one snail's statements their parameters: --with is refused",
+        ));
+    }
+    let mut errors: Vec<String> = Vec::new();
+    let applier = flag(args, "--applier");
+    if applier.is_some() && !others.is_empty() {
+        return Err(Error::new(
+            "--applier writes one snail, its source's replica: --with is refused",
+        ));
+    }
     let done = match flag(args, "--host") {
         Some(command) => {
             let server = flag(args, "--host-server").ok_or_else(|| {
@@ -489,11 +552,15 @@ fn cmd_exec(args: &[String]) -> Result<()> {
             if !others.is_empty() {
                 return Err(Error::new("--host writes one snail: --with is refused"));
             }
-            exec_hosted(file, &statements, command, server)?
+            exec_hosted(file, &statements, command, server, applier)?
         }
         None => {
             let mut opened = if others.is_empty() {
-                Opened::One(Snail::open_writing(Path::new(file))?)
+                let mut snail = Snail::open_writing(Path::new(file))?;
+                if let Some(a) = applier {
+                    snail.applying(a)?;
+                }
+                Opened::One(snail)
             } else {
                 let paths: Vec<&Path> = std::iter::once(file.as_str())
                     .chain(others)
@@ -504,19 +571,51 @@ fn cmd_exec(args: &[String]) -> Result<()> {
             let mut done = Vec::with_capacity(statements.len());
             for (i, st) in statements.iter().enumerate() {
                 let before = wchar();
-                let d = match &mut opened {
-                    Opened::One(s) => s.execute(st),
-                    Opened::Several(s) => s.execute(st),
+                let pages_before = match &opened {
+                    Opened::One(s) => s.pages_written(),
+                    Opened::Several(s) => s.pages_written(),
+                };
+                let ran = match (&mut opened, &copied[i]) {
+                    (Opened::One(s), Some(rows)) => s.execute_copy(st, rows),
+                    (Opened::One(s), None) => s.execute_with(st, &params),
+                    (Opened::Several(s), Some(rows)) => s.execute_copy(st, rows),
+                    (Opened::Several(s), None) => s.execute(st),
+                };
+                let d = match ran {
+                    Ok(d) => {
+                        errors.push(String::new());
+                        d
+                    }
+                    // A refused statement's pages: those its draws wrote before the refusal, kept.
+                    Err(e) if go_on => {
+                        errors.push(e.to_string());
+                        let after = match &opened {
+                            Opened::One(s) => s.pages_written(),
+                            Opened::Several(s) => s.pages_written(),
+                        };
+                        let mut refused = warren_snail::read::Done::default();
+                        refused.pages_written = after - pages_before;
+                        refused
+                    }
+                    Err(e) => return Err(Error::new(format!("statement {}: {e}", i + 1))),
+                };
+                let bytes = wchar() - before;
+                if let Some(dir) = answers {
+                    if let Some(b) = &d.answer {
+                        save(&format!("{dir}/{}.parquet", i + 1), b)?;
+                    }
+                    if let Some(c) = &d.copied {
+                        std::fs::write(format!("{dir}/{}.copy", i + 1), c)?;
+                    }
                 }
-                .map_err(|e| Error::new(format!("statement {}: {e}", i + 1)))?;
-                done.push((d, wchar() - before));
+                done.push((d, bytes));
             }
             done
         }
     };
     let system_agrees: Vec<bool> = done
         .iter()
-        .map(|(d, bytes)| d.pages_written * PAGE as u64 == *bytes)
+        .map(|(d, bytes)| d.statement == "COPY" || d.pages_written * PAGE as u64 == *bytes)
         .collect();
     let batch = table(vec![
         ("statement_no", counts((1..=done.len() as u64).collect())),
@@ -554,6 +653,22 @@ fn cmd_exec(args: &[String]) -> Result<()> {
             Arc::new(BooleanArray::from(system_agrees.clone())),
         ),
     ])?;
+    // Under --go-on, each statement's refusal, or none.
+    let batch = match go_on {
+        true => {
+            let schema = batch.schema();
+            let mut columns: Vec<(&str, ArrayRef)> = schema
+                .fields()
+                .iter()
+                .zip(batch.columns())
+                .map(|(f, a)| (f.name().as_str(), a.clone()))
+                .collect();
+            errors.resize(done.len(), String::new());
+            columns.push(("error", texts(errors.clone())));
+            table(columns)?
+        }
+        false => batch,
+    };
     save(out, &batch)?;
     let written: u64 = done.iter().map(|(d, _)| d.pages_written).sum();
     let generation = done.last().map_or(0, |(d, _)| d.generation);
@@ -567,6 +682,32 @@ fn cmd_exec(args: &[String]) -> Result<()> {
             "a statement's pages written differ from the bytes the system counted",
         ));
     }
+    Ok(())
+}
+
+fn cmd_replica(args: &[String]) -> Result<()> {
+    let file = args.first().ok_or_else(|| Error::new(USAGE))?;
+    let of = flag(args, "--of");
+    let clear = args.iter().any(|a| a == "--clear");
+    let said = |mark: Option<&str>| match mark {
+        Some(source) => format!("a replica of {source}"),
+        None => "no replica".to_string(),
+    };
+    if of.is_none() && !clear {
+        println!("{}", said(Snail::open(Path::new(file))?.replica()));
+        return Ok(());
+    }
+    if of.is_some() && clear {
+        return Err(Error::new("replica takes --of or --clear, not both"));
+    }
+    let mut snail = Snail::open_writing(Path::new(file))?;
+    let done = snail.mark_replica(of)?;
+    println!(
+        "{}, {} written, generation {}",
+        said(snail.replica()),
+        n(done.pages_written, "page"),
+        done.generation
+    );
     Ok(())
 }
 
@@ -611,7 +752,7 @@ fn cmd_recut(args: &[String]) -> Result<()> {
         println!(
             "{} {}: {}, {}",
             w.table,
-            w.order,
+            warren_snail::catalog::order_shown(&w.order),
             n(w.rows as u64, "row"),
             n(w.blocks as u64, "block")
         );
@@ -653,13 +794,21 @@ fn cmd_write(args: &[String]) -> Result<()> {
                 .map_err(|_| Error::new("--release takes PostgreSQL's major release, 14 to 19"))
         })
         .transpose()?;
-    let written = write_parquet(
+    let room = match flag(args, "--room") {
+        Some(bytes) => bytes
+            .parse()
+            .map_err(|_| Error::new("--room takes bytes"))?,
+        None => warren_snail::room::ROUND_BYTES,
+    };
+    let written = write_parquet_in(
         Path::new(file),
         &catalog,
         &given,
         span,
         release,
         flag(args, "--lc-monetary"),
+        flag(args, "--text-search-config"),
+        room,
     )?;
     if let Some(out) = flag(args, "--written") {
         let rows: Vec<(
@@ -740,7 +889,7 @@ fn cmd_write(args: &[String]) -> Result<()> {
         println!(
             "{} {}: {}, {}, its directory {} in {}, its page maps {}",
             w.table,
-            w.order,
+            warren_snail::catalog::order_shown(&w.order),
             n(w.rows as u64, "row"),
             n(w.blocks as u64, "block"),
             n(w.index_pages, "page"),
@@ -795,6 +944,26 @@ fn cmd_read(args: &[String]) -> Result<()> {
             "a round across several snails chooses its orders itself: --order is refused with --with",
         ));
     }
+    let sizes = match flag(args, "--room") {
+        Some(bytes) => bytes
+            .parse()
+            .map(Sizes::of)
+            .map_err(|_| Error::new("--room takes bytes"))?,
+        None => Sizes::default(),
+    };
+    let handed = args.iter().any(|a| a == "--handed");
+    if handed && (flag(args, "--order").is_some() || !params.is_empty()) {
+        return Err(Error::new(
+            "a round read as a host hands it chooses its orders itself and takes no parameters: \
+             --order and --param are refused with --handed",
+        ));
+    }
+    if !handed {
+        match &mut snail {
+            Opened::One(s) => s.size_rounds(sizes.clone()),
+            Opened::Several(s) => s.size_rounds(sizes.clone()),
+        }
+    }
     let mut first: Option<RecordBatch> = None;
     let mut done: Vec<Done> = Vec::new();
     for n in 1..=rounds {
@@ -808,6 +977,7 @@ fn cmd_read(args: &[String]) -> Result<()> {
             (snail.pages_read(), snail.pages_held())
         };
         let (answer, round) = match &mut snail {
+            opened if handed => ask_handed(opened, &sql, sizes.clone())?,
             Opened::One(s) => s.ask_with(&sql, flag(args, "--order"), &params)?,
             Opened::Several(s) => s.ask_with(&sql, &params)?,
         };
@@ -829,6 +999,14 @@ fn cmd_read(args: &[String]) -> Result<()> {
         match &first {
             None => {
                 if args.iter().any(|a| a == "--text") {
+                    // A reg* value of the file's own objects is written as its name.
+                    let _named = match &snail {
+                        Opened::One(s) => warren_snail::oids::named(s.catalog.oids.clone()),
+                        Opened::Several(s) => match s.snails() {
+                            [one] => warren_snail::oids::named(one.catalog.oids.clone()),
+                            _ => warren_snail::oids::named_several(),
+                        },
+                    };
                     save(out, &as_text(&answer)?)?;
                 } else {
                     save(out, &answer)?;
@@ -892,6 +1070,10 @@ fn cmd_read(args: &[String]) -> Result<()> {
             ("pages_at_open", each(&|d| d.pages_at_open)),
             ("directory_pages", each(&|d| d.round.directory_pages)),
             (
+                "directory_pages_predicted",
+                each(&|d| d.round.directory_pages_predicted),
+            ),
+            (
                 "directory_pages_held",
                 each(&|d| d.round.directory_pages_held),
             ),
@@ -911,6 +1093,12 @@ fn cmd_read(args: &[String]) -> Result<()> {
             ),
             ("column_pages_held", each(&|d| d.round.column_pages_held)),
             ("column_pages_read", each(&|d| d.round.column_pages_read)),
+            (
+                "spill_pages_written",
+                each(&|d| d.round.spill_pages_written),
+            ),
+            ("spill_pages_read", each(&|d| d.round.spill_pages_read)),
+            ("bytes_held", each(&|d| d.round.bytes_held)),
             ("pages_counted", each(&|d| d.counted)),
             ("pages_held", each(&|d| d.held)),
             ("rchar_bytes", each(&|d| d.bytes)),
@@ -958,6 +1146,17 @@ fn cmd_read(args: &[String]) -> Result<()> {
         save(path, &batch)?;
     }
     Ok(())
+}
+
+/// A question read as a host hands it: one round in a room `sizes` gives, its answer taken whole.
+fn ask_handed(opened: &Opened, sql: &str, sizes: Sizes) -> Result<(RecordBatch, Round)> {
+    let snails: Vec<&Snail> = match opened {
+        Opened::One(s) => vec![s],
+        Opened::Several(s) => s.snails().iter().collect(),
+    };
+    let mut answering = begin_together(&snails, sql, sizes)?;
+    let answer = answering.whole()?;
+    Ok((answer, answering.round()))
 }
 
 /// The snails each `--with` names.
@@ -1046,7 +1245,7 @@ fn print_round(question: &str, d: &Done) {
         "{question}, round {}: {}, along {}",
         d.n,
         n(r.rows, "row"),
-        r.order
+        warren_snail::catalog::order_shown(&r.order)
     );
     println!(
         "    pages: {} as it began, {} of the directory ({} held), {} of columns predicted, {} of them \
@@ -1084,6 +1283,14 @@ fn print_round(question: &str, d: &Done) {
                 "{e} predicted, {} of them held",
                 c.held
             ))
+        );
+    }
+    if r.spill_pages_written > 0 {
+        println!(
+            "    past its room: {} written, {} read back, {} bytes held at most",
+            n(r.spill_pages_written, "page"),
+            n(r.spill_pages_read, "page"),
+            r.bytes_held
         );
     }
     for (i, p) in r.snails.iter().enumerate() {
@@ -1288,9 +1495,10 @@ fn cmd_functions(args: &[String]) -> Result<()> {
 }
 
 /// The commands, as `USAGE` names them.
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "write",
     "exec",
+    "replica",
     "read",
     "out",
     "blocks",
@@ -1305,13 +1513,13 @@ const COMMANDS: [&str; 13] = [
 ];
 
 /// Whether a command's arguments ask for its help: `--help` or `-h`, other than as the value a
-/// flag takes. Every flag but `--text` takes the argument after it.
+/// flag takes. Every flag but `--text` and `--clear` takes the argument after it.
 fn asks_help(args: &[String]) -> bool {
     args.iter().enumerate().any(|(i, a)| {
         (a == "--help" || a == "-h")
             && (i == 0 || {
                 let before = args[i - 1].as_str();
-                !before.starts_with("--") || before == "--text"
+                !before.starts_with("--") || before == "--text" || before == "--clear"
             })
     })
 }
@@ -1437,6 +1645,7 @@ fn main() -> ExitCode {
         Some("write") => cmd_write(&args[1..]),
         Some("read") => cmd_read(&args[1..]),
         Some("exec") => cmd_exec(&args[1..]),
+        Some("replica") => cmd_replica(&args[1..]),
         Some("out") => cmd_out(&args[1..]),
         Some("hold") => cmd_hold(&args[1..]),
         Some("census") => cmd_census(&args[1..]),
@@ -1460,4 +1669,51 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The statements of a file, each as written, and the rows each COPY … FROM STDIN takes: the lines
+/// after it up to one that is `\.`, as psql reads them from a file.
+fn with_copy_rows(text: &str) -> Result<(Vec<String>, Vec<Option<Vec<u8>>>)> {
+    let from_stdin = |st: &str| {
+        let words: Vec<String> = st
+            .split_whitespace()
+            .map(|w| w.trim_end_matches(';').to_ascii_uppercase())
+            .collect();
+        words.first().is_some_and(|w| w == "COPY")
+            && words.windows(2).any(|w| w[0] == "FROM" && w[1] == "STDIN")
+    };
+    let mut statements = Vec::new();
+    let mut rows = Vec::new();
+    let mut buf = String::new();
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        buf.push_str(line);
+        if !line.trim_end().ends_with(';') {
+            continue;
+        }
+        let Ok(parts) = warren_snail::read::statement::split(&buf) else {
+            continue;
+        };
+        if !parts.last().is_some_and(|p| from_stdin(p)) {
+            continue;
+        }
+        let mut data = Vec::new();
+        for l in lines.by_ref() {
+            if l.trim_end_matches(['\n', '\r']) == "\\." {
+                break;
+            }
+            data.extend_from_slice(l.as_bytes());
+        }
+        let n = parts.len();
+        for (k, p) in parts.into_iter().enumerate() {
+            statements.push(p);
+            rows.push((k + 1 == n).then(|| std::mem::take(&mut data)));
+        }
+        buf.clear();
+    }
+    for p in warren_snail::read::statement::split(&buf)? {
+        statements.push(p);
+        rows.push(None);
+    }
+    Ok((statements, rows))
 }

@@ -10,7 +10,7 @@
 //! beside its root. A round across them takes a pending copy the deciding root names as written;
 //! one open to write writes it, and lets go of one the deciding root never came to name.
 
-use super::question::{self, Question};
+use super::question;
 use super::statement::{self, Statement};
 use super::{join, Done, Round, Snail};
 use crate::catalog::Catalog;
@@ -99,46 +99,43 @@ impl Group {
     /// several marks it beside the file the walk stands in.
     pub(crate) fn ring(&self, me: usize, b: u64) -> Result<bool> {
         let mut reached = Vec::new();
-        let mut at = (me, b);
+        let mut todo = vec![(me, b)];
         let mut seen = std::collections::BTreeSet::new();
-        loop {
-            let (f, byte) = at;
-            let Some(holder) = lock::holder(&self.seen(&reached, f).file, byte)? else {
-                return Ok(false);
-            };
-            if f < self.files.len() && holder == self.slot {
-                return Ok(true);
-            }
-            let of = lock::writer_of(&self.seen(&reached, f).file, holder)?;
-            let who = match of {
-                Some(id) => (Some(id), (0, 0), 0),
-                None => (None, self.seen(&reached, f).at, holder),
-            };
-            if !seen.insert(who) {
-                return Ok(false);
-            }
-            // A writer of one snail waits only in its file; a writer of several, the same slot in
-            // each of their files, waits in this one or in one it marks beside it here.
-            let mut next = lock::awaited(&self.seen(&reached, f).file, holder)?.map(|a| (f, a));
-            if let (None, Some(id)) = (next, of) {
-                for path in lock::beside(&self.seen(&reached, f).file, holder)? {
-                    let Some(g) = self.reach(&mut reached, &path) else {
-                        continue;
-                    };
-                    let file = &self.seen(&reached, g).file;
-                    if lock::writer_of(file, holder)? == Some(id) {
-                        if let Some(a) = lock::awaited(file, holder)? {
-                            next = Some((g, a));
-                            break;
+        // A byte held shared has a holder for each writer sharing it, and the walk follows each.
+        while let Some((f, byte)) = todo.pop() {
+            for holder in lock::holders(&self.seen(&reached, f).file, byte)? {
+                if f < self.files.len() && holder == self.slot {
+                    return Ok(true);
+                }
+                let of = lock::writer_of(&self.seen(&reached, f).file, holder)?;
+                let who = match of {
+                    Some(id) => (Some(id), (0, 0), 0),
+                    None => (None, self.seen(&reached, f).at, holder),
+                };
+                if !seen.insert(who) {
+                    continue;
+                }
+                // A writer of one snail waits only in its file; a writer of several, the same slot
+                // in each of their files, waits in this one or in one it marks beside it here.
+                let mut next = lock::awaited(&self.seen(&reached, f).file, holder)?.map(|a| (f, a));
+                if let (None, Some(id)) = (next, of) {
+                    for path in lock::beside(&self.seen(&reached, f).file, holder)? {
+                        let Some(g) = self.reach(&mut reached, &path) else {
+                            continue;
+                        };
+                        let file = &self.seen(&reached, g).file;
+                        if lock::writer_of(file, holder)? == Some(id) {
+                            if let Some(a) = lock::awaited(file, holder)? {
+                                next = Some((g, a));
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            match next {
-                Some(n) => at = n,
-                None => return Ok(false),
+                todo.extend(next);
             }
         }
+        Ok(false)
     }
 }
 
@@ -158,14 +155,33 @@ pub struct Snails {
     /// The snails the transaction under way has written, in the order its statements first wrote
     /// them: the first decides.
     written: Vec<usize>,
+    /// The savepoints of the transaction under way, oldest first, each with the snails it had
+    /// written then.
+    savepoints: Vec<(String, Vec<usize>, Vec<u64>)>,
+    /// Their session's prepared statements and cursors, which read across them.
+    session: super::session::Session,
     stop: Option<StopAcross>,
     /// Run once, after the first snail's root is read in the next round's first pass: for the tests
     /// of a commit landing between the passes.
     between: Option<Box<dyn FnMut()>>,
     writing: bool,
+    /// The functions their caller has handed them, which their questions call.
+    functions: std::rc::Rc<Vec<std::rc::Rc<super::handed::Function>>>,
 }
 
 impl Snails {
+    /// An answer's rows as `answer_text` writes them, under the session's TimeZone as it stands,
+    /// which stands alike on every snail, and an OID of a file's own objects in a reg* type by its
+    /// name where one snail is open.
+    pub fn text_of(&self, batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>> {
+        let _zoned = self.snails[0].in_zone();
+        let _named = match self.snails.as_slice() {
+            [one] => crate::oids::named(one.catalog.oids.clone()),
+            _ => crate::oids::named_several(),
+        };
+        super::answer_text(batch)
+    }
+
     /// Opens several snails together to read. Built `standalone`, each holds `HELD_BYTES` of the
     /// pages its rounds read.
     pub fn open(paths: &[&Path]) -> Result<Snails> {
@@ -250,6 +266,10 @@ impl Snails {
             let refs: Vec<&Snail> = snails.iter().collect();
             Snails::merged(&refs, &|i| paths[i].display().to_string())?
         };
+        // A round across them holds its rows and the pages it keeps in one room.
+        for s in &snails[1..] {
+            s.reader.hold_rounds_in(snails[0].reader.room());
+        }
         Ok(Snails {
             snails,
             paths: paths.iter().map(|p| p.to_path_buf()).collect(),
@@ -258,9 +278,12 @@ impl Snails {
             begun: false,
             aborted: false,
             written: Vec::new(),
+            savepoints: Vec::new(),
+            session: Default::default(),
             stop: None,
             between: None,
             writing,
+            functions: Default::default(),
         })
     }
 
@@ -291,10 +314,12 @@ impl Snails {
         for (i, s) in snails.iter().enumerate() {
             let c = &s.catalog;
             let mut names: Vec<String> = c.sequences.iter().map(|q| q.name.clone()).collect();
+            names.extend(c.views.iter().map(|v| v.name.clone()));
             for t in &c.tables {
                 names.push(t.name.clone());
                 let schema = t.name.rsplit_once('.').map_or("", |(s, _)| s);
-                for o in &t.orders {
+                // The order a table is given where its DDL names none names no relation.
+                for o in t.orders.iter().filter(|o| !o.given()) {
                     names.push(match schema {
                         "" => o.name.clone(),
                         s => format!("{s}.{}", o.name),
@@ -362,6 +387,7 @@ impl Snails {
                 at.push((i, t));
             }
             catalog.sequences.extend(c.sequences.iter().cloned());
+            catalog.views.extend(c.views.iter().cloned());
             for t in &c.types {
                 if !catalog.types.iter().any(|x| x.name == t.name) {
                     catalog.types.push(t.clone());
@@ -491,8 +517,7 @@ impl Snails {
             };
             let root = &self.snails[i].reader.peek_root()?;
             let written = root.generation > w.generation
-                || (root.generation == w.generation
-                    && root.crc(self.snails[i].reader.format())? == w.crc);
+                || (root.generation == w.generation && root.crc()? == w.crc);
             if !written {
                 return Ok(false);
             }
@@ -506,6 +531,13 @@ impl Snails {
     /// The root pages each snail read.
     fn moment(&mut self) -> Result<Vec<u64>> {
         let n = self.snails.len();
+        // A transaction of one snapshot took its moment with its first statement.
+        if self.snails.iter().all(|s| s.held) {
+            for s in &mut self.snails {
+                s.rounds += 1;
+            }
+            return Ok(vec![0; n]);
+        }
         let before: Vec<u64> = self.snails.iter().map(Snail::pages_read).collect();
         loop {
             for i in 0..n {
@@ -618,11 +650,11 @@ impl Snails {
                     .is_some_and(|p| self.holder(&p.decider).is_some())
             });
             let s = &mut self.snails[i];
-            let (format, parent) = (s.reader.format(), s.reader.root_copy());
+            let parent = s.reader.root_copy();
             let w = s.writer.as_mut().expect("a snail open to write");
             // A root owed goes over its parent, never over its pending copy.
             match (owed, void) {
-                (Some(root), _) => w.write_copy(parent, &root.encode(format)?)?,
+                (Some(root), _) => w.write_copy(parent, &root.encode()?)?,
                 (None, Some(_)) => w.write_copy(1 - parent, &[0u8; PAGE])?,
                 (None, None) => {}
             }
@@ -646,20 +678,107 @@ impl Snails {
         Ok(keyed.into_iter().map(|(_, i)| i).collect())
     }
 
+    /// Gives each round across them from now on the room `sizes` names, as `Snail::size_rounds`
+    /// gives one snail's.
+    pub fn size_rounds(&mut self, sizes: crate::room::Sizes) {
+        self.snails[0].reader.room().set_sizes(sizes);
+    }
+
     /// Answers a question on the snails' tables: one round across them.
     pub fn ask(&mut self, sql: &str) -> Result<(RecordBatch, Round)> {
         self.ask_with(sql, &[])
+    }
+
+    /// Hands the snails a function of their caller's, which their questions and statements then
+    /// call by its name as any function, as `Snail::hand` hands it to one.
+    pub fn hand(&mut self, f: super::handed::Function) -> Result<()> {
+        super::handed::hand(&mut self.functions, &self.catalog, f)?;
+        for s in &mut self.snails {
+            s.functions = self.functions.clone();
+        }
+        Ok(())
     }
 
     /// Answers a question with its parameters, `$1` and on, given as text: one round across them.
     /// A question on one snail's tables is read as that snail reads it; one on several snails'
     /// tables is read as a join, each table from its own snail.
     pub fn ask_with(&mut self, sql: &str, params: &[String]) -> Result<(RecordBatch, Round)> {
+        let sql = &*super::spelled::scanned(sql, self.snails[0].catalog.release)?;
+        question::unlocked_words(sql)?;
+        super::relations::unread_clauses(sql)?;
         if self.writing {
             self.resolve()?;
         }
         if self.aborted {
             return Err(Error::new(super::change::ABORTED));
+        }
+        // A question alone, at a session's SERIALIZABLE, is a transaction that ends with it.
+        if self.writing && !self.begun && self.snails[0].levels.serializable(false) {
+            self.execute_across("BEGIN")?;
+            let asked = self.asked(sql, params);
+            let end = if asked.is_ok() { "COMMIT" } else { "ROLLBACK" };
+            let ended = self.execute_across(end);
+            let answer = asked?;
+            ended?;
+            return Ok(answer);
+        }
+        let asked = self.asked(sql, params);
+        // At SERIALIZABLE a round that fails fails its transaction.
+        if asked.is_err() && self.begun && self.snails[0].levels.serializable(true) {
+            self.aborted = true;
+            for s in &mut self.snails {
+                s.aborted = true;
+            }
+        }
+        asked
+    }
+
+    /// A transaction of one snapshot's first statement: its one moment on every snail, held for its
+    /// life; at SERIALIZABLE, its marks taken on each.
+    fn one_snapshot(&mut self) -> Result<()> {
+        if !self.begun {
+            return Ok(());
+        }
+        if self.snails[0].levels.serializable(true) {
+            if self.snails[0].serial.borrow().is_none() {
+                let mut all: Vec<&mut Snail> = self.snails.iter_mut().collect();
+                super::serial::snapshot_taken(&mut all, true)?;
+                for s in &mut self.snails {
+                    s.held = true;
+                    s.rounds += 1;
+                    s.levels.read();
+                }
+            }
+        } else if self.snails[0].levels.repeatable(true) && !self.snails[0].held {
+            self.moment()?;
+            for s in &mut self.snails {
+                s.held = true;
+                s.levels.read();
+            }
+        }
+        Ok(())
+    }
+
+    fn asked(&mut self, sql: &str, params: &[String]) -> Result<(RecordBatch, Round)> {
+        let _named = match self.snails.as_slice() {
+            [one] => crate::oids::named(one.catalog.oids.clone()),
+            _ => crate::oids::named_several(),
+        };
+        if self.snails.len() > 1 && crate::pgcatalog::names_catalog(sql) {
+            return Err(Error::new(
+                "pg_catalog's tables are read on one snail at a time: each file numbers its own \
+                 objects from 16384, so across several their rows would name one OID twice",
+            ));
+        }
+        if self.snails.len() > 1
+            && super::sysviews::words_of(sql)
+                .iter()
+                .any(|w| matches!(w.as_str(), "pg_prepared_statement" | "pg_catalog.pg_prepared_statement"))
+        {
+            return Err(Error::new(
+                "pg_prepared_statement() is read on one snail at a time: each file numbers its own \
+                 types from 16384, so across several a parameter's type would name one OID twice",
+            ));
         }
         // Its clock is the transaction's across the snails, begun at BEGIN or with the round alone.
         let at = super::change::wall_micros();
@@ -671,24 +790,76 @@ impl Snails {
             },
             at,
         );
+        // The session's settings stand alike on every snail; its zone is the first's.
+        let _zoned = self.snails[0].in_zone();
+        let _handed = super::handed::holding(&self.functions);
+        let functions: Vec<crate::catalog::Function> = self
+            .snails
+            .iter()
+            .flat_map(|s| s.catalog.functions.iter().cloned())
+            .collect();
+        let _own = super::own::holding(&functions, self.snails[0].catalog.release);
+        let _prepared = super::prepared::viewing(&self.session.prepared);
+        let room = self.snails[0].reader.room();
+        let entered = crate::room::entered(&room);
+        if entered.outermost() {
+            for s in &self.snails {
+                room.hold_anyway(s.own_bytes());
+            }
+        }
         let mut read = self.snails_named(sql)?;
         if read.is_empty() {
             read.push(0);
         }
+        self.one_snapshot()?;
         let at_start = self.moment()?;
         for s in &self.snails {
             s.wasted.borrow_mut().clear();
         }
+        // A read in a transaction takes its first snapshot on each snail it reads.
+        if self.begun {
+            for &i in &read {
+                self.snails[i].levels.read();
+            }
+        }
         let (batch, mut round) = match read.as_slice() {
             [i] => self.snails[*i].answer_with(sql, None, params)?,
             _ => {
-                if !params.is_empty() {
-                    return Err(Error::new("parameters are read only in a pipeline"));
-                }
-                let q: Question = question::parse(&self.catalog, sql)?;
-                let at: Vec<(usize, usize)> = q.sides.iter().map(|s| self.at[s.table]).collect();
                 let refs: Vec<&Snail> = self.snails.iter().collect();
-                join::ask_join_across(&refs, &at, &q)?
+                let parsed = question::parse(&self.catalog, sql);
+                let first = match &parsed {
+                    Ok(q) if params.is_empty() => {
+                        let at: Vec<(usize, usize)> =
+                            q.sides.iter().map(|s| self.at[s.table]).collect();
+                        Some(join::ask_join_across(&refs, &at, q))
+                    }
+                    _ => None,
+                };
+                match first {
+                    Some(Err(e)) if !join::past_the_room(&e) => return Err(e),
+                    Some(Ok(done)) => done,
+                    // What the question path does not read, and a join past the round's room, a
+                    // pipeline over the snails' relations reads.
+                    _ => {
+                        let read = parsed;
+                        let sql = &*super::spelled::spelled(sql)?;
+                        let parsed = super::image::parse_sql(sql)?;
+                        let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() else {
+                            return Err(read
+                                .err()
+                                .unwrap_or_else(|| Error::new("a question is one SELECT")));
+                        };
+                        let q =
+                            super::pipeline::windows::written(&super::spelled::between_written(q))?;
+                        let q = super::computed(&self.catalog, &q)?.unwrap_or(q);
+                        let across = super::relations::Across {
+                            snails: refs,
+                            at: &self.at,
+                            catalog: &self.catalog,
+                        };
+                        super::relations::answer(&across, &q, params)?
+                    }
+                }
             }
         };
         if self.snails.len() > 1 && round.snails.is_empty() {
@@ -704,13 +875,14 @@ impl Snails {
                 part.pages_at_start = *p;
             }
         }
-        // A prune is its snail's own commit, and changes no answer.
+        // A prune is its snail's own, and changes no answer: in a transaction, as the round ends;
+        // outside one, in the snail's next commit that writes.
         for i in 0..self.snails.len() {
             let wasted = self.snails[i].wasted.take();
             if wasted.is_empty() || self.snails[i].reader.pending_copy().is_some() {
                 continue;
             }
-            let (pruned, written) = self.snails[i].prune(wasted)?;
+            let (pruned, written) = self.snails[i].round_wasted(wasted)?;
             round.blocks_pruned += pruned;
             round.pages_written += written;
             if let Some(part) = round.snails.get_mut(i) {
@@ -718,15 +890,21 @@ impl Snails {
                 part.pages_written = written;
             }
         }
+        round.bytes_held = room.most();
+        (round.spill_pages_written, round.spill_pages_read) = room.spill_pages();
         Ok((batch, round))
     }
 
     /// The snails whose tables a question names, in the order they were opened.
     fn snails_named(&self, sql: &str) -> Result<Vec<usize>> {
-        let parsed =
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)?;
+        let sql = &*super::spelled::spelled(sql)?;
+        let parsed = super::image::parse_sql(sql)?;
         let mut names = Vec::new();
         if let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() {
+            // A view's tables may lie in any of them.
+            if super::relations::names_a_view(&self.catalog, q) {
+                return Ok((0..self.snails.len()).collect());
+            }
             let mut q = (**q).clone();
             super::each_table(&mut q, &mut |t| {
                 if let sqlparser::ast::TableFactor::Table { name, .. } = t {
@@ -756,6 +934,12 @@ impl Snails {
         Ok(read)
     }
 
+    /// The pages every snail has written since they were opened to write, as `Snail::pages_written`
+    /// counts each.
+    pub fn pages_written(&self) -> u64 {
+        self.snails.iter().map(|s| s.written()).sum()
+    }
+
     /// Runs one statement that writes, or begins or ends a transaction across the snails. A
     /// statement writes the snail that holds its table; outside a transaction it commits there. A
     /// transaction's COMMIT commits every snail it wrote, one root deciding.
@@ -782,18 +966,73 @@ impl Snails {
 
     fn execute_across(&mut self, sql: &str) -> Result<Done> {
         self.resolve()?;
-        let st = statement::parse(&self.catalog, sql)?;
-        if self.aborted && !matches!(st, Statement::Commit | Statement::Rollback) {
+        // WHERE CURRENT OF a cursor finds the row it stands on by the table's key.
+        let current;
+        let sql = match super::cursor::mentions_current_of(sql) {
+            true => {
+                current = super::cursor::current_of(&self.catalog, &self.session.cursors, sql)?;
+                current.as_str()
+            }
+            false => sql,
+        };
+        let st = match statement::parse(&self.catalog, sql) {
+            Ok(st) => st,
+            Err(e) => {
+                if self.begun && !self.aborted {
+                    self.failed()?;
+                }
+                return Err(e);
+            }
+        };
+        if self.aborted
+            && !matches!(
+                st,
+                Statement::Commit
+                    | Statement::Rollback
+                    | Statement::Session(
+                        super::session::Said::RollbackTo { .. }
+                            | super::session::Said::Chain { .. }
+                    )
+            )
+        {
             return Err(Error::new(super::change::ABORTED));
         }
+        // A statement alone, at a session's SERIALIZABLE, is a transaction that ends with it.
+        if !self.begun
+            && self.snails[0].levels.serializable(false)
+            && matches!(
+                st.written(),
+                Statement::Insert { .. }
+                    | Statement::Update { .. }
+                    | Statement::Delete { .. }
+                    | Statement::Set { .. }
+            )
+        {
+            self.execute_across("BEGIN")?;
+            let done = self.execute_across(sql);
+            let end = if done.is_ok() { "COMMIT" } else { "ROLLBACK" };
+            let ended = self.execute_across(end);
+            let done = done?;
+            ended?;
+            return Ok(done);
+        }
         match st {
-            Statement::Begin => {
-                if self.begun {
-                    return Err(Error::new("a transaction is begun already"));
-                }
+            Statement::Begin
+            | Statement::Isolation {
+                at: statement::Isolated::Begin,
+                ..
+            } => {
+                // In a transaction each snail warns and goes on.
+                let begun = self.begun;
                 let mut done = Done::default();
-                for s in &mut self.snails {
-                    done = s.execute(sql)?;
+                for i in 0..self.snails.len() {
+                    done = match begun {
+                        true => self.run(i, sql)?,
+                        false => self.snails[i].execute(sql)?,
+                    };
+                }
+                if begun {
+                    return Ok(done);
                 }
                 // One clock for the whole transaction, as PostgreSQL's now() is.
                 let clock = self.snails[0].clock.0;
@@ -804,26 +1043,42 @@ impl Snails {
                 self.written.clear();
                 Ok(done)
             }
+            Statement::Commit | Statement::Rollback if !self.begun => Ok(Done {
+                statement: st.kind(),
+                notices: vec!["WARNING:  there is no transaction in progress".into()],
+                ..Default::default()
+            }),
             Statement::Rollback => {
-                if !self.begun {
-                    return Err(Error::new("no transaction is begun"));
-                }
                 self.end_all()?;
                 Ok(Done {
                     statement: "ROLLBACK",
                     ..Default::default()
                 })
             }
-            Statement::Commit => {
-                if !self.begun {
-                    return Err(Error::new("no transaction is begun"));
-                }
-                self.commit()
-            }
+            Statement::Commit => self.commit(),
             Statement::Declare { .. } => Err(Error::new(
                 "a table is declared on its own snail: open it alone to write",
             )),
             Statement::Setting { .. } => self.snails[0].execute(sql),
+            Statement::Session(said) => self.said_across(said, sql),
+            // A question among the statements is asked across them, its answer in what it did.
+            Statement::Question { .. } => {
+                let (batch, _) = self.ask(sql)?;
+                Ok(Done {
+                    statement: "SELECT",
+                    rows: batch.num_rows() as u64,
+                    answer: Some(batch),
+                    ..Default::default()
+                })
+            }
+            // Each snail holds the transaction's level, and refuses a change after its first read.
+            Statement::Isolation { .. } => {
+                let mut done = Done::default();
+                for i in 0..self.snails.len() {
+                    done = self.run(i, sql)?;
+                }
+                Ok(done)
+            }
             Statement::Constraints { names, deferred } => {
                 // Each snail takes the names it finds, as its own SET CONSTRAINTS finds them; a name
                 // none finds is refused by the snail naming its schema, or the first.
@@ -859,11 +1114,18 @@ impl Snails {
                 }
                 Ok(done)
             }
+            Statement::Writes { .. } => Err(Error::new(
+                "a WITH holding writes is written on one snail, not across several",
+            )),
             st @ (Statement::Insert { .. }
             | Statement::Update { .. }
             | Statement::Delete { .. }
-            | Statement::Set { .. }) => {
-                let (table, source) = match &st {
+            | Statement::Set { .. }
+            | Statement::Returning { .. }
+            | Statement::OnConflict { .. }
+            | Statement::Checked { .. }) => {
+                // A write and its RETURNING run on the snail holding its table, which reads both.
+                let (table, source) = match st.written() {
                     Statement::Insert { table, source } => (*table, Some(source)),
                     Statement::Update { table, .. }
                     | Statement::Delete { table, .. }
@@ -871,8 +1133,19 @@ impl Snails {
                     _ => unreachable!(),
                 };
                 let (i, _) = self.at[table];
-                // The rows an INSERT … SELECT takes are read on the snail it writes.
-                if let Some(statement::Source::Select { question, .. }) = source {
+                // The rows an INSERT … SELECT takes, and a VALUES row's subqueries, are read on the
+                // snail it writes.
+                let questions: Vec<&String> = match source {
+                    Some(
+                        statement::Source::Select { question, .. }
+                        | statement::Source::Query { question, .. },
+                    ) => vec![question],
+                    Some(statement::Source::Computed(rows)) => {
+                        rows.iter().filter_map(|(_, q)| q.as_ref()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                for question in questions {
                     if self.snails_named(question)?.iter().any(|&j| j != i) {
                         return Err(Error::new(format!(
                             "a statement across snails reads only the snail it writes: {} lies in \
@@ -881,6 +1154,13 @@ impl Snails {
                             self.paths[i].display()
                         )));
                     }
+                }
+                if let Err(e) = self.one_snapshot() {
+                    self.aborted = self.begun;
+                    for s in &mut self.snails {
+                        s.aborted = self.aborted;
+                    }
+                    return Err(e);
                 }
                 let done = self.run(i, sql)?;
                 if self.begun && !self.written.contains(&i) {
@@ -891,15 +1171,199 @@ impl Snails {
         }
     }
 
+    /// A statement failed in the transaction across them: on every snail, as each fails one, what was
+    /// done since its newest savepoint let go, or, with none, the transaction takes only its end.
+    fn failed(&mut self) -> Result<()> {
+        for s in &mut self.snails {
+            if !s.aborted {
+                s.failed()?;
+            }
+            s.aborted = true;
+        }
+        self.aborted = true;
+        if let Some((_, w, cursors)) = self.savepoints.last() {
+            self.written = w.clone();
+            let cursors = cursors.clone();
+            self.session.cursors.retain(|c| cursors.contains(&c.id));
+        }
+        Ok(())
+    }
+
+    /// A statement of the session's own across them: a savepoint's on every snail, a chained end,
+    /// LOCK TABLE on the snail holding each table.
+    fn said_across(&mut self, said: super::session::Said, sql: &str) -> Result<Done> {
+        use super::session::Said;
+        let outside =
+            |what: &str| Error::new(format!("{what} can only be used in transaction blocks"));
+        let every = |me: &mut Snails| -> Result<Done> {
+            let mut done = Done::default();
+            for s in &mut me.snails {
+                done = s.execute(sql)?;
+            }
+            Ok(done)
+        };
+        let named = |me: &mut Snails, name: &str| -> Result<usize> {
+            me.savepoints
+                .iter()
+                .rposition(|(n, _, _)| n == name)
+                .ok_or_else(|| Error::new(format!("savepoint \"{name}\" does not exist")))
+        };
+        let ran = match said {
+            Said::Savepoint { name } => {
+                if !self.begun {
+                    return Err(outside("SAVEPOINT"));
+                }
+                let done = every(self);
+                if done.is_ok() {
+                    let cursors = self.session.cursors.iter().map(|c| c.id).collect();
+                    self.savepoints.push((name, self.written.clone(), cursors));
+                }
+                done
+            }
+            Said::RollbackTo { name } => {
+                if !self.begun {
+                    return Err(outside("ROLLBACK TO SAVEPOINT"));
+                }
+                named(self, &name).and_then(|at| {
+                    let done = every(self)?;
+                    self.savepoints.truncate(at + 1);
+                    self.written = self.savepoints[at].1.clone();
+                    let cursors = self.savepoints[at].2.clone();
+                    self.session.cursors.retain(|c| cursors.contains(&c.id));
+                    self.aborted = false;
+                    Ok(done)
+                })
+            }
+            Said::Release { name } => {
+                if !self.begun {
+                    return Err(outside("RELEASE SAVEPOINT"));
+                }
+                named(self, &name).and_then(|at| {
+                    let done = every(self)?;
+                    self.savepoints.truncate(at);
+                    Ok(done)
+                })
+            }
+            Said::Chain { commit } => {
+                let what = if commit { "COMMIT" } else { "ROLLBACK" };
+                if !self.begun {
+                    return Err(Error::new(format!(
+                        "{what} AND CHAIN can only be used in transaction blocks"
+                    )));
+                }
+                let modes = self.snails[0].levels.chained();
+                let ended = self.execute_across(what)?;
+                let begin = super::statement::begin_text(modes);
+                self.execute_across(&begin)?;
+                return Ok(ended);
+            }
+            // The session's settings stand alike on every snail.
+            Said::Set { .. } | Said::Reset { .. } => every(self),
+            Said::Show { .. } => self.snails[0].execute(sql),
+            Said::Prepare {
+                name,
+                types,
+                statement,
+            } => super::prepared::prepare(
+                std::rc::Rc::make_mut(&mut self.session.prepared),
+                &self.catalog,
+                &name,
+                types,
+                &statement,
+                (sql, super::change::wall_micros()),
+            )
+            .map(|_| Done::default()),
+            Said::Execute { name, args } => {
+                super::prepared::bound(&self.session.prepared, &self.catalog, &name, &args)
+                    .and_then(|text| self.execute_across(&text))
+            }
+            Said::Deallocate { name } => {
+                super::prepared::deallocate(
+                    std::rc::Rc::make_mut(&mut self.session.prepared),
+                    name.as_deref(),
+                )
+                .map(|_| Done::default())
+            }
+            Said::Declare(d) => {
+                let mut cursors = std::mem::take(&mut self.session.cursors);
+                let mut count = self.session.cursor_count;
+                let catalog = self.catalog.clone();
+                let begun = self.begun;
+                let declared = super::cursor::declare(
+                    &mut cursors,
+                    &mut count,
+                    &catalog,
+                    begun,
+                    d,
+                    None,
+                    &mut |q| self.ask(q).map(|(b, _)| b),
+                );
+                self.session.cursors = cursors;
+                self.session.cursor_count = count;
+                declared.map(|_| Done::default())
+            }
+            Said::Fetch {
+                fetch,
+                direction,
+                name,
+            } => super::cursor::fetch_from(&mut self.session.cursors, fetch, &direction, &name),
+            Said::Close { name } => super::cursor::close(&mut self.session.cursors, name.as_deref())
+                .map(|_| Done::default()),
+            Said::Copy(c) => {
+                let catalog = self.catalog.clone();
+                match c.from_stdin() || !c.to() {
+                    true => {
+                        let given = self.session.copy_input.take();
+                        super::copy::copy_in(&c, &catalog, given.as_deref(), &mut |q| {
+                            self.execute_across(q)
+                        })
+                    }
+                    false => super::copy::copy_out(&c, &catalog, &mut |q| {
+                        self.ask(q).map(|(b, _)| b)
+                    }),
+                }
+            }
+            Said::Explain(e) => super::explain::explain(self, &e),
+            Said::Lock {
+                tables,
+                mode,
+                nowait,
+            } => {
+                if !self.begun {
+                    return Err(outside("LOCK TABLE"));
+                }
+                let tables = super::session::locked_tables(&self.catalog, &tables)?;
+                let mut by: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
+                for t in tables {
+                    by.entry(self.at[t].0)
+                        .or_default()
+                        .push(self.catalog.tables[t].name.clone());
+                }
+                let mut done = Done::default();
+                for (i, names) in by {
+                    let text = format!(
+                        "LOCK TABLE {} IN {} MODE{}",
+                        names.join(", "),
+                        mode.words(),
+                        if nowait { " NOWAIT" } else { "" }
+                    );
+                    done = self.snails[i].execute(&text)?;
+                }
+                Ok(done)
+            }
+        };
+        if ran.is_err() && self.begun && !self.aborted {
+            self.failed()?;
+        }
+        ran
+    }
+
     /// One statement on one snail; in a transaction, one that fails fails the transaction on every
     /// snail.
     fn run(&mut self, i: usize, sql: &str) -> Result<Done> {
         let done = self.snails[i].execute(sql);
         if done.is_err() && self.begun {
-            self.aborted = true;
-            for s in &mut self.snails {
-                s.aborted = true;
-            }
+            self.failed()?;
         }
         done
     }
@@ -907,13 +1371,16 @@ impl Snails {
     /// Ends the transaction on every snail, rolled back.
     fn end_all(&mut self) -> Result<()> {
         self.begun = false;
+        self.session.end(false);
         self.aborted = false;
         self.written.clear();
+        self.savepoints.clear();
         let mut first = Ok(());
         for s in &mut self.snails {
             s.aborted = false;
             if let Some((root, _)) = s.begun.take() {
                 s.root = root;
+                s.ended(false);
             }
             let r = s.abandon();
             if first.is_ok() {
@@ -934,9 +1401,11 @@ impl Snails {
             });
         }
         let mut written = std::mem::take(&mut self.written);
-        // A prune in the transaction writes its snail too.
+        // A prune in the transaction writes its snail too, and a serializable transaction's record each
+        // file where another could meet what it read.
         for (i, s) in self.snails.iter().enumerate() {
-            if s.begun.as_ref().is_some_and(|b| b.1) && !written.contains(&i) {
+            let wrote = s.begun.as_ref().is_some_and(|b| b.1);
+            if (wrote || s.serial_records()?) && !written.contains(&i) {
                 written.push(i);
             }
         }
@@ -955,6 +1424,7 @@ impl Snails {
                 }
             }
             self.begun = false;
+            self.session.end(true);
             for s in &mut self.snails {
                 if s.begun.is_some() {
                     s.execute("COMMIT")?;
@@ -966,24 +1436,10 @@ impl Snails {
         // rolls the whole transaction back.
         for &i in &written {
             let s = &mut self.snails[i];
-            if s.pending.is_empty() {
-                continue;
-            }
-            if let Err(e) = s.renew_in_transaction().and_then(|_| s.keys_at_commit()) {
+            if let Err(e) = s.commit_checked() {
                 self.end_all()?;
                 return Err(e);
             }
-        }
-        if let Some(&i) = written
-            .iter()
-            .find(|&&i| self.snails[i].reader.format() < 9)
-        {
-            self.end_all()?;
-            return Err(Error::new(format!(
-                "{} is of format {}, which holds no transaction across snails: `out`, then `write`",
-                self.paths[i].display(),
-                self.snails[i].reader.format()
-            )));
         }
         let names: Vec<String> = written
             .iter()
@@ -1004,7 +1460,10 @@ impl Snails {
             }
         }
         if landed.is_ok() {
-            landed = self.land(&written, &names, &mut writers);
+            landed = written
+                .iter()
+                .try_for_each(|&i| self.snails[i].serial_tested())
+                .and_then(|_| self.land(&written, &names, &mut writers));
         }
         let mut given = Ok(());
         for &i in taken.iter().rev() {
@@ -1031,6 +1490,7 @@ impl Snails {
             self.snails[i].root = root;
         }
         self.begun = false;
+        self.session.end(true);
         for s in &mut self.snails {
             s.begun = None;
             s.abandon()?;
@@ -1101,11 +1561,8 @@ impl Snails {
                 decider: names[0].clone(),
                 at,
             });
-            let format = self.snails[i].reader.format();
             let w = writers[i].as_mut().unwrap();
-            let wrote = copy
-                .encode(format)
-                .and_then(|b| w.write_copy(1 - parents[k], &b));
+            let wrote = copy.encode().and_then(|b| w.write_copy(1 - parents[k], &b));
             if let Err(e) = wrote {
                 Snails::let_go(&written[1..k + 2], &parents, writers);
                 return Err(e);
@@ -1184,12 +1641,9 @@ pub(super) fn carried_root(
             let bytes = decode_carried(&snails[decider].reader.read_extent(d.carried)?)?;
             let mut page = bytes.get(k).cloned().unwrap_or_default();
             page.resize(PAGE, 0);
-            let root = Root::decode(&page)
-                .map(|(r, _)| r)
-                .filter(|r| r.generation == w.generation);
-            let format = snails[holder].reader.format();
+            let root = Root::decode(&page).filter(|r| r.generation == w.generation);
             return match root {
-                Some(r) if r.crc(format)? == w.crc => Ok(Some(r)),
+                Some(r) if r.crc()? == w.crc => Ok(Some(r)),
                 _ => Err(Error::new(format!(
                     "{} carries a root for {} that is not whole",
                     shown(decider),
@@ -1221,13 +1675,42 @@ impl Snail {
     pub(super) fn adopt(&mut self, mut root: Root) -> Result<()> {
         root.pending = None;
         self.reader.adopt(&root);
+        let root = self.reader.expanded(root)?;
         if self.begun.is_some() {
             return self.in_transaction_on(root);
         }
-        if root.generation != self.root.generation {
+        if self.catalog_moved(&root) {
             self.catalog = Snail::catalog(&self.reader, &root)?;
         }
         self.root = root;
         Ok(())
+    }
+}
+
+impl super::explain::Runs for Snails {
+    fn ask_round(&mut self, sql: &str) -> Result<(RecordBatch, Round)> {
+        self.ask(sql)
+    }
+    fn run(&mut self, sql: &str) -> Result<Done> {
+        self.execute(sql)
+    }
+    /// A question priced from the directory of the one snail holding every table it names.
+    fn priced(&mut self, sql: &str) -> Result<super::Price> {
+        match self.snails_named(sql)?.as_slice() {
+            [i] => self.snails[*i].price(sql, None),
+            _ => Err(Error::new(
+                "a question over several snails' tables is priced only as it runs",
+            )),
+        }
+    }
+}
+
+impl Snails {
+    /// Runs COPY … FROM STDIN with the rows `input` holds, as a client's COPY data hands them.
+    pub fn execute_copy(&mut self, sql: &str, input: &[u8]) -> Result<Done> {
+        self.session.copy_input = Some(input.to_vec());
+        let done = self.execute(sql);
+        self.session.copy_input = None;
+        done
     }
 }

@@ -10,7 +10,7 @@ repository = "https://github.com/soulstompp/warren-snail"
 readme = "README.md"
 keywords = ["database", "parquet", "postgresql", "sql", "columnar"]
 categories = ["database-implementations", "command-line-utilities"]
-include = ["build.rs", "src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE"]
+include = ["build.rs", "src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"]
 
 [lib]
 name = "warren_snail"
@@ -21,9 +21,11 @@ name = "warren-snail"
 path = "src/main.rs"
 
 [features]
+# Both on by default: a session names its zone as in PostgreSQL. A DBA builds without either by
+# turning the default features off (`default-features = false`) and naming those wanted.
+default = ["standalone", "zones"]
 # An open snail holds the pages its rounds read, between rounds. Built without it, a snail holds
 # none of its own, as inside PostgreSQL.
-default = ["standalone"]
 standalone = []
 # Zones other than UTC, read from compiled zone files in a directory: the machine's, or one named.
 # Built without it, a zone other than UTC is refused by name.
@@ -34,10 +36,12 @@ zones = []
 collations = []
 
 [dependencies]
-sqlparser = { version = "0.63", default-features = false, features = ["std"] }
+sqlparser = { version = "0.63", default-features = false, features = ["std", "visitor"] }
 arrow = { version = "58", default-features = false }
 parquet = { version = "58", default-features = false, features = ["arrow", "snap", "zstd", "lz4"] }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 crc32fast = "1"
 libc = "0.2"
+nix = { version = "0.31", default-features = false, features = ["fs"] }
+errno = "0.3"
