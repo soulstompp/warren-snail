@@ -795,11 +795,11 @@ fn a_keyless_table_is_ordered_on_b_tree_columns() {
             "3|(0,0)|x"
         ]
     );
-    // Holding rows, it keeps its order.
-    let e = w.execute("CREATE INDEX nk_b ON s.nk (b)").unwrap_err();
+    // Holding rows, an index is laid over them, two rows alike among them.
+    w.execute("CREATE INDEX nk_b ON s.nk (b)").unwrap();
     assert_eq!(
-        e.to_string(),
-        "s.nk: it holds rows, so its columns and orders stay as written"
+        rows(&mut w, "SELECT a, b FROM s.nk WHERE b = 'y' ORDER BY a"),
+        ["1|y", "1|y"]
     );
     // Empty, on `exec`: an index beside its order, then CLUSTER ON names another.
     changed(&mut w, "CREATE TABLE s.later (a integer, b text)");
@@ -876,7 +876,7 @@ fn the_order_a_keyless_table_is_given_is_no_index() {
         assert_eq!(rows(&mut w, sql), want, "{sql}");
     }
     // Nor a fact of an index, nor a relation's name: two snails each holding a table with no key
-    // in one schema are opened together.
+    // are opened together, `s` and `o`.
     assert!(w
         .catalog
         .facts()
@@ -885,14 +885,14 @@ fn the_order_a_keyless_table_is_given_is_no_index() {
         .all(|f| f.object == "s.uq.uq_x_key" || f.object == "s.ix.ix_b"));
     let other = declared(
         "catalog-other",
-        "CREATE SCHEMA s; CREATE TABLE s.other (a integer, b text);",
-        &["INSERT INTO s.other VALUES (1, 'o')"],
+        "CREATE SCHEMA o; CREATE TABLE o.other (a integer, b text);",
+        &["INSERT INTO o.other VALUES (1, 'o')"],
     );
     changed(&mut w, "INSERT INTO s.nk VALUES (1, 'n')");
     drop(w);
     let mut both = warren_snail::read::Snails::open(&[path.as_path(), other.as_path()]).unwrap();
     let (b, _) = both
-        .ask("SELECT n.b, o.b FROM s.nk n JOIN s.other o ON o.a = n.a")
+        .ask("SELECT n.b, o.b FROM s.nk n JOIN o.other o ON o.a = n.a")
         .unwrap();
     assert_eq!(b.num_rows(), 1);
 }
@@ -945,7 +945,7 @@ fn a_table_with_no_b_tree_column_lies_in_arrival() {
         rows(&mut w, "SELECT j::text AS j FROM s.w"),
         ["[3]", "[1]", "[2]"]
     );
-    // Each statement's rows past the last, in its order; an UPDATE keeps its row's number. (Rows
+    // Each statement's rows past the last, in its order; an UPDATE numbers its row anew so. (Rows
     // a block holds past its sorted ones are read after them until a writer prunes it, so the
     // number is read by its name, as the snail's own finders read it.)
     changed(&mut w, "INSERT INTO s.w VALUES ('[0]'), ('[9]')");
@@ -962,7 +962,7 @@ fn a_table_with_no_b_tree_column_lies_in_arrival() {
     );
     assert_eq!(
         rows(&mut w, &numbered),
-        ["[4]|2", "[2]|3", "[0]|4", "[9]|5", "[5]|6", "[6]|7"]
+        ["[2]|3", "[0]|4", "[9]|5", "[5]|6", "[4]|7", "[6]|8"]
     );
     assert_eq!(
         rows(&mut w, "SELECT j::text AS j FROM s.w ORDER BY 1"),
@@ -1016,6 +1016,50 @@ fn a_table_with_no_b_tree_column_lies_in_arrival() {
         ),
         ["(0,0)|5|{\"a\":1}", "(5,5)|7|{\"b\":3}"]
     );
+}
+
+/// An UPDATE of a table with no column of a B-tree numbers each row it writes anew, past the last,
+/// in the statement's order: its new version lists after the rows the statement leaves, as 18.6's
+/// new version of a row of a heap does, an UPDATE writing the same value among them. Every answer
+/// is 18.6's, in its order (`tmp/line5/r66.sql`).
+#[test]
+fn an_update_numbers_its_row_anew_past_the_last() {
+    let path = declared(
+        "update-anew",
+        NOB,
+        &[
+            "INSERT INTO s.w VALUES ('[3]'), ('[1]'), ('[2]')",
+            "INSERT INTO s.w VALUES ('[0]'), ('[9]')",
+            "INSERT INTO s.w VALUES ('[5]')",
+        ],
+    );
+    let mut w = Snail::open_writing(&path).unwrap();
+    let listed = |w: &mut Snail| rows(w, "SELECT j::text AS j FROM s.w");
+    let four = "UPDATE s.w SET j = '[4]' WHERE ctid = \
+                (SELECT ctid FROM s.w WHERE j::text = '[1]' LIMIT 1)";
+    assert_eq!(changed(&mut w, four), 1);
+    assert_eq!(listed(&mut w), ["[3]", "[2]", "[0]", "[9]", "[5]", "[4]"]);
+    let three = "DELETE FROM s.w WHERE ctid = (SELECT ctid FROM s.w WHERE j::text = '[3]' LIMIT 1)";
+    assert_eq!(changed(&mut w, three), 1);
+    changed(&mut w, "INSERT INTO s.w VALUES ('[6]')");
+    assert_eq!(listed(&mut w), ["[2]", "[0]", "[9]", "[5]", "[4]", "[6]"]);
+    assert_eq!(changed(&mut w, "UPDATE s.w SET j = j"), 6);
+    assert_eq!(listed(&mut w), ["[2]", "[0]", "[9]", "[5]", "[4]", "[6]"]);
+    let two = "UPDATE s.w SET j = '[7]' WHERE j::text IN ('[0]', '[5]')";
+    assert_eq!(changed(&mut w, two), 2);
+    assert_eq!(listed(&mut w), ["[2]", "[9]", "[4]", "[6]", "[7]", "[7]"]);
+    assert_eq!(changed(&mut w, "UPDATE s.w SET j = '[2]' WHERE j::text = '[2]'"), 1);
+    assert_eq!(listed(&mut w), ["[9]", "[4]", "[6]", "[7]", "[7]", "[2]"]);
+    // Rows alike and NULLs beside a point.
+    changed(
+        &mut w,
+        "INSERT INTO s.nob VALUES ('(1,2)', '{\"a\": 1}'), ('(3,4)', '{\"a\": 2}'), (NULL, NULL)",
+    );
+    let nob = |w: &mut Snail| rows(w, "SELECT p::text AS p, j::text AS j FROM s.nob");
+    changed(&mut w, "UPDATE s.nob SET j = '{\"b\": 1}' WHERE p ~= point '(1,2)'");
+    assert_eq!(nob(&mut w), ["(3,4)|{\"a\": 2}", "NULL|NULL", "(1,2)|{\"b\": 1}"]);
+    changed(&mut w, "UPDATE s.nob SET p = point '(9,9)' WHERE p IS NULL");
+    assert_eq!(nob(&mut w), ["(3,4)|{\"a\": 2}", "(1,2)|{\"b\": 1}", "(9,9)|NULL"]);
 }
 
 /// The number a table with no column of a B-tree lies along is no column of it: no star, row,
@@ -1169,4 +1213,184 @@ fn the_arrival_number_is_no_column_of_the_table() {
         .map(|f| format!("{}={}", f.fact, f.value))
         .collect();
     assert_eq!(columns, ["columns=2"]);
+}
+
+/// A place past a tid's 65,535 rows is cut by count into blocks that share its key: every row is
+/// read, has its ctid, and is found in the block of the run that holds it when a statement deletes
+/// or replaces it, on the table's order and on a strand, in a transaction of one snapshot too, after a
+/// prune rewrites a block of the run and after rows inserted cut its last block again. Every answer
+/// and count is 18.6's over the same statements (`tmp/line5/run4.sql`).
+#[test]
+fn a_row_is_found_in_a_run_of_blocks() {
+    let path = declared(
+        "run-of-blocks",
+        "CREATE SCHEMA s;
+         CREATE TABLE s.big (a integer NOT NULL, c integer, b json);
+         CREATE INDEX big_c ON s.big (c);",
+        &[
+            "INSERT INTO s.big SELECT 1, 7, '{\"gone\": 1}' FROM generate_series(1, 5000)",
+            "INSERT INTO s.big VALUES (1, 7, '{\"first\": true}'), (1, 7, '{\"second\": true}'), \
+             (1, 7, '{\"rr\": true}')",
+            "INSERT INTO s.big SELECT 1, 7, CASE g WHEN 60000 THEN '{\"mid\": 1}'::json \
+             ELSE '{}'::json END FROM generate_series(1, 134996) g",
+            "INSERT INTO s.big VALUES (1, 7, '{\"last\": true}')",
+        ],
+    );
+    let mut w = Snail::open_writing(&path).unwrap();
+    // The table's order and the strand each lie in blocks within a tid's rows, the place over three:
+    // `first`, `second` and `rr` in the first, `mid` in the second, `last` in the third.
+    let blocks = |w: &Snail, order: &str| -> Vec<u64> {
+        let mut seen: Vec<(u64, u64)> = w
+            .blocks()
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.table == "s.big" && b.order == order)
+            .map(|b| (b.block, b.rows))
+            .collect();
+        seen.dedup();
+        seen.into_iter().map(|(_, rows)| rows).collect()
+    };
+    for order in [GIVEN, "big_c"] {
+        let rows = blocks(&w, order);
+        assert!(rows.len() >= 3 && rows.iter().all(|&r| r <= 65_535), "{order}: {rows:?}");
+        assert_eq!(rows.iter().sum::<u64>(), 140_000, "{order}");
+    }
+    assert_eq!(
+        rows(&mut w, "SELECT count(*), count(DISTINCT ctid) FROM s.big WHERE a = 1"),
+        ["140000|140000"]
+    );
+    assert_eq!(rows(&mut w, "SELECT count(*) FROM s.big WHERE c = 7"), ["140000"]);
+    assert_eq!(
+        rows(&mut w, "SELECT count(*) FROM s.big WHERE a = 1 AND c = 7"),
+        ["140000"]
+    );
+    // A row of the run's first block and one of its last in one statement; a row of the first
+    // replaced.
+    let ends = "DELETE FROM s.big WHERE b::text IN ('{\"first\": true}', '{\"last\": true}')";
+    assert_eq!(changed(&mut w, ends), 2);
+    assert_eq!(
+        changed(&mut w, "UPDATE s.big SET b = '{\"moved\": 1}' WHERE b::text = '{\"second\": true}'"),
+        1
+    );
+    assert_eq!(changed(&mut w, "DELETE FROM s.big WHERE b::text = '{\"gone\": 1}'"), 5000);
+    // A read of the rows finds the first block wasted; the writer's next commit prunes it.
+    assert_eq!(rows(&mut w, "SELECT count(*) FROM s.big"), ["134998"]);
+    assert_eq!(rows(&mut w, "SELECT count(b) FROM s.big"), ["134998"]);
+    let next = w.execute("INSERT INTO s.big VALUES (2, 8, '{}')").unwrap();
+    assert!(next.blocks_pruned >= 1, "{next:?}");
+    assert_eq!(rows(&mut w, "SELECT count(*) FROM s.big WHERE a = 1"), ["134998"]);
+    assert_eq!(
+        rows(&mut w, "SELECT b::text AS b, count(*) FROM s.big GROUP BY 1 ORDER BY 1"),
+        ["{\"mid\": 1}|1", "{\"moved\": 1}|1", "{\"rr\": true}|1", "{}|134996"]
+    );
+    // A transaction of one snapshot replaces a row of the run and deletes one of its first block and
+    // one of its second, a block whose first key the next block shares.
+    w.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+    assert_eq!(
+        changed(&mut w, "UPDATE s.big SET c = 9 WHERE b::text = '{\"moved\": 1}'"),
+        1
+    );
+    let two = "DELETE FROM s.big WHERE b::text IN ('{\"rr\": true}', '{\"mid\": 1}')";
+    assert_eq!(changed(&mut w, two), 2);
+    w.execute("COMMIT").unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT c, count(*) FROM s.big GROUP BY c ORDER BY c"),
+        ["7|134995", "8|1", "9|1"]
+    );
+    let nine = "DELETE FROM s.big WHERE ctid = (SELECT ctid FROM s.big WHERE c = 9 LIMIT 1)";
+    assert_eq!(changed(&mut w, nine), 1);
+    // Rows enough to cut the run's last block again, its first block sharing the key still.
+    changed(&mut w, "INSERT INTO s.big SELECT 1, 7, '{}' FROM generate_series(1, 20000)");
+    assert_eq!(
+        rows(&mut w, "SELECT count(*) FROM s.big WHERE c = 7 AND a = 1"),
+        ["154995"]
+    );
+    assert_eq!(
+        rows(&mut w, "SELECT a, c, b::text AS b FROM s.big WHERE c <> 7 ORDER BY 1, 2"),
+        ["2|8|{}"]
+    );
+}
+
+#[test]
+fn a_row_changed_by_its_ctid_is_changed_in_the_block_it_names() {
+    let path = declared(
+        "run-by-ctid",
+        "CREATE SCHEMA s;
+         CREATE TABLE s.big (a integer NOT NULL, c integer);",
+        &["INSERT INTO s.big SELECT 1, 7 FROM generate_series(1, 140000)"],
+    );
+    let mut w = Snail::open_writing(&path).unwrap();
+    // Each block of the table's order by its rows, first to last, and its block number as a ctid
+    // names it.
+    let blocks = |w: &mut Snail| -> Vec<(u64, String)> {
+        let mut seen: Vec<(u64, u64)> = w
+            .blocks()
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.table == "s.big" && b.order == GIVEN)
+            .map(|b| (b.block, b.rows))
+            .collect();
+        seen.dedup();
+        // The block numbers as the order reads its blocks: a block written again takes fresh
+        // pages, which may number it below one before it.
+        let mut numbers: Vec<String> = rows(w, "SELECT ctid FROM s.big")
+            .into_iter()
+            .map(|t| t.trim_start_matches('(').split(',').next().unwrap().to_string())
+            .collect();
+        numbers.dedup();
+        assert_eq!(numbers.len(), seen.len(), "{numbers:?}");
+        seen.into_iter()
+            .map(|(_, rows)| rows)
+            .zip(numbers)
+            .collect()
+    };
+    let before = blocks(&mut w);
+    assert_eq!(
+        before.iter().map(|b| b.0).collect::<Vec<_>>(),
+        [46666, 46667, 46667]
+    );
+    // Rows alike in every column: the row each ctid names, in the block it names, as 18.6 takes it,
+    // each ctid read in its statement (a ctid from outside one is refused): by the row's place.
+    let at = |sizes: &[(u64, String)], block: usize, row: u64| {
+        let start: u64 = sizes[..block].iter().map(|b| b.0).sum();
+        format!("(SELECT ctid FROM s.big OFFSET {} LIMIT 1)", start + row - 1)
+    };
+    let gone = format!("DELETE FROM s.big WHERE ctid = {}", at(&before, 1, 5));
+    assert_eq!(changed(&mut w, &gone), 1);
+    let now = blocks(&mut w);
+    let moved = format!("UPDATE s.big SET c = 9 WHERE ctid = {}", at(&now, 2, 7));
+    assert_eq!(changed(&mut w, &moved), 1);
+    let after = blocks(&mut w);
+    assert_eq!(after[0], before[0], "the first block untouched");
+    assert_eq!(after[1].0, 46666);
+    assert_eq!(
+        rows(&mut w, "SELECT c, count(*) FROM s.big GROUP BY c ORDER BY c"),
+        ["7|139998", "9|1"]
+    );
+    // A transaction of one snapshot the same.
+    w.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+    let gone = format!("DELETE FROM s.big WHERE ctid = {}", at(&after, 1, 3));
+    assert_eq!(changed(&mut w, &gone), 1);
+    // A row of the block the transaction wrote, its number as the transaction reads it.
+    let inside = blocks(&mut w);
+    let again = format!("DELETE FROM s.big WHERE ctid = {}", at(&inside, 1, 4));
+    assert_eq!(changed(&mut w, &again), 1);
+    w.execute("COMMIT").unwrap();
+    let last = blocks(&mut w);
+    assert_eq!(last[0], before[0], "the first block untouched");
+    assert_eq!(last[1].0, 46664);
+    assert_eq!(last[2].0, after[2].0);
+    assert_eq!(rows(&mut w, "SELECT count(*) FROM s.big"), ["139997"]);
+    // A ctid from outside the statement, written as it is or through a subquery of no table, is
+    // refused by name, and nothing is changed.
+    for sql in [
+        "DELETE FROM s.big WHERE ctid = '(1,1)'",
+        "UPDATE s.big SET c = 1 WHERE ctid = (SELECT '(1,1)'::tid)",
+        "DELETE FROM s.big WHERE ctid IN ('(1,1)', '(1,2)')",
+        "SELECT c FROM s.big WHERE ctid = '(1,1)'",
+    ] {
+        let e = w.execute(sql).unwrap_err();
+        assert!(e.0.contains("a ctid from outside the statement"), "{sql}: {}", e.0);
+    }
+    assert_eq!(rows(&mut w, "SELECT count(*) FROM s.big"), ["139997"]);
 }

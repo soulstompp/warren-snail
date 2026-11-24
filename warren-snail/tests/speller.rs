@@ -10,7 +10,8 @@
 //! literal read as the type its place gives it (a truth, a CASE's or a COALESCE's type, the other
 //! side's integer, two rows' columns compared in turn), an element of an array by a subscript an
 //! aggregate gives, a function in a subquery's FROM reading the row around it, the collation a call
-//! is made under, an index keyed under its column's own collation. Every
+//! is made under, an index keyed under its column's own collation, a column dropped with what goes
+//! with it, its place kept. Every
 //! word, code and answer is 18.6's over the same statements (`session.nu --suite speller --codes`). A
 //! snail writes on its own only with `standalone`, as `tests/ddl.rs`.
 #![cfg(feature = "standalone")]
@@ -18,25 +19,27 @@
 mod weather;
 
 use warren_snail::catalog::Catalog;
-use warren_snail::read::Snail;
-use weather::{tmp, write};
+use warren_snail::read::{Snail, Snails};
+use weather::{tmp, write, Session};
 
-const DDL: &str = "CREATE SCHEMA s; CREATE TABLE s.base (id integer NOT NULL, PRIMARY KEY (id));
-     CREATE TABLE items (id integer NOT NULL, PRIMARY KEY (id));";
+/// The tables every test's session starts from, a snail being one schema: `s`'s, and `public`'s.
+const DDL: [&str; 2] = [
+    "CREATE SCHEMA s; CREATE TABLE s.base (id integer NOT NULL, PRIMARY KEY (id));",
+    "CREATE TABLE items (id integer NOT NULL, PRIMARY KEY (id));",
+];
 
-/// A snail holding no rows, its tables declared by statements as a host declares them.
-fn snail(name: &str) -> Snail {
-    let path = tmp(&format!("speller-{name}.snail"));
-    write(&path, &Catalog::parse(DDL).unwrap(), &[]).unwrap();
-    Snail::open_writing(&path).unwrap()
+/// Snails holding no rows, opened together to write, their tables declared by statements as a
+/// host declares them.
+fn snail(name: &str) -> Snails {
+    weather::writing_together(&format!("speller-{name}"), &DDL)
 }
 
-fn run(w: &mut Snail, sql: &str) {
+fn run(w: &mut impl Session, sql: &str) {
     w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 /// A statement's refusal: its SQLSTATE and its words.
-fn refused(w: &mut Snail, sql: &str) -> (Option<&'static str>, String) {
+fn refused(w: &mut impl Session, sql: &str) -> (Option<&'static str>, String) {
     let e = w
         .execute(sql)
         .err()
@@ -46,7 +49,7 @@ fn refused(w: &mut Snail, sql: &str) -> (Option<&'static str>, String) {
 
 /// An answer's rows, each value as PostgreSQL's output function writes it under the session's
 /// TimeZone, `|` between them.
-fn rows(w: &mut Snail, sql: &str) -> Vec<String> {
+fn rows(w: &mut impl Session, sql: &str) -> Vec<String> {
     let done = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let b = done.answer.expect("an answer");
     w.text_of(&b)
@@ -727,28 +730,28 @@ fn a_write_through_a_view_reaches_its_table_each_check_option_met() {
         (
             "INSERT INTO s.cv VALUES (5, 70)",
             "44000",
-            "new row violates check option for view \"cv\": Failing row contains (5, 70, d).",
+            "new row violates check option for view \"cv\"\nDETAIL:  Failing row contains (5, 70, d).",
         ),
         (
             "UPDATE s.cv SET a = w.z * 2 FROM s.w WHERE cv.id = w.id",
             "44000",
-            "new row violates check option for view \"cv\": Failing row contains (2, 16, d).",
+            "new row violates check option for view \"cv\"\nDETAIL:  Failing row contains (2, 16, d).",
         ),
         (
             "INSERT INTO s.cv VALUES (2, 1) ON CONFLICT (id) DO UPDATE SET a = 99",
             "44000",
-            "new row violates check option for view \"cv\": Failing row contains (2, 99, d).",
+            "new row violates check option for view \"cv\"\nDETAIL:  Failing row contains (2, 99, d).",
         ),
         // CASCADED checks the views beneath; LOCAL its own alone.
         (
             "INSERT INTO s.uc VALUES (20, 50)",
             "44000",
-            "new row violates check option for view \"pu\": Failing row contains (20, 50, d).",
+            "new row violates check option for view \"pu\"\nDETAIL:  Failing row contains (20, 50, d).",
         ),
         (
             "INSERT INTO s.ul VALUES (22, -1)",
             "44000",
-            "new row violates check option for view \"ul\": Failing row contains (22, -1, d).",
+            "new row violates check option for view \"ul\"\nDETAIL:  Failing row contains (22, -1, d).",
         ),
         (
             "INSERT INTO s.v (k, m) VALUES (11, 1)",
@@ -1022,7 +1025,7 @@ fn a_draw_comes_in_the_rows_order_after_the_sort_for_the_rows_the_cut_reaches() 
     assert_eq!(rows(&mut w, "SELECT currval('s.g_id_seq'), lastval()"), ["2|2"]);
     // Another writer's draws land past a snapshot held: the values drawn are the file's, and a
     // course that turns on one is the course its value gives.
-    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("speller-drawn.snail");
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("speller-drawn-0.snail");
     let mut other = Snail::open_writing(&path).unwrap();
     run(&mut w, "BEGIN ISOLATION LEVEL REPEATABLE READ");
     assert_eq!(rows(&mut w, "SELECT count(*) FROM s.t"), ["5"]);
@@ -1063,7 +1066,7 @@ fn a_draw_comes_in_the_rows_order_after_the_sort_for_the_rows_the_cut_reaches() 
 }
 
 /// What a statement said beside its answer, each line as PostgreSQL's client prints it.
-fn said(w: &mut Snail, sql: &str) -> Vec<String> {
+fn said(w: &mut impl Session, sql: &str) -> Vec<String> {
     w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).notices
 }
 
@@ -1137,179 +1140,125 @@ fn a_name_in_a_schema_no_statement_made_is_refused_but_in_a_files_kept_statement
 }
 
 #[test]
-fn a_schema_is_made_and_dropped_with_what_depends_on_it() {
+fn a_schema_statement_is_refused_by_name_a_schema_being_a_snail() {
+    // A schema is a snail: made by `write` or the library's create, removed by removing its file,
+    // its name the file's; every statement making, dropping or renaming one refused by name, those
+    // 18.6 makes, drops or renames among them, and nothing changed.
     let mut w = snail("schemas");
-    run(&mut w, "CREATE SCHEMA a");
-    run(&mut w, "CREATE TABLE a.t (id integer PRIMARY KEY)");
-    run(&mut w, "CREATE SEQUENCE a.q OWNED BY a.t.id");
-    run(&mut w, "INSERT INTO a.t (id) VALUES (1)");
-    run(&mut w, "CREATE SCHEMA b");
-    run(&mut w, "CREATE VIEW b.v AS SELECT id FROM a.t");
-    run(&mut w, "CREATE VIEW b.w AS SELECT id FROM b.v");
-    // Each answer as 18.6 gives it, its DETAIL after a colon and its HINT on a line of its own.
+    run(&mut w, "INSERT INTO s.base (id) VALUES (1)");
+    let refusal = |kind: &str| match kind {
+        "CREATE SCHEMA" => "CREATE SCHEMA is refused: a schema is a snail, made by `write` or the \
+                            library's create, never by a statement",
+        "DROP SCHEMA" => "DROP SCHEMA is refused: a schema is a snail, removed by removing its \
+                          file, never by a statement",
+        _ => "ALTER SCHEMA is refused: a schema is a snail, its name the file's, never changed by a \
+              statement",
+    };
+    for (st, kind) in [
+        ("CREATE SCHEMA a", "CREATE SCHEMA"),
+        ("CREATE SCHEMA IF NOT EXISTS a", "CREATE SCHEMA"),
+        ("CREATE SCHEMA s", "CREATE SCHEMA"),
+        ("CREATE SCHEMA pg_a", "CREATE SCHEMA"),
+        ("CREATE SCHEMA c AUTHORIZATION u", "CREATE SCHEMA"),
+        ("CREATE SCHEMA z CREATE TABLE t (id integer PRIMARY KEY)", "CREATE SCHEMA"),
+        ("DROP SCHEMA s", "DROP SCHEMA"),
+        ("DROP SCHEMA s CASCADE", "DROP SCHEMA"),
+        ("DROP SCHEMA a, b", "DROP SCHEMA"),
+        ("DROP SCHEMA IF EXISTS a, b", "DROP SCHEMA"),
+        ("DROP SCHEMA public", "DROP SCHEMA"),
+        ("DROP SCHEMA public CASCADE", "DROP SCHEMA"),
+        ("DROP SCHEMA pg_catalog CASCADE", "DROP SCHEMA"),
+        ("DROP SCHEMA information_schema CASCADE", "DROP SCHEMA"),
+        ("ALTER SCHEMA s RENAME TO s2", "ALTER SCHEMA"),
+        ("ALTER SCHEMA public OWNER TO CURRENT_USER", "ALTER SCHEMA"),
+    ] {
+        assert_eq!(refused(&mut w, st).1, refusal(kind), "{st}");
+    }
     assert_eq!(
-        refused(&mut w, "DROP SCHEMA a"),
-        (
-            Some("2BP01"),
-            format!(
-                "cannot drop schema a because other objects depend on it: table a.t depends on \
-                 schema a\nview b.v depends on table a.t\nview b.w depends on view b.v{CASCADE}"
-            )
+        rows(&mut w, "SELECT nspname FROM pg_namespace WHERE nspname IN ('public', 's', 'a') ORDER BY 1"),
+        ["public", "s"]
+    );
+    assert_eq!(rows(&mut w, "SELECT id FROM s.base"), ["1"]);
+    assert_eq!(rows(&mut w, "SELECT count(*) FROM items"), ["0"]);
+}
+
+#[test]
+fn an_object_made_in_a_schema_the_snail_is_not_is_refused_by_name() {
+    // A snail is one schema: a DDL making objects in two refused at the library's create, and in a
+    // session on the snail alone a statement making an object in any other schema, `public` among
+    // them, refused by name, nothing made.
+    let why = |own: &str, other: &str| {
+        format!(
+            " is refused: a snail is one schema, and this one's is \"{own}\"; \"{other}\" is a \
+             snail of its own"
         )
-    );
+    };
+    let e = Catalog::parse(
+        "CREATE SCHEMA s; CREATE TABLE s.a (id integer PRIMARY KEY);
+         CREATE TABLE r.b (id integer PRIMARY KEY);",
+    )
+    .err()
+    .expect("a DDL of two schemas")
+    .to_string();
+    assert!(e.starts_with("CREATE TABLE") && e.ends_with(&why("s", "r")), "{e}");
+    let e = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.a (id integer PRIMARY KEY); CREATE SCHEMA r;")
+        .err()
+        .expect("a DDL making a second schema")
+        .to_string();
+    assert_eq!(e, format!("CREATE SCHEMA r{}", why("s", "r")));
+    let path = tmp("speller-second-schema.snail");
+    write(&path, &Catalog::parse(DDL[0]).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for (st, kind, other) in [
+        ("CREATE TABLE r.t (id integer PRIMARY KEY)", "CREATE TABLE", "r"),
+        ("CREATE TABLE public.t (id integer PRIMARY KEY)", "CREATE TABLE", "public"),
+        ("CREATE SEQUENCE r.q", "CREATE SEQUENCE", "r"),
+        ("CREATE VIEW r.v AS SELECT id FROM s.base", "CREATE VIEW", "r"),
+    ] {
+        let (_, e) = refused(&mut w, st);
+        assert!(e.starts_with(kind) && e.ends_with(&why("s", other)), "{st}: {e}");
+    }
     assert_eq!(
-        refused(&mut w, "DROP SCHEMA a, b"),
-        (
-            Some("2BP01"),
-            format!(
-                "cannot drop desired object(s) because other objects depend on them: table a.t \
-                 depends on schema a\nview b.v depends on table a.t\nview b.w depends on view \
-                 b.v{CASCADE}"
-            )
-        )
+        rows(&mut w, "SELECT count(*) FROM pg_class WHERE relname IN ('t', 'q', 'v')"),
+        ["0"]
     );
-    assert_eq!(
-        refused(&mut w, "CREATE SCHEMA a"),
-        (Some("42P06"), "schema \"a\" already exists".into())
-    );
-    assert_eq!(
-        said(&mut w, "CREATE SCHEMA IF NOT EXISTS a"),
-        ["NOTICE:  schema \"a\" already exists, skipping"]
-    );
-    assert_eq!(
-        refused(&mut w, "CREATE SCHEMA pg_a"),
-        (
-            Some("42939"),
-            "unacceptable schema name \"pg_a\": The prefix \"pg_\" is reserved for system schemas."
-                .into()
-        )
-    );
-    assert_eq!(
-        refused(&mut w, "DROP SCHEMA pg_catalog CASCADE"),
-        (
-            Some("2BP01"),
-            "cannot drop schema pg_catalog because it is required by the database system".into()
-        )
-    );
-    run(&mut w, "CREATE SEQUENCE a.c CACHE 5");
-    assert_eq!(rows(&mut w, "SELECT nextval('a.q'), nextval('a.c')"), ["1|1"]);
-    // A cascade's NOTICE counts what it reports, each in its DETAIL: the sequence a.t's column owns
-    // goes with it, unreported.
-    assert_eq!(
-        said(&mut w, "DROP SCHEMA a CASCADE"),
-        [
-            "NOTICE:  drop cascades to 4 other objects\nDETAIL:  drop cascades to table a.t\ndrop \
-             cascades to view b.v\ndrop cascades to view b.w\ndrop cascades to sequence a.c"
-        ]
-    );
-    assert_eq!(
-        refused(&mut w, "SELECT currval('a.q')"),
-        (Some("42P01"), "relation \"a.q\" does not exist".into())
-    );
-    // Made again, a sequence of the name has handed the session nothing, its cache none.
-    run(&mut w, "CREATE SCHEMA a");
-    run(&mut w, "CREATE SEQUENCE a.q");
-    run(&mut w, "CREATE SEQUENCE a.c CACHE 5");
-    assert_eq!(
-        refused(&mut w, "SELECT currval('a.q')"),
-        (Some("55000"), "currval of sequence \"q\" is not yet defined in this session".into())
-    );
-    assert_eq!(
-        refused(&mut w, "SELECT lastval()"),
-        (Some("55000"), "lastval is not yet defined in this session".into())
-    );
-    assert_eq!(rows(&mut w, "SELECT nextval('a.c')"), ["1"]);
-    run(&mut w, "DROP SCHEMA a CASCADE");
-    assert_eq!(
-        refused(&mut w, "SELECT * FROM b.v"),
-        (Some("42P01"), "relation \"b.v\" does not exist".into())
-    );
-    assert_eq!(
-        rows(&mut w, "SELECT nspname FROM pg_namespace WHERE nspname IN ('a', 'b') ORDER BY 1"),
-        ["b"]
-    );
-    assert_eq!(
-        said(&mut w, "DROP SCHEMA IF EXISTS a, b"),
-        ["NOTICE:  schema \"a\" does not exist, skipping"]
-    );
-    assert_eq!(rows(&mut w, "SELECT count(*) FROM pg_namespace WHERE nspname = 'b'"), ["0"]);
-    // Made again, a table of the name is a table of its own, its sequence drawn from the start.
-    run(&mut w, "CREATE SCHEMA a");
-    run(&mut w, "CREATE TABLE a.t (id integer PRIMARY KEY, n text)");
-    run(&mut w, "INSERT INTO a.t (id, n) VALUES (7, 'x')");
-    assert_eq!(rows(&mut w, "SELECT id, n FROM a.t"), ["7|x"]);
-    // `public` dropped as PostgreSQL drops it: refused while a table lies in it, then taken with
-    // everything in it; a name with no schema then made nowhere, until public is made again.
-    let (code, e) = refused(&mut w, "DROP SCHEMA public");
-    assert_eq!(code, Some("2BP01"), "{e}");
-    assert!(e.contains("table items depends on schema public"), "{e}");
-    assert_eq!(
-        said(&mut w, "DROP SCHEMA public CASCADE"),
-        ["NOTICE:  drop cascades to table items"]
-    );
-    assert_eq!(rows(&mut w, "SELECT count(*) FROM pg_namespace WHERE nspname = 'public'"), ["0"]);
-    assert_eq!(
-        refused(&mut w, "CREATE TABLE gone (id integer PRIMARY KEY)"),
-        (Some("3F000"), "no schema has been selected to create in".into())
-    );
-    assert_eq!(
-        refused(&mut w, "CREATE TABLE public.gone (id integer PRIMARY KEY)"),
-        (Some("3F000"), "schema \"public\" does not exist".into())
-    );
-    assert_eq!(
-        refused(&mut w, "SELECT 'public'::regnamespace"),
-        (Some("3F000"), "schema \"public\" does not exist".into())
-    );
-    run(&mut w, "CREATE SCHEMA public");
-    run(&mut w, "CREATE TABLE back (id integer PRIMARY KEY)");
-    assert_eq!(
-        rows(
-            &mut w,
-            "SELECT n.nspname, n.oid <> 2200 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relname = 'back'"
-        ),
-        ["public|t"]
-    );
-    // The release's own, refused by name.
-    assert!(refused(&mut w, "DROP SCHEMA information_schema CASCADE").1.contains("release's own"));
-    assert!(refused(&mut w, "CREATE SCHEMA c AUTHORIZATION u").1.contains("a snail has none"));
 }
 
 #[test]
 fn a_function_a_key_and_an_identity_are_dropped_as_postgresql_drops_them() {
     let path = tmp("speller-dropped-kinds.snail");
-    let ddl = "CREATE SCHEMA f;
-        CREATE FUNCTION f.g(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1';
-        CREATE TABLE k (id integer PRIMARY KEY, k integer CHECK (f.g(k) > 0));
-        CREATE TABLE f.r (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n integer);";
+    // A snail is one schema: the function the CHECK calls lies in its table's, and what a DROP
+    // SCHEMA took, a DROP of the function takes.
+    let ddl = "CREATE FUNCTION g(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1';
+        CREATE TABLE k (id integer PRIMARY KEY, k integer CHECK (g(k) > 0));
+        CREATE TABLE r (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n integer);";
     write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
     let mut w = Snail::open_writing(&path).unwrap();
     assert_eq!(
-        refused(&mut w, "DROP SCHEMA f"),
+        refused(&mut w, "DROP FUNCTION g(integer)"),
         (
             Some("2BP01"),
             format!(
-                "cannot drop schema f because other objects depend on it: function f.g(integer) \
-                 depends on schema f\nconstraint k_k_check on table k depends on function \
-                 f.g(integer)\ntable f.r depends on schema f{CASCADE}"
+                "cannot drop function g(integer) because other objects depend on it: constraint \
+                 k_k_check on table k depends on function g(integer){CASCADE}"
             )
         )
     );
     assert_eq!(
-        refused(&mut w, "DROP INDEX f.r_pkey"),
+        refused(&mut w, "DROP INDEX r_pkey"),
         (
             Some("2BP01"),
-            "cannot drop index f.r_pkey because constraint r_pkey on table f.r requires it\nHINT:  \
-             You can drop constraint r_pkey on table f.r instead."
+            "cannot drop index r_pkey because constraint r_pkey on table r requires it\nHINT:  \
+             You can drop constraint r_pkey on table r instead."
                 .into()
         )
     );
     assert_eq!(
-        refused(&mut w, "DROP SEQUENCE f.r_id_seq"),
+        refused(&mut w, "DROP SEQUENCE r_id_seq"),
         (
             Some("2BP01"),
-            "cannot drop sequence f.r_id_seq because column id of table f.r requires it\nHINT:  \
-             You can drop column id of table f.r instead."
+            "cannot drop sequence r_id_seq because column id of table r requires it\nHINT:  \
+             You can drop column id of table r instead."
                 .into()
         )
     );
@@ -1319,23 +1268,25 @@ fn a_function_a_key_and_an_identity_are_dropped_as_postgresql_drops_them() {
     );
     assert_eq!(
         refused(&mut w, "DROP TABLE pg_tables"),
-        (Some("42809"), "\"pg_tables\" is not a table".into())
+        (
+            Some("42809"),
+            "\"pg_tables\" is not a table\nHINT:  Use DROP VIEW to remove a view.".into()
+        )
     );
     assert_eq!(
         refused(&mut w, "DROP TABLE nosuch.t"),
         (Some("3F000"), "schema \"nosuch\" does not exist".into())
     );
     assert_eq!(
-        refused(&mut w, "DROP TABLE f.r_pkey"),
-        (Some("42809"), "\"r_pkey\" is not a table".into())
+        refused(&mut w, "DROP TABLE r_pkey"),
+        (
+            Some("42809"),
+            "\"r_pkey\" is not a table\nHINT:  Use DROP INDEX to remove an index.".into()
+        )
     );
     assert_eq!(
-        said(&mut w, "DROP SCHEMA f CASCADE"),
-        [
-            "NOTICE:  drop cascades to 3 other objects\nDETAIL:  drop cascades to function \
-             f.g(integer)\ndrop cascades to constraint k_k_check on table k\ndrop cascades to \
-             table f.r"
-        ]
+        said(&mut w, "DROP FUNCTION g(integer) CASCADE"),
+        ["NOTICE:  drop cascades to constraint k_k_check on table k"]
     );
     // The CHECK went with the function, the table it was on kept.
     assert_eq!(
@@ -1443,7 +1394,7 @@ fn a_type_and_a_domain_are_dropped_as_postgresql_drops_them() {
     // A list refused at a name not there drops none of it; with IF EXISTS the rest goes, its
     // array with it, and its OID with it for good.
     assert_eq!(rows(&mut w, "SELECT count(*) FROM pg_type WHERE typname = 'pair'"), ["1"]);
-    let oid = |w: &mut Snail| -> u32 { rows(w, "SELECT 'pair'::regtype::oid")[0].parse().unwrap() };
+    let oid = |w: &mut Snails| -> u32 { rows(w, "SELECT 'pair'::regtype::oid")[0].parse().unwrap() };
     let pair = oid(&mut w);
     assert_eq!(
         said(&mut w, "DROP TYPE IF EXISTS pair, nosuch"),
@@ -1488,8 +1439,8 @@ fn a_type_and_a_domain_are_dropped_as_postgresql_drops_them() {
         rows(&mut w, "SELECT count(*) FROM pg_type WHERE typname IN ('d2', 'd3')"),
         ["0"]
     );
-    // A cascade that reaches a column of a table it leaves: refused as a change to the columns
-    // of a table holding rows, and by name over an empty one, whose column the snail cannot drop.
+    // A cascade that reaches a column of a table it leaves: the column dropped, its place kept,
+    // over a table holding rows as over an empty one, and the DDL read back to the same catalog.
     for sql in [
         "CREATE TYPE e4 AS ENUM ('x')",
         "CREATE TABLE w4 (id integer PRIMARY KEY, e e4 DEFAULT 'x')",
@@ -1511,15 +1462,27 @@ fn a_type_and_a_domain_are_dropped_as_postgresql_drops_them() {
             )
         );
     }
-    assert!(refused(&mut w, "DROP TYPE e4 CASCADE")
-        .1
-        .starts_with("the drop reaches column e of table public.w4, which it leaves: a column is"));
     assert_eq!(
-        refused(&mut w, "DROP TYPE e5 CASCADE").1,
-        "w5: it holds rows, so its columns and orders stay as written"
+        said(&mut w, "DROP TYPE e4 CASCADE"),
+        ["NOTICE:  drop cascades to column e of table w4"]
     );
-    // A DDL that drops a type reads to the catalog as it stands.
-    let read = Catalog::parse(&w.catalog.ddl_of("w4").unwrap()).unwrap();
+    assert_eq!(
+        said(&mut w, "DROP TYPE e5 CASCADE"),
+        ["NOTICE:  drop cascades to column e of table w5"]
+    );
+    answers(
+        &mut w,
+        &[
+            ("SELECT * FROM w5", &["1"]),
+            (
+                "SELECT attnum, attname, attisdropped FROM pg_attribute WHERE attrelid = \
+                 'w5'::regclass AND attnum > 0 ORDER BY 1",
+                &["1|id|f", "2|........pg.dropped.2........|t"],
+            ),
+        ],
+    );
+    // A DDL that drops a type reads to the catalog as it stands: its snail's, `public`'s.
+    let read = Catalog::parse(&w.snails()[1].catalog.ddl_of("w4").unwrap()).unwrap();
     let types: Vec<&str> = read.types.iter().map(|t| t.name.as_str()).collect();
     assert!(
         types.contains(&"pair") && !types.contains(&"fr") && !types.contains(&"s.mood"),
@@ -1528,15 +1491,612 @@ fn a_type_and_a_domain_are_dropped_as_postgresql_drops_them() {
 }
 
 #[test]
+fn a_collation_is_dropped_as_postgresql_drops_it() {
+    let mut w = snail("dropped-collations");
+    for sql in [
+        "CREATE COLLATION c1 (provider = libc, locale = 'C')",
+        "CREATE COLLATION c2 (provider = libc, locale = 'C')",
+        "CREATE TABLE w (id integer PRIMARY KEY, t text COLLATE c1, u text)",
+        "CREATE TABLE v2 (id integer PRIMARY KEY, t text COLLATE c2)",
+    ] {
+        run(&mut w, sql);
+    }
+    // Each refusal as 18.6 gives it: what depends on a collation, what is not there, PostgreSQL's
+    // own; a list refused at a name not there drops none of it.
+    let c1 = format!(
+        "cannot drop collation c1 because other objects depend on it: column t of table w depends \
+         on collation c1{CASCADE}"
+    );
+    let missing = "collation \"nosuch\" for encoding \"UTF8\" does not exist";
+    let system = |c: &str| {
+        format!("cannot drop collation \"{c}\" because it is required by the database system")
+    };
+    for (sql, code, words) in [
+        ("DROP COLLATION c1", "2BP01", c1),
+        ("DROP COLLATION nosuch", "42704", missing.to_string()),
+        ("DROP COLLATION nos.c1", "3F000", "schema \"nos\" does not exist".into()),
+        ("DROP COLLATION \"C\"", "2BP01", system("C")),
+        ("DROP COLLATION pg_catalog.\"POSIX\"", "2BP01", system("POSIX")),
+        ("DROP COLLATION c2, nosuch", "42704", missing.to_string()),
+    ] {
+        assert_eq!(refused(&mut w, sql), (Some(code), words), "{sql}");
+    }
+    let skipped = "NOTICE:  collation \"nosuch\" does not exist, skipping";
+    assert_eq!(said(&mut w, "DROP COLLATION IF EXISTS nosuch"), [skipped]);
+    // CASCADE drops each column it collates, its place kept.
+    assert_eq!(
+        said(&mut w, "DROP COLLATION c1 CASCADE"),
+        ["NOTICE:  drop cascades to column t of table w"]
+    );
+    let columns = |w: &mut Snails, t: &str| {
+        rows(
+            w,
+            &format!(
+                "SELECT attname FROM pg_attribute WHERE attrelid = '{t}'::regclass AND attnum > 0 \
+                 AND NOT attisdropped ORDER BY attnum"
+            ),
+        )
+    };
+    assert_eq!(columns(&mut w, "w"), ["id", "u"]);
+    assert_eq!(
+        said(&mut w, "DROP COLLATION IF EXISTS nosuch, c2 CASCADE"),
+        [skipped, "NOTICE:  drop cascades to column t of table v2"]
+    );
+    let left = "SELECT count(*) FROM pg_collation WHERE collname IN ('c1', 'c2')";
+    assert_eq!(rows(&mut w, left), ["0"]);
+    assert_eq!(columns(&mut w, "v2"), ["id"]);
+}
+
+/// Each statement and its answer, as 18.6 gives them.
+fn answers(w: &mut impl Session, asked: &[(&str, &[&str])]) {
+    for (sql, want) in asked {
+        assert_eq!(rows(w, sql), *want, "{sql}");
+    }
+}
+
+/// Each statement's refusal, its SQLSTATE and its words, as 18.6 gives them.
+fn refusals(w: &mut impl Session, asked: &[(&str, &str, &str)]) {
+    for (sql, code, words) in asked {
+        assert_eq!(refused(w, sql), (Some(*code), words.to_string()), "{sql}");
+    }
+}
+
+#[test]
+fn a_column_is_dropped_as_postgresql_drops_it_its_place_kept() {
+    let mut w = snail("dropped-columns");
+    run(&mut w, "CREATE TABLE t (id integer PRIMARY KEY, a text, b integer, c date)");
+    run(&mut w, "ALTER TABLE t DROP COLUMN b");
+    // The place keeps its number and what pg_attribute keeps of the column's type.
+    answers(
+        &mut w,
+        &[
+            (
+                "SELECT attnum, attname, attisdropped, atttypid, attlen, attbyval, attalign, \
+                 attstorage, attcollation, atttypmod, attndims, attnotnull FROM pg_attribute \
+                 WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum",
+                &[
+                    "1|id|f|23|4|t|i|p|0|-1|0|t",
+                    "2|a|f|25|-1|f|i|x|100|-1|0|f",
+                    "3|........pg.dropped.3........|t|0|4|t|i|p|0|-1|0|f",
+                    "4|c|f|1082|4|t|i|p|0|-1|0|f",
+                ],
+            ),
+            ("SELECT relnatts FROM pg_class WHERE oid = 't'::regclass", &["4"]),
+        ],
+    );
+    // A column added takes the next number, never the place; a name dropped is added again.
+    run(&mut w, "ALTER TABLE t ADD COLUMN d integer");
+    run(&mut w, "ALTER TABLE t ADD COLUMN b text");
+    answers(
+        &mut w,
+        &[(
+            "SELECT column_name, ordinal_position, dtd_identifier FROM information_schema.columns \
+             WHERE table_name = 't' ORDER BY ordinal_position",
+            &["id|1|1", "a|2|2", "c|4|4", "d|5|5", "b|6|6"],
+        )],
+    );
+    refusals(
+        &mut w,
+        &[
+            (
+                "ALTER TABLE t DROP COLUMN nosuch",
+                "42703",
+                "column \"nosuch\" of relation \"t\" does not exist",
+            ),
+            (
+                "ALTER TABLE t DROP COLUMN \"........pg.dropped.3........\"",
+                "42703",
+                "column \"........pg.dropped.3........\" of relation \"t\" does not exist",
+            ),
+            ("ALTER TABLE t DROP COLUMN ctid", "0A000", "cannot drop system column \"ctid\""),
+            ("ALTER TABLE t DROP COLUMN xmax", "0A000", "cannot drop system column \"xmax\""),
+            (
+                "ALTER TABLE t DROP COLUMN IF EXISTS tableoid",
+                "0A000",
+                "cannot drop system column \"tableoid\"",
+            ),
+            (
+                "ALTER TABLE t DROP COLUMN c, DROP COLUMN c",
+                "42703",
+                "column \"c\" of relation \"t\" does not exist",
+            ),
+            ("ALTER TABLE nosuch DROP COLUMN a", "42P01", "relation \"nosuch\" does not exist"),
+        ],
+    );
+    for (sql, notice) in [
+        (
+            "ALTER TABLE t DROP COLUMN IF EXISTS nosuch",
+            "column \"nosuch\" of relation \"t\" does not exist, skipping",
+        ),
+        (
+            "ALTER TABLE t DROP COLUMN IF EXISTS d, DROP COLUMN IF EXISTS d",
+            "column \"d\" of relation \"t\" does not exist, skipping",
+        ),
+        (
+            "ALTER TABLE IF EXISTS nosuch DROP COLUMN a",
+            "relation \"nosuch\" does not exist, skipping",
+        ),
+    ] {
+        assert_eq!(said(&mut w, sql), [format!("NOTICE:  {notice}")], "{sql}");
+    }
+    let held = "SELECT attnum, attname FROM pg_attribute WHERE attrelid = 't'::regclass AND \
+         attnum > 0 AND NOT attisdropped ORDER BY attnum";
+    answers(&mut w, &[(held, &["1|id", "2|a", "4|c", "6|b"])]);
+    // Without COLUMN, and RESTRICT written.
+    run(&mut w, "ALTER TABLE t DROP a");
+    run(&mut w, "ALTER TABLE t DROP COLUMN b RESTRICT");
+    answers(&mut w, &[(held, &["1|id", "4|c"])]);
+    // Beside ADD COLUMN, every DROP first, as 18.6's passes run them.
+    run(&mut w, "CREATE TABLE p (id integer PRIMARY KEY, a integer, b integer)");
+    run(&mut w, "ALTER TABLE p ADD COLUMN a2 integer, DROP COLUMN a");
+    run(&mut w, "ALTER TABLE p ADD COLUMN b text, DROP COLUMN b");
+    answers(
+        &mut w,
+        &[(
+            "SELECT attnum, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE \
+             attrelid = 'p'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY 1",
+            &["1|id|integer", "4|a2|integer", "5|b|text"],
+        )],
+    );
+    // Every column dropped: a table of none, a row made by DEFAULT VALUES.
+    run(&mut w, "CREATE TABLE e (a integer, b integer)");
+    run(&mut w, "ALTER TABLE e DROP COLUMN a, DROP COLUMN b");
+    run(&mut w, "INSERT INTO e DEFAULT VALUES");
+    answers(
+        &mut w,
+        &[
+            ("SELECT count(*) FROM e", &["1"]),
+            ("SELECT relnatts FROM pg_class WHERE oid = 'e'::regclass", &["2"]),
+        ],
+    );
+}
+
+#[test]
+fn a_table_reads_and_writes_its_columns_past_a_dropped_place() {
+    let mut w = snail("past-a-place");
+    run(&mut w, "CREATE TABLE r (id integer PRIMARY KEY, x text, gone integer, d date, n integer)");
+    run(&mut w, "ALTER TABLE r DROP COLUMN gone");
+    run(&mut w, "INSERT INTO r VALUES (1, 'x', '2020-02-02', 4)");
+    answers(
+        &mut w,
+        &[
+            ("INSERT INTO r (id, n) VALUES (2, 8) RETURNING *", &["2|NULL|NULL|8"]),
+            ("SELECT * FROM r ORDER BY id", &["1|x|2020-02-02|4", "2|NULL|NULL|8"]),
+            ("SELECT r FROM r ORDER BY id", &["(1,x,2020-02-02,4)", "(2,,,8)"]),
+            (
+                "SELECT row_to_json(r) FROM r ORDER BY id",
+                &[
+                    r#"{"id":1,"x":"x","d":"2020-02-02","n":4}"#,
+                    r#"{"id":2,"x":null,"d":null,"n":8}"#,
+                ],
+            ),
+            (
+                "SELECT to_jsonb(r) FROM r ORDER BY id",
+                &[
+                    r#"{"d": "2020-02-02", "n": 4, "x": "x", "id": 1}"#,
+                    r#"{"d": null, "n": 8, "x": null, "id": 2}"#,
+                ],
+            ),
+            ("SELECT '(3,y,2021-01-01,5)'::r", &["(3,y,2021-01-01,5)"]),
+            (
+                r#"SELECT (json_populate_record(NULL::r, '{"id": 9, "x": "j", "n": 7}')).*"#,
+                &["9|j|NULL|7"],
+            ),
+            ("UPDATE r SET n = n + 1 WHERE id = 1 RETURNING *", &["1|x|2020-02-02|5"]),
+        ],
+    );
+    // The dropped name is no column anywhere.
+    refusals(
+        &mut w,
+        &[
+            (
+                "SELECT '(3,y,2021-01-01,5,6)'::r",
+                "22P02",
+                "malformed record literal: \"(3,y,2021-01-01,5,6)\"\nDETAIL:  Too many columns.",
+            ),
+            ("SELECT gone FROM r", "42703", "column \"gone\" does not exist"),
+            ("SELECT * FROM r WHERE gone = 1", "42703", "column \"gone\" does not exist"),
+            (
+                "INSERT INTO r (id, gone) VALUES (5, 1)",
+                "42703",
+                "column \"gone\" of relation \"r\" does not exist",
+            ),
+            ("UPDATE r SET gone = 1", "42703", "column \"gone\" of relation \"r\" does not exist"),
+            (
+                "INSERT INTO r VALUES (6, 'z', '2020-01-01', 1, 2)",
+                "42601",
+                "INSERT has more expressions than target columns",
+            ),
+        ],
+    );
+    answers(
+        &mut w,
+        &[
+            ("DELETE FROM r WHERE id = 2 RETURNING *", &["2|NULL|NULL|8"]),
+            ("SELECT * FROM r ORDER BY id", &["1|x|2020-02-02|5"]),
+        ],
+    );
+    // A table's foreign keys, keys and indexes past the place read and refuse as before.
+    run(
+        &mut w,
+        "CREATE TABLE sr (id integer PRIMARY KEY, up integer REFERENCES sr (id), x integer, y \
+         integer REFERENCES sr (id))",
+    );
+    run(&mut w, "ALTER TABLE sr DROP COLUMN x");
+    run(&mut w, "INSERT INTO sr VALUES (1, NULL, 1)");
+    run(&mut w, "CREATE TABLE ix (id integer PRIMARY KEY, a integer, b integer UNIQUE)");
+    run(&mut w, "CREATE INDEX ix_b2 ON ix (b, id)");
+    run(&mut w, "ALTER TABLE ix DROP COLUMN a");
+    run(&mut w, "INSERT INTO ix VALUES (1, 10), (2, 20)");
+    refusals(
+        &mut w,
+        &[
+            (
+                "INSERT INTO sr VALUES (2, 1, 9)",
+                "23503",
+                "insert or update on table \"sr\" violates foreign key constraint \"sr_y_fkey\": \
+                 Key (y)=(9) is not present in table \"sr\".",
+            ),
+            (
+                "INSERT INTO ix VALUES (3, 20)",
+                "23505",
+                "duplicate key value violates unique constraint \"ix_b_key\": Key (b)=(20) \
+                 already exists.",
+            ),
+        ],
+    );
+    run(&mut w, "INSERT INTO sr VALUES (2, 1, 1)");
+    answers(
+        &mut w,
+        &[
+            ("SELECT * FROM sr ORDER BY id", &["1|NULL|1", "2|1|1"]),
+            ("SELECT id FROM ix WHERE b = 20", &["2"]),
+        ],
+    );
+    refusals(
+        &mut w,
+        &[(
+            "DELETE FROM sr WHERE id = 1",
+            "23503",
+            "update or delete on table \"sr\" violates foreign key constraint \"sr_up_fkey\" on \
+             table \"sr\": Key (id)=(1) is still referenced from table \"sr\".",
+        )],
+    );
+}
+
+#[test]
+fn a_drop_takes_what_its_column_holds_and_refuses_what_depends_on_it() {
+    let mut w = snail("drop-takes");
+    for sql in [
+        "CREATE TABLE v1 (id integer PRIMARY KEY, a integer, b integer DEFAULT 5 NOT NULL, c \
+         integer CHECK (c > 0), f integer, g integer DEFAULT 7, CHECK (b < c))",
+        "CREATE INDEX v1_b ON v1 (b)",
+        "CREATE INDEX v1_ab ON v1 (a) INCLUDE (b)",
+        "CREATE INDEX v1_pred ON v1 (a) WHERE f > 0",
+        "COMMENT ON COLUMN v1.b IS 'bee'",
+        "COMMENT ON COLUMN v1.g IS 'gee'",
+        "CREATE VIEW vv AS SELECT b FROM v1",
+        "CREATE VIEW vw AS SELECT vv.b FROM vv",
+    ] {
+        run(&mut w, sql);
+    }
+    assert_eq!(
+        refused(&mut w, "ALTER TABLE v1 DROP COLUMN b"),
+        (
+            Some("2BP01"),
+            format!(
+                "cannot drop column b of table v1 because other objects depend on it: view vv \
+                 depends on column b of table v1\nview vw depends on view vv{CASCADE}"
+            )
+        )
+    );
+    assert_eq!(
+        said(&mut w, "ALTER TABLE v1 DROP COLUMN b CASCADE"),
+        ["NOTICE:  drop cascades to 2 other objects\nDETAIL:  drop cascades to view vv\ndrop cascades to \
+          view vw"]
+    );
+    // Its DEFAULT, NOT NULL, CHECKs, indexes and description go without a word.
+    let indexes = "SELECT c.relname, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = \
+         i.indexrelid WHERE i.indrelid = 'v1'::regclass ORDER BY 1";
+    answers(
+        &mut w,
+        &[
+            (indexes, &["v1_pkey|1", "v1_pred|2"]),
+            (
+                "SELECT conname, conkey FROM pg_constraint WHERE conrelid = 'v1'::regclass ORDER \
+                 BY 1",
+                &["v1_c_check|{4}", "v1_id_not_null|{1}", "v1_pkey|{1}"],
+            ),
+            (
+                "SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = \
+                 'v1'::regclass ORDER BY 1",
+                &["6|7"],
+            ),
+            // psql's \d: its DEFAULT found past the place.
+            (
+                "SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a LEFT JOIN \
+                 pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = \
+                 'v1'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                &["id|NULL", "a|NULL", "c|NULL", "f|NULL", "g|7"],
+            ),
+            (
+                "SELECT objsubid, description FROM pg_description WHERE objoid = 'v1'::regclass \
+                 ORDER BY 1",
+                &["6|gee"],
+            ),
+        ],
+    );
+    // A column added under the name holds no description of the one dropped.
+    run(&mut w, "ALTER TABLE v1 ADD COLUMN b integer");
+    answers(
+        &mut w,
+        &[
+            ("SELECT col_description('v1'::regclass, 7)", &["NULL"]),
+            (
+                "SELECT pg_get_indexdef('v1_pred'::regclass)",
+                &["CREATE INDEX v1_pred ON public.v1 USING btree (a) WHERE (f > 0)"],
+            ),
+        ],
+    );
+    // An index whose predicate reads it goes with it; a CHECK of two columns with either.
+    run(&mut w, "ALTER TABLE v1 DROP COLUMN f");
+    answers(&mut w, &[(indexes, &["v1_pkey|1"])]);
+    run(&mut w, "ALTER TABLE v1 DROP COLUMN c");
+    answers(
+        &mut w,
+        &[(
+            "SELECT conname FROM pg_constraint WHERE conrelid = 'v1'::regclass ORDER BY 1",
+            &["v1_id_not_null", "v1_pkey"],
+        )],
+    );
+    // A foreign key on it goes; one referencing it refuses, or goes under CASCADE; a key goes
+    // with its index.
+    run(&mut w, "CREATE TABLE fp (id integer PRIMARY KEY, k integer UNIQUE, z integer)");
+    run(
+        &mut w,
+        "CREATE TABLE fc (id integer PRIMARY KEY, p integer REFERENCES fp (id), q integer \
+         REFERENCES fp (k), w integer)",
+    );
+    assert_eq!(
+        refused(&mut w, "ALTER TABLE fp DROP COLUMN k"),
+        (
+            Some("2BP01"),
+            format!(
+                "cannot drop column k of table fp because other objects depend on it: constraint \
+                 fc_q_fkey on table fc depends on column k of table fp{CASCADE}"
+            )
+        )
+    );
+    assert_eq!(
+        said(&mut w, "ALTER TABLE fp DROP COLUMN k CASCADE"),
+        ["NOTICE:  drop cascades to constraint fc_q_fkey on table fc"]
+    );
+    let keys = "SELECT conname, conkey, confkey FROM pg_constraint WHERE conrelid IN \
+         ('fp'::regclass, 'fc'::regclass) ORDER BY 1";
+    answers(
+        &mut w,
+        &[(
+            keys,
+            &[
+                "fc_id_not_null|{1}|NULL",
+                "fc_p_fkey|{2}|{1}",
+                "fc_pkey|{1}|NULL",
+                "fp_id_not_null|{1}|NULL",
+                "fp_pkey|{1}|NULL",
+            ],
+        )],
+    );
+    run(&mut w, "ALTER TABLE fc DROP COLUMN p");
+    run(&mut w, "ALTER TABLE fp DROP COLUMN id");
+    answers(
+        &mut w,
+        &[(
+            "SELECT conname FROM pg_constraint WHERE conrelid IN ('fp'::regclass, \
+             'fc'::regclass) ORDER BY 1",
+            &["fc_id_not_null", "fc_pkey"],
+        )],
+    );
+    // A generated column reading it refuses, or goes as a column of its own; a view of every
+    // column refuses, or goes.
+    run(
+        &mut w,
+        "CREATE TABLE g (id integer PRIMARY KEY, a integer, b integer GENERATED ALWAYS AS (a * 2) \
+         STORED, c integer)",
+    );
+    assert_eq!(
+        refused(&mut w, "ALTER TABLE g DROP COLUMN a"),
+        (
+            Some("2BP01"),
+            format!(
+                "cannot drop column a of table g because other objects depend on it: column b of \
+                 table g depends on column a of table g{CASCADE}"
+            )
+        )
+    );
+    assert_eq!(
+        said(&mut w, "ALTER TABLE g DROP COLUMN a CASCADE"),
+        ["NOTICE:  drop cascades to column b of table g"]
+    );
+    answers(
+        &mut w,
+        &[(
+            "SELECT attnum, attname, attisdropped FROM pg_attribute WHERE attrelid = \
+             'g'::regclass AND attnum > 0 ORDER BY 1",
+            &[
+                "1|id|f",
+                "2|........pg.dropped.2........|t",
+                "3|........pg.dropped.3........|t",
+                "4|c|f",
+            ],
+        )],
+    );
+    run(&mut w, "CREATE TABLE w (id integer, a integer, b integer)");
+    run(&mut w, "CREATE VIEW ws AS SELECT * FROM w");
+    assert_eq!(
+        refused(&mut w, "ALTER TABLE w DROP COLUMN a"),
+        (
+            Some("2BP01"),
+            format!(
+                "cannot drop column a of table w because other objects depend on it: view ws \
+                 depends on column a of table w{CASCADE}"
+            )
+        )
+    );
+    assert_eq!(
+        said(&mut w, "ALTER TABLE w DROP COLUMN a CASCADE"),
+        ["NOTICE:  drop cascades to view ws"]
+    );
+    // A serial's sequence and an identity's go with their columns.
+    run(
+        &mut w,
+        "CREATE TABLE q (id integer PRIMARY KEY, s serial, i integer GENERATED ALWAYS AS IDENTITY)",
+    );
+    run(&mut w, "ALTER TABLE q DROP COLUMN s, DROP COLUMN i");
+    answers(
+        &mut w,
+        &[("SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY 1", &[])],
+    );
+}
+
+#[test]
+fn a_cascade_reaching_a_column_drops_it_and_keeps_its_place() {
+    let mut w = snail("cascade-columns");
+    let places = |t: &str| {
+        format!(
+            "SELECT attnum, attname, attisdropped FROM pg_attribute WHERE attrelid = \
+             '{t}'::regclass AND attnum > 0 ORDER BY 1"
+        )
+    };
+    for sql in [
+        "CREATE TYPE e4 AS ENUM ('x')",
+        "CREATE TABLE w4 (id integer PRIMARY KEY, e e4, z integer)",
+        "CREATE DOMAIN d5 AS integer CHECK (VALUE > 0)",
+        "CREATE TABLE w5 (id integer PRIMARY KEY, d d5, ds d5[], z integer)",
+        "CREATE FUNCTION dbl(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 2'",
+        "CREATE TABLE w6 (id integer PRIMARY KEY, a integer, b integer GENERATED ALWAYS AS \
+         (dbl(a)) STORED, c integer DEFAULT dbl(3))",
+        // A snail is one schema, and a column of another snail's type refused: the type and the
+        // collation the columns take lie in the snail's own.
+        "CREATE TYPE ty AS ENUM ('y')",
+        "CREATE TABLE u (id integer PRIMARY KEY, x ty, z integer)",
+        "CREATE COLLATION cb (provider = libc, locale = 'C')",
+        "CREATE TABLE w7 (id integer PRIMARY KEY, t text COLLATE cb, z integer)",
+    ] {
+        run(&mut w, sql);
+    }
+    for (sql, notice) in [
+        ("DROP TYPE e4 CASCADE", "NOTICE:  drop cascades to column e of table w4"),
+        (
+            "DROP DOMAIN d5 CASCADE",
+            "NOTICE:  drop cascades to 2 other objects\nDETAIL:  drop cascades to column ds of table \
+             w5\ndrop cascades to column d of table w5",
+        ),
+        (
+            "DROP FUNCTION dbl(integer) CASCADE",
+            "NOTICE:  drop cascades to 2 other objects\nDETAIL:  drop cascades to column b of table \
+             w6\ndrop cascades to default value for column c of table w6",
+        ),
+        ("DROP TYPE ty CASCADE", "NOTICE:  drop cascades to column x of table u"),
+        ("DROP COLLATION cb CASCADE", "NOTICE:  drop cascades to column t of table w7"),
+    ] {
+        assert_eq!(said(&mut w, sql), [notice], "{sql}");
+    }
+    answers(
+        &mut w,
+        &[
+            (&places("w4"), &["1|id|f", "2|........pg.dropped.2........|t", "3|z|f"]),
+            (
+                &places("w5"),
+                &[
+                    "1|id|f",
+                    "2|........pg.dropped.2........|t",
+                    "3|........pg.dropped.3........|t",
+                    "4|z|f",
+                ],
+            ),
+            (
+                "SELECT attnum, attname, attisdropped, atthasdef FROM pg_attribute WHERE \
+                 attrelid = 'w6'::regclass AND attnum > 0 ORDER BY 1",
+                &["1|id|f|f", "2|a|f|f", "3|........pg.dropped.3........|t|f", "4|c|f|f"],
+            ),
+            (&places("u"), &["1|id|f", "2|........pg.dropped.2........|t", "3|z|f"]),
+            // The place keeps its collation's OID once the collation is gone.
+            (
+                "SELECT attnum, attname, attisdropped, attcollation > 0, attlen, attstorage FROM \
+                 pg_attribute WHERE attrelid = 'w7'::regclass AND attnum > 0 ORDER BY 1",
+                &["1|id|f|f|4|p", "2|........pg.dropped.2........|t|t|-1|x", "3|z|f|f|4|p"],
+            ),
+        ],
+    );
+    // A table holding rows takes the drop, its rows read past the place.
+    run(&mut w, "CREATE TYPE e5 AS ENUM ('x')");
+    run(&mut w, "CREATE TABLE w8 (id integer PRIMARY KEY, e e5)");
+    run(&mut w, "INSERT INTO w8 VALUES (1, 'x')");
+    run(&mut w, "ALTER TABLE w8 DROP COLUMN e");
+    answers(
+        &mut w,
+        &[
+            ("SELECT * FROM w8", &["1"]),
+            (&places("w8"), &["1|id|f", "2|........pg.dropped.2........|t"]),
+        ],
+    );
+}
+
+#[test]
+fn a_prepared_star_is_refused_once_its_table_s_columns_change() {
+    let mut w = snail("prepared-star");
+    for sql in [
+        "CREATE TABLE pt (id integer PRIMARY KEY, a integer, c integer)",
+        "PREPARE p AS SELECT * FROM pt",
+        "PREPARE q AS SELECT a FROM pt",
+        "EXECUTE p",
+        "ALTER TABLE pt ADD COLUMN b integer",
+    ] {
+        run(&mut w, sql);
+    }
+    let changed = (Some("0A000"), "cached plan must not change result type".to_string());
+    assert_eq!(refused(&mut w, "EXECUTE p"), changed);
+    run(&mut w, "EXECUTE q");
+    run(&mut w, "PREPARE s AS SELECT * FROM pt");
+    run(&mut w, "ALTER TABLE pt DROP COLUMN c");
+    assert_eq!(refused(&mut w, "EXECUTE s"), changed);
+    run(&mut w, "EXECUTE q");
+    // A declaration that leaves its columns as they were leaves it answering.
+    run(&mut w, "PREPARE u AS SELECT * FROM pt");
+    run(&mut w, "CREATE INDEX pt_a ON pt (a)");
+    run(&mut w, "EXECUTE u");
+}
+
+#[test]
 fn a_function_is_dropped_as_postgresql_drops_it() {
     let mut w = snail("dropped-functions");
     for sql in [
-        "CREATE SCHEMA fs",
-        "CREATE FUNCTION fs.f(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1'",
+        // A snail is one schema: the function the CHECK calls lies in its table's.
+        "CREATE FUNCTION f(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1'",
         "CREATE FUNCTION g(a integer, b text) RETURNS integer LANGUAGE sql AS 'SELECT a'",
         "CREATE FUNCTION h() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
         "CREATE FUNCTION k(x double precision) RETURNS integer LANGUAGE sql AS 'SELECT 1'",
-        "CREATE TABLE tf (id integer PRIMARY KEY, n integer DEFAULT h(), c integer CHECK (fs.f(c) > 0))",
+        "CREATE TABLE tf (id integer PRIMARY KEY, n integer DEFAULT h(), c integer CHECK (f(c) > 0))",
         "CREATE VIEW vf AS SELECT g(1, 'a') AS x",
     ] {
         run(&mut w, sql);
@@ -1552,7 +2112,7 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
         ("DROP FUNCTION nosuch", "42883", "could not find a function named \"nosuch\"".into()),
         ("DROP FUNCTION nosuch()", "42883", "function nosuch() does not exist".into()),
         ("DROP FUNCTION nos.f(integer)", "3F000", "schema \"nos\" does not exist".into()),
-        ("DROP FUNCTION fs.f(text)", "42883", "function fs.f(text) does not exist".into()),
+        ("DROP FUNCTION f(text)", "42883", "function f(text) does not exist".into()),
         (
             "DROP FUNCTION abs",
             "42725",
@@ -1576,11 +2136,11 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
             "cannot drop function lower(text) because it is required by the database system".into(),
         ),
         (
-            "DROP FUNCTION fs.f",
+            "DROP FUNCTION f",
             "2BP01",
             format!(
-                "cannot drop function fs.f(integer) because other objects depend on it: constraint \
-                 tf_c_check on table tf depends on function fs.f(integer){CASCADE}"
+                "cannot drop function f(integer) because other objects depend on it: constraint \
+                 tf_c_check on table tf depends on function f(integer){CASCADE}"
             ),
         ),
         (
@@ -1617,7 +2177,7 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
         assert_eq!(said(&mut w, sql), [format!("NOTICE:  {notice}")], "{sql}");
     }
     // A list with IF EXISTS drops what stands of it.
-    let k = |w: &mut Snail| rows(w, "SELECT count(*) FROM pg_proc WHERE proname = 'k'");
+    let k = |w: &mut Snails| rows(w, "SELECT count(*) FROM pg_proc WHERE proname = 'k'");
     assert_eq!(k(&mut w), ["1"]);
     assert_eq!(
         said(&mut w, "DROP FUNCTION IF EXISTS k(x double precision), nosuch(integer)"),
@@ -1637,7 +2197,7 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
     run(&mut w, "CREATE FUNCTION h() RETURNS integer LANGUAGE sql AS 'SELECT 2'");
     assert!(rows(&mut w, "SELECT 'h()'::regprocedure::oid")[0].parse::<u32>().unwrap() > h);
     assert_eq!(
-        said(&mut w, "DROP FUNCTION fs.f(integer) CASCADE"),
+        said(&mut w, "DROP FUNCTION f(integer) CASCADE"),
         ["NOTICE:  drop cascades to constraint tf_c_check on table tf"]
     );
     assert_eq!(
@@ -1672,8 +2232,8 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
     // A function of the file's own type, found by it.
     run(&mut w, "DROP FUNCTION fm(fmood)");
     assert_eq!(rows(&mut w, "SELECT count(*) FROM pg_proc WHERE proname = 'fm'"), ["0"]);
-    // A DDL that drops a function reads to the catalog as it stands.
-    let read = Catalog::parse(&w.catalog.ddl_of("tf").unwrap()).unwrap();
+    // A DDL that drops a function reads to the catalog as it stands: its snail's, `public`'s.
+    let read = Catalog::parse(&w.snails()[1].catalog.ddl_of("tf").unwrap()).unwrap();
     let functions: Vec<&str> = read.functions.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(functions, ["h"]);
 }
@@ -1681,25 +2241,26 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
 #[test]
 fn a_cascade_takes_the_parts_of_a_table_it_leaves_in_a_write_beside_it() {
     let mut w = snail("cascade-parts");
-    run(&mut w, "CREATE SCHEMA d");
-    run(&mut w, "CREATE SEQUENCE d.s");
-    run(&mut w, "CREATE TABLE d.p (id integer PRIMARY KEY)");
+    // A snail is one schema, and a foreign key across snails acts on no row: the sequence and the
+    // table `c` names lie in its own, each dropped by a statement of its own.
+    run(&mut w, "CREATE SEQUENCE ds");
+    run(&mut w, "CREATE TABLE dp (id integer PRIMARY KEY)");
     run(
         &mut w,
-        "CREATE TABLE c (id integer PRIMARY KEY DEFAULT nextval('d.s'), p integer REFERENCES d.p (id))",
+        "CREATE TABLE c (id integer PRIMARY KEY DEFAULT nextval('ds'), p integer REFERENCES dp (id))",
     );
-    run(&mut w, "INSERT INTO d.p (id) VALUES (1)");
+    run(&mut w, "INSERT INTO dp (id) VALUES (1)");
     run(&mut w, "INSERT INTO c (p) VALUES (1)");
     // The write's own rows, before the drop and after it, every one kept.
     run(&mut w, "BEGIN");
     run(&mut w, "INSERT INTO c (id, p) VALUES (2, 1)");
     assert_eq!(
-        said(&mut w, "DROP SCHEMA d CASCADE"),
-        [
-            "NOTICE:  drop cascades to 4 other objects\nDETAIL:  drop cascades to sequence \
-             d.s\ndrop cascades to default value for column id of table c\ndrop cascades to table \
-             d.p\ndrop cascades to constraint c_p_fkey on table c"
-        ]
+        said(&mut w, "DROP SEQUENCE ds CASCADE"),
+        ["NOTICE:  drop cascades to default value for column id of table c"]
+    );
+    assert_eq!(
+        said(&mut w, "DROP TABLE dp CASCADE"),
+        ["NOTICE:  drop cascades to constraint c_p_fkey on table c"]
     );
     run(&mut w, "INSERT INTO c (id, p) VALUES (5, 9)");
     run(&mut w, "COMMIT");
@@ -2205,7 +2766,11 @@ fn a_parameter_is_typed_where_postgresql_settles_it_and_refused_where_it_cannot_
     ] {
         assert_eq!(refused(&mut w, sql), (Some(code), weather::hinted(words)), "{sql}");
     }
-    // A host's statement given its parameters is read as a protocol's Parse reads it.
+    // A host's statement given its parameters is read as a protocol's Parse reads it, on the snail
+    // of `s` alone.
+    drop(w);
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("speller-params-0.snail");
+    let mut w = Snail::open_writing(&path).unwrap();
     let one = |v: &str| vec![v.to_string()];
     let e = w.execute_with("SELECT $1 + $2", &[one("1"), one("2")].concat()).unwrap_err();
     assert_eq!((e.sqlstate(), e.0), (Some("42725"), weather::hinted("operator is not unique: unknown + unknown")));
@@ -2215,6 +2780,188 @@ fn a_parameter_is_typed_where_postgresql_settles_it_and_refused_where_it_cannot_
     assert_eq!(e.sqlstate(), Some("42P08"));
     let (b, _) = w.ask_with("SELECT k FROM s.p WHERE k = $1", None, &one("2")).unwrap();
     assert_eq!(b.num_rows(), 1);
+}
+
+// A host's parameter given as NULL, as a protocol's Bind gives one of length -1: typed as any
+// parameter is, before anything runs, its value NULL where it stands, as 18.6 reads `EXECUTE p (NULL)`
+// of the same statement.
+#[test]
+fn a_host_s_parameter_given_as_null_is_read_as_a_null_parameter() {
+    let path = tmp("speller-null-params.snail");
+    let ddl = "CREATE SCHEMA fo;
+         CREATE SEQUENCE fo.q;
+         CREATE TABLE fo.src (k integer NOT NULL, v integer, PRIMARY KEY (k));
+         CREATE TABLE fo.u (k integer PRIMARY KEY, v integer);
+         CREATE TABLE fo.dn (id integer PRIMARY KEY, m integer DEFAULT nextval('fo.q'));";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    run(&mut w, "INSERT INTO fo.src VALUES (1, 10), (2, 20), (3, 30), (4, 40)");
+    run(&mut w, "INSERT INTO fo.u VALUES (1, 10), (2, 20), (3, 30)");
+    let text = |w: &Snail, b: &arrow::record_batch::RecordBatch| -> String {
+        w.text_of(b)
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|v| v.unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    // Asked, a question's parameters NULL in a WHERE, a select list, a LIMIT and an OFFSET.
+    let asked: [(&str, &[Option<&str>], &str); 15] = [
+        ("SELECT k, v FROM fo.src WHERE v = $1 ORDER BY k", &[None], ""),
+        ("SELECT k FROM fo.src WHERE v IS DISTINCT FROM $1 ORDER BY k", &[None], "1;2;3;4"),
+        ("SELECT k FROM fo.src WHERE k > $1 OR $1::int IS NULL ORDER BY k", &[None], "1;2;3;4"),
+        ("SELECT k FROM fo.src WHERE k = $1 OR k = $2 ORDER BY k", &[None, Some("3")], "3"),
+        ("SELECT k FROM fo.src ORDER BY k LIMIT $1", &[None], "1;2;3;4"),
+        ("SELECT k FROM fo.src ORDER BY k OFFSET $1", &[None], "1;2;3;4"),
+        ("SELECT k FROM fo.src ORDER BY k LIMIT $1 FOR UPDATE", &[None], "1;2;3;4"),
+        ("SELECT $1", &[None], "NULL"),
+        ("SELECT $1::text, $1::int + 1, coalesce($1, 'x'), $1 IS NULL", &[None], "NULL|NULL|x|t"),
+        (
+            "SELECT k, $1::text AS t, coalesce($2, v) AS c FROM fo.src ORDER BY k",
+            &[None, None],
+            "1|NULL|10;2|NULL|20;3|NULL|30;4|NULL|40",
+        ),
+        ("SELECT count(*), count($1::int) FROM fo.src", &[None], "4|0"),
+        ("SELECT k FROM fo.src WHERE k = ANY($1) ORDER BY k", &[None], ""),
+        ("SELECT k FROM fo.src WHERE k IN ($1, 2) ORDER BY k", &[None], "2"),
+        ("SELECT k FROM fo.src WHERE v BETWEEN $1 AND 30 ORDER BY k", &[None], ""),
+        (
+            "SELECT k, CASE WHEN $1 THEN 'y' ELSE 'n' END FROM fo.src WHERE k < 3 ORDER BY k",
+            &[None],
+            "1|n;2|n",
+        ),
+    ];
+    for (sql, params, want) in asked {
+        let (b, _) = w.ask_with(sql, None, params).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(text(&w, &b), want, "{sql}");
+    }
+    let (b, _) = w.ask_with("SELECT $1 || 'x', length($1)", None, &[None::<&str>]).unwrap();
+    assert_eq!(text(&w, &b), "NULL|NULL");
+    // Typed as any parameter is, whatever its value: refused as 18.6's parse analysis refuses it.
+    for sql in ["SELECT k FROM fo.src WHERE $1 IS NULL ORDER BY k", "SELECT pg_typeof($1)"] {
+        let e = w.ask_with(sql, None, &[None::<String>]).unwrap_err();
+        assert_eq!(
+            (e.sqlstate(), e.0),
+            (Some("42P18"), weather::hinted("could not determine data type of parameter $1")),
+            "{sql}"
+        );
+    }
+    // Written: an INSERT's and an UPDATE's, each in a transaction rolled back.
+    let written: [(&str, &[Option<&str>], &str, &str, &str); 8] = [
+        (
+            "INSERT INTO fo.dn (id, m) VALUES ($1, $2)",
+            &[Some("9"), None],
+            "",
+            "SELECT id, m, m IS NULL FROM fo.dn",
+            "9|NULL|t",
+        ),
+        (
+            "INSERT INTO fo.u VALUES ($1, $2)",
+            &[Some("5"), None],
+            "",
+            "SELECT k, v, v IS NULL FROM fo.u ORDER BY k",
+            "1|10|f;2|20|f;3|30|f;5|NULL|t",
+        ),
+        (
+            "INSERT INTO fo.u SELECT k + 10, $1 FROM fo.src WHERE k < 3",
+            &[None],
+            "",
+            "SELECT k, v IS NULL FROM fo.u ORDER BY k",
+            "1|f;2|f;3|f;11|t;12|t",
+        ),
+        (
+            "INSERT INTO fo.u VALUES ($1, coalesce($2, 77)) RETURNING k, v, $2 IS NULL",
+            &[Some("6"), None],
+            "6|77|t",
+            "SELECT count(*) FROM fo.u",
+            "4",
+        ),
+        (
+            "UPDATE fo.u SET v = $1 WHERE k = $2 RETURNING k, v",
+            &[None, Some("2")],
+            "2|NULL",
+            "SELECT k, v FROM fo.u ORDER BY k",
+            "1|10;2|NULL;3|30",
+        ),
+        (
+            "UPDATE fo.u SET v = coalesce($1, 99) WHERE k = $2 OR $2 IS NULL RETURNING k, v",
+            &[None, None],
+            "1|99;2|99;3|99",
+            "SELECT sum(v) FROM fo.u",
+            "297",
+        ),
+        (
+            "UPDATE fo.u SET v = $1 WHERE v = $1 RETURNING k",
+            &[None],
+            "",
+            "SELECT sum(v) FROM fo.u",
+            "60",
+        ),
+        (
+            "DELETE FROM fo.u WHERE k = $1 OR v = $2 RETURNING k",
+            &[None, Some("20")],
+            "2",
+            "SELECT k FROM fo.u ORDER BY k",
+            "1;3",
+        ),
+    ];
+    for (sql, params, returned, after, want) in written {
+        run(&mut w, "BEGIN");
+        let done = w.execute_with(sql, params).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = done.answer.as_ref().map(|b| text(&w, b)).unwrap_or_default();
+        assert_eq!(got, returned, "{sql}");
+        let done = w.execute(after).unwrap();
+        assert_eq!(text(&w, done.answer.as_ref().unwrap()), want, "{sql}");
+        run(&mut w, "ROLLBACK");
+    }
+    // A DEFAULT given NULL draws nothing.
+    assert_eq!(rows(&mut w, "SELECT nextval('fo.q')"), ["1"]);
+    let e = w.execute_with("INSERT INTO fo.u VALUES ($1, $2)", &[None, Some("1")]).unwrap_err();
+    assert_eq!(e.sqlstate(), Some("23502"), "{e}");
+    // Across snails, as one snail asks it.
+    let mut across = warren_snail::read::Snails::open(&[path.as_path()]).unwrap();
+    let (b, _) = across
+        .ask_with("SELECT k FROM fo.src WHERE k > $1 OR $1::int IS NULL ORDER BY k", &[None::<&str>])
+        .unwrap();
+    assert_eq!(b.num_rows(), 4);
+    let (b, _) = across.ask_with("SELECT k FROM fo.src WHERE k = $1 OR k = $2", &[None, Some("3")]).unwrap();
+    assert_eq!(across.text_of(&b).unwrap(), [[Some("3".to_string())]]);
+    // The command's --param-null gives the next parameter as NULL, beside --param's text.
+    drop(across);
+    drop(w);
+    let statements = tmp("speller-null-params.sql");
+    std::fs::write(&statements, "INSERT INTO fo.u VALUES ($1, $2);\n").unwrap();
+    let done = tmp("speller-null-params-done.parquet");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warren-snail"))
+        .args(["exec", path.to_str().unwrap(), statements.to_str().unwrap(), "--out"])
+        .arg(&done)
+        .args(["--param", "8", "--param-null"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let question = tmp("speller-null-params-question.sql");
+    std::fs::write(&question, "SELECT k FROM fo.u WHERE v IS NOT DISTINCT FROM $1 OR k = $2 ORDER BY k")
+        .unwrap();
+    let answer = tmp("speller-null-params-answer.parquet");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warren-snail"))
+        .args(["read", path.to_str().unwrap(), question.to_str().unwrap(), "--out"])
+        .arg(&answer)
+        .args(["--param-null", "--param", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let (b, _) = weather::parquet_of(&answer);
+    let k: Vec<Option<String>> = b
+        .iter()
+        .flat_map(|b| warren_snail::read::answer_text(b).unwrap())
+        .flatten()
+        .collect();
+    assert_eq!(k, [Some("1".to_string()), Some("8".to_string())]);
 }
 
 #[test]
@@ -2475,6 +3222,7 @@ fn a_literal_is_read_as_the_type_its_place_gives_it() {
     ] {
         assert_eq!(rows(&mut w, sql), answer, "{sql}");
     }
+    assert_eq!(w.execute("DELETE FROM s.t WHERE 'f'").unwrap().rows, 0);
     assert_eq!(w.execute("UPDATE s.t SET a = 10 WHERE 'f'").unwrap().rows, 0);
     // A CASE's arms in its type: a literal read by its input without the column's modifier, an
     // integer promoted to a numeric; a COALESCE's too, its NULL argument's place taken by its type.
@@ -2688,11 +3436,13 @@ fn pg_collation_for_names_a_calls_collation_and_an_index_keys_a_column_under_its
     let mut w = snail("collation-for");
     run(&mut w, "CREATE COLLATION s.bytes (provider = libc, locale = 'C')");
     run(&mut w, "CREATE COLLATION s.\"Mixed Case\" (provider = libc, locale = 'C')");
-    run(&mut w, "CREATE COLLATION public.speller_bytes (provider = libc, locale = 'C')");
+    // A snail is one schema, and a column of another snail's collation refused: the collation `f`
+    // is under lies in `s` (18.6 asked again so, 2026-11-21).
+    run(&mut w, "CREATE COLLATION s.speller_bytes (provider = libc, locale = 'C')");
     run(
         &mut w,
         "CREATE TABLE s.t (id integer NOT NULL, a text, b varchar(8) COLLATE \"C\", \
-         c text COLLATE s.bytes, f text COLLATE public.speller_bytes, n integer, nm name, \
+         c text COLLATE s.bytes, f text COLLATE s.speller_bytes, n integer, nm name, \
          PRIMARY KEY (id))",
     );
     // An index under its column's own collation keys the column; under another of byte order it
@@ -2724,11 +3474,11 @@ fn pg_collation_for_names_a_calls_collation_and_an_index_keys_a_column_under_its
             ],
         ),
         // The collation a call over its argument is made under, by its name as PostgreSQL writes
-        // it: quoted where it must be, its schema before it unless that is public.
+        // it: quoted where it must be, its schema before it unless the search path finds it.
         (
             "SELECT pg_collation_for(a), pg_collation_for(b), pg_collation_for(c), \
              pg_collation_for(f), pg_collation_for(nm) FROM s.t WHERE id = 1",
-            vec!["\"default\"|\"C\"|s.bytes|speller_bytes|\"C\""],
+            vec!["\"default\"|\"C\"|s.bytes|s.speller_bytes|\"C\""],
         ),
         (
             "SELECT pg_collation_for('x'), pg_collation_for('x'::text), \
@@ -2746,7 +3496,10 @@ fn pg_collation_for_names_a_calls_collation_and_an_index_keys_a_column_under_its
         assert_eq!(rows(&mut w, sql), answer, "{sql}");
     }
     // A column under a collation of the DDL's ordering as its own is a level the question path
-    // reads along an index.
+    // reads along an index, on the snail of `s` alone, asked along it.
+    drop(w);
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("speller-collation-for-0.snail");
+    let mut w = Snail::open_writing(&path).unwrap();
     let (b, _) = w
         .ask("SELECT id FROM s.t WHERE a COLLATE s.bytes = 'abc'", Some("t_ab"))
         .unwrap_or_else(|e| panic!("along t_ab: {e}"));

@@ -106,7 +106,10 @@ impl<'c, 'a> Refs<'c, 'a> {
         }
     }
 
+    /// An object recorded; a column of a file's table, which an expression reads by its place among
+    /// the columns the table holds, recorded by the number the catalog gives it.
     fn add(&mut self, class: u32, oid: u32, sub: i32) {
+        let sub = numbered(self.cat, class, oid, sub);
         self.addrs.push(Addr { class, oid, sub });
     }
 
@@ -235,7 +238,8 @@ impl<'c, 'a> Refs<'c, 'a> {
                 if reltype != 0 && num != 0 {
                     self.add(CLASS, reltype, num);
                     // A view's fields are found only where its question was read.
-                    let coll = crate::pgcatalog::attcollation_of(self.cat.catalog, reltype, num).unwrap_or(0);
+                    let at = numbered(self.cat, CLASS, reltype, num);
+                    let coll = crate::pgcatalog::attcollation_of(self.cat.catalog, reltype, at).unwrap_or(0);
                     if coll != 0 && coll != DEFAULT_COLLATION {
                         self.add(COLLATION, coll, 0);
                     }
@@ -319,7 +323,7 @@ impl<'c, 'a> Refs<'c, 'a> {
 }
 
 /// The OID of a relation a range table entry reads: the file's, or the carried catalog's.
-fn relation_oid(cat: &Cat, name: &str, namespace: u32) -> u32 {
+pub(crate) fn relation_oid(cat: &Cat, name: &str, namespace: u32) -> u32 {
     let schema = match namespace {
         2200 => "public".to_string(),
         11 => "pg_catalog".to_string(),
@@ -448,6 +452,15 @@ pub(crate) fn relations_read(cat: &Cat, q: &Query) -> Vec<u32> {
 
 /// The distinct columns an expression reads, in the order the walk meets them, as `StoreRelCheck`
 /// gathers a CHECK's keys.
+/// The number the catalog gives the column at place `sub - 1` of a file's table; any other
+/// object's part as given.
+fn numbered(cat: &Cat, class: u32, oid: u32, sub: i32) -> i32 {
+    match (class == CLASS && sub > 0, super::table_of(cat.catalog, oid)) {
+        (true, Some(t)) => i32::from(t.number(sub as usize - 1)),
+        _ => sub,
+    }
+}
+
 pub(crate) fn columns_read(node: &Node) -> Vec<i16> {
     let mut out: Vec<i16> = Vec::new();
     node.walk(&mut |n| {

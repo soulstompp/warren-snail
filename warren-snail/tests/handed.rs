@@ -89,7 +89,7 @@ fn integer(v: &Value) -> Option<i64> {
 
 fn text(v: &Value) -> Option<String> {
     match v {
-        Value::Text(s) => Some(s.clone()),
+        Value::Text(s) => Some(s.to_string()),
         _ => None,
     }
 }
@@ -157,7 +157,7 @@ impl Fold for Seq {
     }
 
     fn finish(&mut self) -> Result<Value> {
-        Ok(Value::Text(self.0.join(",")))
+        Ok(Value::Text(self.0.join(",").into()))
     }
 }
 
@@ -577,7 +577,7 @@ fn a_set_returning_function_handed_in_makes_rows_in_the_select_list_and_in_from(
     );
 }
 
-/// `a.p` and `a.q` on two snails of their own.
+/// `a.p` and `a.q` on two snails of their own, `q` in the schema `b`: a snail is one schema.
 fn split(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let catalog = Catalog::parse(DDL).unwrap();
     let all = tables(&catalog);
@@ -588,11 +588,13 @@ fn split(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     )
     .unwrap();
     let q_ddl = Catalog::parse(
-        "CREATE SCHEMA a; CREATE TABLE a.q (id integer NOT NULL, p_id integer, w bigint, PRIMARY KEY (id));",
+        "CREATE SCHEMA b; CREATE TABLE b.q (id integer NOT NULL, p_id integer, w bigint, PRIMARY KEY (id));",
     )
     .unwrap();
-    write(&one, &p_ddl, &all[0..1]).unwrap();
-    write(&two, &q_ddl, &all[1..2]).unwrap();
+    let mut all = all.into_iter();
+    let (p, (_, q)) = (all.next().unwrap(), all.next().unwrap());
+    write(&one, &p_ddl, &[p]).unwrap();
+    write(&two, &q_ddl, &[("b.q".to_string(), q)]).unwrap();
     (one, two)
 }
 
@@ -604,11 +606,11 @@ fn several_snails_call_the_functions_handed_to_them() {
         s.hand(f).unwrap();
     }
     let (b, _) = s
-        .ask("SELECT seq(p.k || q.w ORDER BY q.w, p.id) FROM a.p p JOIN a.q q ON q.p_id = p.id")
+        .ask("SELECT seq(p.k || q.w ORDER BY q.w, p.id) FROM a.p p JOIN b.q q ON q.p_id = p.id")
         .unwrap();
     assert_eq!(rows(&b), want(&["f5,d10,a10,d10,b20,d30"]));
     let (b, _) = s
-        .ask("SELECT det2(w, 1, 1, w) FROM a.q WHERE id = 1")
+        .ask("SELECT det2(w, 1, 1, w) FROM b.q WHERE id = 1")
         .unwrap();
     assert_eq!(rows(&b), want(&["899"]));
 }
@@ -635,9 +637,9 @@ fn a_statement_calls_the_functions_handed_to_its_writer() {
     for f in functions() {
         s.hand(f).unwrap();
     }
-    s.execute("INSERT INTO a.q SELECT 200, 1, det2(w, 1, 1, w) FROM a.q WHERE id = 1")
+    s.execute("INSERT INTO b.q SELECT 200, 1, det2(w, 1, 1, w) FROM b.q WHERE id = 1")
         .unwrap();
-    let (b, _) = s.ask("SELECT w FROM a.q WHERE id = 200").unwrap();
+    let (b, _) = s.ask("SELECT w FROM b.q WHERE id = 200").unwrap();
     assert_eq!(rows(&b), want(&["899"]));
 }
 

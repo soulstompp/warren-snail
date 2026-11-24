@@ -499,8 +499,12 @@ fn settings_read(q: &mut Query) -> Result<()> {
 /// item that is the value alone keeps its column's name, a star over pg_settings is its columns
 /// so read, and its whole row is refused, as a server's own values in it are. A bare name is
 /// pg_settings' where it is the FROM's one pg_settings, and in a subquery only where no FROM
-/// stands between them. A WITH query of the name is no view.
-pub(crate) fn settings_values(q: &mut Query, visible: &[String]) -> Result<()> {
+/// standing between them gives a column of that name. A WITH query of the name is no view.
+pub(crate) fn settings_values(
+    q: &mut Query,
+    visible: &[String],
+    catalog: &crate::catalog::Catalog,
+) -> Result<()> {
     use sqlparser::ast::{JoinConstraint, JoinOperator, TableFactor, TableWithJoins, VisitMut};
     let SetExpr::Select(s) = q.body.as_mut() else {
         return Ok(());
@@ -600,12 +604,45 @@ pub(crate) fn settings_values(q: &mut Query, visible: &[String]) -> Result<()> {
                         Some(a) => crate::catalog::ident(&a.name),
                         None => n.rsplit('.').next().unwrap_or(&n).to_string(),
                     };
-                    if by != relation {
-                        return Err(unknown());
+                    if by == relation {
+                        let items = columns(&by)?;
+                        let names = super::settings::columns().map(|(c, _)| c.to_string());
+                        return Ok(names.into_iter().zip(items).collect());
                     }
-                    let items = columns(&by)?;
-                    let names = super::settings::columns().map(|(c, _)| c.to_string());
-                    return Ok(names.into_iter().zip(items).collect());
+                    // A table of the file or its view: its columns, renamed first by the alias's.
+                    let own: Vec<String> = if visible.contains(&n) {
+                        return Err(unknown());
+                    } else if let Some(t) = catalog.table(&n).or_else(|| {
+                        catalog
+                            .tables
+                            .iter()
+                            .find(|x| !n.contains('.') && x.name.rsplit('.').next() == Some(n.as_str()))
+                    }) {
+                        t.own_columns().iter().map(|c| c.name.clone()).collect()
+                    } else {
+                        let v = catalog.view(&n).ok_or_else(unknown)?;
+                        let Some(sqlparser::ast::Statement::Query(q)) =
+                            super::image::parse_sql(&v.query)?.pop()
+                        else {
+                            return Err(unknown());
+                        };
+                        let mut own = super::view_columns(catalog, &q)?;
+                        for (c, n) in own.iter_mut().zip(&v.columns) {
+                            c.clone_from(n);
+                        }
+                        own
+                    };
+                    let renames: Vec<String> = alias
+                        .iter()
+                        .flat_map(|a| &a.columns)
+                        .map(|c| crate::catalog::ident(&c.name))
+                        .collect();
+                    let names = own
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, c)| renames.get(i).cloned().unwrap_or(c))
+                        .collect();
+                    (by, names)
                 }
                 TableFactor::Derived {
                     subquery,
@@ -661,9 +698,11 @@ pub(crate) fn settings_values(q: &mut Query, visible: &[String]) -> Result<()> {
             };
             let mut next = Vec::new();
             for m in &merged {
-                let (Some(l), Some(r)) = (item_of(&out, m), item_of(&right, m)) else {
+                let (l, r) = (item_of(&out, m), item_of(&right, m));
+                let (Some(l), Some(r)) = (l.clone(), r) else {
+                    let side = if l.is_none() { "left" } else { "right" };
                     return Err(Error::new(format!(
-                        "column \"{m}\" specified in USING clause does not exist"
+                        "column \"{m}\" specified in USING clause does not exist in {side} table"
                     )));
                 };
                 let item = match side {
@@ -720,6 +759,8 @@ pub(crate) fn settings_values(q: &mut Query, visible: &[String]) -> Result<()> {
     s.projection = projection;
     let mut wrap = Wrap {
         relation: &relation,
+        catalog,
+        visible,
         from: Vec::new(),
         inside: 0,
         failed: None,
@@ -802,19 +843,112 @@ fn value_read(e: &Expr, relation: &str, column: &str) -> Result<Expr> {
 /// row refused.
 struct Wrap<'a> {
     relation: &'a str,
-    /// For each subquery entered, whether a FROM of its own stands in it.
-    from: Vec<bool>,
+    catalog: &'a crate::catalog::Catalog,
+    visible: &'a [String],
+    /// For each subquery entered, the names of the columns a FROM of its own gives: none where it
+    /// has none, every name where they are not known.
+    from: Vec<Gives>,
     /// How many values read through their refusal the expression is inside.
     inside: usize,
     failed: Option<Error>,
+}
+
+/// The columns a subquery's FROM gives a bare name.
+enum Gives {
+    Nothing,
+    Names(Vec<String>),
+    Unknown,
+}
+
+impl Gives {
+    fn gives(&self, name: &str) -> bool {
+        match self {
+            Gives::Nothing => false,
+            Gives::Names(n) => n.iter().any(|c| c == name),
+            Gives::Unknown => true,
+        }
+    }
+}
+
+impl Wrap<'_> {
+    /// The columns a query's FROM gives.
+    fn gives(&self, q: &Query) -> Gives {
+        use sqlparser::ast::TableFactor;
+        let SetExpr::Select(s) = q.body.as_ref() else {
+            return Gives::Unknown;
+        };
+        if s.from.is_empty() {
+            return Gives::Nothing;
+        }
+        fn leaf(w: &Wrap, f: &TableFactor, out: &mut Vec<String>) -> bool {
+            match f {
+                TableFactor::Table {
+                    name,
+                    alias,
+                    args: None,
+                    ..
+                } => {
+                    let n = crate::catalog::object_name(name);
+                    let table = match w.visible.contains(&n) {
+                        true => None,
+                        false => w
+                            .catalog
+                            .table(&n)
+                            .or_else(|| w.catalog.table(&format!("public.{n}"))),
+                    };
+                    let Some(t) = table else {
+                        return false;
+                    };
+                    let renames = alias.iter().flat_map(|a| &a.columns);
+                    let mut names: Vec<String> =
+                        renames.map(|c| crate::catalog::ident(&c.name)).collect();
+                    names.extend(t.columns.iter().skip(names.len()).map(|c| c.name.clone()));
+                    out.extend(names);
+                    true
+                }
+                TableFactor::Derived {
+                    subquery, alias, ..
+                } => {
+                    let renames: Vec<String> = alias
+                        .iter()
+                        .flat_map(|a| &a.columns)
+                        .map(|c| crate::catalog::ident(&c.name))
+                        .collect();
+                    match super::outputs::names_of(subquery, &renames) {
+                        Some(n) => {
+                            out.extend(n);
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => std::iter::once(&table_with_joins.relation)
+                    .chain(table_with_joins.joins.iter().map(|j| &j.relation))
+                    .all(|f| leaf(w, f, out)),
+                _ => false,
+            }
+        }
+        let mut names = Vec::new();
+        let known = s.from.iter().all(|t| {
+            std::iter::once(&t.relation)
+                .chain(t.joins.iter().map(|j| &j.relation))
+                .all(|f| leaf(self, f, &mut names))
+        });
+        match known {
+            true => Gives::Names(names),
+            false => Gives::Unknown,
+        }
+    }
 }
 
 impl sqlparser::ast::VisitorMut for Wrap<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        self.from
-            .push(!matches!(q.body.as_ref(), SetExpr::Select(s) if s.from.is_empty()));
+        let gives = self.gives(q);
+        self.from.push(gives);
         ControlFlow::Continue(())
     }
 
@@ -843,10 +977,13 @@ impl sqlparser::ast::VisitorMut for Wrap<'_> {
         if self.inside > 0 {
             return ControlFlow::Continue(());
         }
-        let bare = !self.from.iter().any(|f| *f);
+        let bare = |i: &sqlparser::ast::Ident| {
+            let n = crate::catalog::ident(i);
+            !self.from.iter().any(|f| f.gives(&n))
+        };
         let column = |n: &str| super::settings::columns().iter().any(|(c, _)| *c == n);
         match e {
-            Expr::Identifier(_) if !bare => {}
+            Expr::Identifier(i) if !bare(i) => {}
             Expr::Identifier(i)
                 if crate::catalog::ident(i) == self.relation
                     && !column(&crate::catalog::ident(i)) =>
@@ -1257,7 +1394,12 @@ fn answer(e: &mut Expr, catalog: &crate::catalog::Catalog) -> Result<()> {
             return Ok(());
         }
         "pg_my_temp_schema" => {
-            *e = expression("CAST(0 AS oid)")?;
+            let oid = match crate::path::temp() {
+                Some(t) => crate::oids::held_oid(&crate::oids::Object::Namespace(t.to_string()))?
+                    .unwrap_or(0),
+                None => 0,
+            };
+            *e = expression(&format!("CAST({oid} AS oid)"))?;
             return Ok(());
         }
         // The file is the database a view describes, under the name its pg_database row holds.

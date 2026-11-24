@@ -18,6 +18,8 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(super) mod call;
+
 /// A function of the file's, made ready to be called.
 pub(crate) struct Own {
     /// Its name as the catalog holds it: `s.plus`, or `plus` for one of public.
@@ -28,6 +30,14 @@ pub(crate) struct Own {
     /// The DEFAULTs of its last parameters, each typed on its own.
     defaults: Vec<Defaulted>,
     returns: ColumnType,
+    /// Its OUT parameters, each its name and type: where there are several, `returns` is the record
+    /// they make, which its question's first row fills.
+    outputs: Vec<(Option<String>, ColumnType)>,
+    /// The fields its question's columns fill: its OUT parameters where it has several, or a
+    /// composite result's; none for any other result.
+    fields: Vec<(Option<String>, ColumnType)>,
+    /// Whether it returns a set, `returns` the type of each row.
+    retset: bool,
     strict: bool,
     volatility: char,
     /// Its body, each parameter named as the column `"$1"`, `"$2"` and on.
@@ -38,11 +48,20 @@ pub(crate) struct Own {
     uses: Vec<usize>,
     /// What its body holds, by the catalog's word on each function, operator and cast in it.
     held: Props,
+    /// The statements before its body's last, as written, each run in turn before it.
+    before: Vec<String>,
     /// Where its body reads relations (a subquery, or a statement more than one expression), the
     /// statement a call asks the snail, as written.
     question: Option<String>,
     /// Why it is not called, where its body is not read.
     refused: Option<String>,
+    /// What it is, as pg_proc's prokind says it: f, p for a procedure, which only CALL calls, or w
+    /// for a window function.
+    kind: char,
+    /// The settings its SET clauses hold through each call.
+    config: Vec<(String, String)>,
+    /// Whether it is SECURITY DEFINER, which 18.6 never inlines.
+    definer: bool,
 }
 
 /// A parameter's DEFAULT: its expression and the types its parts read, read over no row.
@@ -92,22 +111,89 @@ thread_local! {
     static OWN: RefCell<Held> = RefCell::new(Rc::new(Vec::new()));
     /// The functions last made, by what made them.
     static MADE: RefCell<Option<(String, Held)>> = const { RefCell::new(None) };
+    /// What a call of a name the held functions share is chosen against, where they share one.
+    static CHOOSING: RefCell<Option<Rc<Choosing>>> = const { RefCell::new(None) };
+}
+
+/// What a call's function is chosen against where the file holds a function of a name another
+/// function shares, of another schema of the file's or of pg_catalog: the catalog, the names so
+/// shared, and each choice made, by the search path, the call's name and its arguments.
+struct Choosing {
+    catalog: crate::catalog::Catalog,
+    shared: std::collections::HashSet<String>,
+    made: RefCell<Vec<(Rc<str>, String, Written, Choice)>>,
+}
+
+/// A call's arguments as their types read them: each its name where it is given by one, and its
+/// type, none for a literal of no type yet.
+type Written = Vec<(Option<String>, Option<ColumnType>)>;
+
+/// The function a call of a shared name finds: the file's by its key, pg_catalog's, or none read,
+/// where the call is one the choice does not read.
+#[derive(Clone)]
+enum Choice {
+    Own(String, Vec<ColumnType>),
+    Release,
+    Unread,
 }
 
 /// A snail's functions held while a statement runs; those before come back where it is dropped.
-pub(crate) struct Holding(Rc<Vec<Rc<Own>>>);
+pub(crate) struct Holding(Rc<Vec<Rc<Own>>>, Option<Rc<Choosing>>);
 
 impl Drop for Holding {
     fn drop(&mut self) {
         let before = std::mem::take(&mut self.0);
         OWN.with(|o| *o.borrow_mut() = before);
+        let chosen = self.1.take();
+        CHOOSING.with(|c| *c.borrow_mut() = chosen);
     }
 }
 
-/// Holds a catalog's functions for the statement under way, each body typed once.
-pub(crate) fn holding(functions: &[Function], release: u8) -> Holding {
+/// Holds a catalog's functions for the statement under way, each body typed once, a call found by
+/// its name along the search path; where it holds a function of a name another shares, a call of
+/// that name, its bodies' among them, is chosen by its arguments' types against the catalog.
+pub(crate) fn holding(catalog: &crate::catalog::Catalog) -> Holding {
+    holding_with(
+        &catalog.functions,
+        catalog.release,
+        choosing(&catalog.functions, || catalog.clone()),
+    )
+}
+
+/// What a call of a name `functions` share is chosen against, the catalog `catalog` makes; none
+/// where they share none.
+fn choosing(
+    functions: &[Function],
+    catalog: impl FnOnce() -> crate::catalog::Catalog,
+) -> Option<Rc<Choosing>> {
+    let shared = shared_names(functions);
+    (!shared.is_empty()).then(|| {
+        Rc::new(Choosing {
+            catalog: catalog(),
+            shared,
+            made: RefCell::new(Vec::new()),
+        })
+    })
+}
+
+/// The names of functions a call by its name alone may find more than one of: those of the
+/// file's held in more than one schema, and those pg_catalog holds a function of too.
+fn shared_names(functions: &[Function]) -> std::collections::HashSet<String> {
+    let last = |f: &Function| crate::path::parts(&f.name).1.to_string();
+    functions
+        .iter()
+        .map(last)
+        .filter(|n| built_in_name(n) || functions.iter().filter(|g| last(g) == *n).count() > 1)
+        .collect()
+}
+
+/// Holds `functions` for the statement under way, each body typed once, a call found by its name
+/// along the search path, of a shared name chosen against `choosing` where it is given.
+fn holding_with(functions: &[Function], release: u8, choosing: Option<Rc<Choosing>>) -> Holding {
     let before = OWN.with(|o| o.replace(Rc::new(Vec::new())));
-    let held = Holding(before);
+    let path = choosing.as_ref().and_then(|_| crate::path::value());
+    let chosen = CHOOSING.with(|c| c.replace(choosing));
+    let held = Holding(before, chosen);
     if functions.is_empty() {
         return held;
     }
@@ -115,7 +201,7 @@ pub(crate) fn holding(functions: &[Function], release: u8) -> Holding {
         .iter()
         .map(|f| {
             format!(
-                "{}\u{1}{:?}\u{1}{:?}\u{1}{}{}\u{1}{}\u{1}{:?}\u{1}{}\u{1}{:?}",
+                "{}\u{1}{:?}\u{1}{:?}\u{1}{}{}\u{1}{}\u{1}{:?}\u{1}{}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}",
                 f.name,
                 f.args,
                 f.returns,
@@ -124,12 +210,15 @@ pub(crate) fn holding(functions: &[Function], release: u8) -> Holding {
                 f.statement,
                 f.arg_names,
                 f.defaults.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\u{3}"),
-                f.form
+                f.form,
+                f.elsewhere,
+                f.before,
+                (f.kind, f.definer, &f.config)
             )
         })
         .collect::<Vec<_>>()
         .join("\u{2}")
-        + &format!("\u{2}{release}");
+        + &format!("\u{2}{release}\u{2}{path:?}");
     if let Some(all) = MADE.with(|m| {
         m.borrow()
             .as_ref()
@@ -176,14 +265,21 @@ fn stub(f: &Function) -> Own {
             })
             .collect(),
         returns: f.returns,
+        outputs: f.outputs.clone(),
+        fields: result_fields(&f.outputs, f.returns),
+        retset: f.retset,
         strict: f.strict,
         volatility: f.volatility,
         body: Box::new(f.body.clone()),
         types: Default::default(),
+        before: f.before.clone(),
         uses: vec![1; f.args.len()],
         held: Props::default(),
         question: None,
         refused: Some("its body is not made yet".into()),
+        kind: f.kind,
+        config: f.config.clone(),
+        definer: f.definer,
     }
 }
 
@@ -309,6 +405,25 @@ impl Scopes {
         let mut out = Vec::new();
         for t in &s.from {
             for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+                // A derived table's columns as its question names them, its alias's list first.
+                if let TableFactor::Derived {
+                    subquery, alias, ..
+                } = f
+                {
+                    let Some(mut columns) = self.named_by(subquery, relations) else {
+                        return Level::Unknown;
+                    };
+                    let given = alias.as_ref().map_or(&[][..], |a| &a.columns[..]);
+                    if given.len() > columns.len() {
+                        return Level::Unknown;
+                    }
+                    for (c, g) in columns.iter_mut().zip(given) {
+                        *c = ident(&g.name);
+                    }
+                    let refname = alias.as_ref().map(|a| ident(&a.name)).unwrap_or_default();
+                    out.push((refname, columns, false));
+                    continue;
+                }
                 let TableFactor::Table {
                     name,
                     alias,
@@ -325,7 +440,10 @@ impl Scopes {
                     name.0.iter().filter_map(|p| p.as_ident().map(ident)).collect();
                 let key = match parts.as_slice() {
                     [n] if self.with.iter().flatten().any(|w| w == n) => return Level::Unknown,
-                    [n] => format!("public.{n}"),
+                    [n] => match crate::path::full_found(n, |f| relations.contains_key(f)) {
+                        Some(f) => f,
+                        None => return Level::Unknown,
+                    },
                     [s, n] => format!("{s}.{n}"),
                     _ => return Level::Unknown,
                 };
@@ -340,6 +458,69 @@ impl Scopes {
             }
         }
         Level::Items(out)
+    }
+
+    /// The names of a question's columns, as PostgreSQL names a derived table's: each item's
+    /// alias or the name its expression gives, a star's the columns of the items it names, a set
+    /// operation's its first arm's, a VALUES list's `column1` on; none where a star names an item
+    /// not known here.
+    fn named_by(&self, q: &sqlparser::ast::Query, relations: &Relations) -> Option<Vec<String>> {
+        use sqlparser::ast::{SelectItem, SelectItemQualifiedWildcardKind, SetExpr};
+        let mut with = self.with.clone();
+        with.push(
+            q.with
+                .iter()
+                .flat_map(|w| &w.cte_tables)
+                .map(|c| crate::catalog::ident(&c.alias.name))
+                .collect(),
+        );
+        let inner = Scopes {
+            levels: Vec::new(),
+            with,
+        };
+        fn of(body: &SetExpr, scopes: &Scopes, relations: &Relations) -> Option<Vec<String>> {
+            match body {
+                SetExpr::Select(s) => {
+                    let items = || match scopes.items(s, relations) {
+                        Level::Items(i) => Some(i),
+                        Level::Nothing => Some(Vec::new()),
+                        Level::Unknown => None,
+                    };
+                    let mut out = Vec::new();
+                    for item in &s.projection {
+                        match item {
+                            SelectItem::UnnamedExpr(e) => {
+                                out.push(super::pipeline::default_name(e))
+                            }
+                            SelectItem::ExprWithAlias { alias, .. } => {
+                                out.push(crate::catalog::ident(alias))
+                            }
+                            SelectItem::Wildcard(_) => {
+                                out.extend(items()?.into_iter().flat_map(|(_, c, _)| c))
+                            }
+                            SelectItem::QualifiedWildcard(
+                                SelectItemQualifiedWildcardKind::ObjectName(name),
+                                _,
+                            ) => {
+                                let last = name.0.last()?.as_ident().map(crate::catalog::ident)?;
+                                let found = items()?.into_iter().find(|(n, _, _)| *n == last)?;
+                                out.extend(found.1);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    Some(out)
+                }
+                SetExpr::SetOperation { left, .. } => of(left, scopes, relations),
+                SetExpr::Values(v) => {
+                    let n = v.rows.first()?.content.len();
+                    Some((1..=n).map(|i| format!("column{i}")).collect())
+                }
+                SetExpr::Query(q) => scopes.named_by(q, relations),
+                _ => None,
+            }
+        }
+        of(&q.body, &inner, relations)
     }
 
     /// Whether the walk is inside a query that reads a relation.
@@ -679,9 +860,9 @@ fn made(f: &Function, release: u8, relations: Option<&Relations>) -> Own {
         },
     };
     let held = props(&body, &|x| types.get(&(x as *const Expr)).copied(), release);
-    // A body that reads relations is called as its statement, which the snail asking it reads over
-    // its own relations.
-    let question = held.sublink.then(|| question_text(f));
+    // A body that reads relations, or of several statements, is called as its statements, which the
+    // snail asking it reads over its own relations.
+    let question = (held.sublink || f.retset || !f.before.is_empty()).then(|| question_text(f));
     // Each DEFAULT typed over no row, as a call reads it in its argument's place.
     let mut refused = refused;
     let defaults = f
@@ -699,20 +880,90 @@ fn made(f: &Function, release: u8, relations: Option<&Relations>) -> Own {
             Defaulted { expr, types }
         })
         .collect();
+    // A body naming what another snail holds, where its snail is read alone, is refused by name.
+    let refused = f.elsewhere.clone().or(refused);
     Own {
         name: f.name.clone(),
         args: f.args.clone(),
         names: f.arg_names.clone(),
         defaults,
         returns: f.returns,
+        outputs: f.outputs.clone(),
+        fields: result_fields(&f.outputs, f.returns),
+        retset: f.retset,
         strict: f.strict,
         volatility: f.volatility,
         body,
         types,
         uses,
         held,
+        before: f.before.clone(),
         question,
         refused,
+        kind: f.kind,
+        config: f.config.clone(),
+        definer: f.definer,
+    }
+}
+
+/// The record a function's OUT parameters make: a field for each, named by it, an unnamed one by
+/// its place among them (`column2`), as PostgreSQL's build_function_result_tupdesc names it.
+pub(crate) fn outputs_record(outputs: &[(Option<String>, ColumnType)]) -> ColumnType {
+    use crate::composed::{Composed, Field};
+    let fields = outputs
+        .iter()
+        .enumerate()
+        .map(|(i, (n, t))| {
+            Field::new(&n.clone().unwrap_or_else(|| format!("column{}", i + 1)), *t)
+        })
+        .collect();
+    crate::composed::type_of(Composed::Record {
+        name: "record".into(),
+        fields,
+    })
+}
+
+/// The fields a function's question's columns fill, each its name and type: its OUT parameters
+/// where it has several, else those of the composite RETURNS names; none for any other result.
+pub(crate) fn result_fields(
+    outputs: &[(Option<String>, ColumnType)],
+    returns: ColumnType,
+) -> Vec<(Option<String>, ColumnType)> {
+    use crate::composed::Composed;
+    match (outputs.len(), returns) {
+        (2.., _) => outputs.to_vec(),
+        (0, ColumnType::Composed(r)) => match r.def() {
+            Composed::Record { name, fields } if name != "record" => {
+                fields.iter().map(|f| (Some(f.name.clone()), f.ty)).collect()
+            }
+            _ => Vec::new(),
+        },
+        // A procedure's one INOUT or OUT parameter makes a record of it.
+        (1, ColumnType::Composed(r)) => match r.def() {
+            Composed::Record { name, .. } if name == "record" => outputs.to_vec(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// A row of a function's question as its result: the record its fields make, or where its one
+/// column is the whole row, that column.
+fn row_value(g: &Own, row: Vec<Value>) -> Result<Value> {
+    match row.len() == 1 && g.fields.len() > 1 {
+        true => super::handed::fitted(row.into_iter().next().unwrap_or(Value::Null), g.returns, false),
+        false => outputs_value(g.returns, row),
+    }
+}
+
+/// The name a call's one column takes in FROM where its function is the file's of one named OUT
+/// parameter, as PostgreSQL's chooseScalarFunctionAlias takes it before the call's alias.
+pub(super) fn result_name(f: &sqlparser::ast::Function) -> Option<String> {
+    let called = crate::catalog::object_name(&f.name);
+    let g = found(&called)?;
+    match g.outputs.as_slice() {
+        [(Some(n), _)] => Some(n.clone()),
+        _ => None,
     }
 }
 
@@ -728,22 +979,96 @@ fn question_text(f: &Function) -> String {
     }
 }
 
-/// The type a function's body gives, typed as 18.6 types it when the function is made, after
-/// `before` and itself, its subqueries' names read over `relations`: refused where its parser
-/// refuses the body. A quoted literal alone is text; a statement, or a subquery alone, its one
-/// column's type.
+/// The type a function's body gives, typed as 18.6 types it when the function is made: a quoted
+/// body after `before` and itself, its pg_proc row standing by then; a body in SQL's own words
+/// after `before` alone, read before the row is made. Its subqueries' names read over
+/// `relations`: refused where its parser refuses the body. A quoted literal alone is text; a
+/// statement, or a subquery alone, its one column's type. A call of a name they share is chosen
+/// against the catalog `catalog` makes.
 pub(crate) fn body_type(
     before: &[Function],
     f: &Function,
     release: u8,
     relations: &Relations,
+    catalog: impl FnOnce() -> crate::catalog::Catalog,
 ) -> Result<Option<ColumnType>> {
-    let all: Vec<Function> = before.iter().cloned().chain([f.clone()]).collect();
-    let _held = holding(&[], release);
-    let made = made_all(&all, release, Some(relations));
-    let own = made.last().expect("the function made");
+    let quoted = f.form == crate::catalog::BodyForm::Quoted;
+    let all: Vec<Function> = before
+        .iter()
+        .cloned()
+        .chain(quoted.then(|| f.clone()))
+        .collect();
+    let _held = holding_with(&[], release, choosing(&all, catalog));
+    let held = made_all(&all, release, Some(relations));
+    let own = match quoted {
+        true => held.last().expect("the function made").clone(),
+        false => Rc::new(made(f, release, Some(relations))),
+    };
     if let Some(why) = &own.refused {
         return Err(Error::new(why.clone()));
+    }
+    // Each statement before the last read as CREATE FUNCTION reads it: a question's names over the
+    // relations and the parameters; a statement of another kind as written.
+    for text in &f.before {
+        let scanned = crate::read::scanned_unseeded(text, crate::regs::LATEST)?;
+        let bound = crate::grammar::bound(&scanned);
+        let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&scanned))?;
+        if let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() {
+            let mut g = f.clone();
+            g.body = Expr::Subquery(q.clone());
+            (g.outputs, g.before, g.retset) = (Vec::new(), Vec::new(), false);
+            if let Some(why) = made(&g, release, Some(relations)).refused {
+                return Err(Error::new(why));
+            }
+        }
+    }
+    // A record of OUT parameters, or a composite result, takes each of its question's columns by
+    // assignment; a composite's one column of its own type is the whole row.
+    if !own.fields.is_empty() {
+        if let Expr::Subquery(q) = own.body.as_ref() {
+            let quoted: Vec<bool> = match q.body.as_ref() {
+                sqlparser::ast::SetExpr::Select(s) => s
+                    .projection
+                    .iter()
+                    .map(|i| match i {
+                        sqlparser::ast::SelectItem::UnnamedExpr(e)
+                        | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                            super::pipeline::quoted(e)
+                        }
+                        _ => false,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let types = subquery_types(q, relations, &f.args, release).unwrap_or_default();
+            if let ([t], 2..) = (types.as_slice(), own.fields.len()) {
+                if t.is_some_and(|t| t != f.returns) {
+                    return Err(Error::new(format!(
+                        "return type mismatch in function declared to return {}\nDETAIL:  Final \
+                         statement returns too few columns.",
+                        f.returns.pg_name()
+                    )));
+                }
+                return Ok(Some(f.returns));
+            }
+            for (i, (t, (_, want))) in types.iter().zip(&own.fields).enumerate() {
+                let t = t.or_else(|| quoted.get(i).copied()?.then_some(ColumnType::Text(None)));
+                match t {
+                    Some(t) if t != *want && !crate::catalog::assignable(t, *want) => {
+                        return Err(Error::new(format!(
+                            "return type mismatch in function declared to return {}\n\
+                             DETAIL:  Final statement returns {} instead of {} at column {}.",
+                            f.returns.pg_name(),
+                            t.pg_name(),
+                            want.pg_name(),
+                            i + 1
+                        )))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return Ok(Some(f.returns));
     }
     let mut body = own.body.as_ref();
     while let Expr::Nested(x) = body {
@@ -874,16 +1199,33 @@ fn subquery_type(
     args: &[ColumnType],
     release: u8,
 ) -> Option<ColumnType> {
+    match subquery_types(q, relations, args, release)?.as_slice() {
+        [one] => *one,
+        _ => None,
+    }
+}
+
+/// The types of a question's columns, where each is an expression over the parameters and the
+/// columns of the tables it reads; none where any item is otherwise, and none for a column its
+/// typing does not tell.
+fn subquery_types(
+    q: &sqlparser::ast::Query,
+    relations: &Relations,
+    args: &[ColumnType],
+    release: u8,
+) -> Option<Vec<Option<ColumnType>>> {
     use crate::catalog::ident;
     use sqlparser::ast::{SelectItem, SetExpr, TableFactor};
     let SetExpr::Select(s) = q.body.as_ref() else {
         return None;
     };
-    let [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] =
-        s.projection.as_slice()
-    else {
-        return None;
-    };
+    let mut items = Vec::with_capacity(s.projection.len());
+    for item in &s.projection {
+        match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => items.push(e),
+            _ => return None,
+        }
+    }
     if q.with.is_some() {
         return None;
     }
@@ -904,7 +1246,7 @@ fn subquery_type(
             }
             let parts: Vec<String> = name.0.iter().filter_map(|p| p.as_ident().map(ident)).collect();
             let key = match parts.as_slice() {
-                [n] => format!("public.{n}"),
+                [n] => crate::path::full_found(n, |f| relations.contains_key(f))?,
                 [s, n] => format!("{s}.{n}"),
                 _ => return None,
             };
@@ -923,8 +1265,13 @@ fn subquery_type(
             .enumerate()
             .map(|(i, &t)| (None, format!("${}", i + 1), Some(t))),
     );
-    let types = super::pipeline::typed_on(e, &columns, release).ok()?;
-    types.get(&(e as *const Expr)).copied()
+    items
+        .into_iter()
+        .map(|e| {
+            let types = super::pipeline::typed_on(e, &columns, release).ok()?;
+            Some(types.get(&(e as *const Expr)).copied())
+        })
+        .collect()
 }
 
 /// The text a function's body and DEFAULTs are written in.
@@ -970,35 +1317,155 @@ fn holds_any() -> bool {
 }
 
 /// The function a call names, by PostgreSQL's search path: a name in a schema names that schema's;
-/// a bare name public's, where pg_catalog holds no function of the name.
+/// a bare name the first schema's the path searches that holds one of the name, none where that is
+/// pg_catalog.
 fn found(called: &str) -> Option<Rc<Own>> {
     OWN.with(|o| {
         let o = o.borrow();
         if o.is_empty() {
             return None;
         }
-        let (schema, last) = match called.rsplit_once('.') {
-            Some((s, l)) => (Some(s), l),
-            None => (None, called),
-        };
-        o.iter()
-            .find(|g| {
-                let (gs, gl) = match g.name.rsplit_once('.') {
-                    Some((s, l)) => (s, l),
-                    None => ("public", g.name.as_str()),
-                };
-                gl == last
-                    && match schema {
-                        Some(s) => s == gs,
-                        None => gs == "public" && !built_in_name(last),
-                    }
-            })
+        let of = |key: &str| o.iter().find(|g| g.name == key).cloned();
+        match called.rsplit_once('.') {
+            Some((s, l)) => of(&crate::path::key(s, l)),
+            None => crate::path::searched_for_calls(|_| true).iter().find_map(|s| match s.as_str() {
+                "pg_catalog" => built_in_name(called).then_some(None),
+                _ => of(&crate::path::key(s, called)).map(Some),
+            })?,
+        }
+    })
+}
+
+/// The function of the file's a call finds by its key, whatever the search path: of the arguments'
+/// types `args` where several share the key.
+fn by_key(key: &str, args: Option<&[ColumnType]>) -> Option<Rc<Own>> {
+    OWN.with(|o| {
+        o.borrow()
+            .iter()
+            .find(|g| g.name == key && args.is_none_or(|a| g.args == a))
             .cloned()
     })
 }
 
+/// Whether a call names one of the file's functions, as the search path finds its name.
+pub(super) fn names_own(f: &sqlparser::ast::Function) -> bool {
+    let called = crate::catalog::object_name(&f.name);
+    found(&called).is_some() || shared(&called)
+}
+
+/// Whether a call names a function by a name the held functions share with another: by its name
+/// alone, or by its schema where that schema holds several of the name.
+fn shared(called: &str) -> bool {
+    match called.rsplit_once('.') {
+        None => {
+            CHOOSING.with(|c| c.borrow().as_ref().is_some_and(|c| c.shared.contains(called)))
+        }
+        Some((s, l)) => {
+            let key = crate::path::key(s, l);
+            OWN.with(|o| o.borrow().iter().filter(|g| g.name == key).count() > 1)
+        }
+    }
+}
+
+/// The function of the file's a call finds, its arguments of the types `written` gives: where its
+/// name is a shared one, the one PostgreSQL's func_get_detail chooses among every function of the
+/// name in the schemas the search path searches, an earlier schema's hiding a later one's of the
+/// same parameters; none where that is pg_catalog's. By `found` otherwise.
+fn found_for(called: &str, written: &Written) -> Result<Option<Rc<Own>>> {
+    let Some(choosing) = CHOOSING.with(|c| c.borrow().clone()).filter(|_| shared(called)) else {
+        return Ok(found(called));
+    };
+    let path = crate::path::value().unwrap_or_else(|| Rc::from(""));
+    let made = choosing
+        .made
+        .borrow()
+        .iter()
+        .find(|(p, n, w, _)| *p == path && n == called && w == written)
+        .map(|m| m.3.clone());
+    let choice = match made {
+        Some(c) => c,
+        None => {
+            let c = choose(&choosing.catalog, called, written)?;
+            choosing
+                .made
+                .borrow_mut()
+                .push((path, called.to_string(), written.clone(), c.clone()));
+            c
+        }
+    };
+    Ok(match choice {
+        Choice::Own(key, args) => by_key(&key, Some(&args)),
+        Choice::Release => None,
+        Choice::Unread => found(called),
+    })
+}
+
+/// The function a call of a name chooses, as the catalog's analysis resolves it from its
+/// arguments' types; refused where 18.6 finds the call not unique.
+fn choose(catalog: &crate::catalog::Catalog, called: &str, written: &Written) -> Result<Choice> {
+    use crate::deparse::analyze::{Analyzer, Node};
+    let cat = crate::deparse::cat::Cat::of(catalog);
+    let a = Analyzer {
+        cat: &cat,
+        columns: Vec::new(),
+        value: None,
+        scope: None,
+    };
+    let args: Vec<Node> = written
+        .iter()
+        .map(|(_, t)| Node::Const {
+            ty: t.map_or(crate::deparse::cat::UNKNOWN, |t| {
+                crate::pgcatalog::type_oid_of(catalog, t, None)
+            }),
+            typmod: -1,
+            text: None,
+        })
+        .collect();
+    let names: Vec<Option<String>> = written.iter().map(|(n, _)| n.clone()).collect();
+    // A name by its schema is looked for in that schema alone.
+    let (schema, bare) = match called.rsplit_once('.') {
+        Some((s, l)) => match cat.namespace_named(s) {
+            Some(oid) => (Some(oid), l),
+            None => return Ok(Choice::Unread),
+        },
+        None => (None, called),
+    };
+    let node = match names.iter().any(Option::is_some) {
+        true => a.func_call_named(bare, schema, args, names),
+        false => a.func_call(bare, schema, args, &Expr::value(sqlparser::ast::Value::Null)),
+    };
+    match node {
+        Ok(Node::Func { oid, .. }) => Ok(match cat.proc(oid) {
+            Some(p) if cat.namespace(p.namespace) != "pg_catalog" => Choice::Own(
+                crate::path::key(&cat.namespace(p.namespace), &p.name),
+                crate::deparse::function_of(catalog, oid).map(|f| f.args.clone()).unwrap_or_default(),
+            ),
+            _ => Choice::Release,
+        }),
+        Ok(_) => Ok(Choice::Release),
+        Err(e) if e.0.contains(") is not unique") => Err(e),
+        Err(_) => Ok(Choice::Unread),
+    }
+}
+
+/// The function of the file's a call finds, each argument typed by `type_of`.
+fn found_typed(
+    f: &sqlparser::ast::Function,
+    called: &str,
+    type_of: &dyn Fn(&Expr) -> Option<ColumnType>,
+) -> Result<Option<Rc<Own>>> {
+    if !shared(called) {
+        return Ok(found(called));
+    }
+    let Some(args) = written(f)? else {
+        return Ok(found(called));
+    };
+    let typed: Written = args.iter().map(|(n, x)| (n.clone(), type_of(x))).collect();
+    found_for(called, &typed)
+}
+
 /// Whether pg_catalog holds a function of the name.
-pub(super) fn built_in_name(name: &str) -> bool {
+pub(crate) fn built_in_name(name: &str) -> bool {
     static NAMES: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
     NAMES
         .get_or_init(|| crate::functions::all().iter().map(|f| f.name).collect())
@@ -1083,6 +1550,15 @@ fn matched(g: &Own, written: &[(Option<String>, Option<ColumnType>)]) -> Option<
 /// `function f(a, b => c) does not exist`, each argument by its type, a named one after its name
 /// as written.
 fn no_form(called: &str, written: &[(Option<String>, Option<ColumnType>)]) -> Error {
+    Error::new(format!(
+        "function {} does not exist{}",
+        signature(called, written),
+        super::typed::NO_FUNCTION
+    ))
+}
+
+/// A call as PostgreSQL's func_signature_string writes it: `f(integer, b => text)`.
+pub(super) fn signature(called: &str, written: &[(Option<String>, Option<ColumnType>)]) -> String {
     let shown: Vec<String> = written
         .iter()
         .map(|(n, t)| match n {
@@ -1090,11 +1566,7 @@ fn no_form(called: &str, written: &[(Option<String>, Option<ColumnType>)]) -> Er
             None => super::typed::arg_name(*t),
         })
         .collect();
-    Error::new(format!(
-        "function {called}({}) does not exist{}",
-        shown.join(", "),
-        super::typed::NO_FUNCTION
-    ))
+    format!("{called}({})", shown.join(", "))
 }
 
 /// The type a call of a function of the file's returns, read before any row; none where the call
@@ -1107,7 +1579,23 @@ pub(super) fn typed(
         return Ok(None);
     }
     let called = crate::catalog::object_name(&f.name);
-    let g = found(&called);
+    // A shared name's function chosen by its arguments' types, read first.
+    let mut first: Option<Written> = None;
+    let g = match shared(&called) {
+        true => match written(f)? {
+            Some(args) => {
+                let mut typed = Vec::with_capacity(args.len());
+                for (name, x) in &args {
+                    typed.push((name.clone(), type_of(x)?));
+                }
+                let g = found_for(&called, &typed)?;
+                first = Some(typed);
+                g
+            }
+            None => found(&called),
+        },
+        false => found(&called),
+    };
     // A bare name only a function of the file's outside public has: off the search path.
     let elsewhere = g.is_none()
         && !called.contains('.')
@@ -1120,16 +1608,45 @@ pub(super) fn typed(
     if g.is_none() && !elsewhere {
         return Ok(None);
     }
-    let Some(args) = written(f)? else {
-        return Err(Error::new(format!("{f}: its arguments are not read")));
+    let typed = match first {
+        Some(typed) => typed,
+        None => {
+            let Some(args) = written(f)? else {
+                return Err(Error::new(format!("{f}: its arguments are not read")));
+            };
+            let mut typed = Vec::with_capacity(args.len());
+            for (name, x) in &args {
+                typed.push((name.clone(), type_of(x)?));
+            }
+            typed
+        }
     };
-    let mut typed = Vec::with_capacity(args.len());
-    for (name, x) in &args {
-        typed.push((name.clone(), type_of(x)?));
-    }
     let Some(g) = g.filter(|g| matched(g, &typed).is_some()) else {
         return Err(no_form(&called, &typed));
     };
+    if g.kind == 'p' {
+        return Err(Error::coded(
+            "42809",
+            format!(
+                "{} is a procedure\nHINT:  To call a procedure, use CALL.",
+                signature(&called, &typed)
+            ),
+        ));
+    }
+    match (g.kind, f.over.is_some()) {
+        ('w', false) => {
+            return Err(Error::coded(
+                "42809",
+                format!("window function {called} requires an OVER clause"),
+            ))
+        }
+        ('w', true) => {
+            return Err(Error::new(format!(
+                "{called}: a window function written in SQL is not called over a window"
+            )))
+        }
+        _ => {}
+    }
     if f.over.is_some() {
         return Err(Error::new(format!(
             "OVER specified, but {called} is not a window function nor an aggregate function"
@@ -1229,6 +1746,61 @@ pub(crate) fn sees_its_write<V: sqlparser::ast::Visit>(
     volatile && !other
 }
 
+/// Where what a write computes calls the file's VOLATILE functions that read relations beside a
+/// subquery, or beside a call of another function of the file whose body reads relations: each
+/// of those taken out, in turn, for the name `name` gives it, the expression left reading those
+/// names; none where it calls no such VOLATILE function outside them.
+pub(crate) fn snapshot_parts(
+    catalog: &crate::catalog::Catalog,
+    e: &mut Expr,
+    name: &dyn Fn(usize) -> String,
+) -> Vec<Expr> {
+    use sqlparser::ast::VisitMut;
+    struct Parts<'a> {
+        catalog: &'a crate::catalog::Catalog,
+        name: &'a dyn Fn(usize) -> String,
+        parts: Vec<Expr>,
+    }
+    impl sqlparser::ast::VisitorMut for Parts<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            let part = match &*e {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+                Expr::Function(f) => {
+                    named_in(self.catalog, &crate::catalog::object_name(&f.name)).is_some_and(|g| {
+                        g.volatility != 'v' && reading(self.catalog, g, &mut Vec::new())
+                    })
+                }
+                _ => false,
+            };
+            if part {
+                let named = Expr::Identifier(sqlparser::ast::Ident::with_quote(
+                    '"',
+                    (self.name)(self.parts.len()),
+                ));
+                self.parts.push(std::mem::replace(e, named));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    if catalog.functions.is_empty() || !reads_relations(catalog, &*e) || sees_its_write(catalog, &*e)
+    {
+        return Vec::new();
+    }
+    let mut left = e.clone();
+    let mut parts = Parts {
+        catalog,
+        name,
+        parts: Vec::new(),
+    };
+    let _ = left.visit(&mut parts);
+    if !sees_its_write(catalog, &left) {
+        return Vec::new();
+    }
+    *e = left;
+    parts.parts
+}
+
 fn calls_reading<V: sqlparser::ast::Visit>(
     catalog: &crate::catalog::Catalog,
     q: &V,
@@ -1249,6 +1821,9 @@ fn reading(catalog: &crate::catalog::Catalog, g: &Function, seen: &mut Vec<Strin
         return false;
     }
     seen.push(g.name.clone());
+    if !g.before.is_empty() {
+        return true;
+    }
     let sublink = sqlparser::ast::visit_expressions(&g.body, |e| match e {
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
@@ -1354,7 +1929,7 @@ pub(super) fn call(
         return Ok(None);
     }
     let called = crate::catalog::object_name(&f.name);
-    let Some(g) = found(&called) else {
+    let Some(g) = found_typed(f, &called, &|x| frame.type_of(x))? else {
         return Ok(None);
     };
     if let Some(why) = &g.refused {
@@ -1376,6 +1951,7 @@ pub(super) fn call(
         .defaults
         .iter()
         .map(|d| Frame {
+            found: Default::default(),
             columns: Vec::new(),
             params: &[],
             release: frame.release,
@@ -1424,9 +2000,11 @@ pub(super) fn call(
             return Ok(Some(Value::Null));
         }
     }
+    let _set = settings_held(&g, frame.release);
     if let Some(text) = &g.question {
         let values: Vec<Value> =
             given.into_inner().into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
+        ran_before(&g, &values, frame)?;
         let v = asked(&g, text, &values, frame)?;
         return super::handed::fitted(v, g.returns, false).map(Some);
     }
@@ -1452,6 +2030,7 @@ pub(super) fn call(
     };
     let casings = Casings::default();
     let body_frame = Frame {
+        found: Default::default(),
         columns: (1..=g.args.len()).map(|n| (None, format!("${n}"))).collect(),
         params: &[],
         release: frame.release,
@@ -1467,11 +2046,56 @@ pub(super) fn call(
     super::handed::fitted(v, g.returns, false).map(Some)
 }
 
+/// The settings a function's SET clauses hold through its call, put back as it ends: its TimeZone
+/// and search path held as a statement's own are, and each as current_setting reads it.
+type SetHeld = (Option<crate::zones::InZone>, Option<crate::path::Held>, super::settings::Lent);
+
+fn settings_held(g: &Own, release: u8) -> Option<SetHeld> {
+    if g.config.is_empty() {
+        return None;
+    }
+    let of = |n: &str| {
+        g.config.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str())
+    };
+    Some((
+        of("TimeZone").map(|z| crate::zones::in_zone(Some(z)).of_release(release)),
+        of("search_path").map(|p| crate::path::held(Some(p))),
+        super::settings::lent(&g.config),
+    ))
+}
+
 /// A body that reads relations, called as 18.6 calls a SQL function it does not inline: its
 /// statement planned with each argument's value as a constant, as a custom plan takes it, its
 /// constants folded; then run through the snail the caller reads, which answers with its first row,
 /// NULL where it makes none.
 fn asked(g: &Own, text: &str, values: &[Value], frame: &Frame) -> Result<Value> {
+    let Some(row) = asked_rows(g, text, values, frame, true)?.into_iter().next() else {
+        return Ok(Value::Null);
+    };
+    if !g.fields.is_empty() {
+        return row_value(g, row);
+    }
+    Ok(row.into_iter().next().unwrap_or(Value::Null))
+}
+
+/// The statements before a body's last, each asked in turn as `asked` asks it, as 18.6 runs a SQL
+/// function's statements before its last; their rows let go.
+fn ran_before(g: &Own, values: &[Value], frame: &Frame) -> Result<()> {
+    for text in &g.before {
+        asked_rows(g, text, values, frame, false)?;
+    }
+    Ok(())
+}
+
+/// A body's question asked as `asked` asks it, its rows: its first alone where `one`, as a scalar
+/// call fetches it, else every row, as a set-returning call reads them.
+fn asked_rows(
+    g: &Own,
+    text: &str,
+    values: &[Value],
+    frame: &Frame,
+    one: bool,
+) -> Result<Vec<Vec<Value>>> {
     use sqlparser::ast::Statement;
     let Some(reads) = frame.reads else {
         return Err(Error::new(format!(
@@ -1481,14 +2105,17 @@ fn asked(g: &Own, text: &str, values: &[Value], frame: &Frame) -> Result<Value> 
     };
     // Where a question's shape is found over tables holding no rows, nothing is asked of them.
     if !reads.holds_rows() {
-        return Ok(Value::Null);
+        return Ok(Vec::new());
     }
     let catalog = reads.catalog();
     let scanned = super::spelled::scanned(text, catalog.release)?;
     let spelled = super::spelled::spelled(&scanned)?;
     let parsed = super::image::parse_sql(&spelled)?;
     let [Statement::Query(q)] = parsed.as_slice() else {
-        return Err(Error::new(format!("{}: its body is not one SELECT", g.name)));
+        return Err(Error::new(format!(
+            "{}: a body that writes is not called: the statement calling it reads one generation",
+            g.name
+        )));
     };
     let mut q = (**q).clone();
     let given = values
@@ -1499,7 +2126,7 @@ fn asked(g: &Own, text: &str, values: &[Value], frame: &Frame) -> Result<Value> 
     let relations = relations_of(catalog);
     parameters_named(&mut q, &g.name, &g.names, Some(&relations), &|n| given[n - 1].clone());
     // One row is fetched of it: where it says no more, it is told so.
-    if q.limit_clause.is_none() && q.fetch.is_none() {
+    if one && q.limit_clause.is_none() && q.fetch.is_none() {
         q.limit_clause = Some(sqlparser::ast::LimitClause::LimitOffset {
             limit: Some(super::image::parse_expr("1")?),
             offset: None,
@@ -1512,15 +2139,128 @@ fn asked(g: &Own, text: &str, values: &[Value], frame: &Frame) -> Result<Value> 
     let q = super::pipeline::windows::written(&super::spelled::between_written(&q))?;
     let q = super::computed(catalog, &q)?.unwrap_or(q);
     // Where its one-time conditions shut out every row, it is read over tables holding none.
-    let row = match shut {
-        true => super::relations::first_row(&super::relations::Empty(catalog), &q)?,
-        false => super::relations::first_row(reads, &q)?,
+    let empty = super::relations::Empty(catalog);
+    let reads: &dyn super::relations::Reads = match shut {
+        true => &empty,
+        false => reads,
     };
-    Ok(row.and_then(|r| r.into_iter().next()).unwrap_or(Value::Null))
+    match one {
+        true => Ok(super::relations::first_row(reads, &q)?.into_iter().collect()),
+        false => super::relations::every_row(reads, &q),
+    }
+}
+
+/// The rows a call of the file's set-returning function gives, each a value of its row type, as
+/// 18.6 calls one it does not inline: each argument computed once, a STRICT one giving none for a
+/// NULL argument, then every row of its question; none where the call names no such function.
+pub(super) fn rows(
+    f: &sqlparser::ast::Function,
+    row: &[Value],
+    frame: &Frame,
+    computed: &Computed,
+) -> Result<Option<Vec<Value>>> {
+    if !holds_any() {
+        return Ok(None);
+    }
+    let called = crate::catalog::object_name(&f.name);
+    let Some(g) = found_typed(f, &called, &|x| frame.type_of(x))? else {
+        return Ok(None);
+    };
+    if !g.retset {
+        return Ok(None);
+    }
+    if let Some(why) = &g.refused {
+        return Err(Error::new(format!("{called}: {why}")));
+    }
+    let _deeper = deeper()?;
+    let Some(args) = written(f)? else {
+        return Err(Error::new(format!("{f}: its arguments are not read")));
+    };
+    let typed: Vec<(Option<String>, Option<ColumnType>)> =
+        args.iter().map(|(n, x)| (n.clone(), frame.type_of(x))).collect();
+    let Some(slots) = matched(&g, &typed) else {
+        return Err(no_form(&called, &typed));
+    };
+    let casings = Casings::default();
+    let mut values = Vec::with_capacity(slots.len());
+    for (at, slot) in slots.iter().enumerate() {
+        let (v, quoted) = match *slot {
+            Given::Arg(i) => (
+                super::pipeline::eval(args[i].1, row, frame, computed)?,
+                super::pipeline::quoted(args[i].1),
+            ),
+            Given::Default(k) => {
+                let d = &g.defaults[k];
+                let over = Frame {
+                    found: Default::default(),
+                    columns: Vec::new(),
+                    params: &[],
+                    release: frame.release,
+                    casings: &casings,
+                    types: &d.types,
+                    now: frame.now,
+                    subqueries: None,
+                    reads: frame.reads,
+                    below: None,
+                };
+                (
+                    super::pipeline::eval(&d.expr, &[], &over, computed)?,
+                    super::pipeline::quoted(&d.expr),
+                )
+            }
+        };
+        values.push(super::handed::fitted(v, g.args[at], quoted)?);
+    }
+    if g.strict && values.iter().any(|v| matches!(v, Value::Null)) {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(text) = &g.question else {
+        return Err(Error::new(format!("{called}: its body is not read as a set")));
+    };
+    let _set = settings_held(&g, frame.release);
+    ran_before(&g, &values, frame)?;
+    asked_rows(&g, text, &values, frame, false)?
+        .into_iter()
+        .map(|r| match !g.fields.is_empty() {
+            true => row_value(&g, r),
+            false => super::handed::fitted(
+                r.into_iter().next().unwrap_or(Value::Null),
+                g.returns,
+                false,
+            ),
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+/// Whether a name is that of a set-returning function of the file's, under any schema.
+pub(super) fn is_set_returning(name: &str) -> bool {
+    OWN.with(|o| {
+        o.borrow()
+            .iter()
+            .any(|g| g.retset && g.name.rsplit('.').next() == Some(name))
+    })
+}
+
+/// The record a function's OUT parameters make, of type `ty`, from its question's first row: each
+/// column assigned to its parameter's type.
+fn outputs_value(ty: ColumnType, row: Vec<Value>) -> Result<Value> {
+    let ColumnType::Composed(r) = ty else {
+        return Err(Error::new(format!("{} is no record", ty.pg_name())));
+    };
+    let crate::composed::Composed::Record { fields, .. } = r.def() else {
+        return Err(Error::new(format!("{} is no record", ty.pg_name())));
+    };
+    let items = row
+        .into_iter()
+        .zip(fields.iter())
+        .map(|(v, f)| super::pipeline::part_of(f.ty, v, false))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(super::pipeline::composed(ty, crate::composed::Item::Record(items)))
 }
 
 /// An argument's value written as a constant of its parameter's type.
-fn constant(v: &Value, t: ColumnType) -> Result<Expr> {
+pub(super) fn constant(v: &Value, t: ColumnType) -> Result<Expr> {
     let written = match v.text() {
         Some(s) => format!("'{}'", s.replace('\'', "''")),
         None => "NULL".into(),
@@ -1597,11 +2337,11 @@ fn deeper() -> Result<Deeper> {
     Ok(Deeper)
 }
 
-/// Whether 18.6 inlines a call of the file's function of this name before its arguments are looked
-/// at, and how often its body names each parameter; none where the file holds no such function or
-/// its body is not read.
-pub(crate) fn inlining(called: &str) -> Option<(bool, Vec<usize>)> {
-    let g = found(called)?;
+/// Whether 18.6 inlines a call of the file's function the catalog keys by `key` and `args` before
+/// its arguments are looked at, and how often its body names each parameter; none where the file
+/// holds no such function or its body is not read.
+pub(crate) fn inlining(key: &str, args: &[ColumnType]) -> Option<(bool, Vec<usize>)> {
+    let g = by_key(key, Some(args))?;
     if g.refused.is_some() {
         return None;
     }
@@ -1613,7 +2353,10 @@ pub(crate) fn inlining(called: &str) -> Option<(bool, Vec<usize>)> {
 /// for a STRICT one strict throughout and naming every parameter.
 fn inlined(g: &Own) -> bool {
     let p = g.held;
-    !p.sublink
+    g.before.is_empty()
+        && g.config.is_empty()
+        && !g.definer
+        && !p.sublink
         && !p.folds
         && match g.volatility {
             'i' => p.volatility == 0,
@@ -1640,6 +2383,8 @@ struct Carried {
     by_oid: HashMap<u32, Proc>,
     /// Each operator by its name: its left and right types' OIDs and its function's.
     operators: HashMap<String, Vec<(u32, u32, u32)>>,
+    /// The operators a hash table can answer, by their names and their left and right types.
+    hashable: std::collections::HashSet<(String, u32, u32)>,
     /// Each cast by its source and target: its function and method.
     casts: HashMap<(u32, u32), (u32, char)>,
     /// Each type's input and output functions.
@@ -1676,7 +2421,11 @@ fn carried(release: u8) -> Arc<Carried> {
                 by_name.entry(field(&r, "proname")).or_default().push(p);
             }
             let mut operators: HashMap<String, Vec<(u32, u32, u32)>> = HashMap::new();
+            let mut hashable = std::collections::HashSet::new();
             for r in crate::pgcatalog::built_in("pg_operator", release) {
+                if field(&r, "oprcanhash") == "t" {
+                    hashable.insert((field(&r, "oprname"), number(field(&r, "oprleft")), number(field(&r, "oprright"))));
+                }
                 operators.entry(field(&r, "oprname")).or_default().push((
                     number(field(&r, "oprleft")),
                     number(field(&r, "oprright")),
@@ -1704,6 +2453,7 @@ fn carried(release: u8) -> Arc<Carried> {
                 by_name,
                 by_oid,
                 operators,
+                hashable,
                 casts,
                 io,
             })
@@ -1711,18 +2461,72 @@ fn carried(release: u8) -> Arc<Carried> {
         .clone()
 }
 
+/// The catalog the statement under way chooses a shared name's function against, read by `f`;
+/// none where it holds no shared name.
+pub(crate) fn chosen_against<T>(f: impl FnOnce(&crate::catalog::Catalog) -> T) -> Option<T> {
+    let choosing = CHOOSING.with(|c| c.borrow().clone())?;
+    Some(f(&choosing.catalog))
+}
+
+/// Whether a call may be volatile: of a name the held functions share, the function its
+/// arguments' types choose, each typed over `columns`, as `may_be_volatile` where they are not
+/// typed so; of any other name, as `may_be_volatile`.
+pub(crate) fn call_may_be_volatile(
+    f: &sqlparser::ast::Function,
+    release: u8,
+    columns: &[(Option<String>, String, Option<ColumnType>)],
+) -> bool {
+    let name = super::pipeline::function_name(f);
+    let chosen = || -> Option<bool> {
+        let mut typed: Written = Vec::new();
+        for (n, x) in written(f).ok()?? {
+            let t = match super::pipeline::quoted(x) {
+                true => None,
+                false => {
+                    let types = super::pipeline::typed_on(x, columns, release).ok()?;
+                    Some(*types.get(&(x as *const Expr))?)
+                }
+            };
+            typed.push((n, t));
+        }
+        match found_for(&name, &typed).ok()? {
+            Some(g) => Some(g.volatility == 'v'),
+            None => Some(released_volatile(&name, release)),
+        }
+    };
+    match shared(&name) {
+        true => chosen().unwrap_or_else(|| may_be_volatile(&name, release)),
+        false => may_be_volatile(&name, release),
+    }
+}
+
+/// Whether one of the release's catalog's functions of a name is volatile.
+fn released_volatile(name: &str, release: u8) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    carried(release)
+        .by_name
+        .get(last)
+        .is_some_and(|all| all.iter().any(|p| p.volatility == 2))
+}
+
 /// Whether a call of a name may be volatile: the file's function it finds is, or, where it finds
-/// none, one of the release's catalog of the name is.
+/// none, one of the release's catalog of the name is; for a name the held functions share, any
+/// function of the name, the file's or the release's.
 pub(crate) fn may_be_volatile(name: &str, release: u8) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    let released = || {
+        carried(release)
+            .by_name
+            .get(last)
+            .is_some_and(|all| all.iter().any(|p| p.volatility == 2))
+    };
+    if shared(name) {
+        let of_name = |g: &Rc<Own>| crate::path::parts(&g.name).1 == name;
+        return OWN.with(|o| o.borrow().iter().any(|g| of_name(g) && g.volatility == 'v')) || released();
+    }
     match found(name) {
         Some(g) => g.volatility == 'v',
-        None => {
-            let last = name.rsplit('.').next().unwrap_or(name);
-            carried(release)
-                .by_name
-                .get(last)
-                .is_some_and(|all| all.iter().any(|p| p.volatility == 2))
-        }
+        None => released(),
     }
 }
 
@@ -1841,6 +2645,92 @@ fn props(e: &Expr, type_of: &dyn Fn(&Expr) -> Option<ColumnType>, release: u8) -
     out
 }
 
+/// What a condition costs a row, as 18.6's planner prices a scan's conditions to read the cheaper
+/// first: each function's and operator's cost, an inlined function's body as it is inlined; a
+/// scalar subquery or an EXISTS read once (`once`) as a value read, at nothing, and an IN or an
+/// `= ANY` read once whose `=` a hash answers and whose rows fit the hash memory (`fits`) at that
+/// `=`; one holding any other subquery past every other. One that reads no column and calls
+/// nothing volatile outside the subqueries read once is read before every other, as 18.6 reads it
+/// once before any row.
+pub(super) fn cost(
+    e: &Expr,
+    type_of: &dyn Fn(&Expr) -> Option<ColumnType>,
+    release: u8,
+    once: &dyn Fn(&Expr) -> bool,
+    fits: &dyn Fn(&Expr) -> bool,
+) -> f64 {
+    let p = props(e, type_of, release);
+    let mut read = Vec::new();
+    super::pipeline::columns_read(e, &mut read);
+    let mut found = Vec::new();
+    super::pipeline::subqueries_in(e, &mut found);
+    let valued = |s: &Expr| match s {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::Function(_) => once(s),
+        Expr::InSubquery { .. } | Expr::AnyOp { .. } => {
+            once(s) && hashed(s, type_of, release) && fits(s)
+        }
+        _ => false,
+    };
+    match (found.iter().all(|s| valued(s)), read.is_empty() && p.volatility < 2) {
+        (true, true) => f64::NEG_INFINITY,
+        (true, false) => p.cost,
+        (false, _) => f64::INFINITY,
+    }
+}
+
+/// Whether an expression's functions and operators cost more than ten operators a row, which 18.6's
+/// planner sends past a sort beside a volatile item or under a LIMIT (`make_sort_input_target`).
+pub(super) fn expensive(
+    e: &Expr,
+    type_of: &dyn Fn(&Expr) -> Option<ColumnType>,
+    release: u8,
+) -> bool {
+    props(e, type_of, release).cost > 10.0
+}
+
+/// Whether an expression calls what is volatile once the file's functions are inlined as 18.6's
+/// planner inlines them: such an item that is no sort key is made past the sort, every expensive
+/// item beside it (`make_sort_input_target`).
+pub(super) fn volatile(
+    e: &Expr,
+    type_of: &dyn Fn(&Expr) -> Option<ColumnType>,
+    release: u8,
+) -> bool {
+    props(e, type_of, release).volatility == 2
+}
+
+/// Whether an expression calls nothing but what is immutable once the file's functions are inlined
+/// as 18.6's planner inlines them.
+pub(super) fn immutable(
+    e: &Expr,
+    type_of: &dyn Fn(&Expr) -> Option<ColumnType>,
+    release: u8,
+) -> bool {
+    props(e, type_of, release).volatility == 0
+}
+
+/// Whether an IN or an `= ANY` over a subquery is answered by a hash, as 18.6 answers one its
+/// operators can hash: every column it compares by an `=` the release's catalog marks hashable.
+fn hashed(e: &Expr, type_of: &dyn Fn(&Expr) -> Option<ColumnType>, release: u8) -> bool {
+    let left = match e {
+        Expr::InSubquery { expr, .. } => expr,
+        Expr::AnyOp {
+            left,
+            compare_op: BinaryOperator::Eq,
+            ..
+        } => left,
+        _ => return false,
+    };
+    let c = carried(release);
+    let sides: Vec<&Expr> = match left.as_ref() {
+        Expr::Tuple(xs) => xs.iter().collect(),
+        x => vec![x],
+    };
+    sides.iter().all(|x| {
+        oid_of(type_of(x), release).is_some_and(|t| c.hashable.contains(&("=".to_string(), t, t)))
+    })
+}
+
 fn walk(e: &Expr, type_of: &dyn Fn(&Expr) -> Option<ColumnType>, release: u8, c: &Carried, out: &mut Props) {
     let oid = |x: &Expr| oid_of(type_of(x), release);
     let nonstrict = Props {
@@ -1894,6 +2784,10 @@ fn walk(e: &Expr, type_of: &dyn Fn(&Expr) -> Option<ColumnType>, release: u8, c:
         | Expr::IsUnknown(x)
         | Expr::IsNotUnknown(x) => {
             out.with(nonstrict);
+            go(x, out);
+        }
+        Expr::IsNormalized { expr: x, .. } => {
+            out.with(of_procs(c, "is_normalized", &[None, None]).unwrap_or_default());
             go(x, out);
         }
         Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
@@ -1962,12 +2856,35 @@ fn walk(e: &Expr, type_of: &dyn Fn(&Expr) -> Option<ColumnType>, release: u8, c:
                 go(x, out);
             }
         }
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+        Expr::Subquery(_) | Expr::Exists { .. } => {
             out.with(Props {
                 nonstrict: true,
                 sublink: true,
                 ..Props::default()
             });
+        }
+        Expr::Function(f) if super::pipeline::is_array_of(f) => {
+            out.with(Props {
+                nonstrict: true,
+                sublink: true,
+                ..Props::default()
+            });
+        }
+        // Its left side, and an `=` for each column it compares.
+        Expr::InSubquery { expr, .. } => {
+            out.with(Props {
+                nonstrict: true,
+                sublink: true,
+                ..Props::default()
+            });
+            let sides: Vec<&Expr> = match expr.as_ref() {
+                Expr::Tuple(xs) => xs.iter().collect(),
+                x => vec![x],
+            };
+            for x in sides {
+                out.with(of_operator(c, "=", oid(x), oid(x), false));
+                go(x, out);
+            }
         }
         Expr::AtTimeZone {
             timestamp,
@@ -2015,7 +2932,7 @@ fn walk(e: &Expr, type_of: &dyn Fn(&Expr) -> Option<ColumnType>, release: u8, c:
                     nonstrict: true,
                     ..Props::default()
                 });
-            } else if let Some(g) = found(&called) {
+            } else if let Some(g) = found_typed(f, &called, type_of).ok().flatten() {
                 // The DEFAULTs a call leaves to the function are its arguments too.
                 for d in g.defaults.iter().skip(args.len().saturating_sub(g.args.len() - g.defaults.len())) {
                     out.with(props(&d.expr, &|x| d.types.get(&(x as *const Expr)).copied(), release));

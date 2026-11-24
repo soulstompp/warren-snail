@@ -189,6 +189,95 @@ pub fn snail_spanned(name: &str, s: &Sample, span: u64) -> PathBuf {
     path
 }
 
+/// What a test asks of a snail, or of snails opened together.
+pub trait Session {
+    fn execute(&mut self, sql: &str) -> warren_snail::Result<warren_snail::read::Done>;
+    fn text_of(&self, b: &RecordBatch) -> warren_snail::Result<Vec<Vec<Option<String>>>>;
+    fn asked(&mut self, sql: &str) -> warren_snail::Result<(RecordBatch, Round)>;
+}
+
+impl Session for Snail {
+    fn execute(&mut self, sql: &str) -> warren_snail::Result<warren_snail::read::Done> {
+        Snail::execute(self, sql)
+    }
+    fn asked(&mut self, sql: &str) -> warren_snail::Result<(RecordBatch, Round)> {
+        Snail::ask(self, sql, None)
+    }
+    fn text_of(&self, b: &RecordBatch) -> warren_snail::Result<Vec<Vec<Option<String>>>> {
+        Snail::text_of(self, b)
+    }
+}
+
+impl Session for warren_snail::read::Snails {
+    fn execute(&mut self, sql: &str) -> warren_snail::Result<warren_snail::read::Done> {
+        warren_snail::read::Snails::execute(self, sql)
+    }
+    fn asked(&mut self, sql: &str) -> warren_snail::Result<(RecordBatch, Round)> {
+        warren_snail::read::Snails::ask(self, sql)
+    }
+    fn text_of(&self, b: &RecordBatch) -> warren_snail::Result<Vec<Vec<Option<String>>>> {
+        warren_snail::read::Snails::text_of(self, b)
+    }
+}
+
+/// A snail written of each DDL, at paths of `name`: a snail is one schema.
+pub fn written_apart(name: &str, ddls: &[&str]) -> Vec<PathBuf> {
+    ddls.iter()
+        .enumerate()
+        .map(|(i, ddl)| {
+            let path = tmp(&format!("{name}-{i}.snail"));
+            write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// A snail written of each DDL of the release given, at paths of `name`: a snail is one schema.
+pub fn released_apart(name: &str, ddls: &[&str], release: u8) -> Vec<PathBuf> {
+    ddls.iter()
+        .enumerate()
+        .map(|(i, ddl)| {
+            let path = tmp(&format!("{name}-{i}.snail"));
+            let catalog = Catalog::parse(ddl).unwrap();
+            warren_snail::write::write_released(&path, &catalog, &[], &[], span(), release).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// Snails opened together: to write where the build writes, so that their session may declare
+/// across them, else to read.
+pub fn opened_together(paths: &[PathBuf]) -> warren_snail::read::Snails {
+    let refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+    #[cfg(feature = "standalone")]
+    return warren_snail::read::Snails::open_writing(&refs).unwrap();
+    #[cfg(not(feature = "standalone"))]
+    warren_snail::read::Snails::open(&refs).unwrap()
+}
+
+/// A snail written of each DDL, at paths of `name`, opened together to write.
+pub fn writing_together(name: &str, ddls: &[&str]) -> warren_snail::read::Snails {
+    let paths = written_apart(name, ddls);
+    let opened: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+    warren_snail::read::Snails::open_writing(&opened).unwrap()
+}
+
+/// Snails opened together, each holding no pages between rounds, as `fresh` opens one.
+pub fn fresh_together(paths: &[&Path]) -> warren_snail::read::Snails {
+    #[cfg(feature = "standalone")]
+    return warren_snail::read::Snails::open_holding(paths, 0).unwrap();
+    #[cfg(not(feature = "standalone"))]
+    warren_snail::read::Snails::open(paths).unwrap()
+}
+
+/// A snail of the schema `public` holding nothing, for a test whose statements make or read an
+/// object named alone beside a snail of another schema.
+pub fn public_snail(name: &str) -> PathBuf {
+    let path = tmp(&format!("{name}-public.snail"));
+    write(&path, &Catalog::parse("").unwrap(), &[]).unwrap();
+    path
+}
+
 /// A snail holding no pages between rounds, so that every round is priced as a fresh snail prices it.
 pub fn fresh(path: &Path) -> Snail {
     #[cfg(feature = "standalone")]
@@ -211,16 +300,18 @@ pub fn snail_bytes(path: &Path) -> u64 {
     total
 }
 
-/// A round read exactly the column pages it predicted, less those it held, predicted them within its
-/// order's bounds, and touched the directory pages it predicted.
+/// A round read exactly the column pages it predicted, less those it held and those of the blocks a
+/// cut left unread, predicted them within its order's bounds, and touched the directory pages it
+/// predicted, less those of the blocks left unread.
 pub fn exact(q: &str, round: &Round) {
     assert_eq!(
-        round.directory_pages, round.directory_pages_predicted,
+        round.directory_pages,
+        round.directory_pages_predicted - round.directory_pages_unread,
         "{q}: {round:?}"
     );
     assert_eq!(
         round.column_pages_read,
-        round.column_pages_predicted - round.column_pages_held,
+        round.column_pages_predicted - round.column_pages_held - round.column_pages_unread,
         "{q}: {round:?}"
     );
     assert!(

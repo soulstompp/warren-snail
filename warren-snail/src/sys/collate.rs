@@ -23,6 +23,8 @@ const U_ZERO_ERROR: UErrorCode = 0;
 const U_BUFFER_OVERFLOW_ERROR: UErrorCode = 15;
 const U_STRING_NOT_TERMINATED_WARNING: UErrorCode = -124;
 const UCOL_DEFAULT: i32 = -1;
+/// ICU's default strength, tertiary, at which PostgreSQL opens a collation with rules.
+const UCOL_DEFAULT_STRENGTH: i32 = 2;
 const U_FOLD_CASE_DEFAULT: u32 = 0;
 const U_FOLD_CASE_EXCLUDE_SPECIAL_I: u32 = 1;
 const ULOC_LANG_CAPACITY: usize = 12;
@@ -321,16 +323,19 @@ fn icu_collator(locale: &str, rules: Option<&str>) -> Result<*mut UCollator> {
             all.as_ptr(),
             all.len() as i32,
             UCOL_DEFAULT,
-            UCOL_DEFAULT,
+            UCOL_DEFAULT_STRENGTH,
             std::ptr::null_mut(),
             &mut status,
         )
     };
     if failed(status) {
-        return Err(Error::new(format!(
-            "could not open collator for locale \"{locale}\" with rules \"{rules}\": {}",
-            error_name(status)
-        )));
+        return Err(Error::coded(
+            "22023",
+            format!(
+                "could not open collator for locale \"{locale}\" with rules \"{rules}\": {}",
+                error_name(status)
+            ),
+        ));
     }
     Ok(coll)
 }

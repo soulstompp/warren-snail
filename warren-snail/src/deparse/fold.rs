@@ -53,13 +53,20 @@ struct Literal {
 /// from the `from`th on, each read after the statements before it, under the zone and on the clock
 /// of the statement running: its first `kept` statements a file's own, as `Catalog::parse_kept`
 /// reads them, and each statement's catalog made as the snail makes it by `prepare`. As written
-/// where none is, and where the DDL is one the snail refuses, which its reading then says.
+/// where none is, and where the DDL is one the snail refuses, which its reading then says. Where
+/// the search path the statement running reads its names under is not the one the DDL's lines
+/// leave before its `from`th statement, a line setting it is written there, as a dump writes one,
+/// so that its names are read again as they were made.
 pub(crate) fn folded<'a>(
     ddl: &'a str,
     from: usize,
     kept: usize,
     prepare: &dyn Fn(&mut Catalog) -> Result<()>,
 ) -> Result<Cow<'a, str>> {
+    if let Some(pathed) = pathed(ddl, from)? {
+        let folded = folded(&pathed, from + 1, kept, prepare)?.into_owned();
+        return Ok(Cow::Owned(folded));
+    }
     if !ddl.contains(['\'', '$']) {
         return Ok(Cow::Borrowed(ddl));
     }
@@ -92,14 +99,56 @@ pub(crate) fn folded<'a>(
     Ok(Cow::Owned(out))
 }
 
+/// The DDL with a line setting the search path held written before its `from`th statement, where
+/// the DDL's own lines leave another there; none where they leave it, or it holds no such
+/// statement.
+fn pathed(ddl: &str, from: usize) -> Result<Option<String>> {
+    let held = crate::path::value();
+    if crate::ddl::path_before(ddl, from)?.as_deref() == held.as_deref() {
+        return Ok(None);
+    }
+    let Some(at) = statements(ddl)?.get(from).map(|r| r.start) else {
+        return Ok(None);
+    };
+    let value = held.as_deref().unwrap_or(crate::path::DEFAULT).replace('\'', "''");
+    let line = format!("SELECT pg_catalog.set_config('search_path', '{value}', false);\n");
+    Ok(Some(format!("{}{line}{}", &ddl[..at], &ddl[at..])))
+}
+
 /// Each statement of a DDL that holds more than whitespace and comments, where it stands in the
-/// text without its semicolon.
+/// text without its semicolon: a routine's BEGIN … END keeping the semicolons inside it, as the
+/// DDL's reading splits it.
 fn statements(ddl: &str) -> Result<Vec<Range<usize>>> {
     let mut out = Vec::new();
     let mut open: Option<Range<usize>> = None;
+    let (mut words, mut depth, mut parens) = (Vec::<String>::new(), 0usize, 0i64);
     for (t, a, b) in crate::read::statement::spans(ddl)? {
+        match &t {
+            Token::SemiColon if depth == 0 => {
+                out.extend(open.take());
+                words.clear();
+                parens = 0;
+                continue;
+            }
+            Token::LParen => parens += 1,
+            Token::RParen => parens -= 1,
+            Token::Word(w) if w.quote_style.is_none() => {
+                let word = w.value.to_ascii_lowercase();
+                if words.len() < 4 {
+                    words.push(word.clone());
+                }
+                if parens == 0 && crate::ddl::routine(&words) {
+                    match word.as_str() {
+                        "begin" => depth += 1,
+                        "case" if depth >= 1 => depth += 1,
+                        "end" if depth > 0 => depth -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
         match t {
-            Token::SemiColon => out.extend(open.take()),
             Token::Whitespace(_) => {}
             _ => match &mut open {
                 Some(r) => r.end = b,
@@ -240,7 +289,7 @@ fn values(catalog: &Catalog, marking: Marking) -> Result<Vec<Option<String>>> {
             let expr = c.default.as_ref().or(c.generated.as_ref().map(|g| &g.expr));
             if let Some(e) = expr {
                 tree(&e.to_string(), &|| {
-                    super::stored_tree(&cat, "attrdef", rel, i as i64 + 1).map(drop)
+                    super::stored_tree(&cat, "attrdef", rel, t.number(i).into()).map(drop)
                 });
             }
         }

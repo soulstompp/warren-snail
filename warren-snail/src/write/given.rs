@@ -160,7 +160,7 @@ impl<'c> Checks<'c> {
         if self.first.is_some() || (!self.every && not_null.is_empty()) {
             return Ok(());
         }
-        let _own = crate::read::own::holding(&self.catalog.functions, self.catalog.release);
+        let _own = crate::read::own::holding(&self.catalog);
         for i in 0..rows.len() {
             if !self.every && !not_null.iter().any(|&c| rows.columns[c].is_null(i)) {
                 continue;

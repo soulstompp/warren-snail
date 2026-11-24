@@ -27,6 +27,11 @@ pub(super) struct Cursor {
     lazy: Option<Box<(Snail, super::Scan, String)>>,
     /// Where it stands: 0 before the first row, the rows' count and one after the last.
     at: usize,
+    /// The relations its question's plan opens, by their OIDs, which it reads while it stands in
+    /// the transaction that declared it.
+    opened: Vec<u32>,
+    /// The strands its round reads along, by their indexes' names.
+    along: Vec<String>,
 }
 
 /// Where FETCH and MOVE take a cursor, as PostgreSQL's grammar reads it.
@@ -399,7 +404,7 @@ impl Cursor {
         begun: bool,
         d: Declaration,
         lazy: Option<&std::path::Path>,
-        ask: &mut dyn FnMut(&str) -> Result<RecordBatch>,
+        ask: &mut dyn FnMut(&str) -> Result<(RecordBatch, super::Round)>,
     ) -> Result<()> {
         if !begun && !d.hold {
             return Err(Error::new(
@@ -429,6 +434,8 @@ impl Cursor {
         if !matches!(first.as_str(), "SELECT" | "VALUES" | "WITH" | "TABLE") {
             return Err(Error::new(format!("syntax error at or near \"{first}\"")));
         }
+        let opened = super::folded::opened(catalog, &d.question)
+            .unwrap_or_else(|| super::tablelock::opened_named(catalog, &d.question));
         // A cursor on one table keeps each row's key there, for WHERE CURRENT OF: without FOR
         // UPDATE or SHARE, only where its rows come along one of the table's orders, as
         // PostgreSQL's plan sorts any other.
@@ -459,20 +466,25 @@ impl Cursor {
                 no_scroll: d.scroll == Some(false),
                 answer: empty.clone(),
                 keys: keyed.map(|(t, k, _)| (t, k, empty)),
+                along: along_strands(catalog, &scan.round().order),
                 lazy: Some(Box::new((snail, scan, asked))),
                 at: 0,
+                opened,
             });
             return Ok(());
         }
-        let (answer, keys) = match keyed {
+        let (answer, keys, round) = match keyed {
             Some((table, key, asked)) => {
-                let batch = ask(&asked)?;
+                let (batch, round) = ask(&asked)?;
                 let width = batch.num_columns() - key.len();
                 let answer = batch.project(&(0..width).collect::<Vec<_>>())?;
                 let keys = batch.project(&(width..batch.num_columns()).collect::<Vec<_>>())?;
-                (answer, Some((table, key, keys)))
+                (answer, Some((table, key, keys)), round)
             }
-            None => (ask(&d.question)?, None),
+            None => {
+                let (batch, round) = ask(&d.question)?;
+                (batch, None, round)
+            }
         };
         *count += 1;
         list.push(Cursor {
@@ -485,6 +497,8 @@ impl Cursor {
             keys,
             lazy: None,
             at: 0,
+            opened,
+            along: along_strands(catalog, &round.order),
         });
         Ok(())
     }
@@ -530,7 +544,7 @@ impl Cursor {
             return None;
         };
         let n = crate::catalog::object_name(name);
-        let ti = catalog.tables.iter().position(|t| t.name == n)?;
+        let ti = catalog.table_place(&n)?;
         let table = &catalog.tables[ti];
         let (key, _) = key_columns(table);
         let by = alias
@@ -682,7 +696,7 @@ impl Cursor {
             )));
         };
         let table = &catalog.tables[*ti];
-        if table.name != target {
+        if !crate::path::names_key(&target, &table.name) {
             return Err(Error::new(format!(
                 "cursor \"{name}\" does not have a FOR UPDATE/SHARE reference to table \"{}\"",
                 target.rsplit('.').next().unwrap_or_default()
@@ -748,7 +762,7 @@ impl Snail {
             && !self.levels.repeatable(begun))
             .then(|| self.reader.path().to_path_buf());
         let declared = declare(&mut cursors, &mut count, &catalog, begun, d, lazy.as_deref(), &mut |q| {
-            self.ask(q, None).map(|(b, _)| b)
+            self.ask(q, None)
         });
         self.session.cursors = cursors;
         self.session.cursor_count = count;
@@ -766,6 +780,91 @@ impl Snail {
 
     pub(super) fn close_cursor(&mut self, name: Option<&str>) -> Result<()> {
         close(&mut self.session.cursors, name)
+    }
+
+    /// Refused in 18.6's words where a cursor of the session still reads the relation of that
+    /// OID, as it refuses `what` on one an active query holds open (CheckTableNotInUse): a cursor
+    /// declared in the transaction under way, WITH HOLD or not; one held past its commit reads
+    /// nothing, its rows kept. Then where it holds a foreign key's check deferred to the commit,
+    /// as 18.6 refuses one with pending trigger events.
+    pub(super) fn unused(&self, what: &str, oid: u32, name: &str) -> Result<()> {
+        let full = crate::oids::full(name);
+        let relation = crate::oids::parts(&full).1;
+        if self.session.cursors.iter().any(|c| c.fresh && c.opened.contains(&oid)) {
+            return Err(Error::coded(
+                "55006",
+                format!(
+                    "cannot {what} \"{relation}\" because it is being used by active queries in \
+                     this session"
+                ),
+            ));
+        }
+        if self.pending_on(oid) {
+            return Err(Error::coded(
+                "55006",
+                format!("cannot {what} \"{relation}\" because it has pending trigger events"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An ALTER TABLE's or a CREATE INDEX's table refused where a cursor of the session still
+    /// reads it, before anything else of the statement is read.
+    pub(super) fn named_unused(&self, ddl: &str) -> Result<()> {
+        let Some((what, name)) = crate::ddl::checked_unused(ddl) else {
+            return Ok(());
+        };
+        let full = crate::oids::full(&name);
+        match self.catalog.oids.of(&crate::oids::Object::Class(full)) {
+            Some(oid) => self.unused(what, oid, &name),
+            None => Ok(()),
+        }
+    }
+
+    /// A declaration refused where a cursor of the session still reads a relation it takes out, as
+    /// 18.6 refuses DROP TABLE of each table or sequence it drops, a schema's or a table's own
+    /// among them, and first DROP INDEX of each index it drops whose strand the cursor's round
+    /// reads along. `catalog` is the one it declares.
+    pub(super) fn dropped_unused(&self, catalog: &crate::catalog::Catalog) -> Result<()> {
+        use crate::oids::{full, Object};
+        for t in self.catalog.tables.iter().filter(|t| t.declared()) {
+            let kept = catalog.table(&t.name);
+            for o in t.orders.iter().filter(|o| !o.table_order) {
+                if kept.is_some_and(|k| k.orders.iter().any(|x| x.name == o.name)) {
+                    continue;
+                }
+                let read = self.session.cursors.iter().any(|c| {
+                    c.fresh
+                        && c.along.contains(&o.name)
+                        && self.catalog.oids.of(&Object::Class(full(&t.name)))
+                            .is_some_and(|oid| c.opened.contains(&oid))
+                });
+                if read {
+                    return Err(Error::coded(
+                        "55006",
+                        format!(
+                            "cannot DROP INDEX \"{}\" because it is being used by active queries \
+                             in this session",
+                            o.name
+                        ),
+                    ));
+                }
+            }
+        }
+        let relations = |c: &crate::catalog::Catalog| -> Vec<(u32, String)> {
+            let tables = c.tables.iter().filter(|t| t.declared()).map(|t| &t.name);
+            tables
+                .chain(c.sequences.iter().map(|s| &s.name))
+                .filter_map(|n| Some((c.oids.of(&Object::Class(full(n)))?, n.clone())))
+                .collect()
+        };
+        let stands: Vec<u32> = relations(catalog).into_iter().map(|(o, _)| o).collect();
+        for (o, name) in relations(&self.catalog) {
+            if !stands.contains(&o) {
+                self.unused("DROP TABLE", o, &name)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn current_of(&self, sql: &str) -> Result<String> {
@@ -825,6 +924,21 @@ fn unique_key(table: &crate::catalog::Table) -> Option<Vec<usize>> {
         .find(|o| o.constraint.as_ref().is_some_and(|k| k.primary))
         .or_else(|| table.orders.iter().find(plain))?;
     Some(o.levels.iter().map(|l| l.column()).collect())
+}
+
+/// The strands a round's order reads along: each order it names, a join's `+` between them, that
+/// is an index of a table of the file rather than its table's own order.
+fn along_strands(catalog: &crate::catalog::Catalog, order: &str) -> Vec<String> {
+    order
+        .split('+')
+        .filter(|n| {
+            catalog
+                .tables
+                .iter()
+                .any(|t| t.orders.iter().any(|o| !o.table_order && o.name == *n))
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Whether a question's ORDER BY comes from reading one of its table's B-tree orders forward or

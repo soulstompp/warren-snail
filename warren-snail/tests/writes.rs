@@ -754,5 +754,1146 @@ fn exec_going_on_counts_the_pages_a_refused_statement_s_draws_wrote() {
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{said} {}", String::from_utf8_lossy(&out.stderr));
-    assert!(said.contains("2 statements, 3 pages written"), "{said}");
+    assert!(said.contains("2 statements, 4 pages written"), "{said}");
+}
+
+/// Each statement in a transaction rolled back, then the questions after it inside the same
+/// transaction: every answer, `;` between rows, or the refusal's SQLSTATE and words.
+#[cfg(feature = "standalone")]
+fn rolled(w: &mut Snail, sql: &str, after: &[&str]) -> Vec<String> {
+    let text = |w: &mut Snail, sql: &str| -> String {
+        match w.execute(sql) {
+            Ok(done) => done
+                .answer
+                .map(|b| {
+                    w.text_of(&b)
+                        .unwrap()
+                        .into_iter()
+                        .map(|r| {
+                            r.into_iter()
+                                .map(|v| v.unwrap_or_default())
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";")
+                })
+                .unwrap_or_default(),
+            Err(e) => format!("{}: {e}", e.sqlstate().unwrap_or("")),
+        }
+    };
+    w.execute("BEGIN").unwrap();
+    let mut out = vec![text(w, sql)];
+    for a in after {
+        out.push(text(w, a));
+    }
+    w.execute("ROLLBACK").unwrap();
+    out
+}
+
+// A write in a WITH, or under one, as 18.6 reads it: an UPDATE, a DELETE and an INSERT under a
+// WITH of questions, each part reading it where it stands; a WITH holding an UPDATE or a DELETE read
+// by the question, by another WITH query, by the statement's own write, or by none, run to its end
+// all the same; every write on the statement's one snapshot, a row one write changed left by the
+// writes after it.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_in_a_with_or_under_one_is_read_as_postgresql_reads_it() {
+    let path = tmp("writes-with.snail");
+    let ddl = "CREATE SCHEMA fo;
+         CREATE TABLE fo.a (id integer PRIMARY KEY, g integer NOT NULL, name text);
+         CREATE TABLE fo.b (id integer PRIMARY KEY, a_id integer NOT NULL, v integer);
+         CREATE INDEX b_a ON fo.b (a_id);
+         CREATE TABLE fo.z (id integer PRIMARY KEY, g integer);
+         CREATE SEQUENCE fo.q;";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO fo.a VALUES (1, 10, 'one'), (2, 10, 'two'), (3, 20, 'three'), (4, 20, 'four'), \
+         (5, 30, 'five'), (6, 30, 'six')",
+        "INSERT INTO fo.b VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300), (4, 3, 400), (5, 3, 500), \
+         (6, 4, 600), (7, 5, 700), (8, 6, 800)",
+        "INSERT INTO fo.z VALUES (1, 10), (2, 20)",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    const A: &str = "SELECT id, g FROM fo.a ORDER BY id";
+    const B: &str = "SELECT count(*) FROM fo.b";
+    let asked: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
+        // Under a WITH of questions.
+        ("WITH y AS (SELECT 1 AS i) UPDATE fo.a SET g = 7 WHERE id = (SELECT i FROM y)", vec![A], vec!["", "1|7;2|10;3|20;4|20;5|30;6|30"]),
+        ("WITH y AS (SELECT 1 AS i) DELETE FROM fo.b WHERE id = (SELECT i FROM y)", vec![B], vec!["", "7"]),
+        (
+            "WITH y AS (SELECT id, g * 2 AS g2 FROM fo.a WHERE g = 10) UPDATE fo.a SET g = y.g2 FROM y \
+             WHERE fo.a.id = y.id RETURNING fo.a.id, fo.a.g",
+            vec![A],
+            vec!["1|20;2|20", "1|20;2|20;3|20;4|20;5|30;6|30"],
+        ),
+        (
+            "WITH y AS (SELECT max(g) AS m FROM fo.a) UPDATE fo.a SET g = (SELECT m FROM y) WHERE id < 3 \
+             RETURNING id, g, (SELECT m + 1 FROM y)",
+            vec![],
+            vec!["1|30|31;2|30|31"],
+        ),
+        (
+            "WITH y AS (SELECT 30 AS g) UPDATE fo.a t SET name = 'g' || t.g FROM y WHERE t.g = y.g \
+             RETURNING t.id, t.name",
+            vec![],
+            vec!["5|g30;6|g30"],
+        ),
+        (
+            "WITH y AS (SELECT 1 AS i), w AS (SELECT i + 1 AS j FROM y) UPDATE fo.a SET g = 0 \
+             WHERE id IN (SELECT i FROM y UNION SELECT j FROM w) RETURNING id, g",
+            vec![],
+            vec!["1|0;2|0"],
+        ),
+        (
+            "WITH y AS (SELECT id FROM fo.a WHERE g = 20) DELETE FROM fo.b USING y WHERE fo.b.a_id = y.id \
+             RETURNING fo.b.id",
+            vec![B],
+            vec!["4;5;6", "5"],
+        ),
+        (
+            "DELETE FROM fo.b USING (SELECT id FROM (SELECT id FROM fo.a WHERE g = 20) w) AS y \
+             WHERE fo.b.a_id = y.id RETURNING fo.b.id",
+            vec![B],
+            vec!["4;5;6", "5"],
+        ),
+        (
+            "WITH y AS (SELECT id FROM fo.a WHERE g = 30) DELETE FROM fo.b WHERE a_id IN (SELECT id FROM y) \
+             RETURNING id, (SELECT count(*) FROM y)",
+            vec![],
+            vec!["7|2;8|2"],
+        ),
+        (
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
+             DELETE FROM fo.b WHERE id IN (SELECT n FROM r) RETURNING id",
+            vec![],
+            vec!["1;2;3"],
+        ),
+        (
+            "WITH y AS (SELECT id + 10 AS id, g FROM fo.a WHERE g = 10) INSERT INTO fo.a (id, g, name) \
+             SELECT id, g, 'n' FROM y RETURNING id, (SELECT count(*) FROM y)",
+            vec![],
+            vec!["11|2;12|2"],
+        ),
+        // A query of the WITH that draws, read by several parts, one step the statement holds.
+        ("SELECT setval('fo.q', 1, false)", vec![], vec!["1"]),
+        (
+            "WITH y AS (SELECT nextval('fo.q') AS i) UPDATE fo.a SET g = (SELECT i FROM y) WHERE id = 1 \
+             RETURNING id, g, (SELECT i FROM y)",
+            vec!["SELECT nextval('fo.q')"],
+            vec!["1|1|1", "2"],
+        ),
+        ("SELECT setval('fo.q', 1, false)", vec![], vec!["1"]),
+        (
+            "WITH y AS (SELECT nextval('fo.q') AS i FROM generate_series(1, 2)) DELETE FROM fo.b \
+             WHERE id IN (SELECT i FROM y) RETURNING id, (SELECT max(i) FROM y)",
+            vec!["SELECT nextval('fo.q')"],
+            vec!["1|2;2|2", "3"],
+        ),
+        // A WITH holding an UPDATE or a DELETE.
+        (
+            "WITH x AS (UPDATE fo.a SET g = g + 1 WHERE g = 10 RETURNING id, g) SELECT a.id, a.g, x.g \
+             FROM fo.a a JOIN x ON x.id = a.id ORDER BY a.id",
+            vec![A],
+            vec!["1|10|11;2|10|11", "1|11;2|11;3|20;4|20;5|30;6|30"],
+        ),
+        (
+            "WITH x AS (DELETE FROM fo.b WHERE v > 600 RETURNING id), y AS (SELECT count(*) AS n FROM x) \
+             SELECT n FROM y",
+            vec![B],
+            vec!["2", "6"],
+        ),
+        (
+            "WITH x AS (DELETE FROM fo.b WHERE id = 1 RETURNING a_id) INSERT INTO fo.z (id, g) \
+             SELECT a_id + 100, 1 FROM x",
+            vec!["SELECT id, g FROM fo.z ORDER BY id", B],
+            vec!["", "1|10;2|20;101|1", "7"],
+        ),
+        (
+            "WITH x AS (UPDATE fo.a SET g = 0 WHERE id = 1 RETURNING id) UPDATE fo.b SET v = 0 \
+             WHERE a_id IN (SELECT id FROM x) RETURNING id, v",
+            vec!["SELECT g FROM fo.a WHERE id = 1"],
+            vec!["1|0;2|0", "0"],
+        ),
+        (
+            "WITH x AS (DELETE FROM fo.b WHERE a_id = 6 RETURNING a_id) DELETE FROM fo.a \
+             WHERE id IN (SELECT a_id FROM x) RETURNING id",
+            vec!["SELECT count(*) FROM fo.a", B],
+            vec!["6", "5", "7"],
+        ),
+        (
+            "WITH x AS (UPDATE fo.a SET g = 99 WHERE id = 2) SELECT id, g FROM fo.a WHERE id = 2",
+            vec!["SELECT g FROM fo.a WHERE id = 2"],
+            vec!["2|10", "99"],
+        ),
+        ("WITH x AS (DELETE FROM fo.b WHERE id = 1 RETURNING id) SELECT 1 FROM x LIMIT 0", vec![B], vec!["", "7"]),
+        (
+            "WITH x AS (UPDATE fo.a SET g = 1 WHERE id = 1 RETURNING id), \
+             y AS (UPDATE fo.a SET g = 2 WHERE id = 1 RETURNING id) SELECT id FROM x UNION ALL SELECT id FROM y",
+            vec!["SELECT g FROM fo.a WHERE id = 1"],
+            vec!["1", "1"],
+        ),
+        (
+            "WITH x AS (UPDATE fo.a SET g = 1 WHERE id = 1 RETURNING id), \
+             y AS (UPDATE fo.a SET g = 2 WHERE id = 1 RETURNING id) SELECT 1",
+            vec!["SELECT g FROM fo.a WHERE id = 1"],
+            vec!["1", "2"],
+        ),
+        (
+            "WITH x AS (DELETE FROM fo.b WHERE id = 1 RETURNING id) DELETE FROM fo.b WHERE id = 1 RETURNING id",
+            vec![B],
+            vec!["1", "7"],
+        ),
+        // RETURNING's subqueries read the statement's snapshot.
+        ("UPDATE fo.a SET g = 0 WHERE id = 1 RETURNING id, (SELECT sum(g) FROM fo.a)", vec![], vec!["1|120"]),
+        ("INSERT INTO fo.a (id, g) VALUES (9, 9) RETURNING id, (SELECT count(*) FROM fo.a)", vec![], vec!["9|6"]),
+        ("DELETE FROM fo.a WHERE id = 1 RETURNING id, (SELECT count(*) FROM fo.a)", vec![], vec!["1|6"]),
+        (
+            "INSERT INTO fo.a (id, g) SELECT id + 10, g FROM fo.a WHERE g = 10 \
+             RETURNING id, (SELECT count(*) FROM fo.a)",
+            vec![],
+            vec!["11|6;12|6"],
+        ),
+        (
+            "WITH y AS (SELECT count(*) AS n FROM fo.a) UPDATE fo.a SET g = 1 WHERE id = 1 \
+             RETURNING id, (SELECT n FROM y)",
+            vec![],
+            vec!["1|6"],
+        ),
+        (
+            "WITH x AS (INSERT INTO fo.z VALUES (3, 30) RETURNING id), y AS (SELECT count(*) AS n FROM fo.z) \
+             SELECT (SELECT n FROM y), (SELECT id FROM x)",
+            vec!["SELECT count(*) FROM fo.z"],
+            vec!["2|3", "3"],
+        ),
+        // Refused in 18.6's words.
+        (
+            "WITH x AS (UPDATE fo.a SET g = 1 WHERE id = 1 RETURNING nosuch) SELECT * FROM x",
+            vec![],
+            vec!["42703: column \"nosuch\" does not exist"],
+        ),
+        (
+            "WITH y AS (SELECT 1 AS i) UPDATE fo.a SET g = 7 WHERE id = (SELECT i FROM y, y z)",
+            vec![],
+            vec!["42702: column reference \"i\" is ambiguous"],
+        ),
+        (
+            "WITH y AS (SELECT 1 AS i) DELETE FROM fo.b USING y WHERE fo.b.id = y.nosuch",
+            vec![],
+            vec!["42703: column y.nosuch does not exist"],
+        ),
+        (
+            "WITH y AS (SELECT 1 AS i, 2 AS i2) UPDATE fo.a SET g = (SELECT i FROM y) WHERE id = 1 \
+             RETURNING (SELECT * FROM y)",
+            vec![],
+            vec!["42601: subquery must return only one column"],
+        ),
+        (
+            "WITH x AS (DELETE FROM fo.b WHERE id = 1) SELECT * FROM x",
+            vec![],
+            vec!["0A000: WITH query \"x\" does not have a RETURNING clause"],
+        ),
+        // A write that returned no row: its RETURNING's star typed as its table's columns.
+        (
+            "WITH m AS (DELETE FROM fo.a AS t WHERE false RETURNING 'D'::text, t.*) SELECT * FROM m \
+             UNION ALL SELECT 'x', 1, 2, 'n'",
+            vec![],
+            vec!["x|1|2|n"],
+        ),
+        (
+            "SELECT * FROM (WITH x AS (DELETE FROM fo.b WHERE id = 1 RETURNING id) SELECT id FROM x) s",
+            vec![],
+            vec!["0A000: WITH clause containing a data-modifying statement must be at the top level"],
+        ),
+    ];
+    for (sql, after, want) in asked {
+        assert_eq!(rolled(&mut w, sql, &after), want, "{sql}");
+    }
+}
+
+// A write's RETURNING reading the relations its FROM or USING joins it with, as 18.6 reads it: each
+// row returned with the values of the row it was joined with, under a star after the table's own,
+// with or without a WITH around the write.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_s_returning_reads_the_relations_its_from_or_using_joined_it_with() {
+    let path = tmp("writes-returned-from.snail");
+    let ddl = "CREATE SCHEMA fo;
+         CREATE TABLE fo.a (id integer PRIMARY KEY, g integer NOT NULL, name text);
+         CREATE TABLE fo.b (id integer PRIMARY KEY, a_id integer NOT NULL, v integer);
+         CREATE INDEX b_a ON fo.b (a_id);
+         CREATE TABLE fo.z (id integer PRIMARY KEY, g integer);
+         CREATE SEQUENCE fo.q;";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO fo.a VALUES (1, 10, 'one'), (2, 10, 'two'), (3, 20, 'three'), (4, 20, 'four'), \
+         (5, 30, 'five'), (6, 30, 'six')",
+        "INSERT INTO fo.b VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300), (4, 3, 400), (5, 3, 500), \
+         (6, 4, 600), (7, 5, 700), (8, 6, 800)",
+        "INSERT INTO fo.z VALUES (1, 10), (2, 20)",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    let asked: Vec<(&str, &str)> = vec![
+        (
+            "UPDATE fo.a t SET name = 'g' || t.g FROM fo.b y WHERE t.id = y.id RETURNING t.id, y.id",
+            "1|1;2|2;3|3;4|4;5|5;6|6",
+        ),
+        (
+            "UPDATE fo.a t SET name = 'g' || t.g FROM (SELECT 30 AS g) y WHERE t.g = y.g \
+             RETURNING t.id, t.name, y.g",
+            "5|g30|30;6|g30|30",
+        ),
+        (
+            "DELETE FROM fo.b USING fo.a y WHERE fo.b.a_id = y.id AND y.g = 10 RETURNING fo.b.id, y.id",
+            "1|1;2|1;3|2",
+        ),
+        (
+            "UPDATE fo.a t SET g = t.g + 1 FROM fo.z y WHERE t.id = y.id RETURNING *",
+            "1|11|one|1|10;2|11|two|2|20",
+        ),
+        (
+            "UPDATE fo.a t SET g = t.g + y.g FROM fo.z y WHERE t.id = y.id \
+             RETURNING y.*, t.g, t.name || ':' || y.g AS mixed",
+            "1|10|20|one:10;2|20|30|two:20",
+        ),
+        (
+            "UPDATE fo.a t SET g = 0 FROM fo.b y JOIN fo.z z ON z.id = y.a_id WHERE t.id = y.id \
+             RETURNING t.id, y.v, z.g",
+            "1|100|10;2|200|10;3|300|20",
+        ),
+        (
+            "UPDATE fo.a t SET g = 0 FROM fo.b y WHERE t.id = y.a_id RETURNING t.id, y.a_id",
+            "1|1;2|2;3|3;4|4;5|5;6|6",
+        ),
+        (
+            "UPDATE fo.a t SET g = 5 FROM fo.z y WHERE t.id = y.id RETURNING old.g, new.g, y.g",
+            "10|5|10;10|5|20",
+        ),
+        (
+            "UPDATE fo.a t SET g = 5 FROM fo.z y WHERE t.id = y.id RETURNING y",
+            "(1,10);(2,20)",
+        ),
+        (
+            "DELETE FROM fo.b USING fo.z y WHERE fo.b.a_id = y.id RETURNING *",
+            "1|1|100|1|10;2|1|200|1|10;3|2|300|2|20",
+        ),
+        (
+            "DELETE FROM fo.b b USING (SELECT id FROM fo.a WHERE g = 20) AS y WHERE b.a_id = y.id \
+             RETURNING b.id, y.id, y.*",
+            "4|3|3;5|3|3;6|4|4",
+        ),
+        (
+            "WITH w AS (SELECT id, g FROM fo.z) UPDATE fo.a t SET g = w.g * 10 FROM w \
+             WHERE t.id = w.id RETURNING t.id, t.g, w.g",
+            "1|100|10;2|200|20",
+        ),
+        (
+            "WITH w AS (SELECT id FROM fo.z) DELETE FROM fo.b USING w WHERE fo.b.a_id = w.id \
+             RETURNING fo.b.id, w.id",
+            "1|1;2|1;3|2",
+        ),
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 7 FROM fo.z y WHERE t.id = y.id RETURNING t.id, y.g) \
+             SELECT * FROM x ORDER BY id",
+            "1|10;2|20",
+        ),
+        (
+            "UPDATE fo.a t SET g = 9 FROM fo.z y WHERE t.id = y.id RETURNING t.id, nextval('fo.q'), y.g",
+            "1|1|10;2|2|20",
+        ),
+        // Inside a WITH the statement pulls a row at a time.
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 7 FROM fo.z y WHERE t.id = y.id RETURNING t.id, y.g) \
+             SELECT id, g, nextval('fo.q') FROM x ORDER BY id",
+            "1|10|3;2|20|4",
+        ),
+        (
+            "WITH x AS (DELETE FROM fo.b USING fo.z y WHERE fo.b.a_id = y.id RETURNING fo.b.id, y.g) \
+             SELECT id, g, nextval('fo.q') FROM x ORDER BY id",
+            "1|10|5;2|10|6;3|20|7",
+        ),
+        (
+            "UPDATE fo.a t SET g = 9 FROM fo.z y WHERE t.id = y.id RETURNING t.id, q.g",
+            "42P01: missing FROM-clause entry for table \"q\"",
+        ),
+        // MERGE's RETURNING of its source: the row each clause met, none under NOT MATCHED BY
+        // SOURCE; its star the source's columns, then the target's.
+        (
+            "MERGE INTO fo.a t USING fo.z s ON t.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g + 1 \
+             RETURNING merge_action(), t.id, t.g, s.g",
+            "UPDATE|1|11|10;UPDATE|2|21|20",
+        ),
+        (
+            "MERGE INTO fo.a t USING fo.z s ON t.id = s.id WHEN MATCHED THEN DELETE \
+             RETURNING merge_action(), s.*",
+            "DELETE|1|10;DELETE|2|20",
+        ),
+        (
+            "MERGE INTO fo.a t USING fo.z s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING *",
+            "1|10|1|10|one;2|20|2|10|two",
+        ),
+        (
+            "MERGE INTO fo.a t USING fo.z s ON t.id = s.id WHEN NOT MATCHED BY SOURCE AND t.id > 4 \
+             THEN UPDATE SET g = -1 RETURNING merge_action(), t.id, s.id, s.g",
+            "UPDATE|6||;UPDATE|5||",
+        ),
+        // A WHEN NOT MATCHED … INSERT: each row it wrote with the source's row it was made from.
+        (
+            "MERGE INTO fo.z t USING fo.a s ON t.id = s.id WHEN MATCHED THEN UPDATE SET g = 0 \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.g) RETURNING merge_action(), t.id, s.g, s.name",
+            "UPDATE|1|10|one;UPDATE|2|10|two;INSERT|6|30|six;INSERT|5|30|five;INSERT|4|20|four;\
+             INSERT|3|20|three",
+        ),
+        (
+            "MERGE INTO fo.z t USING fo.a s ON t.id = s.id WHEN NOT MATCHED THEN \
+             INSERT VALUES (s.id, -s.g) RETURNING *",
+            "6|30|six|6|-30;5|30|five|5|-30;4|20|four|4|-20;3|20|three|3|-20",
+        ),
+        (
+            "MERGE INTO fo.z t USING fo.a s ON t.id = s.id WHEN NOT MATCHED AND s.g > 20 THEN \
+             INSERT (id) VALUES (s.id + 10) RETURNING t.*, s.*",
+            "16||6|30|six;15||5|30|five",
+        ),
+        (
+            "MERGE INTO fo.z t USING (SELECT id, g * 2 AS w FROM fo.a) s ON t.id = s.id \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.w) RETURNING t.id, s.w, s",
+            "6|60|(6,60);5|60|(5,60);4|40|(4,40);3|40|(3,40)",
+        ),
+        (
+            "MERGE INTO fo.z t USING fo.a s ON t.id = s.id WHEN NOT MATCHED AND s.id = 6 THEN \
+             INSERT VALUES (s.id, 1) WHEN NOT MATCHED THEN INSERT VALUES (s.id, 2) \
+             RETURNING merge_action(), t.g, s.id",
+            "INSERT|1|6;INSERT|2|5;INSERT|2|4;INSERT|2|3",
+        ),
+        (
+            "MERGE INTO fo.z t USING fo.a AS \"S\" ON t.id = \"S\".id WHEN NOT MATCHED THEN \
+             INSERT VALUES (\"S\".id, \"S\".g) RETURNING t.id, \"S\".name",
+            "6|six;5|five;4|four;3|three",
+        ),
+        (
+            "MERGE INTO fo.z t USING (SELECT * FROM fo.a WHERE id > 1) s ON t.id = s.id \
+             WHEN NOT MATCHED BY SOURCE THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.g) \
+             RETURNING merge_action(), t.id, s.id, s.name",
+            "DELETE|1||;INSERT|5|5|five;INSERT|6|6|six;INSERT|4|4|four;INSERT|3|3|three",
+        ),
+        (
+            "MERGE INTO fo.z t USING (SELECT * FROM fo.a WHERE id > 99) s ON t.id = s.id \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.g) RETURNING s.name",
+            "",
+        ),
+        (
+            "MERGE INTO fo.z t USING fo.a AS \"S\" ON t.id = \"S\".id WHEN NOT MATCHED BY SOURCE \
+             THEN UPDATE SET g = -1 WHEN MATCHED THEN DELETE RETURNING merge_action(), t.id, \"S\".id",
+            "DELETE|1|1;DELETE|2|2",
+        ),
+        (
+            "MERGE INTO fo.z t USING fo.a s ON t.id = s.id WHEN NOT MATCHED THEN \
+             INSERT VALUES (s.id, s.g) RETURNING t.id, s.g + t.g AS both, s.name || '!'",
+            "6|60|six!;5|60|five!;4|40|four!;3|40|three!",
+        ),
+        (
+            "MERGE INTO fo.a t USING fo.z s ON t.id = s.id WHEN NOT MATCHED BY SOURCE AND t.id = 6 \
+             THEN DELETE WHEN MATCHED THEN UPDATE SET name = 'm' RETURNING merge_action(), s.*, t.name",
+            "UPDATE|1|10|m;UPDATE|2|20|m;DELETE|||six",
+        ),
+        (
+            "MERGE INTO fo.a t USING (SELECT id, g * 2 AS g2 FROM fo.z) s ON t.id = s.id \
+             WHEN NOT MATCHED BY SOURCE AND t.id = 6 THEN DELETE WHEN MATCHED THEN UPDATE SET name = 'm' \
+             RETURNING merge_action(), s.*, t.name",
+            "UPDATE|1|20|m;UPDATE|2|40|m;DELETE|||six",
+        ),
+        (
+            "MERGE INTO fo.a t USING (SELECT id, g * 2 AS g2 FROM fo.z) s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET g = s.g2 RETURNING t.id, t.g, s.g2",
+            "1|20|20;2|40|40",
+        ),
+        // Each joined value of the type 18.6's analysis gives its column (W104).
+        (
+            "UPDATE fo.a t SET g = 0 FROM (SELECT id, g * 2 AS g2 FROM fo.z) s WHERE t.id = s.id \
+             RETURNING t.id, pg_typeof(s.g2)::text",
+            "1|integer;2|integer",
+        ),
+        (
+            "DELETE FROM fo.a t USING (SELECT id, g + 1 AS g1, g::smallint AS gs, g * 2.5 AS gn \
+             FROM fo.z) s WHERE t.id = s.id RETURNING t.id, pg_typeof(s.g1)::text, \
+             pg_typeof(s.gs)::text, pg_typeof(s.gn)::text",
+            "1|integer|smallint|numeric;2|integer|smallint|numeric",
+        ),
+        (
+            "UPDATE fo.a t SET g = 0 FROM (SELECT id, count(*) AS c, sum(g) AS sg FROM fo.z \
+             GROUP BY id) s WHERE t.id = s.id RETURNING t.id, pg_typeof(s.c)::text, \
+             pg_typeof(s.sg)::text",
+            "1|bigint|bigint;2|bigint|bigint",
+        ),
+        (
+            "MERGE INTO fo.a t USING (SELECT id, g * 2 AS g2 FROM fo.z) s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET g = 0 RETURNING t.id, pg_typeof(s.g2)::text",
+            "1|integer;2|integer",
+        ),
+    ];
+    for (sql, want) in asked {
+        let got = rolled(&mut w, sql, &[]);
+        // Rows a set's order does not fix, as a set.
+        let mut rows: Vec<&str> = got[0].split(';').collect();
+        rows.sort();
+        let mut wanted: Vec<&str> = want.split(';').collect();
+        wanted.sort();
+        assert_eq!(rows, wanted, "{sql}");
+    }
+}
+
+// A table a question makes, CREATE TABLE … AS and SELECT … INTO, as 18.6 makes it: declared with
+// the question's columns, each named and typed as 18.6's parse analysis gives it (a modifier
+// among it, an unknown as text), the column list's names first; then filled with its rows, WITH NO
+// DATA left empty; one statement, which a failure leaves as though it never ran.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_table_a_question_makes_is_declared_with_its_columns_and_filled_with_its_rows() {
+    let path = tmp("writes-made.snail");
+    let ddl = "CREATE SCHEMA fo;
+         CREATE SEQUENCE fo.q;
+         CREATE TABLE fo.src (k integer NOT NULL, v integer, PRIMARY KEY (k));
+         CREATE TABLE fo.a (id integer PRIMARY KEY, g integer NOT NULL, name text);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO fo.src VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+        "INSERT INTO fo.a VALUES (1, 10, 'one'), (2, 10, 'two'), (3, 20, 'three'), (4, 20, 'four'), \
+         (5, 30, 'five'), (6, 30, 'six')",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    let columns = |t: &str| {
+        format!(
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_attribute a \
+             WHERE a.attrelid = 'fo.{t}'::regclass AND a.attnum > 0 ORDER BY a.attnum"
+        )
+    };
+    let asked: Vec<(&str, Vec<String>, Vec<&str>)> = vec![
+        (
+            "CREATE TABLE fo.t6 AS SELECT nextval('fo.q') AS n, k FROM fo.src ORDER BY k",
+            vec!["SELECT * FROM fo.t6 ORDER BY k".into()],
+            vec!["", "1|1;2|2;3|3;4|4"],
+        ),
+        (
+            "SELECT id, g INTO fo.t1 FROM fo.a WHERE g < 30 ORDER BY id",
+            vec!["SELECT * FROM fo.t1 ORDER BY id".into(), columns("t1")],
+            vec!["", "1|10;2|10;3|20;4|20", "id|integer|f;g|integer|f"],
+        ),
+        (
+            "CREATE TABLE fo.t2 AS SELECT id, name, g * 2 AS g2 FROM fo.a WHERE id > 4",
+            vec!["SELECT * FROM fo.t2 ORDER BY id".into(), columns("t2")],
+            vec!["", "5|five|60;6|six|60", "id|integer|f;name|text|f;g2|integer|f"],
+        ),
+        (
+            "CREATE TABLE fo.t3 (x, y) AS SELECT id, name FROM fo.a WHERE id = 1",
+            vec!["SELECT * FROM fo.t3".into(), columns("t3")],
+            vec!["", "1|one", "x|integer|f;y|text|f"],
+        ),
+        (
+            "CREATE TABLE fo.t4 AS SELECT id FROM fo.a WITH NO DATA",
+            vec!["SELECT count(*) FROM fo.t4".into()],
+            vec!["", "0"],
+        ),
+        (
+            "CREATE TABLE fo.t5 AS SELECT 1 AS one, 'x' AS t, 1.5 AS n, NULL AS z, now() IS NOT NULL AS b",
+            vec![columns("t5")],
+            vec!["", "one|integer|f;t|text|f;n|numeric|f;z|text|f;b|boolean|f"],
+        ),
+        (
+            "CREATE TABLE fo.t7 AS VALUES (1, 'a'), (2, 'b')",
+            vec!["SELECT * FROM fo.t7".into()],
+            vec!["", "1|a;2|b"],
+        ),
+        (
+            "CREATE TABLE fo.t9 AS WITH w AS (SELECT k FROM fo.src) SELECT k * 10 AS kk FROM w",
+            vec!["SELECT * FROM fo.t9 ORDER BY kk".into()],
+            vec!["", "10;20;30;40"],
+        ),
+        (
+            "CREATE TABLE fo.t12 (a) AS SELECT k, v FROM fo.src",
+            vec!["SELECT * FROM fo.t12 ORDER BY a".into(), columns("t12")],
+            vec!["", "1|10;2|20;3|30;4|40", "a|integer|f;v|integer|f"],
+        ),
+        (
+            "CREATE TABLE fo.tv AS SELECT name::varchar(3) AS n, g::numeric(5,2) AS m, id::bigint AS b \
+             FROM fo.a WHERE id < 3",
+            vec!["SELECT * FROM fo.tv ORDER BY b".into(), columns("tv")],
+            vec![
+                "",
+                "one|10.00|1;two|10.00|2",
+                "n|character varying(3)|f;m|numeric(5,2)|f;b|bigint|f",
+            ],
+        ),
+        (
+            "CREATE TABLE fo.t1 AS SELECT 1",
+            vec![columns("t1")],
+            vec!["", "?column?|integer|f"],
+        ),
+        (
+            "SELECT * INTO fo.t2 FROM fo.a WHERE id = 2",
+            vec!["SELECT * FROM fo.t2".into()],
+            vec!["", "2|10|two"],
+        ),
+        (
+            "SELECT id INTO TABLE fo.t3 FROM fo.a WHERE id > 5",
+            vec!["SELECT * FROM fo.t3".into()],
+            vec!["", "6"],
+        ),
+        (
+            "CREATE TABLE fo.t4 AS SELECT k, sum(v) AS s, count(*) AS c, avg(v) AS a FROM fo.src \
+             GROUP BY k ORDER BY k",
+            vec![columns("t4"), "SELECT * FROM fo.t4 ORDER BY k".into()],
+            vec![
+                "",
+                "k|integer|f;s|bigint|f;c|bigint|f;a|numeric|f",
+                "1|10|1|10.0000000000000000;2|20|1|20.0000000000000000;3|30|1|30.0000000000000000;\
+                 4|40|1|40.0000000000000000",
+            ],
+        ),
+        (
+            "SELECT 1 AS x INTO UNLOGGED fo.tu",
+            vec!["SELECT relpersistence FROM pg_class WHERE oid = 'fo.tu'::regclass".into()],
+            vec!["", "u"],
+        ),
+        (
+            "CREATE TABLE fo.t13 AS SELECT * FROM fo.a WHERE false",
+            vec!["SELECT count(*) FROM fo.t13".into()],
+            vec!["", "0"],
+        ),
+        ("CREATE TABLE fo.a AS SELECT 1", vec![], vec!["42P07: relation \"a\" already exists"]),
+        (
+            "CREATE TABLE fo.t10 AS SELECT k, k FROM fo.src",
+            vec![],
+            vec!["42701: column \"k\" specified more than once"],
+        ),
+        (
+            "CREATE TABLE fo.t11 (a, b, c) AS SELECT k, v FROM fo.src",
+            vec![],
+            vec!["42601: too many column names were specified"],
+        ),
+    ];
+    for (sql, after, want) in asked {
+        let after: Vec<&str> = after.iter().map(String::as_str).collect();
+        assert_eq!(rolled(&mut w, sql, &after), want, "{sql}");
+    }
+    // One statement: its command tag SELECT and the rows written; outside a transaction its own,
+    // which a failure leaves as though it never ran.
+    let done = w.execute("SELECT id, g INTO fo.t1 FROM fo.a WHERE g < 30").unwrap();
+    assert_eq!((done.statement, done.rows), ("SELECT", 4));
+    assert_eq!(w.execute("SELECT count(*) FROM fo.t1").unwrap().answer.unwrap().num_rows(), 1);
+    let e = w.execute("CREATE TABLE fo.te AS SELECT 1 / (g - 10) AS x FROM fo.a").unwrap_err();
+    assert_eq!(e.sqlstate(), Some("22012"), "{e}");
+    let named = "SELECT count(*) FROM pg_class WHERE relname IN ('te', 't1')";
+    assert_eq!(rolled(&mut w, named, &[]), ["1"]);
+    let done = w.execute("CREATE TABLE IF NOT EXISTS fo.a AS SELECT 1").unwrap();
+    assert_eq!(
+        (done.rows, done.notices),
+        (0, vec!["NOTICE:  relation \"a\" already exists, skipping".to_string()])
+    );
+}
+
+// A materialized view as 18.6 makes it: its question's rows made by a table of its columns at its
+// CREATE and again at REFRESH, its question kept as a view's; written only by its own making; WITH
+// NO DATA, or REFRESH … WITH NO DATA, its rows unmade and every read of them refused until a REFRESH;
+// CONCURRENTLY only where it is populated and a unique index of plain columns keys it; dropped by
+// DROP MATERIALIZED VIEW alone.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_materialized_view_holds_its_question_s_rows_as_made_at_its_create_and_at_each_refresh() {
+    let path = tmp("writes-materialized.snail");
+    let ddl = "CREATE SCHEMA fo;
+         CREATE SEQUENCE fo.q;
+         CREATE TABLE fo.src (k integer NOT NULL, v integer, PRIMARY KEY (k));
+         CREATE TABLE fo.a (id integer PRIMARY KEY, g integer NOT NULL, name text);
+         CREATE TABLE fo.z (id integer PRIMARY KEY, g integer);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO fo.src VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+        "INSERT INTO fo.a VALUES (1, 10, 'one'), (2, 10, 'two'), (3, 20, 'three'), (4, 20, 'four'), \
+         (5, 30, 'five'), (6, 30, 'six')",
+        "INSERT INTO fo.z VALUES (1, 10), (2, 20)",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    const NOT_POPULATED: &str = "55000: materialized view \"mv2\" has not been populated\nHINT:  Use \
+                                 the REFRESH MATERIALIZED VIEW command.";
+    const MV: &str = "SELECT * FROM fo.mv ORDER BY g";
+    let asked: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT g, count(*) AS c FROM fo.a GROUP BY g",
+            vec![
+                MV,
+                "INSERT INTO fo.a VALUES (7, 40, 'seven')",
+                MV,
+                "REFRESH MATERIALIZED VIEW fo.mv",
+                MV,
+                "SELECT relkind, relispopulated FROM pg_class WHERE oid = 'fo.mv'::regclass",
+                "SELECT pg_get_viewdef('fo.mv'::regclass)",
+                "SELECT matviewname, ispopulated FROM pg_matviews",
+                "SELECT count(*) FROM information_schema.tables WHERE table_name = 'mv'",
+                "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull FROM \
+                 pg_attribute a WHERE a.attrelid = 'fo.mv'::regclass AND a.attnum > 0 ORDER BY \
+                 a.attnum",
+            ],
+            vec![
+                "",
+                "10|2;20|2;30|2",
+                "",
+                "10|2;20|2;30|2",
+                "",
+                "10|2;20|2;30|2;40|1",
+                "m|t",
+                " SELECT g,\n    count(*) AS c\n   FROM fo.a\n  GROUP BY g;",
+                "mv|t",
+                "0",
+                "g|integer|f;c|bigint|f",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT id, g FROM fo.a",
+            vec![
+                "INSERT INTO fo.mv VALUES (1, 1)",
+            ],
+            vec!["", "42809: cannot change materialized view \"mv\""],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT id, g FROM fo.a",
+            vec!["UPDATE fo.mv SET g = 0"],
+            vec!["", "42809: cannot change materialized view \"mv\""],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT id, g FROM fo.a",
+            vec!["DELETE FROM fo.mv"],
+            vec!["", "42809: cannot change materialized view \"mv\""],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT id, g FROM fo.a",
+            vec!["WITH x AS (DELETE FROM fo.mv RETURNING id) SELECT count(*) FROM x"],
+            vec!["", "42809: cannot change materialized view \"mv\""],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT id, g FROM fo.a",
+            vec!["MERGE INTO fo.mv t USING fo.src s ON t.id = s.k WHEN MATCHED THEN DELETE"],
+            vec![
+                "",
+                "0A000: cannot execute MERGE on relation \"mv\"\nDETAIL:  This operation is not \
+                 supported for materialized views.",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT id, g FROM fo.a",
+            vec!["TRUNCATE fo.mv"],
+            vec!["", "42809: \"mv\" is not a table"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT id, g FROM fo.a",
+            vec![
+                "INSERT INTO fo.z SELECT id, g FROM fo.mv WHERE id > 4",
+                "SELECT * FROM fo.z ORDER BY id",
+            ],
+            vec!["", "", "1|10;2|20;5|30;6|30"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec![
+                "SELECT * FROM fo.mv2",
+            ],
+            vec!["", NOT_POPULATED],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec![
+                "SELECT count(*) FROM fo.mv2 WHERE false",
+                "SELECT 1 WHERE false AND EXISTS (SELECT 1 FROM fo.mv2)",
+                "SELECT relispopulated FROM pg_class WHERE oid = 'fo.mv2'::regclass",
+                "REFRESH MATERIALIZED VIEW fo.mv2",
+                "SELECT count(*) FROM fo.mv2",
+                "REFRESH MATERIALIZED VIEW fo.mv2 WITH NO DATA",
+                "SELECT relispopulated FROM pg_class WHERE oid = 'fo.mv2'::regclass",
+                "REFRESH MATERIALIZED VIEW fo.mv2 WITH DATA",
+                "SELECT count(*) FROM fo.mv2",
+            ],
+            vec!["", "0", "", "f", "", "6", "", "f", "", "6"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec!["SELECT 1 FROM fo.src WHERE EXISTS (SELECT 1 FROM fo.mv2)"],
+            vec!["", NOT_POPULATED],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec!["CREATE VIEW fo.v2 AS SELECT id FROM fo.mv2", "SELECT * FROM fo.v2"],
+            vec!["", "", NOT_POPULATED],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec!["INSERT INTO fo.z SELECT id, 1 FROM fo.mv2"],
+            vec!["", NOT_POPULATED],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec!["UPDATE fo.z SET g = 0 WHERE id IN (SELECT id FROM fo.mv2)"],
+            vec!["", NOT_POPULATED],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec!["CREATE MATERIALIZED VIEW fo.mv3 AS SELECT id FROM fo.mv2"],
+            vec!["", NOT_POPULATED],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec![
+                "CREATE MATERIALIZED VIEW fo.mv3 AS SELECT id FROM fo.mv2 WITH NO DATA",
+                "SELECT relispopulated FROM pg_class WHERE oid = 'fo.mv3'::regclass",
+            ],
+            vec!["", "", "f"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec!["REFRESH MATERIALIZED VIEW CONCURRENTLY fo.mv2"],
+            vec![
+                "",
+                "0A000: CONCURRENTLY cannot be used when the materialized view is not populated",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv AS SELECT id, g FROM fo.a",
+            vec!["REFRESH MATERIALIZED VIEW CONCURRENTLY fo.mv"],
+            vec![
+                "",
+                "55000: cannot refresh materialized view \"fo.mv\" concurrently\nHINT:  Create a \
+                 unique index with no WHERE clause on one or more columns of the materialized view.",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv3 AS SELECT id, g FROM fo.a WITH NO DATA",
+            vec![
+                "CREATE UNIQUE INDEX mv3_id ON fo.mv3 (id)",
+                "REFRESH MATERIALIZED VIEW fo.mv3",
+                "UPDATE fo.a SET g = 99 WHERE id = 1",
+                "REFRESH MATERIALIZED VIEW CONCURRENTLY fo.mv3",
+                "SELECT * FROM fo.mv3 ORDER BY id",
+                "REFRESH MATERIALIZED VIEW CONCURRENTLY fo.mv3 WITH NO DATA",
+            ],
+            vec![
+                "",
+                "",
+                "",
+                "",
+                "",
+                "1|99;2|10;3|20;4|20;5|30;6|30",
+                "42601: CONCURRENTLY and WITH NO DATA options cannot be used together",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mvp AS SELECT id, name FROM fo.a WITH NO DATA",
+            vec![
+                "CREATE UNIQUE INDEX mvp_p ON fo.mvp (id) WHERE id > 0",
+                "REFRESH MATERIALIZED VIEW fo.mvp",
+                "REFRESH MATERIALIZED VIEW CONCURRENTLY fo.mvp",
+            ],
+            vec![
+                "",
+                "",
+                "",
+                "55000: cannot refresh materialized view \"fo.mvp\" concurrently\nHINT:  Create a \
+                 unique index with no WHERE clause on one or more columns of the materialized view.",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mvd AS SELECT g FROM fo.a WHERE id IN (1, 3, 5) WITH NO DATA",
+            vec![
+                "CREATE UNIQUE INDEX mvd_g ON fo.mvd (g)",
+                "REFRESH MATERIALIZED VIEW fo.mvd",
+                "UPDATE fo.a SET g = 10 WHERE id = 3",
+                "REFRESH MATERIALIZED VIEW CONCURRENTLY fo.mvd",
+            ],
+            vec![
+                "",
+                "",
+                "",
+                "",
+                "21000: new data for materialized view \"mvd\" contains duplicate rows without any \
+                 null columns\nDETAIL:  Row: (10)",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mvd AS SELECT g FROM fo.a WHERE id IN (1, 3, 5) WITH NO DATA",
+            vec![
+                "CREATE UNIQUE INDEX mvd_g ON fo.mvd (g)",
+                "REFRESH MATERIALIZED VIEW fo.mvd",
+                "UPDATE fo.a SET g = 10 WHERE id = 3",
+                "REFRESH MATERIALIZED VIEW fo.mvd",
+            ],
+            vec![
+                "",
+                "",
+                "",
+                "",
+                "23505: could not create unique index \"mvd_g\"\nDETAIL:  Key (g)=(10) is duplicated.",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv4 (x, y) AS SELECT id, name FROM fo.a WHERE id < 3",
+            vec!["SELECT * FROM fo.mv4 ORDER BY x"],
+            vec!["", "1|one;2|two"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv7 AS SELECT 1 AS one, 'x' AS t, 1.5 AS n, \
+             name::varchar(3) AS v FROM fo.a WHERE id = 1",
+            vec![
+                "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE \
+                 a.attrelid = 'fo.mv7'::regclass AND a.attnum > 0 ORDER BY a.attnum",
+                "SELECT * FROM fo.mv7",
+            ],
+            vec!["", "one|integer;t|text;n|numeric;v|character varying(3)", "1|x|1.5|one"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv8 AS SELECT nextval('fo.q') AS n, k FROM fo.src ORDER BY k",
+            vec![
+                "SELECT * FROM fo.mv8 ORDER BY k",
+                "REFRESH MATERIALIZED VIEW fo.mv8",
+                "SELECT * FROM fo.mv8 ORDER BY k",
+                "CREATE VIEW fo.v8 AS SELECT n FROM fo.mv8",
+                "DROP MATERIALIZED VIEW fo.mv8",
+            ],
+            vec![
+                "",
+                "1|1;2|2;3|3;4|4",
+                "",
+                "5|1;6|2;7|3;8|4",
+                "",
+                "2BP01: cannot drop materialized view fo.mv8 because other objects depend on it: view \
+                 fo.v8 depends on materialized view fo.mv8\nHINT:  Use DROP ... CASCADE to drop the \
+                 dependent objects too.",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv8 AS SELECT k FROM fo.src",
+            vec![
+                "CREATE VIEW fo.v8 AS SELECT k FROM fo.mv8",
+                "DROP MATERIALIZED VIEW fo.mv8 CASCADE",
+                "SELECT count(*) FROM pg_class WHERE relname IN ('mv8', 'v8')",
+            ],
+            vec!["", "", "", "0"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT id FROM fo.a WITH NO DATA",
+            vec!["DROP TABLE fo.a"],
+            vec![
+                "",
+                "2BP01: cannot drop table fo.a because other objects depend on it: materialized view \
+                 fo.mv2 depends on table fo.a\nHINT:  Use DROP ... CASCADE to drop the dependent \
+                 objects too.",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv3 AS SELECT id FROM fo.a",
+            vec!["DROP VIEW fo.mv3"],
+            vec![
+                "",
+                "42809: \"mv3\" is not a view\nHINT:  Use DROP MATERIALIZED VIEW to remove a \
+                 materialized view.",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv3 AS SELECT id FROM fo.a",
+            vec!["DROP TABLE fo.mv3"],
+            vec![
+                "",
+                "42809: \"mv3\" is not a table\nHINT:  Use DROP MATERIALIZED VIEW to remove a \
+                 materialized view.",
+            ],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv3 AS SELECT id FROM fo.a",
+            vec![
+                "DROP MATERIALIZED VIEW fo.mv3",
+                "SELECT count(*) FROM pg_class WHERE relname = 'mv3'",
+            ],
+            vec!["", "", "0"],
+        ),
+        (
+            "DROP MATERIALIZED VIEW fo.a",
+            vec![],
+            vec!["42809: \"a\" is not a materialized view\nHINT:  Use DROP TABLE to remove a table."],
+        ),
+        (
+            "DROP MATERIALIZED VIEW fo.nope",
+            vec![],
+            vec!["42P01: materialized view \"nope\" does not exist"],
+        ),
+        ("REFRESH MATERIALIZED VIEW fo.a", vec![], vec!["0A000: \"a\" is not a materialized view"]),
+        (
+            "REFRESH MATERIALIZED VIEW fo.nope",
+            vec![],
+            vec!["42P01: relation \"fo.nope\" does not exist"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv5 (x, y, z) AS SELECT id, name FROM fo.a",
+            vec![],
+            vec!["42601: too many column names were specified"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.mv6 (k, k) AS SELECT id, name FROM fo.a",
+            vec![],
+            vec!["42701: column \"k\" specified more than once"],
+        ),
+        (
+            "CREATE MATERIALIZED VIEW fo.a AS SELECT 1",
+            vec![],
+            vec!["42P07: relation \"a\" already exists"],
+        ),
+    ];
+    for (sql, after, want) in asked {
+        assert_eq!(rolled(&mut w, sql, &after), want, "{sql}");
+    }
+    // Its command tags; outside a transaction each statement its own, which a failure leaves as
+    // though it never ran; a REFRESH rolled back leaves its view as it was.
+    let tagged = |w: &mut Snail, sql: &str| {
+        let done = w.execute(sql).unwrap();
+        (done.statement, done.rows, done.notices)
+    };
+    let made = tagged(&mut w, "CREATE MATERIALIZED VIEW fo.mv AS SELECT g FROM fo.a");
+    assert_eq!(made, ("SELECT", 6, vec![]));
+    let unmade = tagged(&mut w, "CREATE MATERIALIZED VIEW fo.mv2 AS SELECT k FROM fo.src WITH NO DATA");
+    assert_eq!(unmade, ("CREATE MATERIALIZED VIEW", 0, vec![]));
+    let skipped = tagged(&mut w, "CREATE MATERIALIZED VIEW IF NOT EXISTS fo.mv AS SELECT 1");
+    let notice = "NOTICE:  relation \"mv\" already exists, skipping".to_string();
+    assert_eq!(skipped, ("CREATE MATERIALIZED VIEW", 0, vec![notice]));
+    let refreshed = tagged(&mut w, "REFRESH MATERIALIZED VIEW fo.mv");
+    assert_eq!(refreshed, ("REFRESH MATERIALIZED VIEW", 0, vec![]));
+    let e = w.execute("CREATE MATERIALIZED VIEW fo.mve AS SELECT 1 / (g - 10) AS x FROM fo.a");
+    assert_eq!(e.unwrap_err().sqlstate(), Some("22012"));
+    let named = "SELECT count(*) FROM pg_class WHERE relname IN ('mv', 'mv2', 'mve')";
+    assert_eq!(rolled(&mut w, named, &[]), ["2"]);
+    let refresh = "REFRESH MATERIALIZED VIEW fo.mv2";
+    assert_eq!(rolled(&mut w, refresh, &["SELECT count(*) FROM fo.mv2"]), ["", "4"]);
+    assert_eq!(rolled(&mut w, "SELECT count(*) FROM fo.mv2", &[]), [NOT_POPULATED]);
+    let dropped = tagged(&mut w, "DROP MATERIALIZED VIEW IF EXISTS fo.nope");
+    let notice = "NOTICE:  materialized view \"nope\" does not exist, skipping".to_string();
+    assert_eq!(dropped, ("DROP MATERIALIZED VIEW", 0, vec![notice]));
+}
+
+// MERGE as 18.6 runs it: each pair of its join, and each row of either side the join leaves alone
+// where a clause names it, taking the first WHEN clause of its kind whose condition holds, every
+// clause's rows found on the statement's one snapshot; a target row two source rows would change
+// refused; RETURNING's rows each its clause's action.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_merge_takes_for_each_row_the_first_clause_of_its_kind_whose_condition_holds() {
+    let path = tmp("writes-merge.snail");
+    let ddl = "CREATE SCHEMA fo;
+         CREATE SEQUENCE fo.q;
+         CREATE TABLE fo.src (k integer NOT NULL, v integer, PRIMARY KEY (k));
+         CREATE TABLE fo.u (k integer PRIMARY KEY, v integer);
+         CREATE TABLE fo.dn (id integer PRIMARY KEY, m integer DEFAULT nextval('fo.q'));";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO fo.src VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+        "INSERT INTO fo.u VALUES (1, 10), (2, 20), (3, 30)",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    const U: &str = "SELECT k, v FROM fo.u ORDER BY k";
+    let asked: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "MERGE INTO fo.u t USING fo.src s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = t.v + s.v \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)",
+            vec![U],
+            vec!["", "1|20;2|40;3|60;4|40"],
+        ),
+        (
+            "MERGE INTO fo.u t USING fo.src s ON t.k = s.k WHEN MATCHED AND s.k = 2 THEN DELETE \
+             WHEN MATCHED THEN UPDATE SET v = 0 WHEN NOT MATCHED AND s.k > 3 THEN INSERT (k, v) \
+             VALUES (s.k, -1) RETURNING merge_action(), t.k, t.v",
+            vec![U],
+            vec!["DELETE|2|20;INSERT|4|-1;UPDATE|1|0;UPDATE|3|0", "1|0;3|0;4|-1"],
+        ),
+        (
+            "MERGE INTO fo.u t USING fo.src s ON t.k = s.k WHEN NOT MATCHED BY SOURCE THEN DELETE \
+             WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (s.k, s.v * 100) \
+             RETURNING merge_action(), t.*",
+            vec![
+                "INSERT INTO fo.u VALUES (9, 90)",
+                "MERGE INTO fo.u t USING fo.src s ON t.k = s.k WHEN NOT MATCHED BY SOURCE AND t.v > 50 \
+                 THEN UPDATE SET v = -t.v WHEN MATCHED THEN DO NOTHING RETURNING merge_action(), t.k, t.v",
+                U,
+            ],
+            vec!["INSERT|4|4000", "", "UPDATE|9|-90", "1|10;2|20;3|30;4|4000;9|-90"],
+        ),
+        (
+            "MERGE INTO fo.u t USING (VALUES (1, 5), (1, 6)) s(k, v) ON t.k = s.k \
+             WHEN MATCHED THEN UPDATE SET v = s.v",
+            vec![],
+            vec!["21000: MERGE command cannot affect row a second time\nHINT:  Ensure that not more \
+                  than one source row matches any one target row."],
+        ),
+        (
+            "MERGE INTO fo.u t USING (VALUES (1, 5), (1, 6)) s(k, v) ON t.k = s.k \
+             WHEN MATCHED THEN DELETE",
+            vec![],
+            vec!["21000: MERGE command cannot affect row a second time\nHINT:  Ensure that not more \
+                  than one source row matches any one target row."],
+        ),
+        (
+            "MERGE INTO fo.u t USING (VALUES (1, 5), (1, 6)) s(k, v) ON t.k = s.k \
+             WHEN MATCHED AND s.v = 5 THEN DO NOTHING WHEN MATCHED THEN UPDATE SET v = s.v",
+            vec![U],
+            vec!["", "1|6;2|20;3|30"],
+        ),
+        (
+            "MERGE INTO fo.u t USING fo.src s ON t.k = s.k WHEN MATCHED THEN UPDATE SET k = s.k + 10",
+            vec![U],
+            vec!["", "11|10;12|20;13|30"],
+        ),
+        (
+            "MERGE INTO fo.u t USING fo.src s ON s.k = 1 WHEN MATCHED THEN UPDATE SET v = s.v",
+            vec![U],
+            vec!["", "1|10;2|10;3|10"],
+        ),
+        (
+            "MERGE INTO fo.u USING (VALUES (1)) AS v(id) ON u.k = v.id WHEN MATCHED THEN DO NOTHING",
+            vec![U],
+            vec!["", "1|10;2|20;3|30"],
+        ),
+        (
+            "MERGE INTO fo.u t USING fo.src s ON t.k = s.k WHEN MATCHED AND s.v > 15 \
+             THEN UPDATE SET v = t.v * 2 WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN DO NOTHING",
+            vec![U],
+            vec!["", "2|40;3|60"],
+        ),
+    ];
+    for (sql, after, want) in asked {
+        let mut got = rolled(&mut w, sql, &after);
+        // RETURNING's rows in no order 18.6 promises: each set in order.
+        let mut rows: Vec<&str> = got[0].split(';').collect();
+        rows.sort();
+        got[0] = rows.join(";");
+        assert_eq!(got, want, "{sql}");
+    }
+    let e = w
+        .execute(
+            "MERGE INTO fo.u t USING (VALUES (7, 5), (7, 6)) s(k, v) ON t.k = s.k \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)",
+        )
+        .unwrap_err();
+    assert_eq!(e.sqlstate(), Some("23505"), "{e}");
+    assert!(e.0.starts_with("duplicate key value violates unique constraint \"u_pkey\""), "{e}");
+    w.execute("BEGIN").unwrap();
+    let done = w
+        .execute(
+            "MERGE INTO fo.u t USING fo.src s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = 0 \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)",
+        )
+        .unwrap();
+    assert_eq!((done.statement, done.rows, done.answer.is_none()), ("MERGE", 4, true));
+    w.execute("ROLLBACK").unwrap();
 }

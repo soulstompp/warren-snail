@@ -597,6 +597,84 @@ fn an_equality_on_a_text_level_fixes_it_and_the_next_level_narrows_after_it() {
 }
 
 #[test]
+fn a_condition_on_a_level_after_one_not_fixed_is_read_by_each_entry_s_own_keys() {
+    let path = tmp("qpath_own_keys.snail");
+    let catalog = Catalog::parse(
+        "CREATE SCHEMA s; CREATE TABLE s.v (id integer NOT NULL, g text NOT NULL, k text NOT NULL, \
+         n integer, PRIMARY KEY (id));
+         CREATE INDEX v_gkn ON s.v (g, k, n);
+         CREATE INDEX v_gn ON s.v (g, n);",
+    )
+    .unwrap();
+    let n = |i: i64| (i % 97 != 5).then_some(i % 64);
+    let ids: Vec<i64> = (0..PREFIXED).collect();
+    let columns = vec![
+        Values::Int(ids.iter().map(|&i| Some(i)).collect()),
+        Values::Text(ids.iter().map(|&i| Some(format!("g{}", i % 4))).collect()),
+        Values::Text(ids.iter().map(|&i| Some(k_of(i))).collect()),
+        Values::Int(ids.iter().map(|&i| n(i)).collect()),
+    ];
+    write(&path, &catalog, &[("s.v".into(), Rows { columns })]).unwrap();
+    let k = |i: i64| k_of(i);
+    // `g` holds four values, none fixed: each entry under one of them reads the next level by its
+    // own first and last keys, a text range on `k` and a number on `n` alike.
+    for (q, order, keep) in [
+        (
+            "SELECT id FROM s.v WHERE k >= 'p0100' AND k < 'p0102'",
+            "v_gkn",
+            Box::new(|i: i64| k(i).as_str() >= "p0100" && k(i).as_str() < "p0102")
+                as Box<dyn Fn(i64) -> bool>,
+        ),
+        (
+            "SELECT id FROM s.v WHERE k > 'p1990'",
+            "v_gkn",
+            Box::new(|i: i64| k(i).as_str() > "p1990"),
+        ),
+        (
+            "SELECT id FROM s.v WHERE n = 7",
+            "v_gn",
+            Box::new(|i: i64| n(i) == Some(7)),
+        ),
+        (
+            "SELECT id FROM s.v WHERE n BETWEEN 60 AND 70",
+            "v_gn",
+            Box::new(|i: i64| n(i).is_some_and(|n| (60..=70).contains(&n))),
+        ),
+    ] {
+        let (a, r) = asked(&path, q, Some(order));
+        assert_eq!(a, (0..PREFIXED).filter(|&i| keep(i)).collect::<Vec<i64>>(), "{q}");
+        let (_, whole) = asked(&path, "SELECT id FROM s.v", Some(order));
+        assert!(r.blocks_read * 4 < whole.blocks_read, "{q}: {r:?} {whole:?}");
+        assert!(r.entries_none > 0, "{q}: {r:?}");
+        assert_eq!(asked(&path, q, Some("v_pkey")).0, a, "{q}");
+    }
+    // Counted from the counts where an entry's keys lie inside the range: no column page read for
+    // it.
+    let q = "SELECT count(*) FROM s.v WHERE k >= 'p0100' AND k < 'p0900'";
+    let (b, r) = fresh(&path).ask(q, Some("v_gkn")).unwrap();
+    exact(q, &r);
+    let want = (0..PREFIXED)
+        .filter(|&i| k(i).as_str() >= "p0100" && k(i).as_str() < "p0900")
+        .count() as i64;
+    assert_eq!(one(&b), want);
+    assert!(r.entries_must > 0, "{r:?}");
+    let q = "SELECT count(*) FROM s.v WHERE n >= 8 AND n < 56";
+    let (b, r) = fresh(&path).ask(q, Some("v_gn")).unwrap();
+    exact(q, &r);
+    let want = (0..PREFIXED)
+        .filter(|&i| n(i).is_some_and(|n| (8..56).contains(&n)))
+        .count() as i64;
+    assert_eq!(one(&b), want);
+    assert!(r.entries_must > 0, "{r:?}");
+    // Two levels on, the level between them varying under each entry: read, the same rows.
+    let q = "SELECT id FROM s.v WHERE n = 7";
+    assert_eq!(
+        asked(&path, q, Some("v_gkn")).0,
+        asked(&path, q, Some("v_pkey")).0
+    );
+}
+
+#[test]
 fn a_pattern_s_fixed_prefix_narrows_the_read_along_an_order_on_its_column_and_changes_no_answer() {
     let path = prefixed("qpath_prefix");
     let k = |i: i64| k_of(i);
@@ -880,4 +958,183 @@ fn under_a_library_s_collation_only_an_exact_pattern_narrows_the_read() {
     );
     assert_eq!(a, kept(&|i| k_of(i).starts_with("p012")));
     assert_eq!(r.entries_none, 0, "{r:?}");
+}
+
+/// A pattern beside a COLLATE whose casing the snail holds is read under that collation's classes
+/// and case, and narrows the walk by the prefix it fixes there, as one on the column alone: under
+/// C a regular expression anchored on `p01` reads the blocks the column's own reads, and ILIKE
+/// cases ASCII alone, where under C.utf8 it cases every letter.
+#[test]
+fn a_pattern_beside_a_collate_narrows_the_walk_under_its_casing() {
+    let path = prefixed("qpath_collate_pattern");
+    let (a, r) = asked(
+        &path,
+        "SELECT id FROM s.p WHERE k COLLATE \"C\" ~ '^p01'",
+        Some("p_k"),
+    );
+    assert_eq!(a, prefixed_kept(|i| k_of(i).starts_with("p01")));
+    let (_, own) = asked(&path, "SELECT id FROM s.p WHERE k ~ '^p01'", Some("p_k"));
+    same_read(&r, &own);
+    let (_, whole) = asked(
+        &path,
+        "SELECT id FROM s.p WHERE k COLLATE \"C\" ~ 'p01'",
+        Some("p_k"),
+    );
+    assert!(r.blocks_read < whole.blocks_read, "{r:?} {whole:?}");
+    let (a, _) = asked(
+        &path,
+        "SELECT id FROM s.p WHERE k COLLATE \"C\" ILIKE 'P01%'",
+        Some("p_k"),
+    );
+    assert_eq!(a, prefixed_kept(|i| k_of(i).starts_with("p01")));
+    let (a, _) = asked(&path, "SELECT id FROM s.p WHERE u COLLATE \"C\" ILIKE '%É'", None);
+    assert_eq!(a, Vec::<i64>::new());
+    let (a, _) = asked(
+        &path,
+        "SELECT id FROM s.p WHERE u COLLATE \"C.utf8\" ILIKE '%É'",
+        None,
+    );
+    assert_eq!(a, prefixed_kept(|i| u_of(i).is_some()));
+}
+
+/// An OR of two ranges on one column is read as the run and the gap they keep together, as NOT
+/// BETWEEN is: on the key the blocks either arm reaches alone, and on text along its index, the
+/// read NOT BETWEEN's.
+#[test]
+fn an_or_of_ranges_on_one_column_reads_only_the_blocks_its_arms_reach() {
+    let path = prefixed("qpath_or_ranges");
+    let last = PREFIXED - 10;
+    let (a, r) = asked(
+        &path,
+        &format!("SELECT id FROM s.p WHERE (id < 5 OR id < 10) OR id > {last}"),
+        Some("p_pkey"),
+    );
+    assert_eq!(a, prefixed_kept(|i| !(10..=last).contains(&i)));
+    let (_, not_between) = asked(
+        &path,
+        &format!("SELECT id FROM s.p WHERE id NOT BETWEEN 10 AND {last}"),
+        Some("p_pkey"),
+    );
+    same_read(&r, &not_between);
+    let (_, whole) = asked(&path, "SELECT id FROM s.p", Some("p_pkey"));
+    assert!(r.blocks_read < whole.blocks_read, "{r:?} {whole:?}");
+    let (a, r) = asked(
+        &path,
+        "SELECT id FROM s.p WHERE k < 'p0002' OR k > 'p1997'",
+        Some("p_k"),
+    );
+    assert_eq!(
+        a,
+        prefixed_kept(|i| k_of(i).as_str() < "p0002" || k_of(i).as_str() > "p1997")
+    );
+    let (_, not_between) = asked(
+        &path,
+        "SELECT id FROM s.p WHERE k NOT BETWEEN 'p0002' AND 'p1997'",
+        Some("p_k"),
+    );
+    same_read(&r, &not_between);
+
+}
+
+/// The ids of a question's answer, each once.
+fn once(a: &[i64]) -> bool {
+    a.windows(2).all(|w| w[0] < w[1])
+}
+
+/// An OR of more than two ranges on one column, and one with the column's test for NULL among its
+/// arms, is read as the runs, the gaps and the NULLs they keep, along an order of the column: the
+/// blocks an arm reaches alone.
+#[test]
+fn an_or_of_ranges_and_nulls_on_one_column_reads_only_the_blocks_its_arms_reach() {
+    let path = snail("qpath_or_more");
+    let (a, r) = asked(
+        &path,
+        "SELECT id FROM s.t WHERE id < 100 OR id > 131000 OR (id >= 60000 AND id <= 60100)",
+        Some("t_pkey"),
+    );
+    assert_eq!(
+        a,
+        kept(|i| i < 100 || i > 131_000 || (60_000..=60_100).contains(&i))
+    );
+    let (_, whole) = asked(&path, "SELECT id FROM s.t", Some("t_pkey"));
+    assert!(r.blocks_read * 8 < whole.blocks_read, "{r:?} {whole:?}");
+    let (a, r) = asked(
+        &path,
+        "SELECT id FROM s.t WHERE n < 2 OR n > 61 OR n BETWEEN 30 AND 30",
+        Some("t_n"),
+    );
+    assert_eq!(
+        a,
+        kept(|i| n_of(i).is_some_and(|n| n < 2 || n > 61 || n == 30))
+    );
+    let (_, whole) = asked(&path, "SELECT id FROM s.t", Some("t_n"));
+    assert!(r.column_pages_read * 4 < whole.column_pages_read, "{r:?} {whole:?}");
+    // The NULLs an arm keeps beside the values another does.
+    for q in [
+        "SELECT id FROM s.t WHERE n IS NULL OR n = 7",
+        "SELECT id FROM s.t WHERE n = 7 OR (n IS NULL OR n = 7)",
+    ] {
+        let (a, r) = asked(&path, q, Some("t_n"));
+        assert_eq!(a, kept(|i| n_of(i).is_none_or(|n| n == 7)), "{q}");
+        assert!(r.column_pages_read * 8 < whole.column_pages_read, "{q}: {r:?}");
+    }
+    let (a, _) = asked(&path, "SELECT id FROM s.t WHERE n IS NOT NULL OR n = 7", None);
+    assert_eq!(a, kept(|i| n_of(i).is_some()));
+}
+
+/// An OR across columns, or one whose arms no single condition holds, is read arm by arm, each
+/// along the order that reads it in the fewest pages, every row once however many arms keep it; an
+/// arm no order narrows reads the table whole, and a NOT over them is held a row at a time.
+#[test]
+fn an_or_across_columns_reads_each_arm_by_a_walk_of_its_own() {
+    let path = snail("qpath_or_arms");
+    let (_, whole) = asked(&path, "SELECT id FROM s.t", None);
+    let s_is = |i: i64, v: &str| s_of(i) == v;
+    let (a, r) = asked(&path, "SELECT id FROM s.t WHERE id < 1000 OR s = 'k100-3'", None);
+    assert_eq!(a, kept(|i| i < 1000 || s_is(i, "k100-3")));
+    assert!(once(&a));
+    assert!(r.order.contains("t_s"), "{r:?}");
+    assert!(r.column_pages_read < whole.column_pages_read, "{r:?} {whole:?}");
+    // Arms keeping some rows both, and arms whose rows lie in every block.
+    for (q, keep) in [
+        (
+            "SELECT id FROM s.t WHERE n = 7 OR id < 2000",
+            &(|i: i64| n_of(i) == Some(7) || i < 2000) as &dyn Fn(i64) -> bool,
+        ),
+        (
+            "SELECT id FROM s.t WHERE n = 7 OR s = 'k100-3'",
+            &|i: i64| n_of(i) == Some(7) || s_of(i) == "k100-3",
+        ),
+        (
+            "SELECT id FROM s.t WHERE n IS NULL OR s = 'k100-3'",
+            &|i: i64| n_of(i).is_none() || s_of(i) == "k100-3",
+        ),
+    ] {
+        let (a, _) = asked(&path, q, None);
+        assert_eq!(a, kept(keep), "{q}");
+        assert!(once(&a), "{q}");
+    }
+    let (a, _) = asked(
+        &path,
+        "SELECT id FROM s.t WHERE (n = 7 AND s < 'k050') OR (s = 'k100-3' AND id > 65536)",
+        None,
+    );
+    assert_eq!(
+        a,
+        kept(|i| (n_of(i) == Some(7) && s_of(i).as_str() < "k050")
+            || (s_is(i, "k100-3") && i > 65_536))
+    );
+    // An arm no order narrows: the table read whole, each row held to the OR.
+    let (a, r) = asked(&path, "SELECT id FROM s.t WHERE n = 7 OR s LIKE '%-3'", None);
+    assert_eq!(a, kept(|i| n_of(i) == Some(7) || s_of(i).ends_with("-3")));
+    assert!(r.blocks_read >= whole.blocks_read, "{r:?} {whole:?}");
+    let (a, _) = asked(&path, "SELECT id FROM s.t WHERE NOT (n = 7 OR s = 'k100-3')", None);
+    assert_eq!(a, kept(|i| n_of(i).is_some_and(|n| n != 7) && !s_is(i, "k100-3")));
+    // A text column's NULLs beside its values, each arm along its index.
+    let path = prefixed("qpath_or_text_nulls");
+    let (a, _) = asked(&path, "SELECT id FROM s.p WHERE u IS NULL OR u < 'p0002'", None);
+    assert_eq!(
+        a,
+        prefixed_kept(|i| u_of(i).is_none_or(|u| u.as_str() < "p0002"))
+    );
 }

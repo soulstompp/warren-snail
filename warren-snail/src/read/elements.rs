@@ -148,10 +148,14 @@ pub(crate) fn strand_table(table: &Table, key: &ElementKey) -> Table {
         checks: Vec::new(),
         release: table.release,
         foreign_keys: Vec::new(),
+        crossing: Vec::new(),
         monetary: table.monetary,
         text_search: table.text_search,
         element_keys: Vec::new(),
         elements_of: Some(table.name.clone()),
+        dropped: Vec::new(),
+        not_null_names: Vec::new(),
+        settings: Default::default(),
         brins: Vec::new(),
     }
 }
@@ -688,7 +692,7 @@ pub(super) fn element_cond(
     let other = super::typed::Typing {
         columns: &[],
         release: table.release,
-        types: super::typed::Types::new(),
+        types: super::typed::Types::default(),
     }
     .type_of(lit);
     match other {
@@ -750,7 +754,7 @@ fn value_as(table: &Table, lit: &Expr, ty: ColumnType) -> Option<Datum> {
             match pipeline::eval_on(lit, &[], &[], table.release, &casings).ok()? {
                 Value::Composed(t, c) if t == ty => Some(Datum::Compound(c)),
                 Value::Typed(t, s) if t == ty => Some(Datum::Text(s)),
-                Value::Text(s) if ty.is_text() => Some(Datum::Text(s)),
+                Value::Text(s) if ty.is_text() => Some(Datum::Text(s.to_string())),
                 Value::Text(s) => match ty {
                     ColumnType::Textual(t) => crate::textual::text_in(t, &s).ok().map(Datum::Text),
                     _ => None,
@@ -1217,8 +1221,9 @@ impl Snail {
         })
     }
 
-    /// What a round on one table makes of its element strands: the rows found along them where that
-    /// reads the fewest pages, or along `order` where it names one's index.
+    /// What a round on one table makes of its element strands, and of an OR's arms each read along
+    /// an order of its own: the rows found along them where that reads the fewest pages, or along
+    /// `order` where it names one's index.
     pub(super) fn along_elements(
         &self,
         q: &Question,
@@ -1227,7 +1232,7 @@ impl Snail {
     ) -> Result<Along> {
         let table = want.table;
         let side = want.side;
-        if table.element_keys.is_empty() {
+        if table.element_keys.is_empty() && side.ops.iter().all(|o| o.arms.is_none()) {
             return Ok(Along::Not);
         }
         let named = order.filter(|n| table.element_keys.iter().any(|k| k.index == *n));
@@ -1474,6 +1479,7 @@ impl Snail {
                 q: &q,
                 answer: super::answer::Answer::new(&q.select).typed(&[table]),
                 most: None,
+                stop: None,
                 feed: |batch: arrow::array::RecordBatch| {
                     for row in rows_of(&batch)? {
                         let key: Vec<KeyValue> = levels
@@ -1584,6 +1590,7 @@ impl Snail {
                     q: &q,
                     answer: super::answer::Answer::new(&q.select).typed(&[strand]),
                     most: None,
+                    stop: None,
                     feed: |batch: arrow::array::RecordBatch| {
                         for row in rows_of(&batch)? {
                             let probe = match only {

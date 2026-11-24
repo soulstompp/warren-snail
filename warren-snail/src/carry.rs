@@ -5,7 +5,7 @@
 //! follower begins as a byte copy of the leader's file.
 
 use crate::cut::PAGE;
-use crate::file::{decode_free, newer, path_of, Files, In, Out, Reader, Root, Run, Stop};
+use crate::file::{copies, decode_free, path_of, Files, In, Out, Reader, Root, Run, Stop};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -25,8 +25,9 @@ pub struct Page {
     pub bytes: Vec<u8>,
 }
 
-/// A commit: the generation it began from, the one it makes, every page it wrote but the root, and
-/// the root's bytes, which lie on the root's copy its generation names.
+/// A commit: the generation it began from, the one it makes, every page it wrote but the root, the
+/// root's bytes, and the root the leader's last take wrote beside it, where takes came between the
+/// commit and its parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Commit {
@@ -34,6 +35,11 @@ pub struct Commit {
     pub generation: u64,
     pub pages: Vec<Page>,
     pub root: Vec<u8>,
+    /// The copy, 0 or 1, the last take's root lies in on the leader, and its page: a take is no
+    /// commit, so no commit carries its root but this one, which a follower writes there before
+    /// the commit's root goes into the other copy, so that its two copies hold what the leader's
+    /// do. None where no take came between.
+    pub take: Option<(u64, Vec<u8>)>,
 }
 
 /// What carries a writer's commits. It is handed each commit once the commit's pages are on the
@@ -56,6 +62,15 @@ pub trait Host: Send {
     /// `carry` returns, and the writer writes none.
     fn keeps_root(&self) -> bool {
         false
+    }
+
+    /// Waits as the host waits for its own locks for the writers of the snail's file in `slots`,
+    /// each holding a lock its writer is to take, which then asks for it again; the wait began at
+    /// `since`. None where the host leaves the wait to the snail. An error ends the wait, and the
+    /// writer's statement fails by it.
+    fn wait_for(&self, slots: &[u64], since: std::time::Instant) -> Option<Result<()>> {
+        let _ = (slots, since);
+        None
     }
 }
 
@@ -142,8 +157,10 @@ impl Commit {
         pages: BTreeMap<u64, Vec<u8>>,
         root: &[u8],
         span: u64,
+        take: Option<(u64, Vec<u8>)>,
     ) -> Commit {
         Commit {
+            take,
             parent: generation - 1,
             generation,
             pages: pages
@@ -175,6 +192,12 @@ impl Commit {
         }
         o.u32(self.root.len() as u32);
         o.0.extend_from_slice(&self.root);
+        // The take's root after the commit's own, where there is one: a commit written before a
+        // take was carried ends at its root.
+        if let Some((copy, page)) = &self.take {
+            o.u64(*copy);
+            o.bytes(page);
+        }
         let crc = crc32fast::hash(&o.0);
         o.u32(crc);
         o.0
@@ -205,7 +228,8 @@ impl Commit {
         {
             return Err(Error::new("these bytes are not a snail's commit, whole"));
         }
-        let mut i = In::new(&bytes[MAGIC.len()..n - 4]);
+        let body = &bytes[MAGIC.len()..n - 4];
+        let mut i = In::new(body);
         let parent = i.u64()?;
         let generation = i.u64()?;
         let mut pages = Vec::new();
@@ -221,7 +245,13 @@ impl Commit {
         }
         let len = i.u32()? as usize;
         let root = i.take(len)?.to_vec();
+        let take = if i.at() < body.len() {
+            Some((i.u64()?, i.bytes()?))
+        } else {
+            None
+        };
         Ok(Commit {
+            take,
             parent,
             generation,
             pages,
@@ -258,24 +288,13 @@ fn land(path: &Path, commit: &Commit, stop: Option<Stop>) -> Result<()> {
 fn land_at_turn(files: &Files, commit: &Commit, stop: Option<Stop>) -> Result<()> {
     let mut both = vec![0u8; 2 * PAGE];
     files.first.read_exact_at(&mut both, 0)?;
-    let root = newer(&both)?;
+    let taken = copies(&both, None)?;
+    let root = taken.root;
     files.span.set(root.span);
     let mut page = commit.root.clone();
     page.resize(PAGE, 0);
-    let theirs = Root::decode(&page)
-        .filter(|r| {
-            commit.root.len() <= PAGE
-                && r.generation == commit.generation
-                && commit.parent + 1 == commit.generation
-        })
-        .ok_or_else(|| {
-            Error::new(format!(
-                "the commit of generation {} holds no whole root of its generation",
-                commit.generation
-            ))
-        })?;
-    let copy = (commit.generation % 2) as usize * PAGE;
-    if root.generation == commit.generation && both[copy..copy + PAGE] == page[..] {
+    let theirs = whole_root(commit, &page)?;
+    if lies_in(&both, &page) {
         return Ok(());
     }
     if root.generation != commit.parent {
@@ -284,6 +303,8 @@ fn land_at_turn(files: &Files, commit: &Commit, stop: Option<Stop>) -> Result<()
             commit.parent, root.generation
         )));
     }
+    // The root goes into the copy that does not hold the follower's.
+    let copy = (1 - taken.copy) as usize * PAGE;
     if theirs.span != root.span {
         return Err(Error::new(format!(
             "the commit is in files of {} pages, and the follower in files of {}",
@@ -304,9 +325,56 @@ fn land_at_turn(files: &Files, commit: &Commit, stop: Option<Stop>) -> Result<()
         }
         None => {}
     }
+    // Where the commit carries its leader's last take's root, that root goes into the copy it lies
+    // in there and the commit's root into the other, as on the leader.
+    let copy = match &commit.take {
+        Some((at, take)) => {
+            landed_take(files, &both, taken.copy, &theirs, commit.parent, *at, take)?;
+            (1 - *at) as usize * PAGE
+        }
+        None => copy,
+    };
     files.first.write_all_at(&page, copy as u64)?;
     files.first.sync_data()?;
     Ok(())
+}
+
+/// The root of the last take before a commit, `take`, written into `at`, the copy it lies in on the
+/// leader, where it does not lie there already. Where the follower's root, in `newest`, lies there,
+/// the take's root goes into the other copy first, so that a whole root stands through each write.
+/// Refused by name where it is no whole root of a take of the commit's parent, the turn before it.
+fn landed_take(
+    files: &Files,
+    both: &[u8],
+    newest: u64,
+    theirs: &Root,
+    parent: u64,
+    at: u64,
+    take: &[u8],
+) -> Result<()> {
+    let mut page = take.to_vec();
+    page.resize(PAGE, 0);
+    let whole = Root::decode(&page)
+        .is_some_and(|r| r.generation == parent && r.takes > 0 && r.turn + 1 == theirs.turn);
+    if at > 1 || take.len() > PAGE || !whole {
+        return Err(Error::new(format!(
+            "the commit of generation {} carries no whole root of a take of generation {parent}",
+            theirs.generation
+        )));
+    }
+    let lies = |copy: u64| both[copy as usize * PAGE..][..PAGE] == page[..];
+    if lies(at) {
+        return Ok(());
+    }
+    let write = |copy: u64| -> Result<()> {
+        files.first.write_all_at(&page, copy * PAGE as u64)?;
+        files.first.sync_data()?;
+        Ok(())
+    };
+    if at == newest {
+        write(1 - at)?;
+    }
+    write(at)
 }
 
 /// A commit's pages by their numbers in a snail whose files hold `span` pages, refused where one is
@@ -404,27 +472,24 @@ fn replay_at_turn(
     files.first.read_exact_at(&mut both, 0)?;
     let mut page = commit.root.clone();
     page.resize(PAGE, 0);
-    let theirs = Root::decode(&page)
-        .filter(|r| {
-            commit.root.len() <= PAGE
-                && r.generation == commit.generation
-                && commit.parent + 1 == commit.generation
-        })
-        .ok_or_else(|| {
-            Error::new(format!(
-                "the commit of generation {} holds no whole root of its generation",
-                commit.generation
-            ))
-        })?;
-    let c = (commit.generation % 2) as usize;
-    if both[c * PAGE..(c + 1) * PAGE] == page[..] {
+    let theirs = whole_root(commit, &page)?;
+    if lies_in(&both, &page) {
         return Ok(Replayed::Already);
     }
     let decoded = [Root::decode(&both[..PAGE]), Root::decode(&both[PAGE..])];
     let newest = decoded.iter().flatten().map(|r| r.generation).max();
-    let root = match (&decoded[1 - c], newest) {
+    // The parent: the newer copy of the commit's parent generation, a take's root after its commit
+    // among them. The root goes into the other copy.
+    let parent = (0..2usize)
+        .filter(|&c| {
+            decoded[c]
+                .as_ref()
+                .is_some_and(|r| r.generation == commit.parent)
+        })
+        .max_by_key(|&c| decoded[c].as_ref().map(|r| r.turn));
+    let (c, root) = match (parent, newest) {
         (_, Some(n)) if n > commit.generation => return Ok(Replayed::Passed),
-        (Some(r), _) if r.generation == commit.parent => r.clone(),
+        (Some(p), _) => (1 - p, decoded[p].clone().unwrap()),
         (None, Some(n)) if n == commit.generation => return Ok(Replayed::Passed),
         _ => {
             return Err(Error::new(format!(
@@ -453,6 +518,27 @@ fn replay_at_turn(
     files.first.write_all_at(&page, (c * PAGE) as u64)?;
     files.first.sync_data()?;
     Ok(Replayed::Landed)
+}
+
+/// The commit's root, refused where it is not whole or not of the commit's generation.
+fn whole_root(commit: &Commit, page: &[u8]) -> Result<Root> {
+    Root::decode(page)
+        .filter(|r| {
+            commit.root.len() <= PAGE
+                && r.generation == commit.generation
+                && commit.parent + 1 == commit.generation
+        })
+        .ok_or_else(|| {
+            Error::new(format!(
+                "the commit of generation {} holds no whole root of its generation",
+                commit.generation
+            ))
+        })
+}
+
+/// Whether a root's page lies in either copy of the root.
+fn lies_in(both: &[u8], page: &[u8]) -> bool {
+    both[..PAGE] == page[..] || both[PAGE..] == page[..]
 }
 
 /// The newest tag of the runs a commit frees: those its parent's free map holds waiting on a tag the
@@ -510,11 +596,11 @@ pub fn copy(leader: &Path, to: &Path) -> Result<u64> {
     let first = OpenOptions::new().read(true).write(true).open(to)?;
     let mut both = vec![0u8; 2 * PAGE];
     first.read_exact_at(&mut both, 0)?;
-    let at = (root.generation % 2) as usize * PAGE;
+    let at = reader.root_copy() as usize * PAGE;
     let other = PAGE - at;
     let mut ours = root.encode()?;
     ours.resize(PAGE, 0);
-    if !Root::decode(&both[other..other + PAGE]).is_some_and(|r| r.generation < root.generation) {
+    if !Root::decode(&both[other..other + PAGE]).is_some_and(|r| r.turn < root.turn) {
         both[other..other + PAGE].fill(0);
     }
     both[at..at + PAGE].copy_from_slice(&ours);

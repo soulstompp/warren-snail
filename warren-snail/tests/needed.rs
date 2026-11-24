@@ -108,14 +108,15 @@ fn sorted(batches: &[RecordBatch]) -> Vec<String> {
     rows
 }
 
-/// A question's answer whole, its pages read as predicted.
+/// A question's answer whole, its pages read as predicted, less those of the blocks a cut left
+/// unread.
 fn whole(path: &Path, q: &str) -> (Vec<String>, Round) {
     let (b, round) = fresh(path)
         .ask(q, None)
         .unwrap_or_else(|e| panic!("{q}: {e}"));
     assert_eq!(
         round.column_pages_read,
-        round.column_pages_predicted - round.column_pages_held,
+        round.column_pages_predicted - round.column_pages_held - round.column_pages_unread,
         "{q}: {round:?}"
     );
     (sorted(&[b]), round)
@@ -162,16 +163,16 @@ const JOINED: &str = "SELECT a.g AS c1, count(*) AS c2 FROM s.a a JOIN s.b b ON 
 #[test]
 fn a_column_another_relation_names_alike_is_not_read() {
     let path = snail("alike");
-    // Stopped for its room, the pipeline takes the round up.
+    // Past the room C1 would hold it in, met along the orders both tables arrive in: each read once.
     let (rows, pages) = stopped(&path, JOINED, STOPS);
-    assert_eq!(pages, 86);
+    assert_eq!(pages, 66);
     assert_eq!(rows, whole(&path, JOINED).0);
     assert_eq!(rows.len(), 97);
     // Named, it is read, and those are the pages `b.id` costs.
     let named = "SELECT a.g AS c1, count(b.id) AS c2 FROM s.a a JOIN s.b b ON b.a_id = a.id \
                  GROUP BY a.g";
     let (rows, pages) = stopped(&path, named, STOPS);
-    assert_eq!(pages, 86 + 47);
+    assert_eq!(pages, 66 + 47);
     assert_eq!(rows, whole(&path, named).0);
     // Read by the pipeline from the first.
     read(

@@ -35,6 +35,9 @@ at once, and a snail written inside a host that decides its commits.
 - **A read alone commits nothing,** as PostgreSQL's commits nothing: the blocks it finds wasted on
   a snail open to write are pruned in the writer's next commit that writes, counted in its
   `Done::blocks_pruned`, where 0.1.1's read pruned them and committed as it ended.
+- **A text value is shared:** `Value::Text` holds an `Arc<str>`, where 0.1.1's held a `String`, so
+  a row copied counts its text and never copies it. A host making one writes `.into()` (or
+  `Value::Text(s.into())` for a `String` `s`); one reading it reads a `&str` as before.
 
 ### Added
 

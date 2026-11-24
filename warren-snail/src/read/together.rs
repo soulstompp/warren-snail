@@ -32,7 +32,7 @@ pub fn at_one_moment(snails: &mut [Snail]) -> Result<Vec<u64>> {
         loop {
             let mut again = false;
             for s in snails.iter() {
-                again |= s.reader.peek_root()?.generation != s.root.generation;
+                again |= s.reader.peek_root()?.turn != s.root.turn;
             }
             if !again {
                 break;
@@ -48,7 +48,7 @@ pub fn at_one_moment(snails: &mut [Snail]) -> Result<Vec<u64>> {
                 let mut at = refs
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| s.catalog.tables.iter().any(|t| t.name == name))
+                    .filter(|(_, s)| s.catalog.table_named(name).is_some())
                     .map(|(i, _)| i);
                 match (at.next(), at.next()) {
                     (Some(i), None) => Some(i),
@@ -65,7 +65,7 @@ pub fn at_one_moment(snails: &mut [Snail]) -> Result<Vec<u64>> {
                         &|k| shown(&refs, k),
                         (d, root),
                         i,
-                        roots[i].generation,
+                        roots[i].turn,
                     )?;
                     if found.is_some() {
                         break;
@@ -97,7 +97,7 @@ pub fn answer_together(snails: &[&Snail], sql: &str) -> Result<(RecordBatch, Rou
     if let [one] = snails {
         return one.answer(sql, None);
     }
-    let (catalog, at) = Snails::merged(snails, &|i| shown(snails, i))?;
+    let (catalog, at) = Snails::merged(snails, &|i| shown(snails, i), &Snails::ranges(snails))?;
     let q = question::parse(&catalog, sql)?;
     let at: Vec<(usize, usize)> = q.sides.iter().map(|s| at[s.table]).collect();
     let mut read: Vec<usize> = at.iter().map(|&(s, _)| s).collect();
@@ -298,18 +298,19 @@ fn answer_lying(snails: &[&Snail], sql: &str, lying: &mut Lying) -> Result<Round
     question::unlocked_words(sql)?;
     relations::unread_clauses(sql)?;
     let sql = &*spelled::spelled(sql)?;
+    relations::ctid_refused(sql)?;
     let parsed = super::image::parse_sql(sql)?;
     let [sqlparser::ast::Statement::Query(asked)] = parsed.as_slice() else {
         return Err(Error::new("a question is one SELECT"));
     };
     question::unlocked(asked)?;
-    let (catalog, tables_at) = Snails::merged(snails, &|i| shown(snails, i))?;
+    let (catalog, tables_at) = Snails::merged(snails, &|i| shown(snails, i), &Snails::ranges(snails))?;
     let by_pipeline = computed(&catalog, asked)?.is_some()
         || subqueries::held(asked)
         || pipeline::is_pipeline(asked)
         || relations::is_set_operation(asked)
         || relations::is_values(asked)
-        || pipeline::tests_composite_null(&catalog, asked)
+        || pipeline::tests_null_by_rows(&catalog, asked)
         || pipeline::reads_per_row(&catalog, asked)
         || relations::names_a_view(&catalog, asked);
     if let (false, Ok(q)) = (by_pipeline, question::parse(&catalog, sql)) {
@@ -328,6 +329,7 @@ fn answer_lying(snails: &[&Snail], sql: &str, lying: &mut Lying) -> Result<Round
         snails: snails.to_vec(),
         at: &tables_at,
         catalog: &catalog,
+        ranges: &[],
     };
     let (rows, names, round) = relations::answer_rows(&across, &written, &[])?;
     lying.rows = Some(rows);
@@ -353,7 +355,7 @@ fn read_lying(
         (true, _) => ask_join_within(snails, at, &q, true, None)?,
         (false, _) => {
             let mut lay = |b: RecordBatch| lying.take(b);
-            ask_join_within(snails, at, &q, true, Some(&mut lay))?
+            ask_join_within(snails, at, &q, true, Some(super::join::Hand::Batches(&mut lay)))?
         }
     };
     lying.take(batch)?;
@@ -439,7 +441,7 @@ impl Priced {
 /// roots they hold, no column page read: the order the round reads its tables in, and each table's
 /// part. Refused as `answer_together` refuses it.
 pub fn price_together(snails: &[&Snail], sql: &str) -> Result<Priced> {
-    let (catalog, at) = Snails::merged(snails, &|i| shown(snails, i))?;
+    let (catalog, at) = Snails::merged(snails, &|i| shown(snails, i), &Snails::ranges(snails))?;
     let q = question::parse(&catalog, sql)?;
     let at: Vec<(usize, usize)> = q.sides.iter().map(|s| at[s.table]).collect();
     if let [(s, _)] = at.as_slice() {
@@ -564,7 +566,7 @@ pub struct Stopped {
 /// holds what the counts say the round may hold, its pages are `priced`'s; a question the pipeline reads
 /// from the first is no stop, but reads as the pipeline does.
 pub fn price_stopped(snails: &[&Snail], sql: &str, priced: &Priced, room: u64) -> Result<Stopped> {
-    let (catalog, tables_at) = Snails::merged(snails, &|i| shown(snails, i))?;
+    let (catalog, tables_at) = Snails::merged(snails, &|i| shown(snails, i), &Snails::ranges(snails))?;
     let q = question::parse(&catalog, sql)?;
     let at: Vec<(usize, usize)> = q.sides.iter().map(|s| tables_at[s.table]).collect();
     let tables: Vec<&Table> = at

@@ -149,6 +149,9 @@ pub struct Snails {
     catalog: Catalog,
     /// For each table of `catalog`, its snail and its place among that snail's tables.
     at: Vec<(usize, usize)>,
+    /// For each snail, the range of OIDs the session shows its objects in, given as they were
+    /// opened, so that no number moves while they are held.
+    ranges: Vec<u32>,
     /// A transaction begun across them, and whether one of its statements failed.
     begun: bool,
     aborted: bool,
@@ -167,18 +170,18 @@ pub struct Snails {
     writing: bool,
     /// The functions their caller has handed them, which their questions call.
     functions: std::rc::Rc<Vec<std::rc::Rc<super::handed::Function>>>,
+    /// The session's TEMP schema, where its first CREATE TEMP made one: its snail the last of
+    /// `snails`.
+    temp: Option<super::temp::Temp>,
 }
 
 impl Snails {
     /// An answer's rows as `answer_text` writes them, under the session's TimeZone as it stands,
-    /// which stands alike on every snail, and an OID of a file's own objects in a reg* type by its
-    /// name where one snail is open.
+    /// which stands alike on every snail, and an OID of the snails' own objects in a reg* type by
+    /// its name, as the session numbers them.
     pub fn text_of(&self, batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>> {
         let _zoned = self.snails[0].in_zone();
-        let _named = match self.snails.as_slice() {
-            [one] => crate::oids::named(one.catalog.oids.clone()),
-            _ => crate::oids::named_several(),
-        };
+        let _named = crate::oids::named(self.catalog.oids.clone());
         super::answer_text(batch)
     }
 
@@ -205,14 +208,37 @@ impl Snails {
 
     /// Opens several snails together to write, as one writer of all of them, which holds the same
     /// slot in each of their files. A root one of them holds written for a transaction across them
-    /// is written now, or let go where the root that would have decided it never came to.
+    /// is written now, or let go where the root that would have decided it never came to. Built
+    /// `standalone`, each holds `HELD_BYTES` of the pages its rounds read.
     pub fn open_writing(paths: &[&Path]) -> Result<Snails> {
         #[cfg(feature = "standalone")]
+        return Snails::opened_writing(paths, super::HELD_BYTES);
+        #[cfg(not(feature = "standalone"))]
+        {
+            let _ = paths;
+            Err(Error::new(
+                "a snail built without `standalone` writes nothing: inside PostgreSQL its commit \
+                 would have to be PostgreSQL's",
+            ))
+        }
+    }
+
+    /// Opens several snails together to write, as `open_writing` does, holding up to `bytes` of the
+    /// pages their rounds read between rounds, divided equally among them.
+    #[cfg(feature = "standalone")]
+    pub fn open_writing_holding(paths: &[&Path], bytes: usize) -> Result<Snails> {
+        Snails::opened_writing(paths, bytes / paths.len().max(1))
+    }
+
+    /// Several snails opened to write as one writer of all of them, each holding up to `each` bytes
+    /// of the pages its rounds read.
+    #[cfg(feature = "standalone")]
+    fn opened_writing(paths: &[&Path], each: usize) -> Result<Snails> {
         {
             let mut snails = Vec::with_capacity(paths.len());
             for p in paths {
                 let (writer, _) = Writer::open(p)?;
-                let mut snail = Snail::open(p)?;
+                let mut snail = Snail::open_holding(p, each)?;
                 snail.writer = Some(writer);
                 snails.push(snail);
             }
@@ -251,30 +277,28 @@ impl Snails {
             out.resolve()?;
             Ok(out)
         }
-        #[cfg(not(feature = "standalone"))]
-        {
-            let _ = paths;
-            Err(Error::new(
-                "a snail built without `standalone` writes nothing: inside PostgreSQL its commit \
-                 would have to be PostgreSQL's",
-            ))
-        }
     }
 
     fn of(snails: Vec<Snail>, paths: &[&Path], writing: bool) -> Result<Snails> {
-        let (catalog, at) = {
+        let (catalog, at, ranges) = {
             let refs: Vec<&Snail> = snails.iter().collect();
-            Snails::merged(&refs, &|i| paths[i].display().to_string())?
+            let ranges = Snails::ranges(&refs);
+            let (catalog, at) =
+                Snails::merged(&refs, &|i| paths[i].display().to_string(), &ranges)?;
+            (catalog, at, ranges)
         };
         // A round across them holds its rows and the pages it keeps in one room.
         for s in &snails[1..] {
             s.reader.hold_rounds_in(snails[0].reader.room());
         }
+        let mut snails = snails;
+        marked_beside(&mut snails);
         Ok(Snails {
             snails,
             paths: paths.iter().map(|p| p.to_path_buf()).collect(),
             catalog,
             at,
+            ranges,
             begun: false,
             aborted: false,
             written: Vec::new(),
@@ -284,19 +308,49 @@ impl Snails {
             between: None,
             writing,
             functions: Default::default(),
+            temp: None,
         })
+    }
+
+    /// For each snail, the range of OIDs a session opened on them shows its objects in: the snails
+    /// taken in the order of their schemas' names, each the next range.
+    pub(super) fn ranges(snails: &[&Snail]) -> Vec<u32> {
+        let schemas: Vec<String> = snails.iter().map(|s| s.catalog.schema()).collect();
+        let mut by: Vec<usize> = (0..snails.len()).collect();
+        by.sort_by(|&a, &b| schemas[a].cmp(&schemas[b]).then(a.cmp(&b)));
+        let mut ranges = vec![0; snails.len()];
+        for (r, i) in by.into_iter().enumerate() {
+            ranges[i] = r as u32;
+        }
+        ranges
     }
 
     /// Every snail's catalog as one, each table as its snail holds it, and for each table its snail
     /// and its place among that snail's tables: refused where the snails come from two releases, or
     /// two of them hold one name, as one database holding every snail's tables would refuse it.
+    /// Its objects' OIDs are those the session shows, each snail's in the range `ranges` gives it.
     /// `shown` names a snail in a refusal.
     pub(super) fn merged(
         snails: &[&Snail],
         shown: &dyn Fn(usize) -> String,
+        ranges: &[u32],
     ) -> Result<(Catalog, Vec<(usize, usize)>)> {
         if snails.is_empty() {
             return Err(Error::new("no snail to open"));
+        }
+        // Each snail's own OIDs lie within the range the session shows them in.
+        if snails.len() > 1 {
+            if let Some(i) = (0..snails.len())
+                .find(|&i| snails[i].catalog.oids.next() > crate::oids::FIRST + crate::oids::RANGE)
+            {
+                return Err(Error::new(format!(
+                    "{} has handed out {} OIDs, past the {} a snail opened beside others shows its \
+                     objects in",
+                    shown(i),
+                    snails[i].catalog.oids.next() - crate::oids::FIRST,
+                    crate::oids::RANGE
+                )));
+            }
         }
         // One database holds every snail's tables, so one release's OIDs, and each name once.
         if let Some(i) = (1..snails.len()).find(|&i| snails[i].release() != snails[0].release()) {
@@ -308,6 +362,19 @@ impl Snails {
                 shown(i),
                 snails[i].release()
             )));
+        }
+        // A snail is one schema, and one database holds each schema once.
+        let schemas: Vec<String> = snails.iter().map(|s| s.catalog.schema()).collect();
+        for i in 1..schemas.len() {
+            if let Some(j) = (0..i).find(|&j| schemas[j] == schemas[i]) {
+                return Err(Error::new(format!(
+                    "schema \"{}\" is {} and {}: a snail is one schema, and snails opened \
+                     together are each another",
+                    schemas[i],
+                    shown(j),
+                    shown(i)
+                )));
+            }
         }
         let mut relations: std::collections::BTreeMap<String, usize> = Default::default();
         let mut objects: std::collections::BTreeMap<String, (usize, String)> = Default::default();
@@ -378,6 +445,7 @@ impl Snails {
             }
         }
         let mut catalog = snails[0].catalog.clone();
+        catalog.beside = schemas[1..].to_vec();
         let mut at: Vec<(usize, usize)> = (0..catalog.tables.len()).map(|t| (0, t)).collect();
         for (i, s) in snails.iter().enumerate().skip(1) {
             let c = &s.catalog;
@@ -413,7 +481,50 @@ impl Snails {
                 }
             }
         }
+        if snails.len() > 1 {
+            let each: Vec<(&crate::oids::Oids, u32)> = snails
+                .iter()
+                .zip(ranges)
+                .map(|(s, &r)| (&*s.catalog.oids, r))
+                .collect();
+            catalog.oids = std::sync::Arc::new(crate::oids::Oids::session(&each));
+            catalog.unlogged = snails.iter().flat_map(|s| s.catalog.unlogged.clone()).collect();
+        }
+        made_beside(&mut catalog);
+        crossings_joined(&mut catalog);
         Ok((catalog, at))
+    }
+
+    /// Every snail's functions and types gathered into one catalog, as one database's would hold
+    /// them, for a call of a name they share to be chosen against: each object keeps the first
+    /// snail's OID, and those of the others take OIDs of their own past it.
+    fn gathered(&self) -> Catalog {
+        use crate::oids::{full, parts, Object as O};
+        let mut c = Catalog {
+            release: self.snails[0].catalog.release,
+            ..self.catalog.clone()
+        };
+        let mut made = Vec::new();
+        let schema = |name: &str, made: &mut Vec<O>| {
+            let s = parts(&full(name)).0.to_string();
+            if s != "public" {
+                made.push(O::Namespace(s));
+            }
+        };
+        for name in c.types.iter().map(|t| &t.name).chain(c.domains.iter().map(|d| &d.name)) {
+            schema(name, &mut made);
+            made.push(O::Type(full(name)));
+            made.push(O::Array(full(name)));
+        }
+        for f in &c.functions {
+            schema(&f.name, &mut made);
+            let args: Vec<String> = f.args.iter().map(|t| t.pg_name()).collect();
+            made.push(O::Proc(full(&f.name), args.join(",")));
+        }
+        let mut oids = (*c.oids).clone();
+        oids.give(&made);
+        c.oids = std::sync::Arc::new(oids);
+        c
     }
 
     /// The snails, in the order they were opened.
@@ -459,9 +570,7 @@ impl Snails {
     /// The snail that holds the table named so, where one does.
     fn holder(&self, table: &str) -> Option<usize> {
         self.catalog
-            .tables
-            .iter()
-            .position(|t| t.name == table)
+            .table_place(table)
             .map(|t| self.at[t].0)
     }
 
@@ -516,8 +625,8 @@ impl Snails {
                 return Ok(false);
             };
             let root = &self.snails[i].reader.peek_root()?;
-            let written = root.generation > w.generation
-                || (root.generation == w.generation && root.crc()? == w.crc);
+            let written = root.turn > w.turn
+                || (root.turn == w.turn && root.crc()? == w.crc);
             if !written {
                 return Ok(false);
             }
@@ -562,7 +671,7 @@ impl Snails {
             }
             let mut again = false;
             for s in &self.snails {
-                again |= s.reader.peek_root()?.generation != s.root.generation;
+                again |= s.reader.peek_root()?.turn != s.root.turn;
             }
             if !again {
                 break;
@@ -572,7 +681,7 @@ impl Snails {
             let roots: Vec<Root> = self.snails.iter().map(|s| s.root.clone()).collect();
             let refs: Vec<&Root> = roots.iter().collect();
             for (i, root) in roots.iter().enumerate() {
-                if let Some(owed) = self.owed(&refs, i, root.generation)? {
+                if let Some(owed) = self.owed(&refs, i, root.turn)? {
                     self.snails[i].adopt(owed)?;
                 }
             }
@@ -601,7 +710,7 @@ impl Snails {
                 d != i
                     && x.decided.iter().any(|dec| {
                         dec.roots.iter().any(|w| {
-                            w.generation == r.generation + 1 && self.holder(&w.holds) == Some(i)
+                            w.turn == r.turn + 1 && self.holder(&w.holds) == Some(i)
                         })
                     })
             });
@@ -640,7 +749,7 @@ impl Snails {
         let refs: Vec<&Root> = newest.iter().collect();
         let mut owed = Vec::with_capacity(self.snails.len());
         for (i, r) in newest.iter().enumerate() {
-            owed.push(self.owed(&refs, i, r.generation)?);
+            owed.push(self.owed(&refs, i, r.turn)?);
         }
         for (i, (owed, copy)) in owed.into_iter().zip(copies).enumerate() {
             // A pending copy whose deciding root is among these, and carries no root for it.
@@ -686,7 +795,7 @@ impl Snails {
 
     /// Answers a question on the snails' tables: one round across them.
     pub fn ask(&mut self, sql: &str) -> Result<(RecordBatch, Round)> {
-        self.ask_with(sql, &[])
+        self.ask_given(sql, &[])
     }
 
     /// Hands the snails a function of their caller's, which their questions and statements then
@@ -699,13 +808,50 @@ impl Snails {
         Ok(())
     }
 
-    /// Answers a question with its parameters, `$1` and on, given as text: one round across them.
-    /// A question on one snail's tables is read as that snail reads it; one on several snails'
-    /// tables is read as a join, each table from its own snail.
-    pub fn ask_with(&mut self, sql: &str, params: &[String]) -> Result<(RecordBatch, Round)> {
+    /// Answers a question with its parameters, `$1` and on, each given as text or as NULL
+    /// (`Param`): one round across them. A question on one snail's tables is read as that snail
+    /// reads it; one on several snails' tables is read as a join, each table from its own snail.
+    pub fn ask_with<P: super::Param>(&mut self, sql: &str, params: &[P]) -> Result<(RecordBatch, Round)> {
+        self.ask_given(sql, &super::given(params))
+    }
+
+    /// A question answered as `ask_with` answers it, its parameters as the round reads them, the
+    /// session's settings alike on every snail after it.
+    fn ask_given(&mut self, sql: &str, params: &[Option<String>]) -> Result<(RecordBatch, Round)> {
+        if self.temp.is_none() {
+            let makes = {
+                let _zoned = self.snails[0].in_zone();
+                super::temp::makes(sql)
+            };
+            if makes {
+                self.temp_made()?;
+            }
+        }
+        let _temp = self.temp_held();
+        let before = self.snails[0].session.settings.clone();
+        let asked = self.ask_settled(sql, params);
+        self.settings_alike(&before);
+        asked
+    }
+
+    /// The session's settings alike on every snail: where a statement changed them on one, as a
+    /// SET, a RESET or a `set_config` its snail ran, the others take them too.
+    fn settings_alike(&mut self, before: &super::session::Settings) {
+        let Some(i) = (0..self.snails.len()).find(|&i| self.snails[i].session.settings != *before)
+        else {
+            return;
+        };
+        let now = self.snails[i].session.settings.clone();
+        for s in &mut self.snails {
+            s.session.settings = now.clone();
+        }
+    }
+
+    fn ask_settled(&mut self, sql: &str, params: &[Option<String>]) -> Result<(RecordBatch, Round)> {
         let sql = &*super::spelled::scanned(sql, self.snails[0].catalog.release)?;
         question::unlocked_words(sql)?;
         super::relations::unread_clauses(sql)?;
+        super::relations::ctid_refused(sql)?;
         if self.writing {
             self.resolve()?;
         }
@@ -759,27 +905,11 @@ impl Snails {
         Ok(())
     }
 
-    fn asked(&mut self, sql: &str, params: &[String]) -> Result<(RecordBatch, Round)> {
-        let _named = match self.snails.as_slice() {
-            [one] => crate::oids::named(one.catalog.oids.clone()),
-            _ => crate::oids::named_several(),
-        };
-        if self.snails.len() > 1 && crate::pgcatalog::names_catalog(sql) {
-            return Err(Error::new(
-                "pg_catalog's tables are read on one snail at a time: each file numbers its own \
-                 objects from 16384, so across several their rows would name one OID twice",
-            ));
-        }
-        if self.snails.len() > 1
-            && super::sysviews::words_of(sql)
-                .iter()
-                .any(|w| matches!(w.as_str(), "pg_prepared_statement" | "pg_catalog.pg_prepared_statement"))
-        {
-            return Err(Error::new(
-                "pg_prepared_statement() is read on one snail at a time: each file numbers its own \
-                 types from 16384, so across several a parameter's type would name one OID twice",
-            ));
-        }
+    fn asked(&mut self, sql: &str, params: &[Option<String>]) -> Result<(RecordBatch, Round)> {
+        // An OID is shown as the session numbers it: each snail's objects in the range given it.
+        let _named = crate::oids::named(self.catalog.oids.clone());
+        let _deparsing = crate::deparse::holding(&self.catalog, sql);
+        let shows_oids = self.snails.len() > 1 && self.shows_oids(sql);
         // Its clock is the transaction's across the snails, begun at BEGIN or with the round alone.
         let at = super::change::wall_micros();
         let _clocked = crate::scalars::clocked(
@@ -793,12 +923,7 @@ impl Snails {
         // The session's settings stand alike on every snail; its zone is the first's.
         let _zoned = self.snails[0].in_zone();
         let _handed = super::handed::holding(&self.functions);
-        let functions: Vec<crate::catalog::Function> = self
-            .snails
-            .iter()
-            .flat_map(|s| s.catalog.functions.iter().cloned())
-            .collect();
-        let _own = super::own::holding(&functions, self.snails[0].catalog.release);
+        let _own = super::own::holding(&self.gathered());
         let _prepared = super::prepared::viewing(&self.session.prepared);
         let room = self.snails[0].reader.room();
         let entered = crate::room::entered(&room);
@@ -808,7 +933,8 @@ impl Snails {
             }
         }
         let mut read = self.snails_named(sql)?;
-        if read.is_empty() {
+        let reads_none = read.is_empty();
+        if reads_none {
             read.push(0);
         }
         self.one_snapshot()?;
@@ -822,13 +948,34 @@ impl Snails {
                 self.snails[i].levels.read();
             }
         }
+        // A question that may show an OID is read over the session's catalog, which numbers every
+        // snail's objects: one reading no snail's table on the first snail, the session's catalog
+        // in its place; any other by the pipeline over the snails' relations. A question showing
+        // none is read on the one snail it reads, as that snail alone reads it.
         let (batch, mut round) = match read.as_slice() {
-            [i] => self.snails[*i].answer_with(sql, None, params)?,
+            [i] if !shows_oids || reads_none => {
+                let i = *i;
+                // One reading no snail's table that may show an OID reads the session's catalog in
+                // the first's place; what its set_config sets stands for the session once answered.
+                let own = shows_oids
+                    .then(|| std::mem::replace(&mut self.snails[i].catalog, self.catalog.clone()));
+                let _beside = self.beside_of(i);
+                let viewing = super::settings::viewing(self.snails[i].settings_view());
+                let answered = self.lent(i, |s| s.answer_with(sql, None, params));
+                if let Some(own) = own {
+                    self.snails[i].catalog = own;
+                }
+                let answered = answered?;
+                for (name, taken, local) in viewing.changed() {
+                    self.snails[i].take_setting(&name, taken, local)?;
+                }
+                answered
+            }
             _ => {
                 let refs: Vec<&Snail> = self.snails.iter().collect();
                 let parsed = question::parse(&self.catalog, sql);
                 let first = match &parsed {
-                    Ok(q) if params.is_empty() => {
+                    Ok(q) if params.is_empty() && !shows_oids => {
                         let at: Vec<(usize, usize)> =
                             q.sides.iter().map(|s| self.at[s.table]).collect();
                         Some(join::ask_join_across(&refs, &at, q))
@@ -856,6 +1003,7 @@ impl Snails {
                             snails: refs,
                             at: &self.at,
                             catalog: &self.catalog,
+                            ranges: &self.ranges,
                         };
                         super::relations::answer(&across, &q, params)?
                     }
@@ -875,6 +1023,10 @@ impl Snails {
                 part.pages_at_start = *p;
             }
         }
+        // The TEMP snail's pages are a kind of their own.
+        if let Some(part) = self.temp_at().and_then(|t| round.snails.get(t)).cloned() {
+            round.local_of(&part);
+        }
         // A prune is its snail's own, and changes no answer: in a transaction, as the round ends;
         // outside one, in the snail's next commit that writes.
         for i in 0..self.snails.len() {
@@ -883,8 +1035,13 @@ impl Snails {
                 continue;
             }
             let (pruned, written) = self.snails[i].round_wasted(wasted)?;
-            round.blocks_pruned += pruned;
-            round.pages_written += written;
+            match Some(i) == self.temp_at() {
+                true => round.local_pages_written += written,
+                false => {
+                    round.blocks_pruned += pruned;
+                    round.pages_written += written;
+                }
+            }
             if let Some(part) = round.snails.get_mut(i) {
                 part.blocks_pruned = pruned;
                 part.pages_written = written;
@@ -897,13 +1054,25 @@ impl Snails {
 
     /// The snails whose tables a question names, in the order they were opened.
     fn snails_named(&self, sql: &str) -> Result<Vec<usize>> {
+        Ok(self.snails_read(sql)?.0)
+    }
+
+    /// The snails whose relations, sequences and types a question names, in the order they were
+    /// opened, and whether it reads a table or a view of theirs as a relation.
+    fn snails_read(&self, sql: &str) -> Result<(Vec<usize>, bool)> {
         let sql = &*super::spelled::spelled(sql)?;
         let parsed = super::image::parse_sql(sql)?;
         let mut names = Vec::new();
+        // The names it reads as relations, before the types and the literals.
+        let mut relations = 0;
         if let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() {
-            // A view's tables may lie in any of them.
-            if super::relations::names_a_view(&self.catalog, q) {
-                return Ok((0..self.snails.len()).collect());
+            // A view's tables may lie in any of them, and so may those a function's body reads,
+            // and what a body standing in on its own snail names.
+            if super::relations::names_a_view(&self.catalog, q)
+                || (self.snails.len() > 1 && super::own::reads_relations(&self.catalog, &**q))
+                || self.calls_standing_in(&parsed)
+            {
+                return Ok(((0..self.snails.len()).collect(), true));
             }
             let mut q = (**q).clone();
             super::each_table(&mut q, &mut |t| {
@@ -911,27 +1080,160 @@ impl Snails {
                     names.push(crate::catalog::object_name(name));
                 }
             });
+            // A relation named anywhere in it, a subquery's in an expression among them, and a
+            // table's row type a cast names.
+            use sqlparser::ast::{DataType, Expr};
+            let _ = sqlparser::ast::visit_relations(&q, |n| {
+                names.push(crate::catalog::object_name(n));
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+            relations = names.len();
+            let _ = sqlparser::ast::visit_expressions(&q, |e| {
+                if let Expr::Cast {
+                    data_type: DataType::Custom(n, _),
+                    ..
+                } = e
+                {
+                    names.push(crate::catalog::object_name(n));
+                }
+                std::ops::ControlFlow::<()>::Continue(())
+            });
         }
+        // A sequence it reads as a relation, or draws or sets by a literal naming it, is read on
+        // the snail holding it.
+        if let Ok(tokens) = super::image::tokens(sql) {
+            names.extend(tokens.iter().filter_map(|t| match &t.token {
+                sqlparser::tokenizer::Token::SingleQuotedString(s) => Some(s.clone()),
+                _ => None,
+            }));
+        }
+        let sequence = |n: &str| {
+            let key = &self.catalog.sequence_named(n)?.name;
+            self.snails
+                .iter()
+                .position(|s| s.catalog.sequences.iter().any(|q| q.name == *key))
+        };
+        // A type or a domain a cast names takes the snail holding it into the question.
+        let c = &self.catalog;
+        let typed = |k: &str| {
+            c.types.iter().any(|t| t.name == k) || c.domains.iter().any(|d| d.name == k)
+        };
+        let ty = |n: &str| {
+            let key = crate::path::found(
+                n,
+                |s| c.schema_stands(s),
+                typed,
+                |n| crate::regs::release_type(n, c.release),
+            )?
+            .own()?;
+            self.snails.iter().position(|s| {
+                s.catalog.types.iter().any(|t| t.name == key)
+                    || s.catalog.domains.iter().any(|d| d.name == key)
+            })
+        };
+        let tables = names[..relations]
+            .iter()
+            .any(|n| self.catalog.table_place(n).is_some());
         let mut read: Vec<usize> = names
             .iter()
-            .filter_map(|n| {
-                let t = self
-                    .catalog
-                    .tables
-                    .iter()
-                    .position(|t| t.name == *n)
-                    .or_else(|| {
-                        self.catalog
-                            .tables
-                            .iter()
-                            .position(|t| t.name.rsplit('.').next() == Some(n.as_str()))
-                    })?;
-                Some(self.at[t].0)
+            .filter_map(|n| match self.catalog.table_place(n) {
+                Some(t) => Some(self.at[t].0),
+                None => sequence(n).or_else(|| ty(n)),
             })
             .collect();
         read.sort();
         read.dedup();
-        Ok(read)
+        Ok((read, tables))
+    }
+
+    /// Whether a statement calls a function its own snail holds standing in, its body naming what
+    /// another snail holds, which only the round across them reads.
+    fn calls_standing_in(&self, parsed: &[sqlparser::ast::Statement]) -> bool {
+        use sqlparser::ast::Expr;
+        let last = |n: &str| n.rsplit_once('.').map_or(n, |(_, l)| l).to_string();
+        let standing: Vec<String> = self
+            .snails
+            .iter()
+            .flat_map(|s| s.catalog.functions.iter())
+            .filter(|f| f.elsewhere.is_some())
+            .map(|f| last(&f.name))
+            .collect();
+        let calls = |e: &Expr| match e {
+            Expr::Function(f) if standing.contains(&last(&crate::catalog::object_name(&f.name))) => {
+                std::ops::ControlFlow::Break(())
+            }
+            _ => std::ops::ControlFlow::Continue(()),
+        };
+        !standing.is_empty()
+            && parsed
+                .iter()
+                .any(|st| sqlparser::ast::visit_expressions(st, &calls).is_break())
+    }
+
+    /// The schemas of every snail but the `i`th held as those beside the one a statement runs on.
+    fn beside_of(&self, i: usize) -> crate::ddl::Beside {
+        let others: Vec<String> = (0..self.snails.len())
+            .filter(|&j| j != i)
+            .map(|j| self.snails[j].catalog.schema())
+            .collect();
+        crate::ddl::beside(others)
+    }
+
+    /// Whether a statement calls a function of a name another snail than the `i`th holds, which
+    /// only the round across them chooses among.
+    fn calls_elsewhere(&self, i: usize, sql: &str) -> bool {
+        use sqlparser::ast::Expr;
+        let Ok(parsed) = super::image::parse_sql(sql) else {
+            return false;
+        };
+        let last = |n: &str| n.rsplit_once('.').map_or(n, |(_, l)| l).to_string();
+        let own = &self.snails[i].catalog;
+        sqlparser::ast::visit_expressions(&parsed, |e| match e {
+            Expr::Function(f) => {
+                let called = last(&crate::catalog::object_name(&f.name));
+                let elsewhere = self.catalog.functions.iter().any(|g| {
+                    last(&g.name) == called && !own.functions.iter().any(|h| h.name == g.name)
+                });
+                match elsewhere {
+                    true => std::ops::ControlFlow::Break(()),
+                    false => std::ops::ControlFlow::Continue(()),
+                }
+            }
+            _ => std::ops::ControlFlow::Continue(()),
+        })
+        .is_break()
+    }
+
+    /// Whether a question may show an OID of the snails' objects: it names a relation of pg_catalog
+    /// or information_schema, a reg* type, an oid, a table's `tableoid` or a function reading the
+    /// catalog by OID, or a table holding a reg* column.
+    fn shows_oids(&self, sql: &str) -> bool {
+        let named = |w: &str| {
+            let (schema, w) = w.rsplit_once('.').unwrap_or(("", w));
+            schema == "information_schema"
+                || w == "information_schema"
+                || w.ends_with("oid")
+                || w.starts_with("pg_")
+                || w.starts_with("to_reg")
+                || matches!(
+                    w,
+                    "regclass" | "regtype" | "regproc" | "regprocedure" | "regoper" | "regoperator"
+                        | "regconfig" | "regdictionary" | "regnamespace" | "regrole"
+                        | "regcollation" | "format_type" | "obj_description" | "col_description"
+                        | "shobj_description"
+                )
+        };
+        let reg_column = |w: &str| {
+            self.catalog.table_named(w).is_some_and(|t| {
+                t.columns
+                    .iter()
+                    .any(|c| matches!(c.ty, crate::catalog::ColumnType::Reg(..)))
+            })
+        };
+        crate::pgcatalog::names_catalog(sql)
+            || super::sysviews::words_of(sql)
+                .iter()
+                .any(|w| named(w) || reg_column(w))
     }
 
     /// The pages every snail has written since they were opened to write, as `Snail::pages_written`
@@ -945,27 +1247,98 @@ impl Snails {
     /// transaction's COMMIT commits every snail it wrote, one root deciding.
     /// Its pages read, written and reused are every snail's.
     pub fn execute(&mut self, sql: &str) -> Result<Done> {
-        if !self.writing {
+        // A statement making the session's first TEMP object makes its TEMP snail first.
+        if self.temp.is_none() {
+            let makes = {
+                let _zoned = self.snails[0].in_zone();
+                super::temp::makes(sql)
+            };
+            if makes {
+                self.temp_made()?;
+            }
+        }
+        let _temp = self.temp_held();
+        // Opened to read, the session writes its TEMP snail alone, as a role that may only read.
+        if !self.writing && !self.temp_alone(sql) {
             return Err(Error::new(
                 "these snails were opened to read; open them to write",
             ));
         }
+        let wrote_temp = self.temp_at().map(|t| self.snails[t].generation());
+        // The TEMP snail's pages are a kind of their own, never among the files'.
         let totals = |s: &Snails| {
-            s.snails.iter().fold((0, 0, 0), |(r, w, u), x| {
-                (r + x.pages_read(), w + x.written(), u + x.reused)
-            })
+            let temp = s.temp_at();
+            s.snails
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != temp)
+                .fold((0, 0, 0), |(r, w, u), (_, x)| {
+                    (r + x.pages_read(), w + x.written(), u + x.reused)
+                })
         };
+        let local = |s: &Snails| {
+            s.temp_at()
+                .map_or((0, 0), |t| (s.snails[t].pages_read(), s.snails[t].written()))
+        };
+        let local_before = local(self);
         let before = totals(self);
-        let mut done = self.execute_across(sql)?;
+        let settings = self.snails[0].session.settings.clone();
+        let done = self.execute_across(sql);
+        self.settings_alike(&settings);
+        let mut done = done?;
+        // A statement alone that wrote the TEMP snail commits with it, ON COMMIT's actions first.
+        if let (Some(t), Some(g)) = (self.temp_at(), wrote_temp) {
+            if !self.begun && self.snails[t].generation() != g {
+                self.on_commit()?;
+            }
+        }
         let after = totals(self);
         done.pages_read = after.0 - before.0;
         done.pages_written = after.1 - before.1;
         done.pages_reused = after.2 - before.2;
+        let local_after = local(self);
+        done.local_pages_read = local_after.0.saturating_sub(local_before.0);
+        done.local_pages_written = local_after.1.saturating_sub(local_before.1);
         Ok(done)
     }
 
     fn execute_across(&mut self, sql: &str) -> Result<Done> {
-        self.resolve()?;
+        if self.writing {
+            self.resolve()?;
+        }
+        // A TEMP relation is made on the TEMP snail, named in its schema; one ON COMMIT names
+        // elsewhere is refused as PostgreSQL refuses it.
+        if let Some(schema) = self.temp.as_ref().map(|t| t.schema.clone()) {
+            if self.materialized_over_temp(sql) {
+                return Err(Error::coded(
+                    "0A000",
+                    "materialized views must not use temporary tables or views",
+                ));
+            }
+            // A view naming a TEMP relation is made TEMP, and says so.
+            let temporary = self.view_made_temp(sql);
+            let into = super::temp::selected_into(sql);
+            let text = match (&temporary, &into) {
+                (Some((t, _)), _) => t.as_str(),
+                (None, Some(m)) => m.as_str(),
+                (None, None) => sql,
+            };
+            if let Some(d) = super::temp::declared(text, &schema)? {
+                let mut done = self.temp_declared(d)?;
+                if let Some((_, notice)) = temporary {
+                    done.notices.insert(0, notice);
+                }
+                return Ok(done);
+            }
+        }
+        super::temp::on_commit_refused(sql)?;
+        if let Some(d) = super::temp::discarded(sql) {
+            return self.discarded(d);
+        }
+        // A statement is read under the session's objects and its search path; one run on a snail
+        // alone names its own.
+        let _named = crate::oids::named(self.catalog.oids.clone());
+        let _zoned = self.snails[0].in_zone();
         // WHERE CURRENT OF a cursor finds the row it stands on by the table's key.
         let current;
         let sql = match super::cursor::mentions_current_of(sql) {
@@ -997,6 +1370,22 @@ impl Snails {
         {
             return Err(Error::new(super::change::ABORTED));
         }
+        // A transaction READ ONLY declares nothing and empties no table, a TEMP one's among them.
+        if self.snails[0].levels.read_only(self.begun) {
+            let what = match &st {
+                Statement::Truncate { .. } => Some("TRUNCATE TABLE"),
+                Statement::Declare { kind, .. } => Some(*kind),
+                _ => None,
+            };
+            if let Some(what) = what {
+                if self.begun {
+                    self.failed()?;
+                }
+                return Err(Error::new(format!(
+                    "cannot execute {what} in a read-only transaction"
+                )));
+            }
+        }
         // A statement alone, at a session's SERIALIZABLE, is a transaction that ends with it.
         if !self.begun
             && self.snails[0].levels.serializable(false)
@@ -1025,9 +1414,17 @@ impl Snails {
                 // In a transaction each snail warns and goes on.
                 let begun = self.begun;
                 let mut done = Done::default();
+                let temp = self.temp_at();
                 for i in 0..self.snails.len() {
                     done = match begun {
                         true => self.run(i, sql)?,
+                        // The TEMP snail is written in a transaction READ ONLY too, as PostgreSQL
+                        // writes a TEMP table's rows in one.
+                        false if Some(i) == temp => {
+                            let mut modes = self.snails[0].levels.chained();
+                            modes.read_only = Some(false);
+                            self.snails[i].execute(&super::statement::begin_text(modes))?
+                        }
                         false => self.snails[i].execute(sql)?,
                     };
                 }
@@ -1055,14 +1452,49 @@ impl Snails {
                     ..Default::default()
                 })
             }
-            Statement::Commit => self.commit(),
-            Statement::Declare { .. } => Err(Error::new(
-                "a table is declared on its own snail: open it alone to write",
-            )),
+            Statement::Commit => {
+                let done = self.commit()?;
+                self.merged_again()?;
+                Ok(done)
+            }
+            Statement::Declare { .. } => self.declare_across(sql),
             Statement::Setting { .. } => self.snails[0].execute(sql),
             Statement::Session(said) => self.said_across(said, sql),
-            // A question among the statements is asked across them, its answer in what it did.
+            // A question among the statements is asked across them, its answer in what it did; one
+            // that reads one snail and shows no OID is run whole on it, as that snail alone runs it,
+            // its draws and its session's sequences that snail's.
             Statement::Question { .. } => {
+                // One reading no snail's table runs on the first, its session's sequences and
+                // settings the session's; one calling another snail's function is asked across.
+                // One that may show an OID runs so only where it draws from a sequence of one snail
+                // and reads no table of theirs or of the catalog, its answer's reg* values moved
+                // into that snail's range as a write's RETURNING's are.
+                let shows = self.snails.len() > 1 && self.shows_oids(sql);
+                if self.snails.len() > 1 {
+                    let (read, tables) = self.snails_read(sql)?;
+                    let drawn = super::sequences::names(sql)
+                        && !tables
+                        && !read.is_empty()
+                        && !crate::pgcatalog::names_catalog(sql);
+                    let one = match read.as_slice() {
+                        [i] => Some(*i),
+                        [] => Some(0),
+                        _ => None,
+                    };
+                    if let Some(i) =
+                        one.filter(|&i| (!shows || drawn) && !self.calls_elsewhere(i, sql))
+                    {
+                        self.one_snapshot()?;
+                        let _beside = self.beside_of(i);
+                        let mut done = self.run(i, sql)?;
+                        if shows {
+                            if let Some(answer) = done.answer.take() {
+                                done.answer = Some(shown_answer(answer, self.ranges[i])?);
+                            }
+                        }
+                        return Ok(done);
+                    }
+                }
                 let (batch, _) = self.ask(sql)?;
                 Ok(Done {
                     statement: "SELECT",
@@ -1114,9 +1546,78 @@ impl Snails {
                 }
                 Ok(done)
             }
-            Statement::Writes { .. } => Err(Error::new(
-                "a WITH holding writes is written on one snail, not across several",
-            )),
+            // A WITH holding writes is written on the one snail whose tables it names.
+            Statement::Writes { .. } => match self.snails_named(sql)?.as_slice() {
+                [i] if !self.calls_elsewhere(*i, sql) => {
+                    let i = *i;
+                    self.one_snapshot()?;
+                    let _beside = self.beside_of(i);
+                    let done = self.run(i, sql)?;
+                    if self.begun && !self.written.contains(&i) {
+                        self.written.push(i);
+                    }
+                    Ok(done)
+                }
+                _ => Err(Error::new(
+                    "a WITH holding writes is written on one snail, not across several",
+                )),
+            },
+            // Each snail empties the tables it holds, those CASCADE took among them, in one
+            // transaction across them where they lie in several; each table CASCADE took said in a
+            // NOTICE, as one snail says its own.
+            Statement::Truncate {
+                tables,
+                named,
+                restart,
+            } => {
+                let mut by: Vec<(usize, Vec<String>)> = Vec::new();
+                for &t in &tables {
+                    let (i, _) = self.at[t];
+                    let name = crate::path::spelled(&self.catalog.tables[t].name);
+                    match by.iter_mut().find(|(j, _)| *j == i) {
+                        Some((_, names)) => names.push(name),
+                        None => by.push((i, vec![name])),
+                    }
+                }
+                if !self.begun && by.len() > 1 {
+                    self.execute_across("BEGIN")?;
+                    let done = self.execute_across(sql);
+                    let end = if done.is_ok() { "COMMIT" } else { "ROLLBACK" };
+                    let ended = self.execute_across(end);
+                    let done = done?;
+                    ended?;
+                    return Ok(done);
+                }
+                if let Err(e) = self.one_snapshot() {
+                    self.aborted = self.begun;
+                    for s in &mut self.snails {
+                        s.aborted = self.aborted;
+                    }
+                    return Err(e);
+                }
+                let mut done = Done::default();
+                let mut notices: Vec<String> = tables[named..]
+                    .iter()
+                    .map(|&t| {
+                        let name = crate::path::parts(&self.catalog.tables[t].name).1;
+                        format!("NOTICE:  truncate cascades to table \"{name}\"")
+                    })
+                    .collect();
+                for (i, names) in by {
+                    let text = format!(
+                        "TRUNCATE {}{}",
+                        names.join(", "),
+                        if restart { " RESTART IDENTITY" } else { "" }
+                    );
+                    done = self.run(i, &text)?;
+                    notices.append(&mut done.notices);
+                    if self.begun && !self.written.contains(&i) {
+                        self.written.push(i);
+                    }
+                }
+                done.notices = notices;
+                Ok(done)
+            }
             st @ (Statement::Insert { .. }
             | Statement::Update { .. }
             | Statement::Delete { .. }
@@ -1126,7 +1627,7 @@ impl Snails {
             | Statement::Checked { .. }) => {
                 // A write and its RETURNING run on the snail holding its table, which reads both.
                 let (table, source) = match st.written() {
-                    Statement::Insert { table, source } => (*table, Some(source)),
+                    Statement::Insert { table, source, .. } => (*table, Some(source)),
                     Statement::Update { table, .. }
                     | Statement::Delete { table, .. }
                     | Statement::Set { table, .. } => (*table, None),
@@ -1145,8 +1646,24 @@ impl Snails {
                     }
                     _ => Vec::new(),
                 };
+                // A write of a TEMP table, or one reading a TEMP table beside its own, runs on its
+                // snail with the others lent it, its questions read across them.
+                let temp = self.temp_at();
+                let beside_temp = |named: &[usize]| {
+                    Some(i) == temp || named.iter().all(|&j| j == i || Some(j) == temp)
+                };
+                let mut lend = false;
+                if let Statement::Update { find, .. } | Statement::Delete { find, .. } = st.written() {
+                    let named = self.snails_named(find)?;
+                    lend = temp.is_some() && named.iter().any(|&j| j != i) && beside_temp(&named);
+                }
                 for question in questions {
-                    if self.snails_named(question)?.iter().any(|&j| j != i) {
+                    let named = self.snails_named(question)?;
+                    if named.iter().any(|&j| j != i) && temp.is_some() && beside_temp(&named) {
+                        lend = true;
+                        continue;
+                    }
+                    if named.iter().any(|&j| j != i) {
                         return Err(Error::new(format!(
                             "a statement across snails reads only the snail it writes: {} lies in \
                              {}, and its SELECT reads another snail's table",
@@ -1155,6 +1672,18 @@ impl Snails {
                         )));
                     }
                 }
+                // A foreign key across snails is checked at the statement's end, which a statement
+                // alone ends with.
+                let crossed = self.crossings_of(table);
+                if !crossed.is_empty() && !self.begun {
+                    self.execute_across("BEGIN")?;
+                    let done = self.execute_across(sql);
+                    let end = if done.is_ok() { "COMMIT" } else { "ROLLBACK" };
+                    let ended = self.execute_across(end);
+                    let done = done?;
+                    ended?;
+                    return Ok(done);
+                }
                 if let Err(e) = self.one_snapshot() {
                     self.aborted = self.begun;
                     for s in &mut self.snails {
@@ -1162,9 +1691,29 @@ impl Snails {
                     }
                     return Err(e);
                 }
-                let done = self.run(i, sql)?;
+                let others: Vec<String> = (0..self.snails.len())
+                    .filter(|&j| j != i)
+                    .map(|j| self.snails[j].catalog.schema())
+                    .collect();
+                let beside = crate::ddl::beside(others);
+                let objects = (self.snails.len() > 1)
+                    .then(|| crate::oids::beside(self.catalog.oids.clone()));
+                let mut done = match lend {
+                    true => self.run_lent(i, sql)?,
+                    false => self.run(i, sql)?,
+                };
+                drop((beside, objects));
+                if self.snails.len() > 1 {
+                    if let Some(answer) = done.answer.take() {
+                        done.answer = Some(shown_answer(answer, self.ranges[i])?);
+                    }
+                }
                 if self.begun && !self.written.contains(&i) {
                     self.written.push(i);
+                }
+                if let Err(e) = self.crossings_checked(table, &crossed) {
+                    self.failed()?;
+                    return Err(e);
                 }
                 Ok(done)
             }
@@ -1231,6 +1780,7 @@ impl Snails {
                     let cursors = self.savepoints[at].2.clone();
                     self.session.cursors.retain(|c| cursors.contains(&c.id));
                     self.aborted = false;
+                    self.merged_again()?;
                     Ok(done)
                 })
             }
@@ -1275,7 +1825,14 @@ impl Snails {
             .map(|_| Done::default()),
             Said::Execute { name, args } => {
                 super::prepared::bound(&self.session.prepared, &self.catalog, &name, &args)
-                    .and_then(|text| self.execute_across(&text))
+                    .and_then(|text| {
+                        super::prepared::result_unchanged(
+                            &self.session.prepared,
+                            &self.catalog,
+                            &name,
+                        )?;
+                        self.execute_across(&text)
+                    })
             }
             Said::Deallocate { name } => {
                 super::prepared::deallocate(
@@ -1296,7 +1853,7 @@ impl Snails {
                     begun,
                     d,
                     None,
-                    &mut |q| self.ask(q).map(|(b, _)| b),
+                    &mut |q| self.cursor_asked(q),
                 );
                 self.session.cursors = cursors;
                 self.session.cursor_count = count;
@@ -1324,6 +1881,41 @@ impl Snails {
                 }
             }
             Said::Explain(e) => super::explain::explain(self, &e),
+            // On every snail where it names no relation; else on the one snail holding the tables
+            // it names.
+            Said::Maintenance(m) => {
+                use crate::ddl::Maintained as M;
+                let names: Vec<String> = match &m {
+                    M::Vacuum { tables, .. } | M::Analyze { tables } => {
+                        tables.iter().map(|(n, _)| n.clone()).collect()
+                    }
+                    M::Reindex {
+                        of: "TABLE" | "INDEX",
+                        name: Some(n),
+                        ..
+                    } => vec![n.clone()],
+                    M::Cluster { table: Some(n), .. } => vec![n.clone()],
+                    _ => Vec::new(),
+                };
+                let mut held: Vec<usize> = Vec::new();
+                for n in &names {
+                    if let Some(super::statement::Named::Table(t)) =
+                        super::statement::named_relation(&self.catalog, n)
+                    {
+                        if !held.contains(&self.at[t].0) {
+                            held.push(self.at[t].0);
+                        }
+                    }
+                }
+                match held.as_slice() {
+                    [] if names.is_empty() => every(self),
+                    [i] => self.snails[*i].execute(sql),
+                    _ => Err(Error::new(format!(
+                        "{} across snails names the tables of one snail at a time",
+                        m.kind()
+                    ))),
+                }
+            }
             Said::Lock {
                 tables,
                 mode,
@@ -1358,14 +1950,424 @@ impl Snails {
         ran
     }
 
-    /// One statement on one snail; in a transaction, one that fails fails the transaction on every
-    /// snail.
+    /// A declaration across them: made on the snail whose schema its object lies in, as the round's
+    /// search path finds it with every snail's schema standing; then their catalog made one again.
+    fn declare_across(&mut self, sql: &str) -> Result<Done> {
+        let i = self.declared_on(sql)?;
+        if let Some(t) = self.temp_at() {
+            self.references_refused(sql, i == t)?;
+            if i != t {
+                self.temp_named_refused(sql)?;
+            }
+        }
+        // A foreign key across snails added to a table holding rows is checked over them, at the
+        // statement's end, which a statement alone ends with.
+        let altered = crate::ddl::declares(sql) == Some("ALTER TABLE")
+            && sql.to_ascii_uppercase().contains("REFERENCES");
+        if altered && !self.begun {
+            self.execute_across("BEGIN")?;
+            let done = self.execute_across(sql);
+            let end = if done.is_ok() { "COMMIT" } else { "ROLLBACK" };
+            let ended = self.execute_across(end);
+            let done = done?;
+            ended?;
+            return Ok(done);
+        }
+        if let Err(e) = self.one_snapshot() {
+            self.aborted = self.begun;
+            for s in &mut self.snails {
+                s.aborted = self.aborted;
+            }
+            return Err(e);
+        }
+        // A view or a function names what the round's path finds by its schema, as made, and its
+        // snail chooses each call over the round's catalog.
+        let pinned;
+        let stored = matches!(
+            crate::ddl::declares(sql),
+            Some("CREATE VIEW" | "CREATE FUNCTION")
+        );
+        let sql = match stored {
+            true => {
+                pinned = self.pinned_across(sql);
+                pinned.as_str()
+            }
+            false => sql,
+        };
+        let others: Vec<String> = (0..self.snails.len())
+            .filter(|&j| j != i)
+            .map(|j| self.snails[j].catalog.schema())
+            .collect();
+        let _beside = crate::ddl::beside(others);
+        // A DROP there walks what the other snails hold too.
+        let drops = matches!(crate::ddl::declares(sql), Some(k) if k.starts_with("DROP") || k.starts_with("ALTER"));
+        let _round = ((drops || stored) && self.snails.len() > 1)
+            .then(|| crate::ddl::round(self.catalog.clone(), self.ranges[i]));
+        let done = self.run(i, sql)?;
+        if self.begun && !self.written.contains(&i) {
+            self.written.push(i);
+        }
+        self.merged_again()?;
+        if altered {
+            let crossed: Vec<(usize, usize)> = (0..self.catalog.tables.len())
+                .filter(|&t| self.at[t].0 == i)
+                .flat_map(|t| (0..self.catalog.tables[t].crossing.len()).map(move |k| (t, k)))
+                .collect();
+            for (t, k) in crossed {
+                if let Err(e) = self.crossings_checked(t, &[(t, k)]) {
+                    self.failed()?;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// The snail a declaration is made on: the one whose schema the object it makes lies in, the
+    /// path's first standing schema where it names none, refused as PostgreSQL refuses a schema
+    /// that does not exist where no snail is of the one it names; else the one holding the objects
+    /// it names, found along the path, refused by name where they lie in several. Where none is
+    /// found, the first, which refuses it as PostgreSQL does.
+    fn declared_on(&self, sql: &str) -> Result<usize> {
+        let _zoned = self.snails[0].in_zone();
+        let tokens = sqlparser::tokenizer::Tokenizer::new(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            sql,
+        )
+        .tokenize()?;
+        let (kind, object) = crate::ddl::head(&tokens);
+        let w: Vec<&str> = kind.split(' ').collect();
+        let made = w.first() == Some(&"CREATE")
+            && matches!(
+                w.last().copied(),
+                Some(
+                    "TABLE" | "TYPE" | "DOMAIN" | "SEQUENCE" | "VIEW" | "FUNCTION" | "PROCEDURE"
+                        | "COLLATION" | "AGGREGATE"
+                )
+            );
+        let schemas: Vec<String> = self.snails.iter().map(|s| s.catalog.schema()).collect();
+        if made {
+            let schema = match object.rsplit_once('.') {
+                Some((s, _)) => s.to_string(),
+                None => crate::path::creation(&format!("{kind} {object}"), |s| {
+                    self.catalog.schema_stands(s)
+                })?,
+            };
+            return match schemas.iter().position(|x| *x == schema) {
+                Some(i) => Ok(i),
+                None if self.catalog.schema_stands(&schema) => Ok(0),
+                None => Err(Error::coded(
+                    "3F000",
+                    format!("schema \"{schema}\" does not exist"),
+                )),
+            };
+        }
+        let mut named = crate::ddl::objects_named(&tokens);
+        if named.is_empty() {
+            named.push(
+                match w.last() == Some(&"INDEX") && w.first() == Some(&"CREATE") {
+                    true => crate::ddl::index_on(sql).unwrap_or_default(),
+                    false => object,
+                },
+            );
+        }
+        // A range's multirange is held where the range is.
+        let holds = |s: &Snail, k: &str| {
+            s.catalog.holds_key(k)
+                || s.catalog.types.iter().any(|t| {
+                    matches!(&t.kind, crate::catalog::TypeKind::Range(r) if r.multirange == k)
+                })
+        };
+        let mut on: Vec<usize> = Vec::new();
+        for n in &named {
+            let found = crate::path::found(
+                n,
+                |s| self.catalog.schema_stands(s),
+                |k| self.snails.iter().any(|s| holds(s, k)),
+                |_| false,
+            )
+            .and_then(crate::path::Found::own);
+            if let Some(i) = found.and_then(|k| self.snails.iter().position(|s| holds(s, &k))) {
+                if !on.contains(&i) {
+                    on.push(i);
+                }
+            }
+        }
+        match on.as_slice() {
+            [] => Ok(0),
+            [i] => Ok(*i),
+            _ => Err(Error::new(format!(
+                "{kind} is refused: it names objects of {} snails, and a statement writes its own \
+                 snail alone",
+                on.len()
+            ))),
+        }
+    }
+
+    /// The foreign keys across snails a write to table `t` reaches, each as (its table, its place
+    /// there): those of `t`, and those whose parent `t` is.
+    fn crossings_of(&self, t: usize) -> Vec<(usize, usize)> {
+        let c = &self.catalog;
+        let name = &c.tables[t].name;
+        let mut out = Vec::new();
+        for (ci, child) in c.tables.iter().enumerate() {
+            for (k, x) in child.crossing.iter().enumerate() {
+                if ci == t || crate::path::keyed(&x.parent) == *name {
+                    out.push((ci, k));
+                }
+            }
+        }
+        out
+    }
+
+    /// Each foreign key across snails a write to table `t` reached held at the statement's end, as
+    /// PostgreSQL checks one: a row of its table whose key, holding no NULL (or, under MATCH FULL,
+    /// none but NULLs), no row of its parent holds refused in PostgreSQL's words; a write to its
+    /// table refused by name where the round does not hold its parent.
+    fn crossings_checked(&mut self, t: usize, crossed: &[(usize, usize)]) -> Result<()> {
+        for &(ci, k) in crossed {
+            let child = self.catalog.tables[ci].clone();
+            let x = child.crossing[k].clone();
+            let Some(parent) = self.catalog.table(&crate::path::keyed(&x.parent)).cloned() else {
+                return Err(Error::new(format!(
+                    "a write to {} is refused: its foreign key {} references {}, of a snail this \
+                     round does not hold",
+                    child.name, x.name, x.parent
+                )));
+            };
+            let parent_columns: Vec<usize> = match &x.parent_columns {
+                Some(names) => names
+                    .iter()
+                    .filter_map(|n| parent.columns.iter().position(|c| c.name == *n))
+                    .collect(),
+                None => parent
+                    .orders
+                    .iter()
+                    .find(|o| o.constraint.as_ref().is_some_and(|k| k.primary))
+                    .map(|o| o.levels.iter().map(|l| l.column()).collect())
+                    .unwrap_or_default(),
+            };
+            let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            let mine: Vec<String> = x
+                .columns
+                .iter()
+                .map(|&c| format!("c.{}", quote(&child.columns[c].name)))
+                .collect();
+            let met: Vec<String> = mine
+                .iter()
+                .zip(&parent_columns)
+                .map(|(m, &p)| format!("p.{} = {m}", quote(&parent.columns[p].name)))
+                .collect();
+            let all_set = mine
+                .iter()
+                .map(|m| format!("{m} IS NOT NULL"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let some_set = mine
+                .iter()
+                .map(|m| format!("{m} IS NOT NULL"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let from = format!("{} c", crate::path::spelled(&child.name));
+            if x.full {
+                let mixed =
+                    format!("SELECT 1 FROM {from} WHERE ({some_set}) AND NOT ({all_set}) LIMIT 1");
+                if self.ask(&mixed)?.0.num_rows() > 0 {
+                    return Err(Error::new(format!(
+                        "insert or update on table \"{}\" violates foreign key constraint \"{}\": \
+                         MATCH FULL does not allow mixing of null and nonnull key values.",
+                        crate::path::parts(&child.name).1,
+                        x.name
+                    )));
+                }
+            }
+            let orphan = format!(
+                "SELECT {} FROM {from} WHERE {all_set} AND NOT EXISTS (SELECT 1 FROM {} p WHERE \
+                 {}) LIMIT 1",
+                mine.join(", "),
+                crate::path::spelled(&parent.name),
+                met.join(" AND ")
+            );
+            let (batch, _) = self.ask(&orphan)?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let values: Vec<String> = self.text_of(&batch)?[0]
+                .iter()
+                .map(|v| v.clone().unwrap_or_else(|| "null".into()))
+                .collect();
+            let names = |t: &crate::catalog::Table, cs: &[usize]| {
+                cs.iter()
+                    .map(|&c| t.columns[c].name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let (child_bare, parent_bare) = (
+                crate::path::parts(&child.name).1,
+                crate::path::parts(&parent.name).1,
+            );
+            return Err(Error::new(match ci == t {
+                true => format!(
+                    "insert or update on table \"{child_bare}\" violates foreign key constraint \
+                     \"{}\": Key ({})=({}) is not present in table \"{parent_bare}\".",
+                    x.name,
+                    names(&child, &x.columns),
+                    values.join(", ")
+                ),
+                false => format!(
+                    "update or delete on table \"{parent_bare}\" violates foreign key constraint \
+                     \"{}\" on table \"{child_bare}\": Key ({})=({}) is still referenced from \
+                     table \"{child_bare}\".",
+                    x.name,
+                    names(&parent, &parent_columns),
+                    values.join(", ")
+                ),
+            }));
+        }
+        Ok(())
+    }
+
+    /// A view's or a function's statement with each name it writes alone written by the schema
+    /// the round's search path finds it in, every snail's standing, as its snail keeps it: what it
+    /// names in another snail stays named so wherever its own is read. A name pg_catalog finds is
+    /// left for the snail making it to write.
+    fn pinned_across(&self, sql: &str) -> String {
+        use crate::pinned::{Kind, Names};
+        let c = &self.catalog;
+        let _zoned = self.snails[0].in_zone();
+        let stands = |s: &str| c.schema_stands(s);
+        let function = |k: &str| c.functions.iter().any(|f| f.name == k);
+        let release_function = |n: &str| super::own::built_in_name(n);
+        let ty = |k: &str| {
+            c.types.iter().any(|t| t.name == k)
+                || c.domains.iter().any(|d| d.name == k)
+                || c.tables.iter().any(|t| t.name == k)
+                || c.views.iter().any(|v| v.name == k)
+        };
+        let release_type = |n: &str| crate::regs::release_type(n, c.release);
+        let relation = |k: &str| {
+            c.tables.iter().any(|t| t.declared() && t.name == k)
+                || c.views.iter().any(|v| v.name == k)
+                || c.sequences.iter().any(|s| s.name == k)
+        };
+        let release_relation = |n: &str| crate::pgcatalog::table_named(n).is_some();
+        let collation = |k: &str| c.collations.iter().any(|x| x.name == k);
+        let none = |_: &str| false;
+        // A view's or a body's call of a name several functions share keeps the one its arguments
+        // chose over the round's analysis of the whole question.
+        let chosen = self.chosen_across(sql);
+        let call = |f: &sqlparser::ast::Function| {
+            let place = crate::pinned::place_of(f)?;
+            let called = crate::catalog::object_name(&f.name);
+            chosen
+                .iter()
+                .find(|(p, n, _)| *p == place && *n == called)
+                .map(|(.., c)| c.clone())
+        };
+        let names = Names {
+            stands: &stands,
+            functions: Kind {
+                own: &function,
+                release: &release_function,
+            },
+            types: Kind {
+                own: &ty,
+                release: &release_type,
+            },
+            relations: Kind {
+                own: &relation,
+                release: &release_relation,
+            },
+            collations: Kind {
+                own: &collation,
+                release: &none,
+            },
+            call: &call,
+            release_written: false,
+        };
+        // A body inside BEGIN ATOMIC, which sqlparser does not read, a statement at a time.
+        let Some((head, body)) = crate::ddl::atomic_parts(sql) else {
+            return crate::pinned::statement_text(&names, sql);
+        };
+        let pinned: Vec<String> = body
+            .iter()
+            .map(|s| crate::pinned::statement_text(&names, s))
+            .collect();
+        match pinned == body {
+            true => sql.to_string(),
+            false => format!("{head} BEGIN ATOMIC {}; END", pinned.join("; ")),
+        }
+    }
+
+    /// The schema and name of the function each call of a view's question, or of a function's body
+    /// in SQL's own words, chose, by the call's place (`pinned::placed`, as
+    /// `pinned::statement_text` places the statement) and its name, read over the round's catalog;
+    /// of a place read twice choosing apart, none; none at all where the statement is neither or
+    /// the analysis does not read the whole of it.
+    fn chosen_across(&self, sql: &str) -> Vec<(u64, String, (String, String))> {
+        if matches!(crate::ddl::declares(sql), Some("CREATE FUNCTION")) {
+            return crate::ddl::body_chosen(&self.catalog, sql);
+        }
+        let Ok(mut parsed) = super::image::parse_sql(sql) else {
+            return Vec::new();
+        };
+        let [one] = parsed.as_mut_slice() else {
+            return Vec::new();
+        };
+        crate::pinned::placed(one);
+        let sqlparser::ast::Statement::CreateView(v) = one else {
+            return Vec::new();
+        };
+        crate::ddl::chosen_over(&self.catalog, |cat| {
+            crate::deparse::query::analyze(cat, &v.query, None, true).map(|_| ())
+        })
+    }
+
+    /// Their catalog made one again, after a snail's own changed.
+    fn merged_again(&mut self) -> Result<()> {
+        let paths = self.paths.clone();
+        let refs: Vec<&Snail> = self.snails.iter().collect();
+        let (catalog, at) = Snails::merged(&refs, &|i| paths[i].display().to_string(), &self.ranges)?;
+        self.catalog = catalog;
+        self.at = at;
+        marked_beside(&mut self.snails);
+        Ok(())
+    }
+
+    /// One statement on one snail, the session's prepared statements lent it; in a transaction,
+    /// one that fails fails the transaction on every snail.
     fn run(&mut self, i: usize, sql: &str) -> Result<Done> {
-        let done = self.snails[i].execute(sql);
+        let done = self.lent(i, |s| s.execute(sql));
         if done.is_err() && self.begun {
             self.failed()?;
         }
         done
+    }
+
+    /// A cursor's question: one locking the rows of one snail's tables asked whole on it, as that
+    /// snail alone asks it, its locks its own; any other across them.
+    fn cursor_asked(&mut self, q: &str) -> Result<(RecordBatch, Round)> {
+        if super::locking::clauses(q)?.is_some() {
+            if let [i] = self.snails_named(q)?.as_slice() {
+                let i = *i;
+                self.one_snapshot()?;
+                let _beside = self.beside_of(i);
+                return self.lent(i, |s| s.ask(q, None));
+            }
+        }
+        self.ask(q)
+    }
+
+    /// `f` on the `i`th snail, the session's prepared statements lent it, as a statement there
+    /// reads them; its own put back after.
+    fn lent<R>(&mut self, i: usize, f: impl FnOnce(&mut Snail) -> R) -> R {
+        let own = std::mem::replace(
+            &mut self.snails[i].session.prepared,
+            self.session.prepared.clone(),
+        );
+        let r = f(&mut self.snails[i]);
+        self.snails[i].session.prepared = own;
+        r
     }
 
     /// Ends the transaction on every snail, rolled back.
@@ -1387,7 +2389,8 @@ impl Snails {
                 first = r;
             }
         }
-        first
+        first?;
+        self.merged_again()
     }
 
     /// The transaction's COMMIT: on the one snail it wrote, as that snail commits; on several, one
@@ -1408,6 +2411,16 @@ impl Snails {
             if (wrote || s.serial_records()?) && !written.contains(&i) {
                 written.push(i);
             }
+        }
+        // The TEMP snail's ON COMMIT acts inside the transaction, before it commits; the TEMP file,
+        // the session's own and never carried, commits after every other, no root deciding it.
+        let temp = self.temp_at();
+        if let Some(t) = temp.filter(|t| written.contains(t)) {
+            if let Err(e) = self.on_commit() {
+                self.end_all()?;
+                return Err(e);
+            }
+            written.retain(|&i| i != t);
         }
         if written.len() < 2 {
             let mut done = Done {
@@ -1489,9 +2502,17 @@ impl Snails {
         for (&i, root) in written.iter().zip(roots) {
             self.snails[i].root = root;
         }
+        if let Some(t) = temp {
+            if self.snails[t].begun.is_some() {
+                self.snails[t].execute("COMMIT")?;
+            }
+        }
         self.begun = false;
         self.session.end(true);
-        for s in &mut self.snails {
+        for (i, s) in self.snails.iter_mut().enumerate() {
+            if Some(i) == temp {
+                continue;
+            }
             s.begun = None;
             s.abandon()?;
         }
@@ -1543,7 +2564,7 @@ impl Snails {
                 .zip(&bytes)
                 .map(|((r, holds), b)| Written {
                     holds: holds.clone(),
-                    generation: r.generation,
+                    turn: r.turn,
                     crc: u32::from_le_bytes(b[b.len() - 4..].try_into().unwrap()),
                 })
                 .collect(),
@@ -1552,7 +2573,7 @@ impl Snails {
         let w = writers[d].as_mut().unwrap();
         let mut root = self.snails[d].commit_pages(w, &landed)?;
         let parent = self.snails[d].reader.root_copy();
-        let at = root.generation;
+        let at = root.turn;
         let decision = w.prepare(&mut root)?;
         // Each other snail's root, first as a pending copy beside its root.
         for (k, &i) in written[1..].iter().enumerate() {
@@ -1635,13 +2656,13 @@ pub(super) fn carried_root(
     let (decider, decided) = decided;
     for d in &decided.decided {
         for (k, w) in d.roots.iter().enumerate() {
-            if w.generation != at + 1 || holds(&w.holds) != Some(holder) {
+            if w.turn != at + 1 || holds(&w.holds) != Some(holder) {
                 continue;
             }
             let bytes = decode_carried(&snails[decider].reader.read_extent(d.carried)?)?;
             let mut page = bytes.get(k).cloned().unwrap_or_default();
             page.resize(PAGE, 0);
-            let root = Root::decode(&page).filter(|r| r.generation == w.generation);
+            let root = Root::decode(&page).filter(|r| r.turn == w.turn);
             return match root {
                 Some(r) if r.crc()? == w.crc => Ok(Some(r)),
                 _ => Err(Error::new(format!(
@@ -1653,6 +2674,255 @@ pub(super) fn carried_root(
         }
     }
     Ok(None)
+}
+
+/// A write to a table one of whose foreign keys references a table of another snail, where the
+/// round does not hold that snail: refused by name, never left unchecked.
+pub(super) fn crossing_unheld(catalog: &Catalog, st: &Statement) -> Option<Error> {
+    let table = match st.written() {
+        Statement::Insert { table, .. }
+        | Statement::Update { table, .. }
+        | Statement::Set { table, .. } => *table,
+        _ => return None,
+    };
+    let t = catalog.tables.get(table)?;
+    let x = t.crossing.iter().find(|x| {
+        let schema = crate::path::parts(&crate::path::keyed(&x.parent)).0.to_string();
+        !crate::ddl::is_beside(&schema)
+    })?;
+    Some(Error::new(format!(
+        "a write to {} is refused: its foreign key {} references {}, of a snail this round does not \
+         hold",
+        t.name, x.name, x.parent
+    )))
+}
+
+/// Each view and function a snail made beside others, standing in where its snail is read alone,
+/// read over the round's every snail: taken where what it names is all here.
+fn made_beside(catalog: &mut Catalog) {
+    let whole = catalog.clone();
+    for v in catalog.views.iter_mut().filter(|v| v.elsewhere.is_some()) {
+        let read = super::image::parse_sql(&v.query).ok().and_then(|mut s| s.pop());
+        if let Some(sqlparser::ast::Statement::Query(q)) = read {
+            if super::view_columns(&whole, &crate::grammar::query(&q)).is_ok() {
+                v.elsewhere = None;
+            }
+        }
+    }
+    let relations = super::own::relations_of(&whole);
+    let functions: Vec<_> = whole.functions.iter().filter(|f| f.elsewhere.is_none()).cloned().collect();
+    for f in catalog.functions.iter_mut().filter(|f| f.elsewhere.is_some()) {
+        let mut taken = f.clone();
+        taken.elsewhere = None;
+        let typed = super::own::body_type(&functions, &taken, whole.release, &relations, || {
+            whole.clone()
+        });
+        if typed.is_ok() {
+            f.elsewhere = None;
+        }
+    }
+}
+
+/// Each snail's own catalog marks the others' schemas standing, as the round's catalog does, so
+/// that a statement one snail runs alone finds them standing as one database holding them would.
+fn marked_beside(snails: &mut [Snail]) {
+    let schemas: Vec<String> = snails.iter().map(|s| s.catalog.schema()).collect();
+    for (i, s) in snails.iter_mut().enumerate() {
+        s.catalog.beside = (0..schemas.len())
+            .filter(|&j| j != i)
+            .map(|j| schemas[j].clone())
+            .collect();
+    }
+}
+
+/// Each foreign key a snail holds on another snail's table, where the round holds both, among the
+/// table's foreign keys as one on the file's own: the parent's key it references found as its
+/// snail made it, the primary key where it names no columns, else the first unique key on them.
+/// The catalog answers it so; its check stays the round's (`crossings_checked`).
+fn crossings_joined(catalog: &mut Catalog) {
+    use crate::catalog::{Action, ForeignKey};
+    let mut joined = Vec::new();
+    for (ci, child) in catalog.tables.iter().enumerate() {
+        for x in &child.crossing {
+            let Some(parent) = catalog.table(&crate::path::keyed(&x.parent)) else {
+                continue;
+            };
+            let wanted: Option<Vec<usize>> = match &x.parent_columns {
+                Some(names) => names
+                    .iter()
+                    .map(|n| parent.columns.iter().position(|c| c.name == *n))
+                    .collect(),
+                None => None,
+            };
+            let key = parent.orders.iter().find(|o| {
+                let on: Vec<usize> = o.levels.iter().map(|l| l.column()).collect();
+                let unique = o.predicate.is_none() && o.exclusion.is_none();
+                match &wanted {
+                    None => o.constraint.as_ref().is_some_and(|k| k.primary),
+                    Some(w) => {
+                        let (mut a, mut b) = (on.clone(), w.clone());
+                        a.sort_unstable();
+                        b.sort_unstable();
+                        unique && o.unique && a == b
+                    }
+                }
+            });
+            let Some(key) = key else {
+                continue;
+            };
+            let parent_columns = wanted.unwrap_or_else(|| key.levels.iter().map(|l| l.column()).collect());
+            joined.push((
+                ci,
+                ForeignKey {
+                    name: x.name.clone(),
+                    columns: x.columns.clone(),
+                    parent: parent.name.clone(),
+                    parent_columns,
+                    key: key.name.clone(),
+                    full: x.full,
+                    on_delete: Action::NoAction,
+                    on_update: Action::NoAction,
+                    deferrable: false,
+                    deferred: false,
+                    enforced: true,
+                    valid: true,
+                    period: false,
+                },
+            ));
+        }
+    }
+    for (ci, k) in joined {
+        catalog.tables[ci].foreign_keys.push(k);
+    }
+}
+
+/// Whether a column holds OIDs the session shows otherwise than the file keeps them: a reg* column,
+/// or `tableoid`.
+fn moves_oids(table: &crate::catalog::Table, column: usize) -> bool {
+    column == crate::catalog::TABLEOID
+        || table
+            .columns
+            .get(column)
+            .is_some_and(|c| matches!(c.ty, crate::catalog::ColumnType::Reg(..)))
+}
+
+/// The key of an OID the session shows, as the file of the snail given `range` keeps it: a key
+/// past every OID's as it is; one among the ranges before it, which no value of the file shows, the
+/// first of the file's own past it where it bounds from below, the last before it from above.
+fn kept_key(k: i128, range: u32, low: bool) -> i128 {
+    let key = |oid: u32| i128::from(crate::scalars::unsigned_key(u64::from(oid), 32));
+    if k < key(0) || k > key(u32::MAX) {
+        return k;
+    }
+    let oid = crate::scalars::unsigned_of(k as i64, 32) as u32;
+    match crate::oids::kept_number(oid, range) {
+        Some(o) => key(o),
+        None if low => key(crate::oids::FIRST),
+        None => key(crate::oids::FIRST) - 1,
+    }
+}
+
+/// A question on tables of the snails a session holds, as each snail's file keeps their OIDs: each
+/// condition on a reg* column held to the numbers the file of the side's snail keeps. `range` gives
+/// each side's snail's range.
+pub(super) fn kept_conditions(
+    q: &mut question::Question,
+    tables: &[&crate::catalog::Table],
+    range: &dyn Fn(usize) -> u32,
+) {
+    for (side, s) in q.sides.iter_mut().enumerate() {
+        let r = range(side);
+        if r == 0 {
+            continue;
+        }
+        for c in &mut s.conds {
+            let crate::catalog::Shape::Column(col) = c.shape else {
+                continue;
+            };
+            if !moves_oids(tables[side], col) {
+                continue;
+            }
+            c.kept = question::Interval {
+                lo: kept_key(c.kept.lo, r, true),
+                hi: kept_key(c.kept.hi, r, false),
+            };
+            c.except = c
+                .except
+                .iter()
+                .filter(|&&k| kept_key(k, r, true) <= kept_key(k, r, false))
+                .map(|&k| kept_key(k, r, true))
+                .collect();
+            for g in &mut c.gaps {
+                *g = question::Interval {
+                    lo: kept_key(g.lo, r, true),
+                    hi: kept_key(g.hi, r, false),
+                };
+            }
+        }
+    }
+}
+
+/// Rows read from the snails a session holds, as the session shows their OIDs: each answer column
+/// of a reg* column or `tableoid` moved into the range of its side's snail.
+pub(super) fn shown_rows(
+    rows: &mut [Vec<super::pipeline::Value>],
+    q: &question::Question,
+    tables: &[&crate::catalog::Table],
+    range: &dyn Fn(usize) -> u32,
+) {
+    use question::{Item, Select};
+    let columns: Vec<Option<question::Col>> = match &q.select {
+        Select::Rows(keys) => keys.iter().map(|(_, k)| Some(k.col())).collect(),
+        Select::Groups { items, .. } => items
+            .iter()
+            .map(|(_, i)| match i {
+                Item::Key(k) => Some(k.col()),
+                Item::Least(c) | Item::Greatest(c) => Some(*c),
+                _ => None,
+            })
+            .collect(),
+    };
+    let moved: Vec<(usize, u32)> = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, col)| {
+            let col = (*col)?;
+            let r = range(col.side);
+            (r != 0 && moves_oids(tables[col.side], col.column)).then_some((i, r))
+        })
+        .collect();
+    if moved.is_empty() {
+        return;
+    }
+    for row in rows {
+        for &(i, r) in &moved {
+            if let Some(super::pipeline::Value::Scalar(_, k)) = row.get_mut(i) {
+                let oid = crate::scalars::unsigned_of(*k, 32) as u32;
+                *k = crate::scalars::unsigned_key(u64::from(crate::oids::shown(oid, r)), 32);
+            }
+        }
+    }
+}
+
+/// An answer one snail made alone, as its session shows its OIDs: each reg* column's values in the
+/// range given that snail.
+fn shown_answer(batch: RecordBatch, range: u32) -> Result<RecordBatch> {
+    use arrow::array::{Array, UInt32Array};
+    if range == 0 {
+        return Ok(batch);
+    }
+    let mut columns = batch.columns().to_vec();
+    for (i, f) in batch.schema().fields().iter().enumerate() {
+        if !matches!(crate::scalars::field_scalar(f), Some(crate::catalog::ColumnType::Reg(..))) {
+            continue;
+        }
+        let Some(a) = columns[i].as_any().downcast_ref::<UInt32Array>() else {
+            continue;
+        };
+        let moved: UInt32Array = a.iter().map(|v| v.map(|o| crate::oids::shown(o, range))).collect();
+        columns[i] = std::sync::Arc::new(moved);
+    }
+    RecordBatch::try_new(batch.schema(), columns).map_err(|e| Error::new(e.to_string()))
 }
 
 /// SET CONSTRAINTS of the names given, each part of each quoted, deferred or immediate.
@@ -1668,6 +2938,508 @@ fn set_constraints(names: &[String], deferred: bool) -> String {
         .collect();
     let mode = if deferred { "DEFERRED" } else { "IMMEDIATE" };
     format!("SET CONSTRAINTS {} {mode}", quoted.join(", "))
+}
+
+
+impl Snails {
+    /// Where the session's TEMP snail stands among them, where its first CREATE TEMP made one.
+    fn temp_at(&self) -> Option<usize> {
+        self.temp.as_ref().map(|_| self.snails.len() - 1)
+    }
+
+    /// The session's TEMP schema held while a statement runs, where it has one.
+    fn temp_held(&self) -> crate::path::Temp {
+        crate::path::temp_held(self.temp.as_ref().map(|t| t.schema.as_str()))
+    }
+
+    /// One snail opened alone as a session across snails, which its TEMP snail joins.
+    fn of_one(snail: Snail, path: &Path, writing: bool) -> Snails {
+        let catalog = snail.catalog.clone();
+        let at = (0..catalog.tables.len()).map(|t| (0, t)).collect();
+        Snails {
+            snails: vec![snail],
+            paths: vec![path.to_path_buf()],
+            catalog,
+            at,
+            ranges: vec![0],
+            begun: false,
+            aborted: false,
+            written: Vec::new(),
+            savepoints: Vec::new(),
+            session: Default::default(),
+            stop: None,
+            between: None,
+            writing,
+            functions: Default::default(),
+            temp: None,
+        }
+    }
+
+    /// The session's TEMP snail made and joined to them, the last of them: its rounds in the room
+    /// theirs share, its session's settings and handed functions theirs; in a transaction begun,
+    /// begun with it, at each savepoint the transaction holds.
+    fn temp_made(&mut self) -> Result<()> {
+        let (temp, snail, _) = super::temp::made(self.snails[0].release())?;
+        self.temp_joined(temp, snail)
+    }
+
+    fn temp_joined(&mut self, temp: super::temp::Temp, mut snail: Snail) -> Result<()> {
+        let _temp = crate::path::temp_held(Some(&temp.schema));
+        let first = &self.snails[0];
+        snail.reader.hold_rounds_in(first.reader.room());
+        snail.session.settings = first.session.settings.clone();
+        snail.functions = self.functions.clone();
+        snail.clock = first.clock;
+        if self.begun {
+            let mut modes = first.levels.chained();
+            modes.read_only = Some(false);
+            snail.execute(&super::statement::begin_text(modes))?;
+            snail.clock.0 = first.clock.0;
+            for (name, ..) in &self.savepoints {
+                snail.execute(&format!("SAVEPOINT \"{}\"", name.replace('"', "\"\"")))?;
+            }
+        }
+        self.paths.push(std::path::PathBuf::from(format!(
+            "the session's TEMP file of {}",
+            temp.schema
+        )));
+        self.ranges.push(crate::oids::TOP);
+        self.snails.push(snail);
+        self.temp = Some(temp);
+        self.merged_again()
+    }
+
+    /// Each TEMP table's ON COMMIT, as its transaction commits: DELETE ROWS empties it and DROP drops
+    /// it, with what depends on it, quietly; only where the transaction wrote the TEMP snail.
+    fn on_commit(&mut self) -> Result<()> {
+        let (Some(t), Some(temp)) = (self.temp_at(), self.temp.as_ref()) else {
+            return Ok(());
+        };
+        let held = &self.snails[t].catalog;
+        let actions: Vec<(String, super::temp::OnCommit)> = temp
+            .on_commit
+            .iter()
+            .filter(|(k, _)| held.tables.iter().any(|x| x.declared() && x.name == **k))
+            .map(|(k, a)| (k.clone(), *a))
+            .collect();
+        for (key, action) in actions {
+            let name = crate::path::spelled(&key);
+            let sql = match action {
+                super::temp::OnCommit::DeleteRows => format!("TRUNCATE {name}"),
+                super::temp::OnCommit::Drop => format!("DROP TABLE {name} CASCADE"),
+            };
+            self.snails[t].execute(&sql)?;
+        }
+        if actions_dropped(&self.temp) {
+            self.merged_again()?;
+        }
+        Ok(())
+    }
+}
+
+
+impl Snails {
+    /// A statement as `execute` runs it, its parameters, `$1` and on, written into its text as
+    /// quoted literals: a session opened alone and run across its TEMP snail.
+    pub(super) fn execute_given(&mut self, sql: &str, params: &[Option<String>]) -> Result<Done> {
+        match params.is_empty() {
+            true => self.execute(sql),
+            false => {
+                let text = super::statement::with_params(sql, params)?;
+                self.execute(&text)
+            }
+        }
+    }
+
+    /// Whether a statement writes the session's TEMP snail alone: one making a TEMP object, a write
+    /// of a TEMP table's rows, or a declaration on the TEMP snail's objects.
+    fn temp_alone(&self, sql: &str) -> bool {
+        let Some(t) = self.temp_at() else {
+            return false;
+        };
+        let into = super::temp::selected_into(sql);
+        let text = into.as_deref().unwrap_or(sql);
+        let schema = &self.temp.as_ref().expect("a TEMP snail").schema;
+        if matches!(super::temp::declared(text, schema), Ok(Some(_))) {
+            return true;
+        }
+        if matches!(super::temp::discarded(sql), Some(Ok(super::temp::Discard::Temp))) {
+            return true;
+        }
+        if crate::ddl::declares(sql).is_some() {
+            return self.declared_on(sql).is_ok_and(|i| i == t);
+        }
+        match statement::parse(&self.catalog, sql) {
+            Ok(st) => match st.written() {
+                Statement::Insert { table, .. }
+                | Statement::Update { table, .. }
+                | Statement::Delete { table, .. }
+                | Statement::Set { table, .. } => self.at[*table].0 == t,
+                Statement::Truncate { tables, .. } => tables.iter().all(|&x| self.at[x].0 == t),
+                Statement::Writes { .. } => self.snails_named(sql).is_ok_and(|n| n == [t]),
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// One statement on the `i`th snail alone with every other lent it, so that the questions it
+    /// asks read their tables beside its own: the session's prepared statements lent it too; in a
+    /// transaction, one that fails fails the transaction on every snail.
+    fn run_lent(&mut self, i: usize, sql: &str) -> Result<Done> {
+        let mut others = std::mem::take(&mut self.snails);
+        let mut me = others.remove(i);
+        me.lent = Some(Box::new(super::Lent {
+            others,
+            place: i,
+            at: self.at.clone(),
+            catalog: self.catalog.clone(),
+            ranges: self.ranges.clone(),
+        }));
+        let own = std::mem::replace(&mut me.session.prepared, self.session.prepared.clone());
+        let done = me.execute(sql);
+        me.session.prepared = own;
+        let lent = me.lent.take().expect("the snails it was lent");
+        let mut snails = lent.others;
+        snails.insert(i, me);
+        self.snails = snails;
+        if done.is_err() && self.begun {
+            self.failed()?;
+        }
+        done
+    }
+
+    /// A TEMP relation made on the TEMP snail: a table its question makes read beside every other
+    /// snail, any other declared there as a declaration across them is; its ON COMMIT kept for its
+    /// transaction's end, and what PostgreSQL warns of first.
+    fn temp_declared(&mut self, d: super::temp::Declared) -> Result<Done> {
+        let t = self.temp_at().expect("a TEMP snail");
+        let begun = self.begun;
+        if self.snails[0].levels.read_only(begun) {
+            if begun {
+                self.failed()?;
+            }
+            let what = crate::ddl::declares(&d.text).unwrap_or("CREATE TABLE");
+            return Err(Error::coded(
+                "25006",
+                format!("cannot execute {what} in a read-only transaction"),
+            ));
+        }
+        let made = super::made::read(&d.text)?.is_some();
+        let mut done = match made {
+            true => {
+                self.one_snapshot()?;
+                let done = self.run_lent(t, &d.text)?;
+                if self.begun && !self.written.contains(&t) {
+                    self.written.push(t);
+                }
+                self.merged_again()?;
+                done
+            }
+            false => self.declare_across(&d.text)?,
+        };
+        let skipped = done.notices.iter().any(|n| n.ends_with("already exists, skipping"));
+        if let (Some(temp), false) = (self.temp.as_mut(), skipped) {
+            match d.on_commit {
+                Some(a) => temp.on_commit.insert(d.key, a),
+                None => temp.on_commit.remove(&d.key),
+            };
+        }
+        done.notices.splice(0..0, d.notices);
+        Ok(done)
+    }
+
+    /// DISCARD: TEMP drops every object of the session's TEMP snail, in its transaction; SEQUENCES
+    /// forgets what each snail's sequences handed the session; PLANS has none to forget; ALL, outside
+    /// a transaction, closes every cursor, resets every setting, deallocates every prepared
+    /// statement, and does SEQUENCES' and TEMP's work.
+    fn discarded(&mut self, d: Result<super::temp::Discard>) -> Result<Done> {
+        use super::temp::Discard;
+        let d = d?;
+        if d == Discard::All && self.begun {
+            return Err(Error::coded(
+                "25001",
+                "DISCARD ALL cannot run inside a transaction block",
+            ));
+        }
+        if matches!(d, Discard::All) {
+            super::cursor::close(&mut self.session.cursors, None)?;
+            super::prepared::deallocate(std::rc::Rc::make_mut(&mut self.session.prepared), None)?;
+            for s in &mut self.snails {
+                s.session.settings.reset_all(false);
+                s.levels.reset_session();
+            }
+        }
+        if matches!(d, Discard::All | Discard::Sequences) {
+            for s in &mut self.snails {
+                s.sequences_discarded();
+            }
+        }
+        if matches!(d, Discard::All | Discard::Temp) {
+            if let Some(t) = self.temp_at() {
+                for drop in super::temp::dropped_all(&self.snails[t].catalog) {
+                    self.run(t, &drop)?;
+                }
+                if let Some(temp) = self.temp.as_mut() {
+                    temp.on_commit.clear();
+                }
+                if self.begun && !self.written.contains(&t) {
+                    self.written.push(t);
+                }
+                self.merged_again()?;
+            }
+        }
+        Ok(Done {
+            statement: d.tag(),
+            ..Default::default()
+        })
+    }
+}
+
+
+impl Snails {
+    /// Whether a relation or a sequence a name finds along the session's path lies in its TEMP
+    /// snail.
+    fn names_temp(&self, name: &str) -> bool {
+        if self.temp.is_none() {
+            return false;
+        }
+        let temp = |k: &str| crate::path::is_temp(crate::path::parts(k).0);
+        if let Some(p) = self.catalog.table_place(name) {
+            return temp(&self.catalog.tables[p].name);
+        }
+        if let Some(s) = self.catalog.sequence_named(name) {
+            return temp(&s.name);
+        }
+        crate::path::found(
+            name,
+            |s| self.catalog.schema_stands(s),
+            |k| self.catalog.views.iter().any(|v| v.name == k),
+            |_| false,
+        )
+        .and_then(crate::path::Found::own)
+        .is_some_and(|k| temp(&k))
+    }
+
+    /// Whether a CREATE MATERIALIZED VIEW's question names a TEMP relation, which PostgreSQL
+    /// refuses.
+    fn materialized_over_temp(&self, sql: &str) -> bool {
+        let head: String = sql.trim_start().chars().take(6).collect();
+        if !head.eq_ignore_ascii_case("create") {
+            return false;
+        }
+        let Ok(parsed) = super::image::parse_sql(sql) else {
+            return false;
+        };
+        let [sqlparser::ast::Statement::CreateView(v)] = parsed.as_slice() else {
+            return false;
+        };
+        let mut temp = false;
+        let _ = sqlparser::ast::visit_relations(&v.query, |n| {
+            temp |= self.names_temp(&crate::catalog::object_name(n));
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        v.materialized && temp
+    }
+
+    /// A CREATE VIEW naming a TEMP relation, not itself TEMP, written as the CREATE TEMP VIEW
+    /// PostgreSQL makes of it, and the NOTICE it gives.
+    fn view_made_temp(&self, sql: &str) -> Option<(String, String)> {
+        let head: String = sql.trim_start().chars().take(6).collect();
+        if !head.eq_ignore_ascii_case("create") {
+            return None;
+        }
+        let parsed = super::image::parse_sql(sql).ok()?;
+        let [sqlparser::ast::Statement::CreateView(v)] = parsed.as_slice() else {
+            return None;
+        };
+        if v.temporary || v.materialized {
+            return None;
+        }
+        let mut temp = false;
+        let _ = sqlparser::ast::visit_relations(&v.query, |n| {
+            temp |= self.names_temp(&crate::catalog::object_name(n));
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        if !temp {
+            return None;
+        }
+        let tokens = super::statement::spans(sql).ok()?;
+        let at = tokens.iter().find(|(t, _, _)| {
+            matches!(t, sqlparser::tokenizer::Token::Word(w) if w.quote_style.is_none()
+                && (w.value.eq_ignore_ascii_case("view") || w.value.eq_ignore_ascii_case("recursive")))
+        })?;
+        let name = crate::catalog::object_name(&v.name);
+        let last = name.rsplit('.').next().unwrap_or(&name).to_string();
+        Some((
+            format!("{}TEMP {}", &sql[..at.1], &sql[at.1..]),
+            format!("NOTICE:  view \"{last}\" will be a temporary view"),
+        ))
+    }
+
+    /// A foreign key between a TEMP table and another snail's table refused as PostgreSQL refuses
+    /// one: `on_temp` where the table it is declared on is TEMP.
+    fn references_refused(&self, sql: &str, on_temp: bool) -> Result<()> {
+        use sqlparser::tokenizer::Token;
+        let Ok(tokens) = super::statement::spans(sql) else {
+            return Ok(());
+        };
+        let w: Vec<&Token> = tokens
+            .iter()
+            .map(|(t, _, _)| t)
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .collect();
+        let word = |t: Option<&&Token>| match t {
+            Some(Token::Word(x)) => Some(match x.quote_style {
+                Some(_) => x.value.clone(),
+                None => x.value.to_lowercase(),
+            }),
+            _ => None,
+        };
+        for k in 0..w.len() {
+            let Some(Token::Word(x)) = w.get(k) else {
+                continue;
+            };
+            if x.quote_style.is_some() || !x.value.eq_ignore_ascii_case("references") {
+                continue;
+            }
+            let Some(first) = word(w.get(k + 1)) else {
+                continue;
+            };
+            let name = match (w.get(k + 2), word(w.get(k + 3))) {
+                (Some(Token::Period), Some(second)) => format!("{first}.{second}"),
+                _ => first,
+            };
+            if self.catalog.table_place(&name).is_none() || self.names_temp(&name) == on_temp {
+                continue;
+            }
+            return Err(Error::coded(
+                "42P16",
+                match on_temp {
+                    true => "constraints on temporary tables may reference only temporary tables",
+                    false => "constraints on permanent tables may reference only permanent tables",
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// A declaration on a snail's own file naming a TEMP object refused by name: a sequence a
+    /// DEFAULT or a CHECK draws by its name, or a relation a function's body in SQL's own words
+    /// reads. The file would have to record which session's object it names.
+    fn temp_named_refused(&self, sql: &str) -> Result<()> {
+        let (kind, object) = match sqlparser::tokenizer::Tokenizer::new(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            sql,
+        )
+        .tokenize()
+        {
+            Ok(tokens) => crate::ddl::head(&tokens),
+            Err(_) => return Ok(()),
+        };
+        use sqlparser::tokenizer::Token;
+        let mut named: Vec<String> = Vec::new();
+        // A sequence a literal names where it is drawn, or cast to regclass.
+        if let Ok(tokens) = super::statement::spans(sql) {
+            let w: Vec<&Token> = tokens
+                .iter()
+                .map(|(t, _, _)| t)
+                .filter(|t| !matches!(t, Token::Whitespace(_)))
+                .collect();
+            let word = |t: Option<&&Token>, k: &[&str]| {
+                matches!(t, Some(Token::Word(x)) if k.iter().any(|k| x.value.eq_ignore_ascii_case(k)))
+            };
+            for (k, t) in w.iter().enumerate() {
+                let Token::SingleQuotedString(s) = t else {
+                    continue;
+                };
+                let drawn = k >= 2
+                    && matches!(w[k - 1], Token::LParen)
+                    && word(w.get(k - 2), &["nextval", "currval", "setval"]);
+                let cast = matches!(w.get(k + 1), Some(Token::DoubleColon))
+                    && word(w.get(k + 2), &["regclass"]);
+                if drawn || cast {
+                    named.push(s.clone());
+                }
+            }
+        }
+        if kind.ends_with("FUNCTION") || kind.ends_with("PROCEDURE") {
+            let bodies: Vec<String> = match crate::ddl::atomic_parts(sql) {
+                Some((_, body)) => body,
+                None => vec![sql.to_string()],
+            };
+            for b in bodies {
+                if let Ok(parsed) = super::image::parse_sql(&b) {
+                    let _ = sqlparser::ast::visit_relations(&parsed, |n| {
+                        named.push(crate::catalog::object_name(n));
+                        std::ops::ControlFlow::<()>::Continue(())
+                    });
+                }
+            }
+        }
+        match named.into_iter().find(|n| self.names_temp(n)) {
+            Some(n) => Err(Error::new(format!(
+                "{kind} {object} is refused: it names {n}, a TEMP object of the session's, and a \
+                 snail's file cannot record which session's object it names"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether a TEMP table's ON COMMIT may have dropped one.
+fn actions_dropped(temp: &Option<super::temp::Temp>) -> bool {
+    temp.as_ref()
+        .is_some_and(|t| t.on_commit.values().any(|a| *a == super::temp::OnCommit::Drop))
+}
+
+impl Snail {
+    /// `f` on the session's snails: this one, opened alone, and its TEMP snail, made first where it
+    /// has none. Between statements this snail holds itself; while `f` runs it stands among them,
+    /// and the TEMP file opened again to read stands in its place.
+    pub(super) fn across_temp<R>(&mut self, f: impl FnOnce(&mut Snails) -> Result<R>) -> Result<R> {
+        if self.across.is_none() {
+            let (temp, snail, stand_in) = super::temp::made(self.release())?;
+            let path = self.reader.path().to_path_buf();
+            let writing = self.writer.is_some();
+            let me = std::mem::replace(self, stand_in);
+            let mut across = Snails::of_one(me, &path, writing);
+            across.functions = across.snails[0].functions.clone();
+            // The session's prepared statements and cursors are theirs from now on.
+            let own = &mut across.snails[0];
+            across.session.prepared = std::mem::take(&mut own.session.prepared);
+            across.session.cursors = std::mem::take(&mut own.session.cursors);
+            across.session.cursor_count = own.session.cursor_count;
+            across.begun = own.begun.is_some();
+            across.aborted = own.aborted;
+            across.savepoints = own
+                .savepoints
+                .iter()
+                .map(|s| (s.name.clone(), vec![0], Vec::new()))
+                .collect();
+            if let Err(e) = across.temp_joined(temp, snail) {
+                std::mem::swap(self, &mut across.snails[0]);
+                return Err(e);
+            }
+            std::mem::swap(self, &mut across.snails[0]);
+            self.across = Some(Box::new(across));
+        }
+        let mut across = self.across.take().expect("a session across its TEMP snail");
+        std::mem::swap(self, &mut across.snails[0]);
+        let r = f(&mut across);
+        std::mem::swap(self, &mut across.snails[0]);
+        self.across = Some(across);
+        r
+    }
+
+    /// The session's catalog where it holds a TEMP snail beside this one: every object of both,
+    /// numbered as it shows them.
+    pub(super) fn session_oids(&self) -> std::sync::Arc<crate::oids::Oids> {
+        match &self.across {
+            Some(a) => a.catalog.oids.clone(),
+            None => self.catalog.oids.clone(),
+        }
+    }
 }
 
 impl Snail {
@@ -1702,6 +3474,11 @@ impl super::explain::Runs for Snails {
                 "a question over several snails' tables is priced only as it runs",
             )),
         }
+    }
+    fn columns_of(&self, table: &str) -> Option<Vec<String>> {
+        self.snails
+            .iter()
+            .find_map(|s| super::explain::stored_columns(&s.catalog, table))
     }
 }
 

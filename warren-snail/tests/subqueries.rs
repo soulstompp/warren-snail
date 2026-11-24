@@ -456,21 +456,67 @@ fn a_subquery_s_refusals_are_postgresql_s() {
 }
 
 #[test]
+fn an_array_of_a_subquery_holds_its_rows_in_the_order_they_come() {
+    let path = snail("array");
+    for (q, expected) in [
+        ("SELECT ARRAY(SELECT id FROM a.t ORDER BY id DESC)", &["{4,3,2,1}"][..]),
+        (
+            "SELECT id, ARRAY(SELECT w FROM a.u WHERE t_id = t.id ORDER BY id) FROM a.t t ORDER BY id",
+            &["1|{5,NULL}", "2|{}", "3|{7}", "4|{}"][..],
+        ),
+        ("SELECT ARRAY(SELECT s FROM a.u ORDER BY id)", &["{x,y,NULL,x}"][..]),
+        // An array's rows each one dimension more.
+        ("SELECT ARRAY(SELECT ARRAY[id, v] FROM a.t ORDER BY id)", &["{{1,10},{2,NULL},{3,30},{4,5}}"][..]),
+        ("SELECT ARRAY(SELECT 1 WHERE false)", &["{}"][..]),
+        ("SELECT id FROM a.t WHERE id = ANY (ARRAY(SELECT t_id FROM a.u)) ORDER BY id", &["1", "3"][..]),
+        ("SELECT array_length(ARRAY(SELECT id FROM a.u), 1)", &["4"][..]),
+        ("SELECT pg_typeof(ARRAY(SELECT s FROM a.u))", &["text[]"][..]),
+        (
+            "SELECT id FROM a.t t WHERE cardinality(ARRAY(SELECT id FROM a.u WHERE t_id = t.id)) > 1",
+            &["1"][..],
+        ),
+        (
+            "SELECT g, ARRAY(SELECT id FROM a.t x WHERE x.g = t.g ORDER BY id) FROM a.t t GROUP BY g ORDER BY g",
+            &["1|{1,2}", "2|{3,4}"][..],
+        ),
+        ("SELECT ARRAY(SELECT v FROM a.t ORDER BY id)::text", &["{10,NULL,30,5}"][..]),
+        ("SELECT ARRAY(SELECT id FROM a.t ORDER BY id) = ARRAY[1, 2, 3, 4]", &["t"][..]),
+        ("SELECT ARRAY(SELECT x FROM (VALUES (2), (1)) v(x))", &["{2,1}"][..]),
+    ] {
+        let mut s = fresh(&path);
+        let (b, _) = s.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let got: Vec<String> = s
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        assert_eq!(got, expected, "{q}");
+    }
+    assert_eq!(
+        refused(&path, "SELECT ARRAY(SELECT id, v FROM a.t)"),
+        "subquery must return only one column"
+    );
+}
+
+#[test]
 fn several_snails_subqueries_read_each_table_from_its_own() {
     let main = tmp("subqueries-several-t.snail");
     let other = tmp("subqueries-several-u.snail");
     let (t, u) = tables();
     write(&main, &Catalog::parse(&format!("CREATE SCHEMA a; {T}")).unwrap(), &[("a.t".into(), t)]).unwrap();
-    write(&other, &Catalog::parse(&format!("CREATE SCHEMA a; {U}")).unwrap(), &[("a.u".into(), u)]).unwrap();
+    // A snail is one schema: `u` lies in a snail of its own, `b`.
+    let u_ddl = format!("CREATE SCHEMA b; {}", U.replace("a.u", "b.u"));
+    write(&other, &Catalog::parse(&u_ddl).unwrap(), &[("b.u".into(), u)]).unwrap();
     let mut s = warren_snail::read::Snails::open(&[&main, &other]).unwrap();
     for (q, expected) in [
         (
-            "SELECT t.id FROM a.t t WHERE EXISTS (SELECT 1 FROM a.u u WHERE u.t_id = t.id) \
+            "SELECT t.id FROM a.t t WHERE EXISTS (SELECT 1 FROM b.u u WHERE u.t_id = t.id) \
              ORDER BY t.id",
             &["1", "3"][..],
         ),
         (
-            "SELECT t.id, (SELECT max(u.w) FROM a.u u WHERE u.t_id = t.id) AS m FROM a.t t \
+            "SELECT t.id, (SELECT max(u.w) FROM b.u u WHERE u.t_id = t.id) AS m FROM a.t t \
              ORDER BY 1",
             &["1,5", "2,-", "3,7", "4,-"],
         ),

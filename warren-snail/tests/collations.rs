@@ -504,7 +504,8 @@ fn a_join_on_text_under_a_library_collation_meets_and_compares_as_the_collation_
 #[cfg(feature = "standalone")]
 fn a_column_compared_under_another_collation_and_an_index_under_its_own_are_read() {
     let path = tmp("icu-collate-in-where.snail");
-    let ddl = "CREATE SCHEMA s; CREATE TABLE s.base (id integer NOT NULL, PRIMARY KEY (id));";
+    // A snail is one schema: `a`'s, whose objects the session makes.
+    let ddl = "CREATE SCHEMA a; CREATE TABLE a.base (id integer NOT NULL, PRIMARY KEY (id));";
     write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
     let mut w = Snail::open_writing(&path).unwrap();
     let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
@@ -525,7 +526,6 @@ fn a_column_compared_under_another_collation_and_an_index_under_its_own_are_read
             .collect()
     };
     for sql in [
-        "CREATE SCHEMA a",
         "CREATE COLLATION a.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
         "CREATE TABLE a.t (id integer NOT NULL, a text, e text COLLATE a.ci, PRIMARY KEY (id))",
         "CREATE INDEX t_e ON a.t (e COLLATE a.ci)",
@@ -573,4 +573,72 @@ fn a_column_compared_under_another_collation_and_an_index_under_its_own_are_read
         w.execute("UPDATE a.t SET a = 'x' WHERE e COLLATE \"C\" = 'ABC'").unwrap().rows,
         1
     );
+}
+
+/// The rows a session's question answers, each value as PostgreSQL's output function writes it,
+/// NULL empty, `|` between them.
+#[cfg(feature = "standalone")]
+fn printed(w: &mut Snail, st: &str) -> Vec<String> {
+    let b = w
+        .execute(st)
+        .unwrap_or_else(|e| panic!("{st}: {e}"))
+        .answer
+        .expect("an answer");
+    w.text_of(&b)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+        .collect()
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_collation_with_rules_compares_at_tertiary_and_its_row_and_refusals_are_postgresqls() {
+    let path = tmp("collation-rules.snail");
+    write(&path, &Catalog::parse("").unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for st in [
+        "CREATE COLLATION l1 (provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
+        "CREATE COLLATION l1r (provider = icu, locale = 'und-u-ks-level1', rules = '', deterministic = false)",
+        "CREATE COLLATION s1r (provider = icu, locale = 'und', rules = '[strength 1]', deterministic = false)",
+        "CREATE COLLATION s1x (provider = icu, locale = 'und', rules = '[strength 1] &a < b', deterministic = false)",
+        "CREATE COLLATION c2 (provider = libc, locale = 'C')",
+        "CREATE COLLATION i1 (provider = icu, locale = 'und')",
+    ] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    // Any rules compare at ICU's default strength, the locale's and the rules' own overridden.
+    assert_eq!(
+        printed(&mut w, "SELECT 'a' = 'A' COLLATE l1, 'a' = 'A' COLLATE l1r, 'a' = 'A' COLLATE s1r, 'a' = 'A' COLLATE s1x"),
+        ["t|f|f|f"]
+    );
+    assert_eq!(
+        printed(&mut w, "SELECT collname, collprovider, collencoding, collcollate, collctype, colllocale, collversion FROM pg_collation WHERE collname IN ('c2', 'i1') ORDER BY 1"),
+        ["c2|c|6|C|C||", "i1|i|-1|||und|153.121"]
+    );
+    for (st, code, words) in [
+        (
+            "CREATE COLLATION c1 (provider = libc, locale = 'C', rules = '&a < b')",
+            "42P17",
+            "ICU rules cannot be specified unless locale provider is ICU",
+        ),
+        (
+            "CREATE COLLATION c2 (provider = libc, locale = 'C')",
+            "42710",
+            "collation \"c2\" for encoding \"UTF8\" already exists",
+        ),
+        (
+            "CREATE COLLATION i1 (provider = icu, locale = 'und')",
+            "42710",
+            "collation \"i1\" already exists",
+        ),
+        (
+            "CREATE COLLATION bad (provider = icu, locale = 'und', rules = '&a < < <')",
+            "22023",
+            "could not open collator for locale \"und\" with rules \"&a < < <\": U_INVALID_FORMAT_ERROR",
+        ),
+    ] {
+        let e = w.execute(st).expect_err(st);
+        assert_eq!((e.sqlstate(), e.to_string().as_str()), (Some(code), words), "{st}");
+    }
 }

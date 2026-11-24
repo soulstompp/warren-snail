@@ -641,6 +641,87 @@ fn uncast_to<'e>(e: &'e Expr, name: &str) -> &'e Expr {
     }
 }
 
+/// A literal cast to a type of column `c`'s own kind, a minus sign before it or not, as the value
+/// the cast gives, written out as the literal the column's comparisons read alike: an integer as a
+/// number, a truth as one, a double precision beside a real as a number (compared as a double
+/// precision), any other as quoted text its input reads back. Its own kind: any integer beside an
+/// integer or a numeric, either float beside a float, a time type of any precision beside its own,
+/// else the column's own type. None where it is no such cast.
+fn cast_written(e: &Expr, table: &Table, c: usize) -> Result<Option<Expr>> {
+    use super::pipeline::{eval_on, Casings, Value as Held};
+    let ty = table.columns[c].ty;
+    let mut x = e;
+    let to = loop {
+        match x {
+            Expr::Nested(inner)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: inner,
+            } => x = inner,
+            Expr::Cast { data_type, .. } => break data_type,
+            _ => return Ok(None),
+        }
+    };
+    let instant = |t: ColumnType| {
+        matches!(
+            t,
+            ColumnType::Timestamptz | ColumnType::TimestamptzRounded(_)
+        )
+    };
+    let own = |to: ColumnType| match ty {
+        ColumnType::Int2 | ColumnType::Int4 | ColumnType::Int8 => to.is_integer(),
+        ColumnType::Numeric { .. } | ColumnType::NumericText(_) => to.is_integer(),
+        ColumnType::Float4 | ColumnType::Float8 => to.is_float(),
+        ColumnType::Boolean | ColumnType::Uuid => to == ty,
+        ty if instant(ty) => instant(to),
+        ColumnType::Date
+        | ColumnType::Time(_)
+        | ColumnType::Timetz(_)
+        | ColumnType::Timestamp(_) => same_kind(to, ty),
+        _ => false,
+    };
+    if !super::statement::is_literal(e) || !crate::catalog::held_type(to).is_ok_and(own) {
+        return Ok(None);
+    }
+    let quoted = |s: String| Expr::value(Value::SingleQuotedString(s));
+    // NaN and the infinities by the words a float's input reads.
+    let named = |d: f64| {
+        (!d.is_finite()).then(|| {
+            match d {
+                d if d.is_nan() => "NaN",
+                d if d > 0.0 => "Infinity",
+                _ => "-Infinity",
+            }
+            .to_string()
+        })
+    };
+    Ok(Some(
+        match eval_on(e, &[], &[], table.release, &Casings::under(table))? {
+            Held::Null => Expr::value(Value::Null),
+            Held::Int(v) => Expr::value(Value::Number(v.to_string(), false)),
+            Held::Bool(b) => Expr::value(Value::Boolean(b)),
+            Held::Uuid(k) => quoted(crate::scalars::uuid_text(k)),
+            Held::Scalar(t, v) if instant(t) => quoted(crate::times::timestamptz_out(v)),
+            Held::Scalar(t, v) if same_kind(t, ty) => quoted(crate::scalars::scalar_text(t, v)),
+            Held::Real(f) => quoted(named(f64::from(f)).unwrap_or_else(|| {
+                if ty == ColumnType::Float4 {
+                    f.to_string()
+                } else {
+                    f64::from(f).to_string()
+                }
+            })),
+            Held::Double(d) => match named(d) {
+                Some(s) => quoted(s),
+                None if ty == ColumnType::Float4 => {
+                    Expr::value(Value::Number(d.to_string(), false))
+                }
+                None => quoted(d.to_string()),
+            },
+            _ => return Ok(None),
+        },
+    ))
+}
+
 fn literal_i64(e: &Expr, s: Shape, table: &Table) -> Result<i64> {
     match s {
         Shape::MonthUtc(_) => number(e).ok_or_else(|| Error::new(format!("{e} is not a month"))),
@@ -916,39 +997,64 @@ fn both_texts(have: &mut TextCond, t: TextCond) {
     have.gaps.extend(t.gaps);
 }
 
-/// The values either of two ranges on one column keeps: the run from the lower's start to the
-/// further end, less the gap between them where they neither meet nor overlap. None where either
-/// keeps more than a run.
-fn either_conds(a: Cond, b: Cond) -> Option<Cond> {
-    if !a.is_range() || !b.is_range() {
-        return None;
+/// The runs of values a condition on one column keeps, in order, none meeting the next: those
+/// `kept` holds less its gaps and the values `except` names.
+fn runs(c: &Cond) -> Vec<Interval> {
+    let mut cut = c.gaps.clone();
+    cut.extend(c.except.iter().map(|&v| Interval::at(v)));
+    cut.sort_by_key(|g| g.lo);
+    let (mut out, mut from) = (Vec::new(), Some(c.kept.lo));
+    for g in cut {
+        let Some(f) = from else { break };
+        if g.lo > c.kept.hi {
+            break;
+        }
+        if g.hi < f {
+            continue;
+        }
+        if g.lo > f {
+            out.push(Interval { lo: f, hi: g.lo - 1 });
+        }
+        from = g.hi.checked_add(1);
     }
-    let empty = |c: &Cond| c.kept.lo > c.kept.hi;
-    if empty(&a) {
-        return Some(b);
+    if let Some(f) = from.filter(|&f| f <= c.kept.hi) {
+        out.push(Interval { lo: f, hi: c.kept.hi });
     }
-    if empty(&b) {
-        return Some(a);
+    out
+}
+
+/// The values either of two conditions on one column keeps, and its NULLs where either keeps
+/// them: the run from the least value either keeps to the greatest, less each gap between the runs
+/// they keep where those neither meet nor overlap.
+fn either_conds(a: Cond, b: Cond) -> Cond {
+    let mut each = runs(&a);
+    each.extend(runs(&b));
+    each.sort_by_key(|r| r.lo);
+    let mut joined: Vec<Interval> = Vec::new();
+    for r in each {
+        match joined.last_mut() {
+            Some(last) if last.hi.checked_add(1).is_none_or(|n| r.lo <= n) => {
+                last.hi = last.hi.max(r.hi)
+            }
+            _ => joined.push(r),
+        }
     }
-    let (a, b) = if a.kept.lo <= b.kept.lo {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let mut c = Cond::new(
-        a.shape,
-        Interval {
-            lo: a.kept.lo,
-            hi: a.kept.hi.max(b.kept.hi),
+    let kept = match (joined.first(), joined.last()) {
+        (Some(first), Some(last)) => Interval {
+            lo: first.lo,
+            hi: last.hi,
         },
-    );
-    if a.kept.hi.checked_add(1).is_some_and(|n| n < b.kept.lo) {
-        c.gaps.push(Interval {
-            lo: a.kept.hi + 1,
-            hi: b.kept.lo - 1,
-        });
-    }
-    Some(c)
+        _ => Interval { lo: 1, hi: 0 },
+    };
+    let mut c = Cond::new(a.shape, kept);
+    c.gaps = (joined.windows(2))
+        .map(|w| Interval {
+            lo: w[0].hi + 1,
+            hi: w[1].lo - 1,
+        })
+        .collect();
+    c.nulls = a.nulls || b.nulls;
+    c
 }
 
 /// Whether a lower bound keeps every value another keeps at its low end.
@@ -1131,7 +1237,7 @@ impl From<'_> {
         super::pipeline::columns_read(p, &mut read);
         let names = |q: &str| match &self.tables[side].1 {
             Some(a) => q == a,
-            None => q == t.name || Some(q) == t.name.rsplit('.').next(),
+            None => crate::path::names_key(q, &t.name),
         };
         let found = read.into_iter().find(|(q, n)| match q {
             Some(q) => names(q),
@@ -1439,7 +1545,7 @@ fn undeclared<'e>(e: &'e Expr, functions: &[crate::catalog::Function]) -> Option
     match e {
         Expr::Function(f) => {
             let name = object_name(&f.name);
-            if !functions.iter().any(|g| g.name == name) {
+            if crate::catalog::function_found(functions, &name).is_none() {
                 return Some(e);
             }
             match &f.args {
@@ -1459,14 +1565,107 @@ fn undeclared<'e>(e: &'e Expr, functions: &[crate::catalog::Function]) -> Option
     }
 }
 
+/// A FROM with each JOIN … USING written as the ON it means, where it means one alone: each
+/// column it names held by one table before it in its FROM item and by the table it joins, the two
+/// of one type, collation and domain. A merged column read by a bare name is then refused as
+/// ambiguous, as two tables hold it. Any other USING is refused, and a step reads it.
+fn using_as_on(
+    catalog: &Catalog,
+    from: &[sqlparser::ast::TableWithJoins],
+) -> Result<Vec<sqlparser::ast::TableWithJoins>> {
+    use sqlparser::ast::Ident;
+    let unread = || Error::new("JOIN … USING is read here only as the ON it means");
+    let mut out = from.to_vec();
+    for t in &mut out {
+        let mut before = vec![relation(catalog, &t.relation)?];
+        for j in &mut t.joins {
+            let right = relation(catalog, &j.relation)?;
+            let names = match &j.join_operator {
+                JoinOperator::Join(JoinConstraint::Using(n))
+                | JoinOperator::Inner(JoinConstraint::Using(n))
+                | JoinOperator::Left(JoinConstraint::Using(n))
+                | JoinOperator::LeftOuter(JoinConstraint::Using(n))
+                | JoinOperator::Right(JoinConstraint::Using(n))
+                | JoinOperator::RightOuter(JoinConstraint::Using(n))
+                | JoinOperator::FullOuter(JoinConstraint::Using(n)) => {
+                    n.iter().map(object_name).collect::<Vec<_>>()
+                }
+                _ => {
+                    before.push(right);
+                    continue;
+                }
+            };
+            let column = |(ti, _): &(usize, Option<String>), name: &str| {
+                catalog.tables[*ti].columns.iter().find(|c| c.name == name)
+            };
+            let qualifier = |(ti, alias): &(usize, Option<String>)| match alias {
+                Some(a) => a.clone(),
+                None => {
+                    let n = &catalog.tables[*ti].name;
+                    n.rsplit('.').next().unwrap_or(n).to_string()
+                }
+            };
+            let mut on: Option<Expr> = None;
+            for (k, name) in names.iter().enumerate() {
+                let lefts: Vec<_> = before
+                    .iter()
+                    .filter_map(|b| column(b, name).map(|c| (b, c)))
+                    .collect();
+                let ([(l, lc)], Some(rc)) = (lefts.as_slice(), column(&right, name)) else {
+                    return Err(unread());
+                };
+                let alike = lc.ty == rc.ty
+                    && lc.collation == rc.collation
+                    && lc.domain == rc.domain
+                    && lc.dims == rc.dims
+                    && lc.library.is_none()
+                    && rc.library.is_none();
+                if names[..k].contains(name) || !alike {
+                    return Err(unread());
+                }
+                let of = |side| {
+                    Expr::CompoundIdentifier(vec![
+                        Ident::with_quote('"', qualifier(side)),
+                        Ident::with_quote('"', name.clone()),
+                    ])
+                };
+                let eq = Expr::BinaryOp {
+                    left: Box::new(of(*l)),
+                    op: BinaryOperator::Eq,
+                    right: Box::new(of(&right)),
+                };
+                on = Some(match on {
+                    None => eq,
+                    Some(o) => Expr::BinaryOp {
+                        left: Box::new(o),
+                        op: BinaryOperator::And,
+                        right: Box::new(eq),
+                    },
+                });
+            }
+            let on = on.ok_or_else(unread)?;
+            match &mut j.join_operator {
+                JoinOperator::Join(c)
+                | JoinOperator::Inner(c)
+                | JoinOperator::Left(c)
+                | JoinOperator::LeftOuter(c)
+                | JoinOperator::Right(c)
+                | JoinOperator::RightOuter(c)
+                | JoinOperator::FullOuter(c) => *c = JoinConstraint::On(on),
+                _ => unreachable!("a USING"),
+            }
+            before.push(right);
+        }
+    }
+    Ok(out)
+}
+
 fn relation(catalog: &Catalog, t: &TableFactor) -> Result<(usize, Option<String>)> {
     match t {
         TableFactor::Table { name, alias, .. } => {
             let name = object_name(name);
             let ti = catalog
-                .tables
-                .iter()
-                .position(|t| t.name == name)
+                .table_place(&name)
                 .ok_or_else(|| Error::new(format!("relation \"{name}\" does not exist")))?;
             Ok((ti, alias.as_ref().map(|a| ident(&a.name))))
         }
@@ -1551,6 +1750,18 @@ pub(crate) fn unlocked_words(sql: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the question path's refusal is of a shape it does not read, which the pipeline reads a
+/// row at a time: none of PostgreSQL's own failures, alone or after the condition it names, which
+/// PostgreSQL raises before any row whatever the rows; nor a join on a geometric type's `=`, which
+/// compares areas, lengths or counts, and is refused by name.
+pub(super) fn handed_on(e: &Error) -> bool {
+    let words = e.to_string();
+    let named = words
+        .split_once(": ")
+        .is_some_and(|(_, rest)| Error::new(rest).sqlstate().is_some());
+    e.sqlstate().is_none() && !named && !words.contains(GEOMETRIC_JOIN)
+}
+
 pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
     let sql = &*super::spelled::scanned(sql, catalog.release)?;
     unlocked_words(sql)?;
@@ -1596,12 +1807,13 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
     }
     // Each table after the first, and how it is joined to those before it: its join, the conjuncts
     // of its ON, and the first table of its FROM item, before which its ON may read nothing.
-    let mut tables = Vec::new();
-    let mut steps: Vec<(Joining, Vec<&Expr>, usize)> = Vec::new();
     if s.from.is_empty() {
         return Err(Error::new("a question reads a table"));
     }
-    for t in &s.from {
+    let written = using_as_on(catalog, &s.from)?;
+    let mut tables = Vec::new();
+    let mut steps: Vec<(Joining, Vec<&Expr>, usize)> = Vec::new();
+    for t in &written {
         let start = tables.len();
         tables.push(relation(catalog, &t.relation)?);
         if start > 0 {
@@ -1760,6 +1972,26 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
                     // Named as PostgreSQL names it: by its table's alias, or the table's own name.
                     let c = k.col();
                     let table = from.table(c.side);
+                    // A column its table's primary key decides, the key grouped whole, is read in a
+                    // step.
+                    let decided = table
+                        .orders
+                        .iter()
+                        .find(|o| o.constraint.as_ref().is_some_and(|k| k.primary))
+                        .is_some_and(|o| {
+                            o.levels.iter().all(|l| {
+                                keys.contains(&Key::Column(Col {
+                                    side: c.side,
+                                    column: l.column(),
+                                }))
+                            })
+                        });
+                    if decided {
+                        return Err(Error::new(format!(
+                            "{}: a column the group's primary key decides is read in a step",
+                            table.columns[c.column].name
+                        )));
+                    }
                     let named = match &from.tables[c.side].1 {
                         Some(a) => a.clone(),
                         None => table
@@ -2139,11 +2371,7 @@ fn join_family(ty: ColumnType) -> std::result::Result<String, String> {
             return Err(none())
         }
         ColumnType::Geometric(_) => {
-            return Err(format!(
-                "a join on {} is not read: its = compares areas, lengths, points' counts or \
-                 points within a tolerance, not the values",
-                ty.pg_name()
-            ))
+            return Err(format!("a join on {} {GEOMETRIC_JOIN}", ty.pg_name()))
         }
         // An array's or a composite's = asks each part's equality first.
         ColumnType::Composed(_) if ty.unequal_part().is_some() => {
@@ -2172,6 +2400,10 @@ fn join_family(ty: ColumnType) -> std::result::Result<String, String> {
         | ColumnType::Composed(_) => format!("{ty:?}"),
     })
 }
+
+/// Why a join on a geometric type's `=` is refused.
+const GEOMETRIC_JOIN: &str = "is not read: its = compares areas, lengths, points' counts or points \
+     within a tolerance, not the values";
 
 /// Whether two tables' columns are compared by `op` on the keys they are held by: two columns of
 /// one family, by an operator their type has, and two strings under one collation.
@@ -2204,7 +2436,43 @@ fn comparable(
         }
         _ => {}
     }
+    let sign = match op {
+        Cmp::Eq => "=",
+        Cmp::NotEq => "<>",
+        Cmp::Lt => "<",
+        Cmp::LtEq => "<=",
+        Cmp::Gt => ">",
+        Cmp::GtEq => ">=",
+    };
     if fa != fb {
+        // Of two kinds PostgreSQL casts one of to the other unasked, the pipeline compares them a
+        // row at a time; of any other two, PostgreSQL has no operator, the types named as written.
+        let kind = |t: ColumnType| match t {
+            ColumnType::Int2
+            | ColumnType::Int4
+            | ColumnType::Int8
+            | ColumnType::Numeric { .. }
+            | ColumnType::NumericText(_)
+            | ColumnType::Float4
+            | ColumnType::Float8
+            | ColumnType::Oid => Some("number"),
+            ColumnType::Text(_) | ColumnType::Bpchar(_) | ColumnType::Char | ColumnType::Name => {
+                Some("string")
+            }
+            ColumnType::Date
+            | ColumnType::Timestamp(_)
+            | ColumnType::Timestamptz
+            | ColumnType::TimestamptzRounded(_) => Some("instant"),
+            ColumnType::Time(_) | ColumnType::Timetz(_) => Some("clock"),
+            _ => None,
+        };
+        if kind(a).is_none() || kind(a) != kind(b) {
+            return Err(Error::new(format!(
+                "operator does not exist: {} {sign} {}{NO_OPERATOR}",
+                super::typed::type_name(a),
+                super::typed::type_name(b)
+            )));
+        }
         return Err(Error::new(format!(
             "{p}: {} and {} are compared through a cast, which a join does not read",
             a.pg_name(),
@@ -2217,14 +2485,6 @@ fn comparable(
         _ => true,
     };
     if !has {
-        let sign = match op {
-            Cmp::Eq => "=",
-            Cmp::NotEq => "<>",
-            Cmp::Lt => "<",
-            Cmp::LtEq => "<=",
-            Cmp::Gt => ">",
-            Cmp::GtEq => ">=",
-        };
         return Err(Error::new(format!(
             "operator does not exist: {} {sign} {}{NO_OPERATOR}",
             a.pg_name(),
@@ -2265,9 +2525,16 @@ fn own_names(e: &mut Expr, table: &Table, columns: &mut Vec<usize>) -> bool {
             true
         }
         Expr::Value(_) => true,
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => one(timestamp) && one(time_zone),
         Expr::Nested(x)
         | Expr::UnaryOp { expr: x, .. }
         | Expr::Cast { expr: x, .. }
+        | Expr::Collate { expr: x, .. }
+        | Expr::Extract { expr: x, .. }
+        | Expr::Floor { expr: x, .. }
         | Expr::IsNull(x)
         | Expr::IsNotNull(x)
         | Expr::IsTrue(x)
@@ -2275,7 +2542,9 @@ fn own_names(e: &mut Expr, table: &Table, columns: &mut Vec<usize>) -> bool {
         | Expr::IsNotTrue(x)
         | Expr::IsNotFalse(x)
         | Expr::IsUnknown(x)
-        | Expr::IsNotUnknown(x) => one(x),
+        | Expr::IsNotUnknown(x)
+        | Expr::IsNormalized { expr: x, .. }
+        | Expr::IsJson { expr: x, .. } => one(x),
         Expr::BinaryOp { left, right, .. }
         | Expr::Like {
             expr: left,
@@ -2440,10 +2709,140 @@ fn arms_of(from: &From, e: &Expr) -> Result<Arms> {
     }
 }
 
+/// An OR of ranges on one column of one table, a number's or a text's, read as the runs and the
+/// gaps they keep together, as NOT BETWEEN's comparisons are (`either_conds`, `either_texts`), so
+/// the walk reads only the blocks an arm reaches: each arm a range, an OR of them, an AND of them
+/// on the column, or the column's test for NULL, which keeps its NULLs beside a number's runs; an
+/// arm that keeps no row leaves the others. None where it is any other.
+fn either_ranges(from: &From, p: &Expr) -> Option<Conj> {
+    let mut e = p;
+    while let Expr::Nested(x) = e {
+        e = x;
+    }
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Or,
+        right,
+    } = e
+    else {
+        return None;
+    };
+    let ((sa, a), (sb, b)) = (range_arm(from, left)?, range_arm(from, right)?);
+    if sa != sb {
+        return None;
+    }
+    let piece = match (a, b) {
+        (Piece::Empty, p) | (p, Piece::Empty) => p,
+        (Piece::Cond(c), Piece::Cond(d)) if c.shape == d.shape => Piece::Cond(either_conds(c, d)),
+        (Piece::Text(t), Piece::Text(u)) if t.column == u.column => {
+            Piece::Text(either_texts(t, u)?)
+        }
+        (Piece::Null(c, null), Piece::Null(d, other)) if c == d && null == other => {
+            Piece::Null(c, null)
+        }
+        (Piece::Null(c, true), Piece::Cond(mut d)) | (Piece::Cond(mut d), Piece::Null(c, true))
+            if d.shape == Shape::Column(c) =>
+        {
+            d.nulls = true;
+            Piece::Cond(d)
+        }
+        (Piece::Null(c, false), Piece::Cond(d)) | (Piece::Cond(d), Piece::Null(c, false))
+            if d.shape == Shape::Column(c) && !d.nulls =>
+        {
+            Piece::Null(c, false)
+        }
+        (Piece::Null(c, false), Piece::Text(t)) | (Piece::Text(t), Piece::Null(c, false))
+            if t.column == c =>
+        {
+            Piece::Null(c, false)
+        }
+        _ => return None,
+    };
+    Some(Conj::One(sa, piece))
+}
+
+/// An arm of an OR `either_ranges` reads: its table and the one condition on one column it is, an
+/// OR of such, or an AND of such on one column, the values both keep. None where it is any other.
+fn range_arm(from: &From, x: &Expr) -> Option<(usize, Piece)> {
+    let mut e = x;
+    while let Expr::Nested(y) = e {
+        e = y;
+    }
+    match e {
+        Expr::BinaryOp {
+            op: BinaryOperator::Or,
+            ..
+        } => match either_ranges(from, e)? {
+            Conj::One(side, p) => Some((side, p)),
+            Conj::Two(_) => None,
+        },
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            let ((sa, a), (sb, b)) = (range_arm(from, left)?, range_arm(from, right)?);
+            (sa == sb).then_some(())?;
+            Some((sa, both_pieces(a, b)?))
+        }
+        e => {
+            let mut read = read_conjunct(from, e).ok()?.into_iter();
+            let (side, mut piece) = match read.next()? {
+                Conj::One(side, p) => (side, p),
+                Conj::Two(_) => return None,
+            };
+            for c in read {
+                match c {
+                    Conj::One(s, p) if s == side => piece = both_pieces(piece, p)?,
+                    _ => return None,
+                }
+            }
+            matches!(
+                piece,
+                Piece::Cond(_) | Piece::Text(_) | Piece::Null(..) | Piece::Empty
+            )
+            .then_some((side, piece))
+        }
+    }
+}
+
+/// The values two conditions on one column of one table both keep, as one condition. None where
+/// they are on two columns, or are not conditions `either_ranges` folds.
+fn both_pieces(a: Piece, b: Piece) -> Option<Piece> {
+    Some(match (a, b) {
+        (Piece::Empty, _) | (_, Piece::Empty) => Piece::Empty,
+        (Piece::Cond(c), Piece::Cond(d)) if c.shape == d.shape => {
+            let mut kept = vec![c];
+            merge(&mut kept, d);
+            Piece::Cond(kept.pop().unwrap())
+        }
+        (Piece::Text(mut t), Piece::Text(u)) if t.column == u.column => {
+            both_texts(&mut t, u);
+            Piece::Text(t)
+        }
+        (Piece::Null(c, null), Piece::Null(d, other)) if c == d && null == other => {
+            Piece::Null(c, null)
+        }
+        (Piece::Null(c, false), Piece::Cond(d)) | (Piece::Cond(d), Piece::Null(c, false))
+            if d.shape == Shape::Column(c) =>
+        {
+            let mut d = d;
+            d.nulls = false;
+            Piece::Cond(d)
+        }
+        (Piece::Null(c, false), Piece::Text(t)) | (Piece::Text(t), Piece::Null(c, false))
+            if t.column == c =>
+        {
+            Piece::Text(t)
+        }
+        _ => return None,
+    })
+}
+
 /// An OR or a NOT over conditions of one table with an operator a strand may answer among them, or
-/// an OR whose every arm is one key of the table's own order (`points`); none where it is any other,
-/// or reads what is not held a row at a time here.
-fn over_operators(from: &From, p: &Expr) -> Option<Conj> {
+/// an OR whose every arm is one key of the table's own order (`points`), or any such OR or NOT where
+/// `any`; none where it is any other, or reads what is not held a row at a time here.
+fn over_operators(from: &From, p: &Expr, any: bool) -> Option<Conj> {
     let mut e = p;
     while let Expr::Nested(x) = e {
         e = x;
@@ -2462,7 +2861,7 @@ fn over_operators(from: &From, p: &Expr) -> Option<Conj> {
     }
     let a = arms_of(from, e)
         .ok()
-        .filter(|a| a.element || points(from.table(a.side), &a.arm).is_some())?;
+        .filter(|a| any || a.element || points(from.table(a.side), &a.arm, &a.expr).is_some())?;
     let table = from.table(a.side);
     let name = |c: usize| table.columns[c].name.clone();
     Some(Conj::One(
@@ -2480,40 +2879,115 @@ fn over_operators(from: &From, p: &Expr) -> Option<Conj> {
     ))
 }
 
+/// One key an OR reads of its table's own order (`points`): the key, the conditions that fix it,
+/// and the arms of the OR that fix it, each with its text, as written.
+struct Point<'a> {
+    key: Vec<crate::places::KeyValue>,
+    fixing: Side,
+    arms: Vec<(&'a Arm, &'a Expr)>,
+    /// Every arm that fixes it holds nothing beside the key.
+    bare: bool,
+}
+
 /// The keys an OR reads of its table's own order, a unique one, where each of its arms, at any depth,
 /// fixes every level of that order by `=` to a value, none NULL, as a walk of it reads one key
 /// (`walk::point_of`), other conditions beside them; an arm that keeps no row is left out. Each key
-/// once, in the order's order, with the conditions that fix it. None where an arm is any other, or
-/// none is left.
-fn points(table: &Table, arm: &Arm) -> Option<Vec<(Vec<crate::places::KeyValue>, Side)>> {
+/// once, in the order's order, with the conditions that fix it and every arm that fixes it. None
+/// where an arm is any other, or none is left.
+fn points<'a>(table: &Table, arm: &'a Arm, expr: &'a Expr) -> Option<Vec<Point<'a>>> {
     let order = table.orders.iter().find(|o| o.table_order && o.unique)?;
     let mut arms = Vec::new();
-    any_arms(arm, &mut arms);
-    let mut keys = Vec::new();
-    for a in arms {
+    any_arms(arm, expr, &mut arms);
+    let mut keys: Vec<Point> = Vec::new();
+    for (a, e) in arms {
         let side = all_of(table, a)?;
         if !side.empty {
-            keys.push(super::walk::point_of(table, order, &side)?);
+            let (key, fixing) = super::walk::point_of(table, order, &side)?;
+            let bare = side.conds.len() == fixing.conds.len()
+                && side.texts.len() == fixing.texts.len()
+                && side.nulls.is_empty()
+                && side.ops.is_empty();
+            keys.push(Point {
+                key,
+                fixing,
+                arms: vec![(a, e)],
+                bare,
+            });
         }
     }
-    keys.sort_by(|a, b| a.0.cmp(&b.0));
-    keys.dedup_by(|a, b| a.0 == b.0);
+    keys.sort_by(|a, b| a.key.cmp(&b.key));
+    keys.dedup_by(|later, first| {
+        let same = later.key == first.key;
+        if same {
+            first.arms.append(&mut later.arms);
+            first.bare &= later.bare;
+        }
+        same
+    });
     (!keys.is_empty()).then_some(keys)
 }
 
+/// The OR of keys a side holds (`points`), and the side without it; none where it holds none.
+fn side_points<'a>(table: &Table, side: &'a Side) -> Option<(usize, Vec<Point<'a>>, Side)> {
+    let (at, keys) = side.ops.iter().enumerate().find_map(|(i, o)| {
+        let arm = o.arms.as_ref()?;
+        Some((i, points(table, arm, &o.expr)?))
+    })?;
+    let rest = Side {
+        table: side.table,
+        goes_by: side.goes_by.clone(),
+        conds: side.conds.clone(),
+        texts: side.texts.clone(),
+        nulls: side.nulls.clone(),
+        empty: side.empty,
+        ops: (side.ops.iter().enumerate())
+            .filter(|(i, _)| *i != at)
+            .map(|(_, o)| o.clone())
+            .collect(),
+    };
+    Some((at, keys, rest))
+}
+
+/// A side holding an OR of keys (`points`) every arm of which is its key and nothing beside, on an
+/// order each level of which is a column of its own: the side without the OR, and the OR's keys in
+/// the order's order. None where it holds no such OR.
+pub(super) fn by_keys(table: &Table, side: &Side) -> Option<(Side, Vec<Vec<crate::places::KeyValue>>)> {
+    let order = table.orders.iter().find(|o| o.table_order && o.unique)?;
+    if !order.levels.iter().all(|l| matches!(l, crate::catalog::Level::Column(_))) {
+        return None;
+    }
+    let (_, keys, rest) = side_points(table, side)?;
+    keys.iter()
+        .all(|p| p.bare)
+        .then(|| (rest, keys.into_iter().map(|p| p.key).collect()))
+}
+
 /// A side holding an OR of keys (`points`), read a key at a time: for each key, in the order's
-/// order, the side with the conditions that fix it beside its own. None where it holds none.
+/// order, the side with the conditions that fix it beside its own, the OR held to its rows the OR of
+/// that key's own arms alone. None where it holds none.
 pub(super) fn by_points(table: &Table, side: &Side) -> Option<Vec<Side>> {
-    let keys = side
-        .ops
-        .iter()
-        .find_map(|o| o.arms.as_ref().and_then(|a| points(table, a)))?;
-    let each = keys.into_iter().map(|(_, fixing)| {
-        let mut s = side.clone();
-        for c in fixing.conds {
+    let (at, keys, rest) = side_points(table, side)?;
+    let or = &side.ops[at];
+    let each = keys.into_iter().map(|p| {
+        let mut s = rest.clone();
+        let (arm, expr) = either_of(&p.arms);
+        s.ops.insert(
+            at,
+            OpCond {
+                column: or.column,
+                expr,
+                name: or.name.clone(),
+                op: or.op.clone(),
+                probe: or.probe.clone(),
+                value: or.value.clone(),
+                arms: Some(arm),
+                beside: or.beside.clone(),
+            },
+        );
+        for c in p.fixing.conds {
             s.take(Piece::Cond(c), table);
         }
-        for t in fixing.texts {
+        for t in p.fixing.texts {
             s.take(Piece::Text(t), table);
         }
         s
@@ -2521,11 +2995,46 @@ pub(super) fn by_points(table: &Table, side: &Side) -> Option<Vec<Side>> {
     Some(each.collect())
 }
 
-/// The arms of an OR, each OR among them opened.
-fn any_arms<'a>(arm: &'a Arm, out: &mut Vec<&'a Arm>) {
-    match arm {
-        Arm::Any(v) => v.iter().for_each(|a| any_arms(a, out)),
-        a => out.push(a),
+/// Arms of an OR, each with its text, joined again as their OR: halves joined, so that many arms make
+/// a tree as shallow as a balanced one.
+fn either_of(arms: &[(&Arm, &Expr)]) -> (Arm, Expr) {
+    match arms {
+        [(a, e)] => ((*a).clone(), (*e).clone()),
+        _ => {
+            let (l, r) = arms.split_at(arms.len() / 2);
+            let ((la, le), (ra, re)) = (either_of(l), either_of(r));
+            (
+                Arm::Any(vec![la, ra]),
+                Expr::BinaryOp {
+                    left: Box::new(le),
+                    op: BinaryOperator::Or,
+                    right: Box::new(re),
+                },
+            )
+        }
+    }
+}
+
+/// The arms of an OR, each OR among them opened, each with its text: the arm and its text go down
+/// together, as `arms_of` made them.
+fn any_arms<'a>(arm: &'a Arm, expr: &'a Expr, out: &mut Vec<(&'a Arm, &'a Expr)>) {
+    let mut e = expr;
+    while let Expr::Nested(x) = e {
+        e = x;
+    }
+    match (arm, e) {
+        (
+            Arm::Any(v),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Or,
+                right,
+            },
+        ) if v.len() == 2 => {
+            any_arms(&v[0], left, out);
+            any_arms(&v[1], right, out);
+        }
+        (a, _) => out.push((a, expr)),
     }
 }
 
@@ -2569,11 +3078,17 @@ fn read_conjunct(from: &From, p: &Expr) -> Result<Vec<Conj>> {
         }
         return Ok(read);
     }
-    if let Some(read) = over_operators(from, p) {
+    if let Some(read) = over_operators(from, p, false) {
+        return Ok(vec![read]);
+    }
+    if let Some(read) = either_ranges(from, p) {
         return Ok(vec![read]);
     }
     if let Some(read) = pattern(from, p)? {
         return Ok(read);
+    }
+    if let Some(read) = distinct_read(p) {
+        return read_conjunct(from, &read);
     }
     match p {
         Expr::Between {
@@ -2582,7 +3097,60 @@ fn read_conjunct(from: &From, p: &Expr) -> Result<Vec<Conj>> {
             low,
             high,
         } => between(from, p, expr, *negated, low, high),
-        p => Ok(vec![conjunct(from, p)?]),
+        // Any other OR or NOT over one table's conditions is held a row at a time, each arm read
+        // by a walk of its own where one rules blocks out.
+        p => match conjunct(from, p) {
+            Ok(read) => Ok(vec![read]),
+            Err(e) => over_operators(from, p, true).map(|read| vec![read]).ok_or(e),
+        },
+    }
+}
+
+/// IS NOT DISTINCT FROM a value written out, never NULL, as the `=` it keeps the rows of; either
+/// form beside a bare NULL as the test for NULL it is. None where it is any other, which a pipeline
+/// reads a row at a time.
+fn distinct_read(p: &Expr) -> Option<Expr> {
+    let (a, b, not) = match p {
+        Expr::IsDistinctFrom(a, b) => (a, b, false),
+        Expr::IsNotDistinctFrom(a, b) => (a, b, true),
+        _ => return None,
+    };
+    fn null(e: &Expr) -> bool {
+        match e {
+            Expr::Nested(x) => null(x),
+            Expr::Value(v) => v.value == Value::Null,
+            _ => false,
+        }
+    }
+    // A value written out, cast or not, a minus sign before it or not, that is no NULL.
+    fn valued(e: &Expr) -> bool {
+        match e {
+            Expr::Nested(x)
+            | Expr::Cast { expr: x, .. }
+            | Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: x,
+            } => valued(x),
+            Expr::Value(v) => v.value != Value::Null,
+            _ => false,
+        }
+    }
+    match (null(a), null(b)) {
+        (true, true) => None,
+        (true, false) | (false, true) => {
+            let x = Box::new(if null(a) { b } else { a }.as_ref().clone());
+            Some(if not {
+                Expr::IsNull(x)
+            } else {
+                Expr::IsNotNull(x)
+            })
+        }
+        _ if not && valued(a) != valued(b) => Some(Expr::BinaryOp {
+            left: a.clone(),
+            op: BinaryOperator::Eq,
+            right: b.clone(),
+        }),
+        _ => None,
     }
 }
 
@@ -2599,7 +3167,7 @@ enum Matched {
 
 /// The casing a column's text takes, as a pipeline's `Casings` gives it: its collation's, a name's
 /// ASCII's, else the database's default.
-fn column_casing(
+pub fn column_casing(
     column: &crate::catalog::Column,
     declared: &[crate::catalog::Collation],
 ) -> Result<crate::catalog::Casing> {
@@ -2663,8 +3231,12 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
         },
         _ => return Ok(None),
     };
-    // The column itself: a COLLATE beside it changes its classes and its case, which a pipeline
-    // reads.
+    // The column itself, or the column beside a COLLATE whose casing the snail holds, its classes
+    // and its case then that collation's.
+    let (x, collate) = match x.as_ref() {
+        Expr::Collate { expr, collation } => (expr, Some(collation.clone())),
+        _ => (x, None),
+    };
     if !matches!(
         x.as_ref(),
         Expr::Identifier(_) | Expr::CompoundIdentifier(_)
@@ -2689,7 +3261,23 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
     ) else {
         return Ok(None);
     };
-    let ctype = || super::calls::ctype_of(column_casing(column, &from.catalog.collations)?);
+    let casing = match &collate {
+        None => None,
+        Some(name) if !column.collated() => {
+            let name = crate::catalog::object_name(name);
+            match crate::catalog::collation_casing(&name, &from.catalog.collations) {
+                Ok(k) => Some(k),
+                Err(_) => return Ok(None),
+            }
+        }
+        Some(_) => return Ok(None),
+    };
+    let ctype = || {
+        super::calls::ctype_of(match casing {
+            Some(k) => k,
+            None => column_casing(column, &from.catalog.collations)?,
+        })
+    };
     let fixed = match how {
         Matched::Regex { icase } => {
             let fixed = super::prefix::regex_fixed_prefix(&text, icase, ctype()?)?;
@@ -2738,6 +3326,13 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
         '"',
         column.name.clone(),
     )));
+    let own = match collate {
+        Some(collation) => Box::new(Expr::Collate {
+            expr: own,
+            collation,
+        }),
+        None => own,
+    };
     let expr = match p.clone() {
         Expr::Like {
             negated,
@@ -2901,7 +3496,7 @@ fn between(
             match (a, b) {
                 (Piece::Empty, p) | (p, Piece::Empty) => p,
                 (Piece::Cond(c), Piece::Cond(d)) if c.shape == d.shape => {
-                    Piece::Cond(either_conds(c, d).ok_or_else(unread)?)
+                    Piece::Cond(either_conds(c, d))
                 }
                 (Piece::Text(t), Piece::Text(u)) if t.column == u.column => {
                     Piece::Text(either_texts(t, u).ok_or_else(unread)?)
@@ -3058,6 +3653,18 @@ fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
         }
     };
     let table = from.table(side);
+    // A literal cast to a type of the column's own kind, read as the value the cast gives.
+    let cast;
+    let lit = match s {
+        Shape::Column(c) => match cast_written(lit, table, c)? {
+            Some(written) => {
+                cast = written;
+                &cast
+            }
+            None => lit,
+        },
+        _ => lit,
+    };
     // xid has only `=` and `<>`, an integer on their right; cid only `=`; a type held as its
     // text that PostgreSQL does not order, none, nor do the statistics types, whose `=` is bytea's
     // and text's both. Asked first, as PostgreSQL finds the operator before it reads a value.
@@ -3372,7 +3979,7 @@ fn op_cond(
         let other = super::typed::Typing {
             columns: &[],
             release: table.release,
-            types: super::typed::Types::new(),
+            types: super::typed::Types::default(),
         }
         .type_of(lit)?;
         let (a, b) = if lit_left {
@@ -3547,6 +4154,134 @@ pub(super) fn plane_condition(table: &Table, e: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::truth;
+
+    /// An OR of key pairs read a key at a time: each key's rows held to the OR of that key's own
+    /// arms, in the order written, never to the whole OR.
+    #[test]
+    fn an_or_of_keys_holds_each_key_to_its_own_arms_alone() {
+        let catalog = crate::catalog::Catalog::parse(
+            "CREATE TABLE t (a integer NOT NULL, b integer NOT NULL, v integer, PRIMARY KEY (a, b));",
+        )
+        .unwrap();
+        let q = super::parse(
+            &catalog,
+            "SELECT a, b, v FROM t WHERE (a = 2 AND b = 1 AND v = 5) OR (a = 1 AND b = 2) \
+             OR (a = 1 AND b = 1 AND v = 0) OR (a = 2 AND b = 1 AND v = 201) OR (a = 1 AND b = 2) \
+             OR (a = 3 AND b = 3 AND false) OR (a = 19 AND b = 99) OR (a = 20 AND b = 0)",
+        )
+        .unwrap();
+        let table = &catalog.tables[q.sides[0].table];
+        let each = super::by_points(table, &q.sides[0]).unwrap();
+        fn arms(a: &super::Arm) -> usize {
+            match a {
+                super::Arm::Any(v) => v.iter().map(arms).sum(),
+                _ => 1,
+            }
+        }
+        let held: Vec<Vec<usize>> = (each.iter())
+            .map(|s| {
+                s.ops
+                    .iter()
+                    .filter_map(|o| o.arms.as_ref())
+                    .map(arms)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(held, [[1], [2], [2], [1], [1]]);
+        let or = each[2].ops.iter().find(|o| o.arms.is_some()).unwrap();
+        assert_eq!(
+            or.expr.to_string(),
+            r#"("a" = 2 AND "b" = 1 AND "v" = 5) OR ("a" = 2 AND "b" = 1 AND "v" = 201)"#
+        );
+    }
+
+    #[test]
+    fn a_using_is_read_as_the_on_it_means_where_it_means_one_alone() {
+        let catalog = crate::catalog::Catalog::parse(
+            "CREATE TABLE p (k integer NOT NULL, j text NOT NULL, v integer, PRIMARY KEY (k, j));
+             CREATE TABLE q (k integer NOT NULL, j text NOT NULL, w integer, PRIMARY KEY (k, j));
+             CREATE TABLE r (k bigint NOT NULL, x integer);
+             CREATE TABLE t (j text COLLATE \"C\", y integer);
+             CREATE TABLE u (k integer, z integer);
+             CREATE TABLE w (v integer, n integer);",
+        )
+        .unwrap();
+        let read = |sql: &str| super::parse(&catalog, sql).map(|q| format!("{q:?}"));
+        for (using, on) in [
+            (
+                "SELECT count(*) FROM p JOIN q USING (k, j)",
+                "SELECT count(*) FROM p JOIN q ON p.k = q.k AND p.j = q.j",
+            ),
+            (
+                "SELECT a.v, b.w FROM p a LEFT JOIN q b USING (j)",
+                "SELECT a.v, b.w FROM p a LEFT JOIN q b ON a.j = b.j",
+            ),
+            // The second USING's column held by the first table alone.
+            (
+                "SELECT sum(w.n) FROM p a JOIN q b USING (k, j) JOIN w USING (v)",
+                "SELECT sum(w.n) FROM p a JOIN q b ON a.k = b.k AND a.j = b.j JOIN w ON a.v = w.v",
+            ),
+        ] {
+            let (x, y) = (read(using), read(on));
+            let (Ok(x), Ok(y)) = (x, y) else {
+                panic!("{using}: {:?} {:?}", read(using).err(), read(on).err());
+            };
+            assert_eq!(x, y, "{using}");
+        }
+        // Each left to a step: a merged column read by its bare name; a column two tables before
+        // it hold; one named twice; one the table before lacks; two of different types or
+        // collations.
+        for sql in [
+            "SELECT k, count(*) FROM p JOIN q USING (k) GROUP BY k",
+            "SELECT count(*) FROM p JOIN q ON p.k = q.k JOIN u USING (k)",
+            "SELECT count(*) FROM p JOIN q USING (k, k)",
+            "SELECT count(*) FROM p JOIN u USING (z)",
+            "SELECT count(*) FROM p JOIN r USING (k)",
+            "SELECT count(*) FROM p JOIN t USING (j)",
+        ] {
+            assert!(read(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_cast_its_column_compares_alike_and_is_not_distinct_from_a_value_are_read_by_keys() {
+        let catalog = crate::catalog::Catalog::parse(
+            "CREATE TABLE z (id integer PRIMARY KEY, dt date, ts timestamp, n numeric, \
+             k bigint, tm time, m numeric(5,1));",
+        )
+        .unwrap();
+        let read = |sql: &str| super::parse(&catalog, sql).map(|q| format!("{q:?}"));
+        for (cast, plain) in [
+            ("k IS NOT DISTINCT FROM 1", "k = 1"),
+            ("1 IS NOT DISTINCT FROM k", "1 = k"),
+            ("k IS NOT DISTINCT FROM NULL", "k IS NULL"),
+            ("k IS DISTINCT FROM NULL", "k IS NOT NULL"),
+            ("n = CAST(1.5 AS integer)", "n = 2"),
+            ("n < CAST(-2 AS bigint)", "n < -2"),
+            (
+                "ts = CAST('2026-11-18 10:00:00.6' AS timestamp(0))",
+                "ts = '2026-11-18 10:00:01'",
+            ),
+            ("tm > CAST('10:00:00.4' AS time(0))", "tm > '10:00:00'"),
+            ("dt = CAST('2026-11-18' AS date)", "dt = '2026-11-18'"),
+        ] {
+            let at = |w: &str| read(&format!("SELECT id FROM z WHERE {w}"));
+            let (Ok(x), Ok(y)) = (at(cast), at(plain)) else {
+                panic!("{cast}: {:?} {:?}", at(cast).err(), at(plain).err());
+            };
+            assert_eq!(x, y, "{cast}");
+        }
+        // Each left to a pipeline, which reads it a row at a time.
+        for w in [
+            "k IS DISTINCT FROM 1",
+            "k IS NOT DISTINCT FROM CAST(NULL AS bigint)",
+            "n IS DISTINCT FROM m",
+            "dt = CAST('2026-11-18' AS timestamp)",
+            "ts = CAST('2026-11-18 10:00:00+00' AS timestamptz)",
+        ] {
+            assert!(read(&format!("SELECT id FROM z WHERE {w}")).is_err(), "{w}");
+        }
+    }
 
     #[test]
     fn a_truth_is_read_as_postgresql_reads_a_boolean() {

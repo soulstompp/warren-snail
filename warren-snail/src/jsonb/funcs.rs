@@ -66,11 +66,11 @@ impl JsonValue {
 }
 
 fn key_not_scalar() -> Error {
-    Error::new("key value must be scalar, not array, composite, or json")
+    Error::coded("22023", "key value must be scalar, not array, composite, or json")
 }
 
 fn null_key() -> Error {
-    Error::new("null value not allowed for object key")
+    Error::coded("22004", "null value not allowed for object key")
 }
 
 fn odd_arguments() -> Error {
@@ -367,7 +367,7 @@ fn close_object(
     });
     let twice = order.windows(2).any(|w| pairs[w[0]].0 == pairs[w[1]].0);
     if twice && unique {
-        return Err(Error::new("duplicate JSON object key value"));
+        return Err(Error::coded("22030", "duplicate JSON object key value"));
     }
     let mut kept: Vec<usize> = Vec::with_capacity(order.len());
     for i in order {
@@ -581,6 +581,89 @@ pub fn jsonb_build_object(args: &[JsonValue]) -> Result<String> {
     Ok(b.text())
 }
 
+/// JSON_OBJECT's json, as `json_build_object_worker` writes it: `json_build_object`'s, a pair whose
+/// value is NULL passed over where `absent`, and a key given twice refused where `unique`, a pair
+/// passed over among them.
+pub fn json_object_worker(args: &[JsonValue], absent: bool, unique: bool) -> Result<String> {
+    if !args.len().is_multiple_of(2) {
+        return Err(odd_arguments());
+    }
+    let mut out = String::from("{");
+    let mut keys = HashSet::new();
+    for pair in args.chunks(2) {
+        let skip = absent && pair[1].is_null();
+        if skip && !unique {
+            continue;
+        }
+        if pair[0].is_null() {
+            return Err(null_key());
+        }
+        let mut k = String::new();
+        put_json(&mut k, &pair[0], true)?;
+        if unique && !keys.insert(k.clone()) {
+            return Err(Error::coded(
+                "22030",
+                format!("duplicate JSON object key value: {k}"),
+            ));
+        }
+        if skip {
+            continue;
+        }
+        if out.len() > 1 {
+            out.push_str(", ");
+        }
+        out.push_str(&k);
+        out.push_str(" : ");
+        put_json(&mut out, &pair[1], false)?;
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// JSON_OBJECT's jsonb, as `jsonb_build_object_worker` builds it: `jsonb_build_object`'s, a pair
+/// whose value is NULL dropped where `absent`, and a key given twice refused where `unique`.
+pub fn jsonb_object_worker(args: &[JsonValue], absent: bool, unique: bool) -> Result<String> {
+    if !args.len().is_multiple_of(2) {
+        return Err(odd_arguments());
+    }
+    let mut b = Build::default();
+    b.begin_object(unique, absent);
+    for (i, pair) in args.chunks(2).enumerate() {
+        if pair[0].is_null() {
+            return Err(Error::coded(
+                "22023",
+                format!("argument {}: key must not be null", 2 * i + 1),
+            ));
+        }
+        push_jsonb(&mut b, &pair[0], true)?;
+        push_jsonb(&mut b, &pair[1], false)?;
+    }
+    b.end()?;
+    Ok(b.text())
+}
+
+/// JSON_ARRAY's json, as `json_build_array_worker` writes it: `json_build_array`'s, a NULL passed
+/// over where `absent`.
+pub fn json_array_worker(args: &[JsonValue], absent: bool) -> Result<String> {
+    let kept: Vec<JsonValue> = args
+        .iter()
+        .filter(|v| !(absent && v.is_null()))
+        .cloned()
+        .collect();
+    json_build_array(&kept)
+}
+
+/// JSON_ARRAY's jsonb, as `jsonb_build_array_worker` builds it: `jsonb_build_array`'s, a NULL
+/// passed over where `absent`.
+pub fn jsonb_array_worker(args: &[JsonValue], absent: bool) -> Result<String> {
+    let kept: Vec<JsonValue> = args
+        .iter()
+        .filter(|v| !(absent && v.is_null()))
+        .cloned()
+        .collect();
+    jsonb_build_array(&kept)
+}
+
 /// `json_agg` and `json_agg_strict`, row by row: each value as `to_json` writes it, `, ` between
 /// them and a new line before an array or a row after the first; the strict form passes over a
 /// NULL. No rows give NULL; rows all passed over give `[]`.
@@ -651,7 +734,7 @@ impl JsonObjectAgg {
         let mut k = String::new();
         put_json(&mut k, key, true)?;
         if self.unique && !self.keys.insert(k.clone()) {
-            return Err(Error::new(format!("duplicate JSON object key value: {k}")));
+            return Err(Error::coded("22030", format!("duplicate JSON object key value: {k}")));
         }
         if skip {
             return Ok(());

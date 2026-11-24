@@ -11,10 +11,10 @@ use sqlparser::ast::{
     BinaryOperator, CastKind, CeilFloorKind, DateTimeField, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, UnaryOperator, Value as SqlValue,
 };
-use std::collections::HashMap;
 
-/// Each expression's type, by place, where it is resolved.
-pub(super) type Types = HashMap<*const Expr, ColumnType>;
+/// Each expression's type, by place, where it is resolved: looked up on every value a step reads,
+/// so hashed a word at a time.
+pub(super) type Types = super::hash::WordMap<*const Expr, ColumnType>;
 
 /// A column a step reads: its qualifier, its name, and its type where it is known.
 pub(super) type TypedColumn = (Option<String>, String, Option<ColumnType>);
@@ -235,11 +235,12 @@ pub(super) fn common_type(ts: &[Option<ColumnType>], context: &str) -> Result<Co
             out = Some(t);
             continue;
         }
-        // An oid is the preferred type its integers are cast to.
-        if p == C::Oid && t.is_integer() {
+        // An oid is the preferred type its integers are cast to; a reg* type takes them too,
+        // and an oid and a reg* type each the other's, so the first stands.
+        if p.is_oid() && (t.is_integer() || t.is_oid()) {
             continue;
         }
-        if t == C::Oid && p.is_integer() {
+        if t.is_oid() && p.is_integer() {
             out = Some(t);
             continue;
         }
@@ -378,6 +379,9 @@ impl Typing<'_> {
         let [column, value, subs @ ..] = parts.as_slice() else {
             return Ok(None);
         };
+        if matches!(value, Expr::Function(f) if super::pipeline::function_name(f) == super::image::DEFAULTED) {
+            return Err(super::image::default_refused());
+        }
         let ty = self.type_of(column)?;
         let given = self.type_of(value)?;
         let mut sliced = false;
@@ -390,6 +394,9 @@ impl Typing<'_> {
                 s => vec![*s],
             };
             for b in bounds {
+                if matches!(b, Expr::Function(f) if super::pipeline::function_name(f) == super::image::OMITTED) {
+                    continue;
+                }
                 match self.type_of(b)? {
                     Some(t) if !t.is_integer() && !crate::catalog::assignable(t, ColumnType::Int4) => {
                         return Err(Error::coded("42804", "array subscript must have type integer"))
@@ -402,8 +409,14 @@ impl Typing<'_> {
             return Ok(None);
         };
         let named = super::pipeline::column_of(column).map(|(_, n)| n).unwrap_or_default();
+        let array = matches!(ty, ColumnType::Composed(r)
+            if matches!(r.def(), crate::composed::Composed::Array { .. }));
         let wanted = match (raw_element_of(ty), element_of(ty)) {
             (Some(el), _) => match sliced {
+                true => ty,
+                false => el,
+            },
+            (None, Some(el)) if array => match sliced {
                 true => ty,
                 false => el,
             },
@@ -438,9 +451,12 @@ impl Typing<'_> {
 
     fn resolve(&mut self, e: &Expr) -> Result<Option<ColumnType>> {
         Ok(match e {
-            // A scalar subquery's type is its column's, given before the step is typed; EXISTS, and
-            // IN, ANY or ALL over a subquery, are truths.
+            // A scalar subquery's type is its column's, given before the step is typed, and ARRAY of
+            // one an array of it; EXISTS, and IN, ANY or ALL over a subquery, are truths.
             Expr::Subquery(_) => self.types.get(&(e as *const Expr)).copied(),
+            Expr::Function(f) if super::pipeline::is_array_of(f) => {
+                self.types.get(&(e as *const Expr)).copied()
+            }
             Expr::Exists { .. } => Some(ColumnType::Boolean),
             Expr::InSubquery { expr, .. } => {
                 self.type_of(expr)?;
@@ -450,6 +466,24 @@ impl Typing<'_> {
                 if super::image::marked(right).is_some() =>
             {
                 let (name, array) = super::image::marked(right).unwrap();
+                // LIKE's operator asks each element as its pattern.
+                if super::image::like_named(name).is_some() {
+                    let (a, b) = (self.type_of(left)?, self.type_of(array)?);
+                    let element = match b {
+                        Some(t) => match element_of(t) {
+                            Some(e) => Some(e),
+                            None => {
+                                return Err(Error::new(
+                                    "op ANY/ALL (array) requires array on right side",
+                                ))
+                            }
+                        },
+                        None => None,
+                    };
+                    statistics_operator(name, a, element)?;
+                    super::ops::like_form(name, a, element, left, array)?;
+                    return Ok(Some(ColumnType::Boolean));
+                }
                 super::image::ordered(name)?;
                 let (a, b) = (self.type_of(left)?, self.type_of(array)?);
                 super::image::over_array_operands(name, a, b, left, array)?;
@@ -625,6 +659,38 @@ impl Typing<'_> {
             }
             Expr::IsNull(x) | Expr::IsNotNull(x) => {
                 self.type_of(x)?;
+                Some(ColumnType::Boolean)
+            }
+            // A call of pg_catalog's is_normalized, of the text and the form it names.
+            Expr::IsNormalized { expr, form, .. } => {
+                let mut args = vec![self.type_of(expr)?];
+                if form.is_some() {
+                    args.push(None);
+                }
+                strings("is_normalized", &args).map_err(|e| {
+                    named_as_written(e, "is_normalized", "pg_catalog.is_normalized")
+                })?;
+                Some(ColumnType::Boolean)
+            }
+            // IS JSON of a string, a json, a jsonb or a bytea.
+            Expr::IsJson { expr, .. } => {
+                use crate::textual::Textual;
+                match self.type_of(expr)? {
+                    None
+                    | Some(
+                        ColumnType::Text(_)
+                        | ColumnType::Bpchar(_)
+                        | ColumnType::Name
+                        | ColumnType::Bytes
+                        | ColumnType::Textual(Textual::Json | Textual::Jsonb),
+                    ) => {}
+                    Some(t) => {
+                        return Err(Error::new(format!(
+                            "cannot use type {} in IS JSON predicate",
+                            type_name(t)
+                        )))
+                    }
+                }
                 Some(ColumnType::Boolean)
             }
             Expr::IsTrue(x)
@@ -924,6 +990,13 @@ impl Typing<'_> {
             Expr::Function(f) if super::pipeline::function_name(f) == super::image::ASSIGNED => {
                 self.assigned(super::pipeline::parts_of(e))?
             }
+            // A row's expansion no list of values holds: its row typed first.
+            Expr::Function(f) if super::pipeline::function_name(f) == super::image::EXPANDED => {
+                for x in super::pipeline::parts_of(e) {
+                    self.type_of(x)?;
+                }
+                return Err(super::image::expansion_refused());
+            }
             Expr::Function(f) => {
                 let name = super::pipeline::function_name(f);
                 // GROUPING (…): an integer, a bit for each argument.
@@ -974,13 +1047,21 @@ impl Typing<'_> {
                 let Some(args) = placed.or_else(|| call_args(f)) else {
                     return Ok(None);
                 };
+                // NORMALIZE(…)'s form is a keyword, a literal of no type.
                 let mut types = Vec::with_capacity(args.len());
-                for a in &args {
-                    types.push(self.type_of(a)?);
+                for (i, a) in args.iter().enumerate() {
+                    types.push(match crate::normalize::keyword_at(f, i, a) {
+                        Some(_) => None,
+                        None => self.type_of(a)?,
+                    });
                 }
                 // A call named in a schema calls a function of that schema: PostgreSQL's own only in
-                // pg_catalog, and there only of a name it defines a function of.
-                let as_written = crate::catalog::object_name(&f.name);
+                // pg_catalog, and there only of a name it defines a function of; NORMALIZE(…)
+                // pg_catalog's.
+                let as_written = match crate::normalize::spelled(f) {
+                    true => "pg_catalog.normalize".to_string(),
+                    false => crate::catalog::object_name(&f.name),
+                };
                 if let [sqlparser::ast::ObjectNamePart::Identifier(s), _] = f.name.0.as_slice() {
                     let built_in = match crate::catalog::ident(s).as_str() {
                         "pg_catalog" => super::own::built_in_name(&name),
@@ -999,12 +1080,16 @@ impl Typing<'_> {
                         && !super::own::built_in_name(&name)
                         && !super::calls::reserved().contains(name.as_str())
                         && !super::handed::is_handed(f)
+                        && super::pipeline::cast_named(f).is_none()
                     {
                         return Err(no_form(&as_written, &types));
                     }
                 }
                 // Its refusals of no form name the function as the call writes it.
                 let typed = (|| -> Result<Option<ColumnType>> {
+                    if let Some(t) = super::sqljson::typed(f, &name, &types)? {
+                        return Ok(Some(t));
+                    }
                     if WRITING.contains(&name.as_str()) {
                         for t in &types {
                             written(*t)?;
@@ -1117,6 +1202,10 @@ impl Typing<'_> {
                     if name == "obj_description" || name == "col_description" {
                         return Ok(Some(ColumnType::Text(None)));
                     }
+                    // A call of one argument by a type's name, a cast to it.
+                    if let Some(to) = super::pipeline::cast_named(f) {
+                        return Ok(crate::catalog::held_type(&to).ok());
+                    }
                     crate::functions::refuse_server(&name, self.release)?;
                     Ok(None)
                 })();
@@ -1189,7 +1278,7 @@ fn concatenated(
                     if let Some(Some(s)) = l.or(r) {
                         super::pipeline::part_of(
                             form,
-                            super::pipeline::Value::Text(s.to_string()),
+                            super::pipeline::Value::Text(s.to_string().into()),
                             true,
                         )?;
                     }
@@ -1235,6 +1324,9 @@ impl Star for sqlparser::ast::Function {
 /// The type an aggregate the types carry returns over its argument's, or PostgreSQL's refusal where
 /// it has no form for it.
 fn aggregate(name: &str, args: &[Option<ColumnType>], star: bool) -> Result<Option<ColumnType>> {
+    if let Some(t) = super::sqljson::made::aggregate_type(name, args) {
+        return Ok(Some(t));
+    }
     if super::json::AGGREGATES.contains(&name) {
         return Ok(super::json::typed(name, args)?.flatten());
     }
@@ -1774,6 +1866,22 @@ pub(super) fn strings(
     args: &[Option<ColumnType>],
 ) -> Result<Option<Option<ColumnType>>> {
     use ColumnType as C;
+    // Of a text and its form, each a string or a "char", which cast to text.
+    if matches!(name, "normalize" | "is_normalized") {
+        let texty = |t: &Option<ColumnType>| {
+            matches!(
+                t,
+                None | Some(C::Text(_) | C::Bpchar(_) | C::Name | C::Char)
+            )
+        };
+        return match args {
+            [_] | [_, _] if args.iter().all(texty) => Ok(Some(Some(match name {
+                "normalize" => C::Text(None),
+                _ => C::Boolean,
+            }))),
+            _ => Err(no_form(name, args)),
+        };
+    }
     if matches!(name, "upper" | "lower") {
         return match args {
             [None] => Ok(Some(Some(C::Text(None)))),
@@ -2136,7 +2244,7 @@ fn compared(
             if number(t) || t == ColumnType::Boolean {
                 super::pipeline::part_of(
                     unmodified(t),
-                    super::pipeline::Value::Text(s.to_string()),
+                    super::pipeline::Value::Text(s.to_string().into()),
                     true,
                 )?;
             }
@@ -2150,8 +2258,43 @@ fn compared(
                 type_name(y)
             )))
         }
+        // Two kinds no operator compares and neither casts to unasked, named as written.
+        (Some(x), Some(y)) if kind_of(x).zip(kind_of(y)).is_some_and(|(p, q)| p != q) => {
+            Err(Error::new(format!(
+                "operator does not exist: {} {op} {}{NO_OPERATOR}",
+                type_name(x),
+                type_name(y)
+            )))
+        }
         _ => Ok(()),
     }
+}
+
+/// The kind of value a type compares within: two types of one kind are compared, one cast to the
+/// other unasked where they differ; two of two kinds have no operator between them.
+fn kind_of(t: ColumnType) -> Option<&'static str> {
+    Some(match t {
+        ColumnType::Int2
+        | ColumnType::Int4
+        | ColumnType::Int8
+        | ColumnType::Numeric { .. }
+        | ColumnType::NumericText(_)
+        | ColumnType::Float4
+        | ColumnType::Float8
+        | ColumnType::Oid => "number",
+        ColumnType::Text(_) | ColumnType::Bpchar(_) | ColumnType::Char | ColumnType::Name => "string",
+        ColumnType::Date
+        | ColumnType::Timestamp(_)
+        | ColumnType::Timestamptz
+        | ColumnType::TimestamptzRounded(_) => "instant",
+        ColumnType::Time(_) | ColumnType::Timetz(_) => "clock",
+        ColumnType::Interval { .. } => "interval",
+        ColumnType::Boolean => "boolean",
+        ColumnType::Uuid => "uuid",
+        ColumnType::Bytes => "bytea",
+        ColumnType::Textual(crate::textual::Textual::Jsonb) => "jsonb",
+        _ => return None,
+    })
 }
 
 /// A CASE's type, as transformCaseExpr gives it: its arms' as select_common_type finds it, each
@@ -2174,7 +2317,11 @@ fn case_type(arms: &[(&Expr, Option<ColumnType>)], has_else: bool) -> Result<Opt
     if !t.is_string() && !matches!(t, ColumnType::Composed(_)) {
         for (x, ty) in arms {
             if let (None, Some(Some(s))) = (ty, untyped(x)) {
-                super::pipeline::part_of(t, super::pipeline::Value::Text(s.to_string()), true)?;
+                super::pipeline::part_of(
+                    t,
+                    super::pipeline::Value::Text(s.to_string().into()),
+                    true,
+                )?;
             }
         }
     }
@@ -2224,7 +2371,7 @@ fn chosen(name: &str, args: &[&Expr], types: &[Option<ColumnType>]) -> Result<Op
     for (a, t) in args.iter().zip(types) {
         if let (None, Expr::Value(v)) = (t, a) {
             if let SqlValue::SingleQuotedString(s) = &v.value {
-                super::pipeline::part_of(ty, super::pipeline::Value::Text(s.clone()), true)?;
+                super::pipeline::part_of(ty, super::pipeline::Value::Text(s.clone().into()), true)?;
             }
         }
     }

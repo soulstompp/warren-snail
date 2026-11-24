@@ -65,6 +65,518 @@ pub(super) fn gated(
     read(catalog, sql, reads, false)
 }
 
+/// The relations a question's plan opens as it starts, each once by its OID, as 18.6's executor
+/// holds them open while a cursor on it stands: each table and sequence its range tables read at
+/// every level, a view's read through its own question, a WITH query never read apart, and those
+/// 18.6's planner plans away by rule apart (`removed`). None where the question is not read so.
+pub(super) fn opened(catalog: &Catalog, sql: &str) -> Option<Vec<u32>> {
+    let bound = crate::grammar::bound(sql);
+    let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(sql)).ok()?;
+    let [st] = parsed.as_slice() else {
+        return None;
+    };
+    let _releasing = super::handed::releasing(catalog);
+    let cat = Cat::of(catalog);
+    let q = crate::deparse::query::statement(&cat, st).ok()?;
+    let folding = Folding {
+        cat: &cat,
+        release: catalog.release,
+        casings: Casings::of_file(catalog.monetary, catalog.text_search),
+        inlining: RefCell::new(Vec::new()),
+        read: RefCell::new(HashSet::new()),
+        places: Cell::new(0),
+        reads: None,
+    };
+    let mut out = Vec::new();
+    opened_in(&folding, &q, &mut out)?;
+    Some(out)
+}
+
+fn opened_in(f: &Folding, q: &Query, out: &mut Vec<u32>) -> Option<()> {
+    use crate::oids::{full, Object};
+    let cat = f.cat;
+    let removed = f.removed(q);
+    for (i, r) in q.rtable.iter().enumerate() {
+        if removed.contains(&(i as u32 + 1)) {
+            continue;
+        }
+        match &r.kind {
+            RteKind::Relation { name, namespace, .. } => {
+                let oid = crate::deparse::depend::relation_oid(cat, name, *namespace);
+                let view = cat
+                    .catalog
+                    .views
+                    .iter()
+                    .find(|v| cat.catalog.oids.of(&Object::Class(full(&v.name))) == Some(oid));
+                match view {
+                    Some(v) => {
+                        opened_in(f, &crate::deparse::query::view_query(cat, v).ok()?.0, out)?
+                    }
+                    None if !out.contains(&oid) => out.push(oid),
+                    None => {}
+                }
+            }
+            RteKind::Subquery(s) => opened_in(f, s, out)?,
+            _ => {}
+        }
+    }
+    for c in q.ctes.iter().filter(|c| cte_reads(q, &c.name, Some(c)) > 0) {
+        opened_in(f, &c.query, out)?;
+    }
+    // The subqueries of its expressions, but those of a WHERE or an ON that folds FALSE.
+    let shut = f.shut(q);
+    let mut linked = Vec::new();
+    for n in roots(q) {
+        let dropped = shut
+            && (q.quals.as_ref().is_some_and(|w| std::ptr::eq(w, n))
+                || ons_of(q).iter().any(|o| std::ptr::eq(*o, n)));
+        if !dropped {
+            sublinks(n, &mut linked);
+        }
+    }
+    for s in linked {
+        opened_in(f, s, out)?;
+    }
+    Some(())
+}
+
+/// The ONs of a level's joins.
+fn ons_of(q: &Query) -> Vec<&Node> {
+    fn ons<'q>(jt: &'q Jt, out: &mut Vec<&'q Node>) {
+        if let Jt::Join(j) = jt {
+            ons(&j.left, out);
+            ons(&j.right, out);
+            out.extend(&j.quals);
+        }
+    }
+    let mut out = Vec::new();
+    for jt in &q.from {
+        ons(jt, &mut out);
+    }
+    out
+}
+
+/// How a FROM item comes out of 18.6's planner: shut (a dummy relation, its rows none), or not.
+enum Planned {
+    Shut,
+    Kept,
+}
+
+impl Folding<'_, '_> {
+    /// Whether a level's WHERE holds a condition reading no column that folds FALSE or NULL, so
+    /// that its plan reads none of its FROM.
+    fn shut(&self, q: &Query) -> bool {
+        conjuncts(q.quals.as_ref())
+            .into_iter()
+            .any(|c| self.constant_false(c))
+    }
+
+    /// Whether a condition reads no column of any level, holds no subquery, and folds FALSE or
+    /// NULL.
+    fn constant_false(&self, c: &Node) -> bool {
+        let mut cols = HashSet::new();
+        node_columns_at(c, 0, &mut cols);
+        cols.is_empty()
+            && !any_node(c, &mut |x| matches!(x, Node::SubLink { .. } | Node::Var { .. }))
+            && !self.volatile(c)
+            && matches!(self.once(c), Ok(Some(Some(false) | None)))
+    }
+
+    /// Whether two expressions reading no column fold to values `=` holds of; none where they are
+    /// not folded here.
+    fn equal_constants(&self, a: &Node, b: &Node) -> Option<bool> {
+        let print = |n: &Node| -> Option<String> {
+            let mut p = Printer {
+                cat: self.cat,
+                paren: false,
+                indent: false,
+                level: 0,
+                buf: String::new(),
+                relations: Vec::new(),
+                q: Default::default(),
+            };
+            p.expr(n, true).ok()?;
+            Some(p.buf)
+        };
+        let e = super::image::parse_expr(&format!("({}) = ({})", print(a)?, print(b)?)).ok()?;
+        let types = pipeline::typed_on(&e, &[], self.release).ok()?;
+        match pipeline::eval_typed(&e, Vec::new(), &[], self.release, &self.casings, &types) {
+            Ok(pipeline::Value::Bool(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The relations of a level, by their places in its range table, 18.6's planner plans away
+    /// by rule: all of them where its WHERE folds FALSE or NULL; each a condition of its own
+    /// shuts (`col IS NULL` on a NOT NULL column, `=`s holding one column to two values, an
+    /// inner join's ON folding FALSE or NULL), and the join of each it shuts; and the inner side
+    /// of a LEFT JOIN on a unique key of a table none of whose columns is read past its ON.
+    fn removed<'q>(&self, q: &'q Query) -> HashSet<u32> {
+        let all: HashSet<u32> = (1..=q.rtable.len() as u32).collect();
+        if self.shut(q) {
+            return all;
+        }
+        // The relations an outer join may null, whose WHERE conditions read past the join.
+        let mut nullable: HashSet<u32> = HashSet::new();
+        fn nulled(jt: &Jt, under: bool, out: &mut HashSet<u32>) {
+            let Jt::Join(j) = jt else {
+                if under {
+                    out.extend(jt_rels(jt));
+                }
+                return;
+            };
+            let (l, r) = match j.kind {
+                JoinKind::Inner => (under, under),
+                JoinKind::Left => (under, true),
+                JoinKind::Right => (true, under),
+                JoinKind::Full => (true, true),
+            };
+            nulled(&j.left, l, out);
+            nulled(&j.right, r, out);
+        }
+        for jt in &q.from {
+            nulled(jt, false, &mut nullable);
+        }
+        // The conditions each relation's own scan reads: the WHERE's on one not nullable, an inner
+        // join's ON's on one inside it not nullable, a LEFT JOIN's ON's on its right.
+        let mut equalities: Vec<(&'q Node, &'q Node)> = Vec::new();
+        let mut own: Vec<(u32, &'q Node)> = Vec::new();
+        let mut take = |c: &'q Node, may: &dyn Fn(u32) -> bool| {
+            let mut rels = HashSet::new();
+            node_rels_at(c, 0, &mut rels);
+            if rels.iter().all(|r| may(*r)) {
+                if let Node::Op { oid, args, .. } = c {
+                    let eq = self.cat.oper(*oid).is_some_and(|o| o.name == "=");
+                    if eq && args.len() == 2 && !self.volatile(c) {
+                        equalities.push((&args[0], &args[1]));
+                    }
+                }
+                if rels.len() == 1 {
+                    own.push((*rels.iter().next().unwrap(), c));
+                }
+            }
+        };
+        for c in conjuncts(q.quals.as_ref()) {
+            take(c, &|r| !nullable.contains(&r));
+        }
+        fn join_ons<'q>(jt: &'q Jt, out: &mut Vec<(&'q crate::deparse::query::Join, Vec<&'q Node>)>) {
+            if let Jt::Join(j) = jt {
+                join_ons(&j.left, out);
+                join_ons(&j.right, out);
+                out.push((j, conjuncts(j.quals.as_ref())));
+            }
+        }
+        let mut joins = Vec::new();
+        for jt in &q.from {
+            join_ons(jt, &mut joins);
+        }
+        for (j, conds) in &joins {
+            let inside = jt_rels(&j.right);
+            for c in conds {
+                match j.kind {
+                    JoinKind::Inner => take(c, &|r| !nullable.contains(&r)),
+                    JoinKind::Left => take(c, &|r| inside.contains(&r) && matches!(j.right, Jt::Ref(_))),
+                    _ => {}
+                }
+            }
+        }
+        let mut dummy: HashSet<u32> = HashSet::new();
+        for (rel, c) in &own {
+            if let Node::NullTest { arg, not: false } = c {
+                if let Node::Var { attno, up: 0, .. } = arg.as_ref() {
+                    if self.not_null(q, *rel, *attno) {
+                        dummy.insert(*rel);
+                    }
+                }
+            }
+        }
+        // Each column held to values by `=`s, the columns `=`s join with it among them: two values
+        // that are not equal shut every relation of them.
+        let var = |n: &Node| match n {
+            Node::Var { rel, attno, up: 0, .. } => Some((*rel, *attno)),
+            Node::Relabel { arg, .. } => match arg.as_ref() {
+                Node::Var { rel, attno, up: 0, .. } => Some((*rel, *attno)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let constant = |n: &Node| {
+            let mut cols = HashSet::new();
+            node_columns_at(n, 0, &mut cols);
+            cols.is_empty() && !any_node(n, &mut |x| matches!(x, Node::SubLink { .. }))
+        };
+        let mut classes: Vec<(HashSet<(u32, i16)>, Vec<&Node>)> = Vec::new();
+        for (a, b) in &equalities {
+            let found = |classes: &[(HashSet<(u32, i16)>, Vec<&Node>)], v: (u32, i16)| {
+                classes.iter().position(|(vs, _)| vs.contains(&v))
+            };
+            match (var(a), var(b)) {
+                (Some(x), Some(y)) => {
+                    let (i, k) = (found(&classes, x), found(&classes, y));
+                    match (i, k) {
+                        (Some(i), Some(k)) if i != k => {
+                            let (vs, cs) = classes.remove(i.max(k));
+                            let at = i.min(k);
+                            classes[at].0.extend(vs);
+                            classes[at].1.extend(cs);
+                        }
+                        (Some(_), Some(_)) => {}
+                        (Some(i), None) => {
+                            classes[i].0.insert(y);
+                        }
+                        (None, Some(k)) => {
+                            classes[k].0.insert(x);
+                        }
+                        (None, None) => classes.push((HashSet::from([x, y]), Vec::new())),
+                    }
+                }
+                (Some(x), None) | (None, Some(x)) => {
+                    let c = if var(a).is_some() { *b } else { *a };
+                    if !constant(c) {
+                        continue;
+                    }
+                    match found(&classes, x) {
+                        Some(i) => classes[i].1.push(c),
+                        None => classes.push((HashSet::from([x]), vec![c])),
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        for (vs, cs) in &classes {
+            let apart = cs
+                .iter()
+                .skip(1)
+                .any(|c| self.equal_constants(cs[0], c) == Some(false));
+            if apart {
+                dummy.extend(vs.iter().map(|(r, _)| *r));
+            }
+        }
+        // A FROM item shut where a relation of it is, past an outer join's nulled side; the
+        // relations of each shut item, and of each nulled side shut, are planned away.
+        let mut out: HashSet<u32> = HashSet::new();
+        fn item(f: &Folding, jt: &Jt, dummy: &HashSet<u32>, out: &mut HashSet<u32>) -> Planned {
+            let Jt::Join(j) = jt else {
+                return match jt_rels(jt).iter().any(|r| dummy.contains(r)) {
+                    true => Planned::Shut,
+                    false => Planned::Kept,
+                };
+            };
+            let on_false = conjuncts(j.quals.as_ref())
+                .into_iter()
+                .any(|c| f.constant_false(c));
+            let (l, r) = (item(f, &j.left, dummy, out), item(f, &j.right, dummy, out));
+            let shut = |p: &Planned| matches!(p, Planned::Shut);
+            match j.kind {
+                JoinKind::Inner if on_false || shut(&l) || shut(&r) => Planned::Shut,
+                JoinKind::Left if shut(&l) => Planned::Shut,
+                JoinKind::Left if on_false || shut(&r) => {
+                    out.extend(jt_rels(&j.right));
+                    Planned::Kept
+                }
+                JoinKind::Right if shut(&r) => Planned::Shut,
+                JoinKind::Right if on_false || shut(&l) => {
+                    out.extend(jt_rels(&j.left));
+                    Planned::Kept
+                }
+                JoinKind::Full if shut(&l) && shut(&r) => Planned::Shut,
+                _ => Planned::Kept,
+            }
+        }
+        for jt in &q.from {
+            if matches!(item(self, jt, &dummy, &mut out), Planned::Shut) {
+                return all;
+            }
+        }
+        // A LEFT JOIN whose inner side is a table met by `=`s on every column of a unique key
+        // of its, and none of whose columns is read past its ON, is planned away.
+        for (j, conds) in &joins {
+            let (JoinKind::Left, Jt::Ref(i)) = (&j.kind, &j.right) else {
+                continue;
+            };
+            let rel = *i as u32;
+            let mut read = HashSet::new();
+            for n in roots(q) {
+                if j.quals.as_ref().is_some_and(|w| std::ptr::eq(w, n)) {
+                    continue;
+                }
+                node_columns_at(n, 0, &mut read);
+            }
+            for s in nested(q) {
+                query_columns_at(s, 1, &mut read);
+            }
+            if read.iter().any(|(r, _)| *r == rel) {
+                continue;
+            }
+            let mut met: HashSet<i16> = HashSet::new();
+            let mut only_equalities = true;
+            for c in conds {
+                let mut rels = HashSet::new();
+                node_rels_at(c, 0, &mut rels);
+                if !rels.contains(&rel) {
+                    continue;
+                }
+                let pair = match c {
+                    Node::Op { oid, args, .. }
+                        if args.len() == 2 && self.cat.oper(*oid).is_some_and(|o| o.name == "=") =>
+                    {
+                        let side = |a: &Node, b: &Node| {
+                            let mut other = HashSet::new();
+                            node_rels_at(b, 0, &mut other);
+                            var(a).filter(|(r, _)| *r == rel && !other.contains(&rel))
+                        };
+                        side(&args[0], &args[1]).or_else(|| side(&args[1], &args[0]))
+                    }
+                    _ => None,
+                };
+                match pair {
+                    Some((_, attno)) => {
+                        met.insert(attno);
+                    }
+                    None => only_equalities = false,
+                }
+            }
+            if only_equalities && self.unique_on(q, rel, &met) {
+                out.insert(rel);
+            }
+        }
+        out
+    }
+
+    /// Whether a condition of a level's WHERE, or of the ON of an inner join over its FROM, is an
+    /// EXISTS or an IN 18.6's pull_up_sublinks makes a semi-join of, and whose subquery reads no
+    /// row: its own conditions shut every relation it reads (`removed`), so the join, and the level
+    /// with it, reads none. An EXISTS: no WITH, set operation, aggregate, window, grouping set,
+    /// HAVING, OFFSET or LIMIT but a constant above none, its WHERE reading the level around it
+    /// and calling nothing volatile, nothing else of it reading that level. An IN or `= ANY`: a
+    /// subquery of one plain level reading nothing of the level around it, its left side reading
+    /// that level and calling nothing volatile.
+    fn semi_join_shut(&self, c: &Node, at: &At<'_, '_>) -> Result<bool> {
+        let Node::SubLink {
+            kind, test, query, ..
+        } = c
+        else {
+            return Ok(false);
+        };
+        let sub = query.as_ref();
+        let aggregates = sub
+            .targets
+            .iter()
+            .any(|t| any_node(&t.expr, &mut |x| matches!(x, Node::Agg { .. })));
+        let plain = sub.setop.is_none()
+            && sub.grouping_sets.is_empty()
+            && sub.having.is_none()
+            && sub.windows.is_empty()
+            && sub.offset.is_none()
+            && !aggregates
+            && !sub.from.is_empty();
+        let joins = match (kind, test) {
+            (SubKind::Exists, None) => {
+                let limited = match &sub.limit {
+                    None => true,
+                    Some(_) if !plain => false,
+                    Some(l) => match self.node(l, at)? {
+                        Shape::Const(Node::Const { text: None, .. }) => true,
+                        Shape::Const(Node::Const { text: Some(t), .. }) => {
+                            t.parse::<i64>().is_ok_and(|v| v > 0)
+                        }
+                        _ => false,
+                    },
+                };
+                let mut around = HashSet::new();
+                for on in ons_of(sub) {
+                    node_columns_at(on, 1, &mut around);
+                }
+                for r in &sub.rtable {
+                    if let RteKind::Subquery(s) = &r.kind {
+                        query_columns_at(s, 2, &mut around);
+                    }
+                }
+                let mut tied = HashSet::new();
+                if let Some(w) = &sub.quals {
+                    node_columns_at(w, 1, &mut tied);
+                }
+                plain
+                    && limited
+                    && sub.ctes.is_empty()
+                    && around.is_empty()
+                    && !tied.is_empty()
+                    && !sub.quals.as_ref().is_some_and(|w| self.volatile(w))
+            }
+            (SubKind::Any, Some((left, _, _))) => {
+                let mut read = HashSet::new();
+                node_columns_at(left, 0, &mut read);
+                let mut around = HashSet::new();
+                query_columns_at(sub, 1, &mut around);
+                plain
+                    && sub.limit.is_none()
+                    && sub.group.is_empty()
+                    && !sub.distinct
+                    && sub.distinct_on.is_empty()
+                    && !read.is_empty()
+                    && around.is_empty()
+                    && !self.volatile(left)
+            }
+            _ => false,
+        };
+        let all: HashSet<u32> = (1..=sub.rtable.len() as u32).collect();
+        Ok(joins && self.removed(sub) == all)
+    }
+
+    /// The table a range table entry reads, where it reads one of the file's.
+    fn table_of(&self, q: &Query, rel: u32) -> Option<&crate::catalog::Table> {
+        let r = q.rtable.get(rel as usize - 1)?;
+        let RteKind::Relation { name, namespace, .. } = &r.kind else {
+            return None;
+        };
+        let oid = crate::deparse::depend::relation_oid(self.cat, name, *namespace);
+        let catalog = self.cat.catalog;
+        catalog.tables.iter().find(|t| {
+            catalog.oids.of(&crate::oids::Object::Class(crate::oids::full(&t.name))) == Some(oid)
+        })
+    }
+
+    /// The name of a range table entry's column, by its number.
+    fn column_named(q: &Query, rel: u32, attno: i16) -> Option<&str> {
+        match &q.rtable.get(rel as usize - 1)?.kind {
+            RteKind::Relation { columns, .. } => {
+                columns.get(usize::try_from(attno).ok()?.checked_sub(1)?).map(String::as_str)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a table's column of that number is NOT NULL.
+    fn not_null(&self, q: &Query, rel: u32, attno: i16) -> bool {
+        let (Some(t), Some(name)) = (self.table_of(q, rel), Self::column_named(q, rel, attno)) else {
+            return false;
+        };
+        t.columns.iter().any(|c| c.name == name && c.not_null)
+    }
+
+    /// Whether the columns of those numbers hold every column of a unique key of the table, its
+    /// PRIMARY KEY's or a UNIQUE's checked at once, or a unique index's, none partial.
+    fn unique_on(&self, q: &Query, rel: u32, attnos: &HashSet<i16>) -> bool {
+        let Some(t) = self.table_of(q, rel) else {
+            return false;
+        };
+        let named: HashSet<&str> = attnos
+            .iter()
+            .filter_map(|a| Self::column_named(q, rel, *a))
+            .collect();
+        t.orders.iter().any(|o| {
+            o.unique
+                && o.method == crate::catalog::Method::Btree
+                && o.predicate.is_none()
+                && o.constraint.as_ref().is_none_or(|k| !k.deferrable)
+                && o.levels.iter().all(|lv| {
+                    matches!(lv, crate::catalog::Level::Column(_))
+                        && named.contains(t.columns[lv.column()].name.as_str())
+                })
+        })
+    }
+}
+
 fn read(
     catalog: &Catalog,
     sql: &str,
@@ -82,6 +594,7 @@ fn read(
         && !super::own::calls_in(catalog, st)
         && !types_a_literal(st)
         && !shuts_a_level(st)
+        && !tests_null_in_a_semi_join(st)
     {
         return Ok(false);
     }
@@ -97,7 +610,7 @@ fn read(
         Err(_) => return Ok(false),
     };
     // The file's functions held, so that a call of one is evaluated as a row's call is.
-    let _own = super::own::holding(&catalog.functions, catalog.release);
+    let _own = super::own::holding(catalog);
     let folding = Folding {
         cat: &cat,
         release: catalog.release,
@@ -169,6 +682,35 @@ fn shuts_a_level(st: &Statement) -> bool {
     shuts.0
 }
 
+/// Whether a statement holds an EXISTS or an IN of a subquery whose query tests for NULL, which a
+/// NOT NULL column may shut.
+fn tests_null_in_a_semi_join(st: &Statement) -> bool {
+    let tests_null = |q: &sqlparser::ast::Query| {
+        sqlparser::ast::visit_expressions(q, |e| match e {
+            Expr::IsNull(_) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+    };
+    sqlparser::ast::visit_expressions(st, |e| match e {
+        Expr::Exists {
+            subquery,
+            negated: false,
+        }
+        | Expr::InSubquery {
+            subquery,
+            negated: false,
+            ..
+        } if tests_null(subquery) => ControlFlow::Break(()),
+        Expr::AnyOp { right, .. } => match right.as_ref() {
+            Expr::Subquery(q) if tests_null(q) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        },
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 /// Whether a statement holds a quoted literal or a cast, which its analysis types.
 fn types_a_literal(st: &Statement) -> bool {
     sqlparser::ast::visit_expressions(st, |e| match e {
@@ -182,29 +724,21 @@ fn types_a_literal(st: &Statement) -> bool {
 }
 
 /// A refusal of the statement's analysis that is 18.6's parser's: a literal its type's input
-/// refuses (a data exception), a cast of no path, or an operator no form takes of a literal of no
-/// type before a number or a truth, which 18.6 refuses before it reads the literal by the other
+/// refuses (a data exception), a cast of no path, or an operator no form takes, or several take
+/// alike, of a literal of no type, which 18.6 refuses before it reads the literal by the other
 /// side's type.
 fn analyzed_refusal(e: &crate::Error) -> bool {
-    const PLAIN: [&str; 7] = [
-        "double precision",
-        "real",
-        "numeric",
-        "bigint",
-        "integer",
-        "smallint",
-        "boolean",
-    ];
     let beside_unknown = || {
         let first = e.to_string();
         let first = first.lines().next().unwrap_or_default();
         first
-            .strip_prefix("operator does not exist: unknown ")
-            .and_then(|rest| rest.split_once(' '))
-            .is_some_and(|(op, right)| op != "||" && PLAIN.contains(&right))
+            .strip_prefix("operator does not exist: ")
+            .or_else(|| first.strip_prefix("operator is not unique: "))
+            .is_some_and(|rest| rest.starts_with("unknown ") || rest.ends_with(" unknown"))
     };
-    e.sqlstate()
-        .is_some_and(|s| s.starts_with("22") || s == "42846" || s == "42883" && beside_unknown())
+    e.sqlstate().is_some_and(|s| {
+        s.starts_with("22") || s == "42846" || matches!(s, "42883" | "42725") && beside_unknown()
+    })
 }
 
 /// Whether a statement holds an expression computed of constants alone: none, and nothing is
@@ -217,7 +751,7 @@ fn computes_a_constant(st: &Statement) -> bool {
     found.is_break()
 }
 
-/// An expression that is no literal, reading no column, no parameter and no subquery.
+/// An expression that is no literal, reading no column, no parameter, no subquery and no rows.
 fn computed_of_constants(e: &Expr) -> bool {
     let literal = |x: &Expr| {
         matches!(
@@ -251,9 +785,23 @@ fn computed_of_constants(e: &Expr) -> bool {
         Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Placeholder(_)) => {
             ControlFlow::Break(())
         }
+        Expr::Function(f) if reads_rows(f) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     });
     !reads.is_break()
+}
+
+/// A call that reads the rows it stands over, as an aggregate or a window does: a `*` among its
+/// arguments, an OVER or a WITHIN GROUP. 18.6 never folds one.
+fn reads_rows(f: &sqlparser::ast::Function) -> bool {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let star = |a: &FunctionArg| match a {
+        FunctionArg::Unnamed(x)
+        | FunctionArg::Named { arg: x, .. }
+        | FunctionArg::ExprNamed { arg: x, .. } => !matches!(x, FunctionArgExpr::Expr(_)),
+    };
+    let starred = matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(star));
+    starred || f.over.is_some() || !f.within_group.is_empty()
 }
 
 /// A subquery met in an expression, planned once the clause it stands in is folded: the SubLink,
@@ -1414,6 +1962,29 @@ impl<'c, 'a> Folding<'c, 'a> {
                 return Ok(Some(Gate::Shut { folds, reads }));
             }
         }
+        // A semi-join whose subquery reads no row shuts the level as its plan starts, the
+        // subqueries of its WHERE and ON read by none of its rows.
+        let mut semi_shut = false;
+        for c in conjuncts(on).into_iter().chain(conjuncts(q.quals.as_ref())) {
+            semi_shut |= self.semi_join_shut(c, &at)?;
+        }
+        if semi_shut {
+            let reads = q
+                .targets
+                .iter()
+                .map(|t| &t.expr)
+                .chain(&q.having)
+                .any(|n| {
+                    any_node(n, &mut |x| match x {
+                        Node::SubLink { .. } => true,
+                        Node::Func { oid, .. } => {
+                            crate::deparse::function_of(self.cat.catalog, *oid).is_some()
+                        }
+                        _ => false,
+                    })
+                });
+            return Ok(Some(Gate::Shut { folds, reads }));
+        }
         let mut conds = Vec::new();
         for c in conjuncts(on).into_iter().chain(conjuncts(q.quals.as_ref())) {
             let mut read = HashSet::new();
@@ -1929,7 +2500,7 @@ impl<'c, 'a> Folding<'c, 'a> {
         {
             return Ok(varies(folded));
         }
-        let Some((true, uses)) = super::own::inlining(&f.name) else {
+        let Some((true, uses)) = super::own::inlining(&f.name, &f.args) else {
             return Ok(varies(folded));
         };
         // A parameter its body names more than once is inlined only for an argument that is
@@ -2457,4 +3028,34 @@ fn with_arguments(n: &Node, next: &mut dyn FnMut() -> Option<Node>) -> Node {
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::computes_a_constant;
+
+    fn computes(sql: &str) -> bool {
+        let parsed = crate::read::image::parse_sql(sql).expect("parses");
+        computes_a_constant(&parsed[0])
+    }
+
+    #[test]
+    fn an_aggregate_or_a_window_reads_its_rows_and_computes_no_constant() {
+        for sql in [
+            "SELECT count(*) AS n FROM t",
+            "SELECT count(*) + 1 AS n FROM t",
+            "SELECT count(t.*) AS n FROM t",
+            "SELECT sum(1) OVER () AS n FROM t",
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY 1) AS m FROM t",
+        ] {
+            assert!(!computes(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1/0 AS x",
+            "SELECT count(*) AS n FROM t WHERE 1/0 = 1",
+            "SELECT count(*) AS n, abs(-2) + 1 AS a FROM t",
+        ] {
+            assert!(computes(sql), "{sql}");
+        }
+    }
 }

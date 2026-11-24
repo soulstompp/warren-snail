@@ -389,6 +389,10 @@ fn a_window_postgresql_refuses_is_refused_in_its_words() {
         ),
         (
             "SELECT id, sum(v) OVER (w) AS x FROM a.w WINDOW w AS (ORDER BY g ROWS 1 PRECEDING)",
+            "cannot copy window \"w\" because it has a frame clause\nHINT:  Omit the parentheses in this OVER clause.",
+        ),
+        (
+            "SELECT id, sum(v) OVER x AS x FROM a.w WINDOW w AS (ORDER BY g ROWS 1 PRECEDING), x AS (w)",
             "cannot copy window \"w\" because it has a frame clause",
         ),
         (
@@ -401,6 +405,100 @@ fn a_window_postgresql_refuses_is_refused_in_its_words() {
         ),
     ] {
         assert_eq!(refused(&path, q), why, "{q}");
+    }
+}
+
+#[test]
+fn a_string_offset_is_read_as_its_frame_s_type_as_postgresql_reads_it() {
+    let path = snail("strings", 18);
+    // A string of no type a bigint for ROWS and GROUPS, the ORDER BY's own type for RANGE over an
+    // integer, a double precision over a double.
+    same(
+        &path,
+        "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN '1' PRECEDING AND '1' FOLLOWING), \
+         count(*) OVER (ORDER BY v GROUPS BETWEEN '1' PRECEDING AND CURRENT ROW), \
+         sum(id) OVER (ORDER BY v RANGE BETWEEN '1' PRECEDING AND '2' FOLLOWING), \
+         sum(id) OVER (ORDER BY d RANGE BETWEEN '1' PRECEDING AND '1' FOLLOWING), \
+         sum(id) OVER (ORDER BY id ROWS '2' PRECEDING) FROM a.w ORDER BY id",
+        &[
+            "1,3,3,12,7,1",
+            "2,6,3,8,11,3",
+            "3,9,3,12,3,6",
+            "4,12,1,16,5,9",
+            "5,15,2,16,5,12",
+            "6,18,3,8,6,15",
+            "7,21,2,16,7,18",
+            "8,15,3,8,10,21",
+        ],
+    );
+    // Cast, escaped and dollar-quoted, and in a named window.
+    same(
+        &path,
+        "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN ('1')::int PRECEDING AND CURRENT ROW), \
+         sum(id) OVER (ORDER BY v DESC RANGE BETWEEN E'2' PRECEDING AND $$1$$ PRECEDING), \
+         sum(id) OVER w FROM a.w WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND '1' FOLLOWING) \
+         ORDER BY id",
+        &[
+            "1,1,8,3",
+            "2,3,8,5",
+            "3,5,8,7",
+            "4,7,12,9",
+            "5,9,4,11",
+            "6,11,8,13",
+            "7,13,5,15",
+            "8,15,-,8",
+        ],
+    );
+    // Over a date an interval: '1' one second.
+    same(
+        &path,
+        "SELECT x, sum(n) OVER (ORDER BY x RANGE BETWEEN '1 day' PRECEDING AND CURRENT ROW), \
+         sum(n) OVER (ORDER BY x RANGE BETWEEN '1' PRECEDING AND CURRENT ROW) FROM (VALUES \
+         (date '2020-01-01', 1), (date '2020-01-02', 2), (date '2020-01-04', 4)) t(x, n) ORDER BY x",
+        &["2020-01-01,1,1", "2020-01-02,3,2", "2020-01-04,4,4"],
+    );
+    // A string not leading a frame's offset stays a string.
+    same(
+        &path,
+        "SELECT 'x' preceding, 'y' following FROM a.w WHERE id = 1",
+        &["x,y"],
+    );
+    for (w, why) in [
+        (
+            "sum(id) OVER (ORDER BY id ROWS BETWEEN 'x' PRECEDING AND CURRENT ROW)",
+            "invalid input syntax for type bigint: \"x\"",
+        ),
+        (
+            "sum(id) OVER (ORDER BY id ROWS BETWEEN '-1' PRECEDING AND CURRENT ROW)",
+            "frame starting offset must not be negative",
+        ),
+        (
+            "sum(id) OVER (ORDER BY id ROWS BETWEEN interval '1 day' PRECEDING AND CURRENT ROW)",
+            "argument of ROWS must be type bigint, not type interval",
+        ),
+        (
+            "sum(id) OVER (ORDER BY id GROUPS BETWEEN true PRECEDING AND CURRENT ROW)",
+            "argument of GROUPS must be type bigint, not type boolean",
+        ),
+        (
+            "sum(id) OVER (ORDER BY id ROWS BETWEEN 'x'::text PRECEDING AND CURRENT ROW)",
+            "argument of ROWS must be type bigint, not type text",
+        ),
+        (
+            "sum(id) OVER (ORDER BY v RANGE BETWEEN 'x' PRECEDING AND CURRENT ROW)",
+            "invalid input syntax for type integer: \"x\"",
+        ),
+        (
+            "sum(id) OVER (ORDER BY s RANGE BETWEEN '1' PRECEDING AND CURRENT ROW)",
+            "RANGE with offset PRECEDING/FOLLOWING is not supported for column type text",
+        ),
+        (
+            "sum(id) OVER (ORDER BY v RANGE BETWEEN '-1' PRECEDING AND CURRENT ROW)",
+            "invalid preceding or following size in window function",
+        ),
+    ] {
+        let e = refused(&path, &format!("SELECT id, {w} AS x FROM a.w ORDER BY id"));
+        assert_eq!(e, why, "{w}");
     }
 }
 

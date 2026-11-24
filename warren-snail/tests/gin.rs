@@ -73,7 +73,11 @@ const ARRAYS: &str = "CREATE SCHEMA s; CREATE TABLE s.t (id int NOT NULL, a int[
                       CREATE INDEX t_a ON s.t USING gin (a);";
 
 fn arrays(name: &str, n: i64) -> std::path::PathBuf {
-    let catalog = Catalog::parse(ARRAYS).unwrap();
+    arrays_of(name, ARRAYS, n)
+}
+
+fn arrays_of(name: &str, ddl: &str, n: i64) -> std::path::PathBuf {
+    let catalog = Catalog::parse(ddl).unwrap();
     let id = Values::Int((0..n).map(Some).collect());
     let a = Values::Composed(
         (0..n)
@@ -1103,15 +1107,16 @@ mod written {
     }
 
     #[test]
-    fn a_gin_index_made_on_a_table_holding_rows_is_refused_and_on_an_empty_one_taken() {
+    fn a_gin_index_made_on_a_table_holding_rows_is_laid_over_them_and_on_an_empty_one_taken() {
         let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (id int NOT NULL, a int[], pad text, PRIMARY KEY (id));";
         let path = made("gin-declared", ddl, 16);
         let mut s = Snail::open_writing(&path).unwrap();
-        let e = s
-            .execute("CREATE INDEX t_a ON s.t USING gin (a)")
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("s.t: it holds rows"), "{e}");
+        run(&mut s, "CREATE INDEX t_a ON s.t USING gin (a)");
+        let (b, round) = s
+            .ask("SELECT id FROM s.t WHERE a @> '{2}'", Some("t_a"))
+            .unwrap();
+        assert_eq!(ids_of(&b), [2, 9]);
+        exact("along t_a", &round);
         run(
             &mut s,
             "CREATE TABLE s.u (id int NOT NULL, a int[], PRIMARY KEY (id))",
@@ -1390,8 +1395,8 @@ mod beside {
         );
         let two = empty(
             "gin-across-b",
-            "CREATE SCHEMA s; CREATE TABLE s.u (id int NOT NULL, j jsonb, PRIMARY KEY (id)); \
-             CREATE INDEX u_j ON s.u USING gin (j);",
+            "CREATE SCHEMA r; CREATE TABLE r.u (id int NOT NULL, j jsonb, PRIMARY KEY (id)); \
+             CREATE INDEX u_j ON r.u USING gin (j);",
         );
         let mut w = Snails::open_writing(&[&one, &two]).unwrap();
         w.execute("BEGIN").unwrap();
@@ -1403,13 +1408,13 @@ mod beside {
         ))
         .unwrap();
         w.execute(&format!(
-            "INSERT INTO s.u (id, j) VALUES {}",
+            "INSERT INTO r.u (id, j) VALUES {}",
             rows(&|i| format!("({i}, '{{\"k{}\": 1}}')", i % 3))
         ))
         .unwrap();
         w.execute("COMMIT").unwrap();
         let q =
-            "SELECT t.id FROM s.t t JOIN s.u u ON t.id = u.id WHERE t.a @> '{5}' AND u.j ? 'k1'";
+            "SELECT t.id FROM s.t t JOIN r.u u ON t.id = u.id WHERE t.a @> '{5}' AND u.j ? 'k1'";
         let (b, round) = w.ask(q).unwrap();
         let want: Vec<i32> = (1..=8000).filter(|i| i % 397 == 5 && i % 3 == 1).collect();
         assert_eq!(ids_of(&b), want);
@@ -3215,4 +3220,48 @@ fn an_or_and_a_not_over_a_strand_s_spans_are_read_with_no_element_key_on_the_tab
         got,
         kept(&|i| i % 13 != 0 && !r(i, 100, 8000) && i % 10 == 3)
     );
+}
+
+/// A column's element strand counts each element's rows exactly, from every page of its element
+/// column: a row holding an element twice once, a row holding a NULL among its elements or none
+/// counted apart, the table's rows and its NULL arrays beside them. A budget too small counts
+/// nothing, nor does a partial strand, nor a column no strand holds.
+#[test]
+fn a_gin_strand_counts_each_elements_rows_exactly() {
+    let n = 20_000;
+    let snail = fresh(&arrays("element-counts", n));
+    let counts = snail.element_counts("s.t", "a", u64::MAX).unwrap().unwrap();
+    let mut want = std::collections::BTreeMap::new();
+    let mut null_elements = 0;
+    for i in 0..n {
+        let Some(v) = elements_of(i) else { continue };
+        let mut held: Vec<i64> = v.iter().flatten().copied().collect();
+        held.sort_unstable();
+        held.dedup();
+        for e in held {
+            *want.entry(e).or_insert(0u64) += 1;
+        }
+        if v.is_empty() || v.contains(&None) {
+            null_elements += 1;
+        }
+    }
+    let got: std::collections::BTreeMap<i64, u64> = counts
+        .elements
+        .iter()
+        .map(|(d, r)| match d {
+            Datum::Int(v) => (*v, *r),
+            d => panic!("{d:?}"),
+        })
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(counts.null_elements, null_elements);
+    let nulls = (0..n).filter(|&i| elements_of(i).is_none()).count() as u64;
+    assert_eq!((counts.rows, counts.nulls), (n as u64, nulls));
+    assert!(counts.pages > 0);
+    assert_eq!(snail.element_counts("s.t", "a", 1).unwrap(), None);
+    assert_eq!(snail.element_counts("s.t", "pad", u64::MAX).unwrap(), None);
+    let partial = "CREATE SCHEMA s; CREATE TABLE s.t (id int NOT NULL, a int[], pad bigint, \
+                   PRIMARY KEY (id)); CREATE INDEX t_a ON s.t USING gin (a) WHERE id > 5;";
+    let snail = fresh(&arrays_of("element-counts-partial", partial, 2_000));
+    assert_eq!(snail.element_counts("s.t", "a", u64::MAX).unwrap(), None);
 }

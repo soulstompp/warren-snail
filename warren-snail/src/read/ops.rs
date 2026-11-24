@@ -515,7 +515,7 @@ pub(super) fn of_integers(
 /// A `"char"` as the text it is cast to where a string's operator meets it; any other value as it is.
 pub(super) fn char_as_text(v: Value) -> Value {
     match v {
-        Value::Scalar(ColumnType::Char, _) => Value::Text(v.text().unwrap_or_default()),
+        Value::Scalar(ColumnType::Char, _) => Value::Text(v.text().unwrap_or_default().into()),
         v => v,
     }
 }
@@ -545,7 +545,7 @@ pub(super) fn text_matched(
         return Ok(None);
     }
     let text = |v: &Value| match char_as_text(v.clone()) {
-        Value::Text(t) => Some(t),
+        Value::Text(t) => Some(t.to_string()),
         Value::Str(ty, s) => Some(crate::strings::text_of(ty, &s).to_string()),
         _ => None,
     };
@@ -585,7 +585,7 @@ fn pattern_bytes(
         Value::Text(t) if (quoted(e) || varchar) && bpchar(other) => {
             Some(crate::strings::bpchar_key(t.as_bytes()).to_vec())
         }
-        Value::Text(t) => Some(t.clone().into_bytes()),
+        Value::Text(t) => Some(t.as_bytes().to_vec()),
         Value::Str(ColumnType::Bpchar(_), s) => {
             Some(crate::strings::bpchar_key(s.as_bytes()).to_vec())
         }

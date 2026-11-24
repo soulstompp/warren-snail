@@ -21,9 +21,11 @@ impl Predicate {
     /// A predicate as written, read as the question path reads a WHERE on `table` alone: comparisons
     /// of a column with a value, ranges, IS NULL and IS NOT NULL, the truth tests.
     pub(crate) fn read(catalog: &Catalog, table: &Table, predicate: &str) -> Result<Predicate> {
+        let folded = folded(catalog, predicate)?;
+        let predicate = folded.as_deref().unwrap_or(predicate);
         let q = question::parse(
             catalog,
-            &format!("SELECT count(*) FROM {} WHERE {predicate}", table.name),
+            &format!("SELECT count(*) FROM {} WHERE {predicate}", crate::path::spelled(&table.name)),
         )?;
         match q.sides.as_slice() {
             [side] if !side.ops.is_empty() => Err(Error::new(
@@ -144,6 +146,84 @@ impl Predicate {
 }
 
 /// A row's value of a column, as one value of that column's kind.
+/// A predicate with each part that reads no column and is no value as written (a call, an operator
+/// over values) written as the value it gives, as 18.6's planner folds an index predicate's
+/// constants before it reads it; refused, as 18.6 refuses it, where such a part may give another
+/// value another time. None where no part moved.
+fn folded(catalog: &Catalog, predicate: &str) -> Result<Option<String>> {
+    use sqlparser::ast::{Expr, UnaryOperator, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+    fn written_value(e: &Expr) -> bool {
+        match e {
+            Expr::Value(_) | Expr::TypedString(_) => true,
+            Expr::Nested(x)
+            | Expr::Cast { expr: x, .. }
+            | Expr::UnaryOp {
+                op: UnaryOperator::Minus | UnaryOperator::Plus,
+                expr: x,
+            } => written_value(x),
+            _ => false,
+        }
+    }
+    struct Folding<'c> {
+        catalog: &'c Catalog,
+        moved: bool,
+        failed: Option<Error>,
+    }
+    impl Folding<'_> {
+        fn fold(&mut self, e: &mut Expr) -> Result<()> {
+            let release = self.catalog.release;
+            let _own = super::own::holding(self.catalog);
+            let types = super::pipeline::typed_on(e, &[], release)?;
+            let type_of = |x: &Expr| types.get(&(x as *const Expr)).copied();
+            if !super::own::immutable(e, &type_of, release) {
+                return Err(Error::coded(
+                    "42P17",
+                    "functions in index predicate must be marked IMMUTABLE",
+                ));
+            }
+            let Some(ty) = type_of(e) else {
+                return Ok(());
+            };
+            let casings = super::pipeline::Casings::of_file(
+                self.catalog.monetary,
+                self.catalog.text_search,
+            );
+            let v = super::pipeline::eval_reading(e, None, release, &casings, &types)?;
+            *e = super::own::constant(&v, ty)?;
+            self.moved = true;
+            Ok(())
+        }
+    }
+    impl VisitorMut for Folding<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            let mut read = Vec::new();
+            super::pipeline::columns_read(e, &mut read);
+            let mut queries = Vec::new();
+            super::pipeline::subqueries_in(e, &mut queries);
+            if read.is_empty() && queries.is_empty() && !written_value(e) {
+                if let Err(why) = self.fold(e) {
+                    self.failed = Some(why);
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut e = super::image::parse_expr(predicate)?;
+    let mut folding = Folding {
+        catalog,
+        moved: false,
+        failed: None,
+    };
+    let _ = e.visit(&mut folding);
+    if let Some(why) = folding.failed {
+        return Err(why);
+    }
+    Ok(folding.moved.then(|| e.to_string()))
+}
+
 fn one_value(ty: ColumnType, d: &Datum) -> Values {
     let mut v = Values::new(ty);
     match d {

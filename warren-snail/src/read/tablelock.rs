@@ -214,6 +214,48 @@ impl Snail {
         Ok(waited.then_some(read))
     }
 
+    /// Locks ACCESS EXCLUSIVE, held to the transaction's end, each relation a declaration's walks
+    /// changed or took past those `ddl` names, as PostgreSQL locks each object a DROP takes: a table
+    /// whose columns, keys, indexes, CHECKs or foreign keys `catalog` holds otherwise, a column of it
+    /// dropped among them, and a view it no longer holds. A relation the statement names keeps the
+    /// mode `ddl::locked` gives it. Returns whether it waited for another writer's.
+    pub(super) fn reached_locked(
+        &mut self,
+        catalog: &crate::catalog::Catalog,
+        ddl: &str,
+    ) -> Result<bool> {
+        use crate::ddl::Locked;
+        use crate::oids::full;
+        let locked = crate::ddl::locked(ddl);
+        let named = |n: &str| {
+            locked.iter().any(|(l, _)| match l {
+                Locked::Relation(r) => full(r) == full(n),
+                _ => false,
+            })
+        };
+        let alike = |a: &crate::catalog::Table, b: &crate::catalog::Table| {
+            let (x, y) = (a.own_columns(), b.own_columns());
+            x.len() == y.len()
+                && x.iter().zip(y).all(|(c, d)| c.name == d.name && c.ty == d.ty)
+                && a.dropped == b.dropped
+                && a.orders.iter().map(|o| &o.name).eq(b.orders.iter().map(|o| &o.name))
+                && a.checks.iter().map(|k| &k.name).eq(b.checks.iter().map(|k| &k.name))
+                && a.foreign_keys.iter().map(|k| &k.name).eq(b.foreign_keys.iter().map(|k| &k.name))
+        };
+        let mut reached = Vec::new();
+        for t in self.catalog.tables.iter().filter(|t| t.declared() && !named(&t.name)) {
+            if !catalog.table(&t.name).is_some_and(|n| alike(t, n)) {
+                reached.push((Locked::Relation(t.name.clone()), AccessExclusive));
+            }
+        }
+        for v in self.catalog.views.iter().filter(|v| !named(&v.name)) {
+            if !catalog.views.iter().any(|x| x.name == v.name) {
+                reached.push((Locked::Relation(v.name.clone()), AccessExclusive));
+            }
+        }
+        self.relations_locked(reached)
+    }
+
     /// Takes a table's lock in `mode`, held to the transaction's end, waiting while another writer
     /// holds one that conflicts, as long as it takes, unless the writers waiting make a ring; with
     /// `nowait`, refused at once in PostgreSQL's words. Returns whether it waited.
@@ -314,9 +356,8 @@ impl Snail {
 
     /// Locks the relations a declaration changes, each in the mode PostgreSQL takes for it
     /// (`ddl::locked`), held to the transaction's end: each named on the catalog the transaction
-    /// declares on, an index by its table, a schema by itself and every relation in it, a type by
-    /// its OID (`type_key`), and a name
-    /// no relation holds not at all, the declaration refusing it in PostgreSQL's words. Returns
+    /// declares on, an index by its table, a schema by itself, a type by its OID (`type_key`), and a
+    /// name no relation holds not at all, the declaration refusing it in PostgreSQL's words. Returns
     /// whether it waited for another writer's.
     pub(super) fn ddl_locked(&mut self, ddl: &str) -> Result<bool> {
         self.relations_locked(crate::ddl::locked(ddl))
@@ -344,7 +385,7 @@ impl Snail {
                 Err(_) => {
                     let bound = crate::grammar::bound(&v.query);
                     let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&v.query))?;
-                    named.extend(named_in(&parsed));
+                    named.extend(named_in(catalog, &parsed));
                 }
             }
         }
@@ -352,7 +393,8 @@ impl Snail {
             let kept = self.catalog.functions.iter().any(|x| {
                 x.name == f.name && x.args == f.args && x.statement == f.statement && x.form == f.form
             });
-            if kept {
+            // A body standing in for one made beside other snails locks what its snail holds alone.
+            if kept || f.elsewhere.is_some() {
                 continue;
             }
             // A body naming a relation that does not stand is refused, as its parse analysis is.
@@ -361,7 +403,7 @@ impl Snail {
             match crate::deparse::funcs::own_body(&cat, f) {
                 Ok(Some(q)) => read.extend(relations_read(&cat, &q)),
                 Err(e) if e.sqlstate() == Some("42P01") => return Err(e),
-                Ok(None) | Err(_) => named.extend(named_in(&f.body)),
+                Ok(None) | Err(_) => named.extend(named_in(catalog, &f.body)),
             }
         }
         let mut wanted: Vec<(Locked, Mode)> = Vec::new();
@@ -419,9 +461,8 @@ impl Snail {
         use crate::oids::{full, parts, Object};
         let mut keys: Vec<(u64, String, Mode)> = Vec::new();
         for (l, mode) in locked {
-            let (schema, name) = match &l {
-                Locked::Relation(n) => (None, full(n)),
-                Locked::Schema(s) => (Some(s.clone()), String::new()),
+            let name = match &l {
+                Locked::Relation(n) => full(n),
                 // A schema itself, by its OID: but one the transaction made, which no other
                 // writer names until it commits, or one the catalog does not hold.
                 Locked::Namespace(s) => {
@@ -443,10 +484,7 @@ impl Snail {
                     continue;
                 }
             };
-            let named = |n: &str| match &schema {
-                Some(s) => parts(&full(n)).0 == s,
-                None => full(n) == name,
-            };
+            let named = |n: &str| full(n) == name;
             for (ti, t) in self.catalog.tables.iter().enumerate() {
                 let whole = full(&t.name);
                 let (schema_of, _) = parts(&whole);
@@ -455,12 +493,12 @@ impl Snail {
                     .iter()
                     .map(|o| &o.name)
                     .chain(t.brins.iter().map(|b| &b.name))
-                    .any(|o| schema.is_none() && full(&format!("{schema_of}.{o}")) == name);
+                    .any(|o| full(&format!("{schema_of}.{o}")) == name);
                 if let Some(k) = self.table_key(ti).filter(|_| t.declared() && (named(&t.name) || index)) {
                     keys.push((k, t.name.clone(), mode));
                 }
                 // An index held as an element strand locks the table it is of.
-                let of = t.elements_of.as_ref().filter(|_| schema.is_none() && named(&t.name));
+                let of = t.elements_of.as_ref().filter(|_| named(&t.name));
                 let oi = of.and_then(|o| self.catalog.tables.iter().position(|x| x.name == *o));
                 if let Some((oi, k)) = oi.and_then(|oi| self.table_key(oi).map(|k| (oi, k))) {
                     keys.push((k, self.catalog.tables[oi].name.clone(), mode));
@@ -528,10 +566,70 @@ impl Snail {
     }
 }
 
+/// The relations a question opens, by the names its text gives them where deparse does not read
+/// it, each once by its OID: those its FROM items name at every level, a view's read through its
+/// own question.
+pub(super) fn opened_named(catalog: &crate::catalog::Catalog, sql: &str) -> Vec<u32> {
+    use crate::oids::{full, Object};
+    let named = |sql: &str| -> Vec<String> {
+        let bound = crate::grammar::bound(sql);
+        super::image::parse_sql(bound.as_deref().unwrap_or(sql))
+            .map(|p| p.iter().flat_map(|s| named_in(catalog, s)).collect())
+            .unwrap_or_default()
+    };
+    let (mut names, mut seen, mut out) = (named(sql), Vec::new(), Vec::new());
+    while let Some(n) = names.pop() {
+        if seen.contains(&n) {
+            continue;
+        }
+        seen.push(n.clone());
+        match catalog.views.iter().find(|v| full(&v.name) == n) {
+            Some(v) => names.extend(named(&v.query)),
+            None => {
+                if let Some(oid) = catalog.oids.of(&Object::Class(n)) {
+                    if !out.contains(&oid) {
+                        out.push(oid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The first view a question opens, through the views it opens too, that its snail made beside
+/// other snails, with why it is not read alone; none where it opens none.
+pub(super) fn opened_elsewhere(
+    catalog: &crate::catalog::Catalog,
+    sql: &str,
+) -> Option<(String, String)> {
+    use crate::oids::full;
+    let named = |sql: &str| -> Vec<String> {
+        let bound = crate::grammar::bound(sql);
+        super::image::parse_sql(bound.as_deref().unwrap_or(sql))
+            .map(|p| p.iter().flat_map(|s| named_in(catalog, s)).collect())
+            .unwrap_or_default()
+    };
+    let (mut names, mut seen) = (named(sql), Vec::new());
+    while let Some(n) = names.pop() {
+        if seen.contains(&n) {
+            continue;
+        }
+        seen.push(n.clone());
+        if let Some(v) = catalog.views.iter().find(|v| full(&v.name) == n) {
+            if let Some(why) = &v.elsewhere {
+                return Some((v.name.clone(), why.clone()));
+            }
+            names.extend(named(&v.query));
+        }
+    }
+    None
+}
+
 /// The relations a statement's text names as FROM items, at every level, each by its full name: a
-/// name alone in public, a WITH query's name passed over, a function in FROM not one. What its parse
-/// analysis opens, read where deparse does not read the question.
-fn named_in(node: &impl sqlparser::ast::Visit) -> Vec<String> {
+/// name alone where the search path finds it, a WITH query's name passed over, a function in FROM
+/// not one. What its parse analysis opens, read where deparse does not read the question.
+fn named_in(catalog: &crate::catalog::Catalog, node: &impl sqlparser::ast::Visit) -> Vec<String> {
     use crate::deparse::analyze::folded;
     use sqlparser::ast::{Query, TableFactor, Visitor};
     use std::ops::ControlFlow;
@@ -565,8 +663,8 @@ fn named_in(node: &impl sqlparser::ast::Visit) -> Vec<String> {
         .iter()
         .filter_map(|parts| match parts.as_slice() {
             [n] if v.with.contains(n) => None,
-            [n] => Some(format!("public.{n}")),
-            [s, n] => Some(format!("{s}.{n}")),
+            [n] => Some(crate::oids::full(&catalog.relation_key(n).unwrap_or_else(|| n.clone()))),
+            [s, n] => Some(crate::oids::full(&crate::path::key(s, n))),
             _ => None,
         })
         .collect()

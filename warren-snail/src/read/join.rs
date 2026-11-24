@@ -12,7 +12,8 @@
 //! WHERE reads on a table an outer join may leave NULL.
 
 use super::answer::{as_text, Answer, Cell, Dict};
-use super::hash::WordMap;
+use super::hash::WordHasher;
+use super::held::{varied, At, Cells, Encoded, KeyRows, KeySet as Keys, Slots};
 use super::question::{Cmp, Key, Meet, Piece, Question, Test};
 use super::walk::{KeySet, Sink, Want};
 use super::{Round, Snail};
@@ -23,9 +24,21 @@ use arrow::array::RecordBatch;
 
 /// A value as a join meets it: a number's key in 128 bits, or the bytes a value is keyed by.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Part {
+pub(super) enum Part {
     Num(i128),
     Bytes(Box<[u8]>),
+}
+
+impl Encoded for Part {
+    fn encode(&self, _: &mut Vec<ColumnType>, out: &mut Vec<u8>) {
+        match self {
+            Part::Num(v) => {
+                out.push(0);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Part::Bytes(b) => varied(out, 1, b),
+        }
+    }
 }
 
 /// The value a cell of a column of type `ty` meets another by; none for a NULL, which meets none.
@@ -43,30 +56,41 @@ fn part_of(c: &Cell, ty: ColumnType) -> Option<Part> {
     })
 }
 
-/// A cell of a column of type `from` as a level of column `to` keys it; none where no value of the
-/// level is it.
-fn level_value(c: &Cell, from: ColumnType, to: &Column) -> Option<KeyValue> {
-    Some(match part_of(c, from)? {
+/// The same, of a value held.
+pub(super) fn part_at(c: At, ty: ColumnType) -> Option<Part> {
+    match c {
+        At::Null => None,
+        At::Int(v) => Some(Part::Num(i128::from(v))),
+        At::Wide(v) => Some(Part::Num(v)),
+        At::Text(t) => Some(Part::Bytes(crate::strings::key_bytes(ty, t).into())),
+        At::Cell(c) => part_of(c, ty),
+    }
+}
+
+/// A value held of a column of type `from` as a level of column `to` keys it; none where no value
+/// of the level is it.
+pub(super) fn level_value(c: At, from: ColumnType, to: &Column) -> Option<KeyValue> {
+    Some(match part_at(c, from)? {
         Part::Num(v) if to.ty.is_wide() => KeyValue::Wide(v),
         Part::Num(v) => KeyValue::Int(i64::try_from(v).ok()?),
-        Part::Bytes(_) if matches!(c, Cell::Composed(_)) => match c {
-            Cell::Composed(x) => KeyValue::Text(x.hex.clone()),
+        Part::Bytes(_) if matches!(c, At::Cell(Cell::Composed(_))) => match c {
+            At::Cell(Cell::Composed(x)) => KeyValue::Text(x.hex.clone()),
             _ => unreachable!(),
         },
         Part::Bytes(b) => crate::places::column_byte_key(to, &b),
     })
 }
 
-/// Whether a cell of a column of type `ty` passes a condition on that column.
-fn passes(p: &Piece, c: &Cell, ty: ColumnType) -> bool {
+/// Whether a value held of a column of type `ty` passes a condition on that column.
+pub(super) fn passes(p: &Piece, c: At, ty: ColumnType) -> bool {
     match p {
         Piece::Empty => false,
-        Piece::Null(_, null) => matches!(c, Cell::Null) == *null,
-        Piece::Cond(cond) => cond.holds(match part_of(c, ty) {
+        Piece::Null(_, null) => matches!(c, At::Null) == *null,
+        Piece::Cond(cond) => cond.holds(match part_at(c, ty) {
             Some(Part::Num(v)) => Some(v),
             _ => None,
         }),
-        Piece::Text(t) => match part_of(c, ty) {
+        Piece::Text(t) => match part_at(c, ty) {
             Some(Part::Bytes(b)) => t.holds(&b),
             _ => false,
         },
@@ -74,10 +98,10 @@ fn passes(p: &Piece, c: &Cell, ty: ColumnType) -> bool {
     }
 }
 
-/// Whether two cells pass a comparison: neither NULL, and their keys compared so.
-fn compares(op: Cmp, a: &Cell, ta: ColumnType, b: &Cell, tb: ColumnType) -> bool {
-    match (part_of(a, ta), part_of(b, tb)) {
-        (Some(x), Some(y)) => op.holds(x.cmp(&y)),
+/// Whether two values pass a comparison: neither NULL, and their keys compared so.
+pub(super) fn compares(op: Cmp, a: &Option<Part>, b: &Option<Part>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => op.holds(x.cmp(y)),
         _ => false,
     }
 }
@@ -85,12 +109,23 @@ fn compares(op: Cmp, a: &Cell, ta: ColumnType, b: &Cell, tb: ColumnType) -> bool
 /// No row: a table an outer join leaves NULL.
 const NONE: u32 = u32::MAX;
 
-/// One table's rows as the round read them: the cells of the columns the join reads of it, text as
-/// text, and how many rows of the table each stands for.
+/// One table's rows as the round read them: the cells of the columns the join reads of it held
+/// column-wise, text as text, and how many rows of the table each stands for.
 #[derive(Default)]
 struct Held {
-    cells: Vec<Vec<Cell>>,
+    cells: Cells,
     weights: Vec<u64>,
+}
+
+impl Held {
+    fn len(&self) -> usize {
+        self.weights.len()
+    }
+
+    /// The bytes its rows are held at: their cells, and each row's weight.
+    fn bytes(&self) -> u64 {
+        self.cells.bytes() + (self.weights.capacity() * std::mem::size_of::<u64>()) as u64
+    }
 }
 
 /// The keys of a table read before that a table is kept to: where its columns lie among those this
@@ -98,7 +133,7 @@ struct Held {
 struct Filter {
     at: Vec<usize>,
     types: Vec<ColumnType>,
-    keys: WordMap<Vec<Part>, ()>,
+    keys: Keys,
 }
 
 /// A table's rows as they arrive, each kept where it holds a key of every table it is kept to: as
@@ -106,11 +141,12 @@ struct Filter {
 /// equal ones, counted.
 struct Gather<'a> {
     held: &'a mut Held,
-    index: Option<WordMap<Vec<Cell>, usize>>,
+    index: Option<Slots>,
     filters: &'a [Filter],
     lead: usize,
     dicts: Vec<Dict>,
     probe: Vec<Part>,
+    row: Vec<Cell>,
 }
 
 impl Gather<'_> {
@@ -137,7 +173,7 @@ impl Sink for Gather<'_> {
                     None => return false,
                 }
             }
-            if !f.keys.contains_key(self.probe.as_slice()) {
+            if !f.keys.contains(&self.probe) {
                 return false;
             }
         }
@@ -145,25 +181,35 @@ impl Sink for Gather<'_> {
     }
 
     fn row(&mut self, cells: &[Cell]) {
-        let row: Vec<Cell> = cells
-            .iter()
-            .enumerate()
-            .map(|(i, c)| self.text(i, c))
-            .collect();
-        match &mut self.index {
-            Some(index) => match index.get(&row) {
-                Some(&i) => self.held.weights[i] += 1,
-                None => {
-                    index.insert(row.clone(), self.held.cells.len());
-                    self.held.cells.push(row);
-                    self.held.weights.push(1);
+        let Gather {
+            held,
+            index,
+            dicts,
+            row,
+            ..
+        } = self;
+        if let Some(index) = index {
+            row.clear();
+            row.extend(
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| as_text(c, dicts.get(i).unwrap_or(&None))),
+            );
+            let hash = std::hash::BuildHasher::hash_one(
+                &std::hash::BuildHasherDefault::<WordHasher>::default(),
+                &row[..],
+            );
+            match index.find(hash, |r| held.cells.same(r as usize, row)) {
+                Some(r) => {
+                    held.weights[r as usize] += 1;
+                    return;
                 }
-            },
-            None => {
-                self.held.cells.push(row);
-                self.held.weights.push(1);
+                None => index.insert(hash, held.len() as u32),
             }
         }
+        held.cells.push(cells, dicts);
+        held.weights.push(1);
     }
 }
 
@@ -198,8 +244,6 @@ struct Tables<'a> {
     held: Vec<Held>,
 }
 
-static NULL: Cell = Cell::Null;
-
 impl Tables<'_> {
     fn at(&self, side: usize, column: usize, month: bool) -> usize {
         self.columns[side]
@@ -212,61 +256,75 @@ impl Tables<'_> {
         self.tables[side].column_at(column).ty
     }
 
-    /// The cell of a column of a table in a row met, NULL where the table stands NULL.
-    fn cell(&self, row: &[u32], side: usize, column: usize, month: bool) -> &Cell {
+    /// The value of a column of a table in a row met, NULL where the table stands NULL.
+    fn value(&self, row: &[u32], side: usize, column: usize, month: bool) -> At<'_> {
         match row[side] {
-            NONE => &NULL,
-            r => &self.held[side].cells[r as usize][self.at(side, column, month)],
+            NONE => At::Null,
+            r => self.held[side]
+                .cells
+                .at(r as usize, self.at(side, column, month)),
         }
+    }
+
+    /// The same, as a cell.
+    fn cell(&self, row: &[u32], side: usize, column: usize, month: bool) -> Cell {
+        match row[side] {
+            NONE => Cell::Null,
+            r => self.held[side]
+                .cells
+                .cell(r as usize, self.at(side, column, month)),
+        }
+    }
+
+    /// The key a column of a table in a row met meets another by.
+    fn part(&self, row: &[u32], c: &super::question::Col) -> Option<Part> {
+        part_at(
+            self.value(row, c.side, c.column, false),
+            self.ty(c.side, c.column),
+        )
     }
 
     fn test(&self, t: &Test, row: &[u32]) -> bool {
         match t {
             Test::One(s, p) => match p.column() {
-                Some((c, month)) => passes(p, self.cell(row, *s, c, month), self.ty(*s, c)),
-                None => passes(p, &NULL, ColumnType::Int8),
+                Some((c, month)) => passes(p, self.value(row, *s, c, month), self.ty(*s, c)),
+                None => passes(p, At::Null, ColumnType::Int8),
             },
             Test::Two(m) => self.meets(m, row),
         }
     }
 
     fn meets(&self, m: &Meet, row: &[u32]) -> bool {
-        compares(
-            m.op,
-            self.cell(row, m.a.side, m.a.column, false),
-            self.ty(m.a.side, m.a.column),
-            self.cell(row, m.b.side, m.b.column, false),
-            self.ty(m.b.side, m.b.column),
-        )
+        compares(m.op, &self.part(row, &m.a), &self.part(row, &m.b))
     }
 
     /// The values a row met holds on these columns, none where one of them is NULL.
     fn key(&self, row: &[u32], cols: &[super::question::Col]) -> Option<Vec<Part>> {
+        cols.iter().map(|c| self.part(row, c)).collect()
+    }
+
+    /// The values row `r` of table `side` holds on these of its columns, none where one is NULL.
+    fn key_of(&self, side: usize, r: usize, cols: &[usize]) -> Option<Vec<Part>> {
         cols.iter()
-            .map(|c| {
-                part_of(
-                    self.cell(row, c.side, c.column, false),
-                    self.ty(c.side, c.column),
+            .map(|&c| {
+                part_at(
+                    self.held[side].cells.at(r, self.at(side, c, false)),
+                    self.ty(side, c),
                 )
             })
             .collect()
     }
 
     /// Table `side`'s rows by their values on these of its columns.
-    fn by_key(&self, side: usize, cols: &[usize]) -> WordMap<Vec<Part>, Vec<u32>> {
-        let mut map: WordMap<Vec<Part>, Vec<u32>> = WordMap::default();
-        let at: Vec<usize> = cols.iter().map(|&c| self.at(side, c, false)).collect();
-        for (r, cells) in self.held[side].cells.iter().enumerate() {
-            let key: Option<Vec<Part>> = cols
-                .iter()
-                .zip(&at)
-                .map(|(&c, &a)| part_of(&cells[a], self.ty(side, c)))
-                .collect();
-            if let Some(k) = key {
-                map.entry(k).or_default().push(r as u32);
+    fn by_key(&self, side: usize, cols: &[usize]) -> (KeyRows, crate::room::Holding) {
+        let mut map = KeyRows::default();
+        let mut held = crate::room::holding(0);
+        for r in 0..self.held[side].len() {
+            if let Some(k) = self.key_of(side, r, cols) {
+                held.more(map.push(&k, r as u32));
             }
         }
-        map
+        (map, held)
     }
 
     /// The rows met joined with table `side`'s on `meets`, each written from its column, and
@@ -279,24 +337,29 @@ impl Tables<'_> {
             .map(|m| Test::Two(*m))
             .chain(tests.iter().cloned())
             .collect();
-        let map = self.by_key(side, &eq.iter().map(|m| m.a.column).collect::<Vec<_>>());
+        let (map, _map_held) = self.by_key(side, &eq.iter().map(|m| m.a.column).collect::<Vec<_>>());
         let from: Vec<super::question::Col> = eq.iter().map(|m| m.b).collect();
-        let every: Vec<u32> = (0..self.held[side].cells.len() as u32).collect();
+        let every: Vec<u32> = match eq.is_empty() {
+            true => (0..self.held[side].len() as u32).collect(),
+            false => Vec::new(),
+        };
         let mut out = Joined {
             width: j.width,
             rows: Vec::new(),
             weights: Vec::new(),
         };
         let mut row: Vec<u32> = vec![NONE; j.width];
+        let mut keyed: Vec<u32> = Vec::new();
         for i in 0..j.len() {
             row.copy_from_slice(j.row(i));
             let found: &[u32] = if eq.is_empty() {
                 &every
             } else {
-                match self.key(&row, &from).and_then(|k| map.get(&k)) {
-                    Some(rows) => rows,
-                    None => &[],
+                keyed.clear();
+                if let Some(k) = self.key(&row, &from) {
+                    keyed.extend(map.rows(&k));
                 }
+                &keyed
             };
             let mut joined = false;
             for &r in found {
@@ -375,10 +438,16 @@ pub(super) fn read_join(
     q: &Question,
     each: &mut dyn FnMut(Vec<Vec<super::pipeline::Value>>) -> Result<()>,
 ) -> Result<Round> {
-    let mut hand = |b: RecordBatch| each(super::pipeline::relation_of(&b)?.rows);
-    let (last, round) = ask_join_within(snails, at, q, true, Some(&mut hand))?;
-    hand(last)?;
+    let (last, round) = ask_join_within(snails, at, q, true, Some(Hand::Rows(&mut *each)))?;
+    each(super::pipeline::relation_of(&last)?.rows)?;
     Ok(round)
+}
+
+/// Where a join hands on the rows it makes as it makes them, a block's at a time: as batches, or as
+/// rows of values, made straight from its answer where that answer's columns are plain.
+pub(super) enum Hand<'h> {
+    Batches(&'h mut dyn FnMut(RecordBatch) -> Result<()>),
+    Rows(&'h mut dyn FnMut(Vec<Vec<super::pipeline::Value>>) -> Result<()>),
 }
 
 /// The same, where `may_stop`, stopped by name before a table it would hold that its counts say may
@@ -389,7 +458,7 @@ pub(super) fn ask_join_within(
     at: &[(usize, usize)],
     q: &Question,
     may_stop: bool,
-    each: Option<&mut dyn FnMut(RecordBatch) -> Result<()>>,
+    each: Option<Hand<'_>>,
 ) -> Result<(RecordBatch, Round)> {
     let n = q.sides.len();
     let tables: Vec<&Table> = at
@@ -440,15 +509,32 @@ pub(super) fn ask_join_within(
     let shown: Vec<&Table> = shown.iter().collect();
     let mut answer = Answer::new(&q.select).typed(&tables);
     let mut sides_held = crate::room::holding(0);
-    let mut hand_on = each.map(|each| {
+    let mut hand_on = each.map(|mut each| {
         let (select, order, tables, shown) = (&q.select, &q.order, &tables, &shown);
         move |answer: &mut Answer| -> Result<()> {
-            let done = std::mem::replace(answer, Answer::new(select).typed(tables));
-            each(done.finish(shown, select, order)?)
+            let mut done = std::mem::replace(answer, Answer::new(select).typed(tables));
+            match &mut each {
+                Hand::Batches(each) => each(done.finish(shown, select, order)?),
+                Hand::Rows(each) => match done.plain_rows(shown, select, order) {
+                    Some(rows) => each(rows),
+                    None => each(super::pipeline::relation_of(&done.finish(shown, select, order)?)?.rows),
+                },
+            }
         }
     });
     // Rows a join holds are counted, a round that may stop stopping before they pass the room.
     let room_over = || may_stop && crate::room::current().is_some_and(|r| r.over());
+    // Where it would stop so before it hands on a row, two tables whose equalities lead an order of
+    // each are met along those orders instead, a block of each held.
+    let along = super::along_orders::shape(q, &tables);
+    let sources = super::along_orders::Sources {
+        snails,
+        at,
+        tables: &tables,
+        sides: &sides,
+        needed: &needed,
+    };
+    let mut merged = false;
     for (i, &side) in order.iter().enumerate() {
         let (at_snail, _) = at[side];
         let snail = snails[at_snail];
@@ -462,25 +548,23 @@ pub(super) fn ask_join_within(
             lead,
         } = reading(q, &order, i, table, streamed, &needed[side]);
         let keys = by.first().zip(kept_by.as_ref()).map(|((s, _), meets)| {
-            let values = t.held[*s].cells.iter().filter_map(|cells| {
+            let values = (0..t.held[*s].len()).filter_map(|r| {
                 meets
                     .iter()
                     .map(|m| {
                         level_value(
-                            &cells[t.at(*s, m.b.column, false)],
+                            t.held[*s].cells.at(r, t.at(*s, m.b.column, false)),
                             t.ty(*s, m.b.column),
                             &table.columns[m.a.column],
                         )
                     })
                     .collect::<Option<Vec<KeyValue>>>()
             });
-            KeySet::new(
-                meets.iter().map(|m| m.a.column).collect(),
-                values.collect::<Vec<_>>(),
-            )
+            KeySet::new(meets.iter().map(|m| m.a.column).collect(), values)
         });
         t.columns[side] = columns.clone();
         let mut keys = keys;
+        let _keys_held = keys.as_ref().map(|k| crate::room::holding(k.bytes()));
         let mut _held_keys = None;
         if keys.is_none() {
             let alone = Want {
@@ -516,7 +600,48 @@ pub(super) fn ask_join_within(
             .sum();
         if may_stop && !streamed {
             let free = crate::room::current().map_or(u64::MAX, |r| r.free_bytes());
-            if part.rows.1.saturating_mul(width) > free {
+            // Where the two tables can be met along their orders, the first read is priced at what
+            // it holds: its rows at the bytes its directory says they were written in, and the
+            // keys the table read after it is kept to as a key set holds them.
+            let holds = match (&along, i) {
+                (Some(_), 0) if order.len() == 2 => {
+                    let kept: Vec<usize> = keeps(q, order[1], side)
+                        .iter()
+                        .map(|m| m.b.column)
+                        .collect();
+                    let row = super::row_bytes(&part.plan, table, columns.iter().map(|c| c.0));
+                    let key = super::row_bytes(&part.plan, table, kept.iter().copied())
+                        + (kept.len() * std::mem::size_of::<KeyValue>()) as u64;
+                    part.rows.1.saturating_mul(row + key)
+                }
+                _ => 0,
+            };
+            if part.rows.1.saturating_mul(width) > free || holds > free {
+                // The tables read before it are met as they are held, none read again.
+                drop(part);
+                drop(want);
+                drop(_keys_held);
+                drop(keys);
+                drop(_held_keys);
+                let given = held_sides(&mut t, &order[..i]);
+                drop(std::mem::replace(&mut sides_held, crate::room::holding(0)));
+                let hand = hand_on
+                    .as_mut()
+                    .map(|h| h as &mut dyn FnMut(&mut Answer) -> Result<()>);
+                if meet_instead(
+                    &sources,
+                    q,
+                    along.as_ref(),
+                    given,
+                    &mut answer,
+                    hand,
+                    &mut round,
+                    &mut parts,
+                    &mut names,
+                )? {
+                    merged = true;
+                    break;
+                }
                 if snails.len() > 1 {
                     round.snails = parts;
                 }
@@ -533,15 +658,48 @@ pub(super) fn ask_join_within(
         if streamed {
             let joined = meet_core(q, &t, &core[..core.len() - 1]);
             sides_held.more(joined.rows.len() as u64 * 4);
+            // The rows met and the index the meeting asks of them, made before any row of this
+            // table is read: where they pass the room, the round turns before it reads.
+            let mut sink = None;
+            if !room_over() {
+                sink = Some(Probe::new(q, &t, &joined, side, &probe, &inputs, &mut answer));
+            }
             if room_over() {
+                drop(sink);
                 snail.reader.read_done();
+                if along.is_some() {
+                    drop(joined);
+                    drop(part);
+                    drop(_keys_held);
+                    drop(keys);
+                    // The tables read before it are met as they are held, none read again.
+                    let given = held_sides(&mut t, &order[..i]);
+                    sides_held = crate::room::holding(0);
+                    let hand = hand_on
+                        .as_mut()
+                        .map(|h| h as &mut dyn FnMut(&mut Answer) -> Result<()>);
+                    if meet_instead(
+                        &sources,
+                        q,
+                        along.as_ref(),
+                        given,
+                        &mut answer,
+                        hand,
+                        &mut round,
+                        &mut parts,
+                        &mut names,
+                    )? {
+                        merged = true;
+                        break;
+                    }
+                }
                 if snails.len() > 1 {
                     round.snails = parts;
                 }
                 stop_with(round);
                 return Err(crate::Error::new(PAST_THE_ROOM));
             }
-            let mut sink = Probe::new(q, &t, &joined, side, &probe, &inputs, &mut answer);
+            let mut sink = sink.expect("the meeting's index made within the room");
             sink.hand_on = hand_on
                 .as_mut()
                 .map(|h| h as &mut dyn FnMut(&mut Answer) -> Result<()>);
@@ -560,35 +718,33 @@ pub(super) fn ask_join_within(
                         })
                         .collect(),
                     types: meets.iter().map(|m| table.columns[m.a.column].ty).collect(),
-                    keys: t.held[*s]
-                        .cells
-                        .iter()
-                        .filter_map(|cells| {
-                            meets
-                                .iter()
-                                .map(|m| {
-                                    part_of(
-                                        &cells[t.at(*s, m.b.column, false)],
-                                        t.ty(*s, m.b.column),
-                                    )
-                                })
-                                .collect::<Option<Vec<Part>>>()
-                        })
-                        .map(|k| (k, ()))
-                        .collect(),
+                    keys: {
+                        let from: Vec<usize> = meets.iter().map(|m| m.b.column).collect();
+                        let mut keys = Keys::default();
+                        for r in 0..t.held[*s].len() {
+                            if let Some(k) = t.key_of(*s, r, &from) {
+                                keys.insert(&k);
+                            }
+                        }
+                        keys
+                    },
                 })
                 .collect();
+            let _filters = crate::room::holding(filters.iter().map(|f| f.keys.bytes()).sum());
             let mut held = Held::default();
             let mut sink = Gather {
                 held: &mut held,
-                index: (!answers[side]).then(WordMap::default),
+                index: (!answers[side]).then(Slots::default),
                 filters: &filters,
                 lead: if filters.is_empty() { 0 } else { lead },
                 dicts: Vec::new(),
                 probe: Vec::new(),
+                row: Vec::new(),
             };
             snail.read_plan(&part.plan, &want, &columns, &mut sink)?;
-            sides_held.more(held.cells.len() as u64 * width);
+            let _index = crate::room::holding(sink.index.as_ref().map_or(0, Slots::bytes));
+            held.cells.shut();
+            sides_held.more(held.bytes());
             t.held[side] = held;
         }
         snail.reader.read_done();
@@ -630,12 +786,12 @@ pub(super) fn ask_join_within(
             return Err(e);
         }
     }
-    if !stream {
+    if !stream && !merged {
         let mut joined = if q.full {
             let o = &q.outer[0];
             let start = Joined {
                 width: n,
-                rows: (0..t.held[0].cells.len() as u32)
+                rows: (0..t.held[0].len() as u32)
                     .flat_map(|r| {
                         let mut row = vec![NONE; n];
                         row[0] = r;
@@ -653,11 +809,37 @@ pub(super) fn ask_join_within(
         }
         sides_held.more(joined.rows.len() as u64 * 4);
         if room_over() {
-            if snails.len() > 1 {
-                round.snails = parts;
+            if along.is_some() {
+                joined = Joined {
+                    width: n,
+                    rows: Vec::new(),
+                    weights: Vec::new(),
+                };
+                // Both tables are met as they are held, neither read again.
+                let given = held_sides(&mut t, &order);
+                drop(std::mem::replace(&mut sides_held, crate::room::holding(0)));
+                let hand = hand_on
+                    .as_mut()
+                    .map(|h| h as &mut dyn FnMut(&mut Answer) -> Result<()>);
+                merged = meet_instead(
+                    &sources,
+                    q,
+                    along.as_ref(),
+                    given,
+                    &mut answer,
+                    hand,
+                    &mut round,
+                    &mut parts,
+                    &mut names,
+                )?;
             }
-            stop_with(round);
-            return Err(crate::Error::new(PAST_THE_ROOM));
+            if !merged {
+                if snails.len() > 1 {
+                    round.snails = parts;
+                }
+                stop_with(round);
+                return Err(crate::Error::new(PAST_THE_ROOM));
+            }
         }
         let mut cells = vec![Cell::Null; inputs.len()];
         for i in 0..joined.len() {
@@ -667,9 +849,7 @@ pub(super) fn ask_join_within(
             }
             for (cell, k) in cells.iter_mut().zip(&inputs) {
                 let c = k.col();
-                *cell = t
-                    .cell(row, c.side, c.column, matches!(k, Key::Month(_)))
-                    .clone();
+                *cell = t.cell(row, c.side, c.column, matches!(k, Key::Month(_)));
             }
             answer.add_times(&cells, joined.weights[i]);
             if i % 1024 == 1023 {
@@ -703,6 +883,57 @@ pub(super) fn ask_join_within(
         round.snails = parts;
     }
     Ok((batch, round))
+}
+
+/// Where C1's join stops for its room before it hands on a row, its two tables met along the
+/// orders their equalities lead instead, where `along` is their shape: whether they were. A table
+/// it already holds, `given` by its place, is met as it is held. Stopped for the room itself, the
+/// round so far is kept for the round that takes it up.
+#[allow(clippy::too_many_arguments)]
+fn meet_instead(
+    sources: &super::along_orders::Sources,
+    q: &Question,
+    along: Option<&super::along_orders::Shape>,
+    given: Vec<Option<super::along_orders::Given>>,
+    answer: &mut Answer,
+    hand_on: Option<&mut dyn FnMut(&mut Answer) -> Result<()>>,
+    round: &mut Round,
+    parts: &mut [Round],
+    names: &mut Vec<String>,
+) -> Result<bool> {
+    let Some(shape) = along else {
+        return Ok(false);
+    };
+    let met = super::along_orders::meet(sources, q, shape, given, answer, hand_on, round, parts, names);
+    match met {
+        Err(e) if past_the_room(&e) => {
+            let mut stopped = std::mem::take(round);
+            if parts.len() > 1 {
+                stopped.snails = parts.to_vec();
+            }
+            stop_with(stopped);
+            Err(e)
+        }
+        met => met,
+    }
+}
+
+/// The rows held of the tables `sides`, taken from `t` with the columns they are of, by each table's
+/// place, where each stands for itself; none for any other, nor for a table whose alike rows are
+/// held as one, counted.
+fn held_sides(t: &mut Tables, sides: &[usize]) -> Vec<Option<super::along_orders::Given>> {
+    let mut given: Vec<Option<super::along_orders::Given>> = (0..t.held.len()).map(|_| None).collect();
+    for &s in sides {
+        let held = std::mem::take(&mut t.held[s]);
+        if held.weights.iter().all(|&w| w == 1) {
+            given[s] = Some(super::along_orders::Given {
+                rows: held.len() as u32,
+                cells: held.cells,
+                columns: t.columns[s].clone(),
+            });
+        }
+    }
+    given
 }
 
 /// The tables `sides` met on what every answer row holds of them: from the first, each next one
@@ -746,20 +977,25 @@ fn meet_core(q: &Question, t: &Tables, sides: &[usize]) -> Joined {
 /// The rows of the first table joined FULL with table `side`'s: each pair that meets and passes the
 /// tests, then each row of either that joined none, the other NULL.
 fn full_join(t: &Tables, j: Joined, side: usize, meets: &[Meet], tests: &[Test]) -> Joined {
-    let map = t.by_key(side, &meets.iter().map(|m| m.a.column).collect::<Vec<_>>());
+    let (map, _map_held) = t.by_key(side, &meets.iter().map(|m| m.a.column).collect::<Vec<_>>());
     let from: Vec<super::question::Col> = meets.iter().map(|m| m.b).collect();
-    let mut matched = vec![false; t.held[side].cells.len()];
+    let mut matched = vec![false; t.held[side].len()];
     let mut out = Joined {
         width: j.width,
         rows: Vec::new(),
         weights: Vec::new(),
     };
     let mut row = vec![NONE; j.width];
+    let mut found: Vec<u32> = Vec::new();
     for i in 0..j.len() {
         row.copy_from_slice(j.row(i));
         let mut joined = false;
-        if let Some(rows) = t.key(&row, &from).and_then(|k| map.get(&k)) {
-            for &r in rows {
+        found.clear();
+        if let Some(k) = t.key(&row, &from) {
+            found.extend(map.rows(&k));
+        }
+        if !found.is_empty() {
+            for &r in &found {
                 row[side] = r;
                 if tests.iter().all(|x| t.test(x, &row)) {
                     out.push(&row, j.weights[i] * t.held[side].weights[r as usize]);
@@ -792,8 +1028,10 @@ struct Probe<'a> {
     answer: &'a mut Answer,
     inputs: &'a [Key],
     joined: &'a Joined,
-    rows: WordMap<Vec<Part>, Vec<u32>>,
-    counts: WordMap<Vec<Part>, u64>,
+    rows: KeyRows,
+    counted: Keys,
+    counts: Vec<u64>,
+    _held: crate::room::Holding,
     alone: bool,
     /// Its comparisons with the tables met other than on its keys, each written from its column.
     tests: Vec<Meet>,
@@ -826,14 +1064,23 @@ impl<'a> Probe<'a> {
             .map(|m| m.seen_from(side))
             .collect();
         let alone = tests.is_empty() && inputs.iter().all(|k| k.col().side == side);
-        let mut rows: WordMap<Vec<Part>, Vec<u32>> = WordMap::default();
-        let mut counts: WordMap<Vec<Part>, u64> = WordMap::default();
+        let mut rows = KeyRows::default();
+        let mut counted = Keys::default();
+        let mut counts: Vec<u64> = Vec::new();
+        let mut held = crate::room::holding(0);
         for i in 0..joined.len() {
             if let Some(k) = t.key(joined.row(i), &others) {
                 if alone {
-                    *counts.entry(k).or_default() += joined.weights[i];
+                    match counted.ask(&k) {
+                        Some(c) => counts[c] += joined.weights[i],
+                        None => {
+                            held.more(counted.width() + 8);
+                            counted.hold();
+                            counts.push(joined.weights[i]);
+                        }
+                    }
                 } else {
-                    rows.entry(k).or_default().push(i as u32);
+                    held.more(rows.push(&k, i as u32));
                 }
             }
         }
@@ -848,7 +1095,9 @@ impl<'a> Probe<'a> {
             inputs,
             joined,
             rows,
+            counted,
             counts,
+            _held: held,
             alone,
             tests,
             lead: at.iter().map(|a| a + 1).max().unwrap_or(0),
@@ -904,9 +1153,9 @@ impl Sink for Probe<'_> {
             }
         }
         if self.alone {
-            self.counts.contains_key(self.probe.as_slice())
+            self.counted.contains(&self.probe)
         } else {
-            self.rows.contains_key(self.probe.as_slice())
+            self.rows.rows(&self.probe).next().is_some()
         }
     }
 
@@ -915,7 +1164,7 @@ impl Sink for Probe<'_> {
         let t = self.t;
         let mine = |k: &Key| t.at(side, k.col().column, matches!(k, Key::Month(_)));
         if self.alone {
-            let Some(&n) = self.counts.get(self.probe.as_slice()) else {
+            let Some(n) = self.counted.ask(&self.probe).map(|c| self.counts[c]) else {
                 return;
             };
             for (cell, k) in self.cells.iter_mut().zip(self.inputs) {
@@ -924,30 +1173,30 @@ impl Sink for Probe<'_> {
             self.answer.add_times(&self.cells, n);
             return;
         }
-        let Some(found) = self.rows.get(self.probe.as_slice()) else {
+        let found: Vec<u32> = self.rows.rows(&self.probe).collect();
+        if found.is_empty() {
             return;
-        };
-        let compared: Vec<Cell> = self
+        }
+        let compared: Vec<Option<Part>> = self
             .tests
             .iter()
             .map(|m| {
-                self.text(
-                    t.at(side, m.a.column, false),
-                    &row[t.at(side, m.a.column, false)],
+                part_of(
+                    &self.text(
+                        t.at(side, m.a.column, false),
+                        &row[t.at(side, m.a.column, false)],
+                    ),
+                    t.ty(side, m.a.column),
                 )
             })
             .collect();
-        for &i in found {
+        for &i in &found {
             let met = self.joined.row(i as usize);
-            let passes = self.tests.iter().zip(&compared).all(|(m, a)| {
-                compares(
-                    m.op,
-                    a,
-                    t.ty(side, m.a.column),
-                    t.cell(met, m.b.side, m.b.column, false),
-                    t.ty(m.b.side, m.b.column),
-                )
-            });
+            let passes = self
+                .tests
+                .iter()
+                .zip(&compared)
+                .all(|(m, a)| compares(m.op, a, &t.part(met, &m.b)));
             if !passes {
                 continue;
             }
@@ -957,7 +1206,6 @@ impl Sink for Probe<'_> {
                     row[mine(k)].clone()
                 } else {
                     t.cell(met, c.side, c.column, matches!(k, Key::Month(_)))
-                        .clone()
                 };
             }
             self.answer

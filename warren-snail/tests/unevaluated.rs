@@ -2,8 +2,9 @@
 //! constant AND, OR, CASE or COALESCE drops, read neither while its shape is found nor as a row
 //! asks; an EXISTS's select list; an argument an inlined function's body never names; a level its
 //! one-time conditions shut, and what is below it; a WITH query nothing reads; a subquery's output
-//! nothing reads; a select list past the rows its LIMIT keeps. Every answer and refusal was given
-//! by 18.6 over the same statements, in the same order.
+//! nothing reads; a select list past the rows its LIMIT keeps; a WHERE past the rows a window that
+//! reads no row ahead of its current one takes under a LIMIT. Every answer and refusal was given by
+//! 18.6 over the same statements, in the same order.
 #![cfg(feature = "standalone")]
 
 mod weather;
@@ -591,11 +592,204 @@ fn an_order_read_backward_under_a_limit_makes_only_the_rows_it_reaches() {
             // A window read whole makes its select list only for the rows its LIMIT reaches.
             ("SELECT k, 1/(k - 2), row_number() OVER () FROM fo.src LIMIT 1", rows(&["1|-1|1"])),
             ("SELECT k, 1/(k - 2), sum(k) OVER () FROM fo.src LIMIT 1", rows(&["1|-1|10"])),
-            // The snail's own: a window that orders its rows, beside a backward sort, or over a
-            // WHERE read row by row, makes every row (18.6 answers `4|0|1`, `4|0|1` and `1|1`).
-            ("SELECT k, 1/(k - 2), rank() OVER (ORDER BY k DESC) FROM fo.src LIMIT 1", zero()),
-            ("SELECT k, 1/(k - 2), row_number() OVER () FROM fo.src ORDER BY k DESC LIMIT 1", zero()),
-            ("SELECT k, row_number() OVER () FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            // In the windows' order: their own, or beside a backward sort the sort's; over a WHERE
+            // read row by row where they read no row past the current one.
+            ("SELECT k, 1/(k - 2), rank() OVER (ORDER BY k DESC) FROM fo.src LIMIT 1", rows(&["4|0|1"])),
+            ("SELECT k, 1/(k - 2), row_number() OVER () FROM fo.src ORDER BY k DESC LIMIT 1", rows(&["4|0|1"])),
+            ("SELECT k, row_number() OVER () FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", rows(&["1|1"])),
+        ],
+    );
+}
+
+#[test]
+fn a_window_that_reads_no_row_past_the_current_one_takes_its_rows_as_its_cut_asks() {
+    let mut w = snail("pulled");
+    each(
+        &mut w,
+        &[
+            // Each row's WHERE read as the cut asks for the row, in the windows' order.
+            ("SELECT k, rank() OVER () FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", rows(&["1|1"])),
+            ("SELECT k, dense_rank() OVER (ORDER BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", rows(&["1|1"])),
+            ("SELECT k, row_number() OVER (ORDER BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", rows(&["1|1"])),
+            ("SELECT k, lag(k) OVER () FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", rows(&["1|NULL"])),
+            ("SELECT k, first_value(k) OVER () FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", rows(&["1|1"])),
+            ("SELECT k, row_number() OVER () FROM fo.src WHERE 1/(k - 2) > -5 ORDER BY k DESC LIMIT 1", rows(&["4|1"])),
+            ("SELECT k, rank() OVER (ORDER BY k DESC) FROM fo.src WHERE 1/(k - 3) > -5 LIMIT 1", rows(&["4|1"])),
+            // Each row's select list made only for the rows the cut keeps, in the windows' order.
+            ("SELECT k, 1/(k - 2), dense_rank() OVER (ORDER BY k DESC) FROM fo.src LIMIT 1", rows(&["4|0|1"])),
+            ("SELECT k, 1/(k - 2), row_number() OVER (ORDER BY k DESC) FROM fo.src LIMIT 2", rows(&["4|0|1", "3|1|2"])),
+            ("SELECT k, 1/(k - 2), rank() OVER (ORDER BY k) FROM fo.src LIMIT 1", rows(&["1|-1|1"])),
+            ("SELECT k, 1/(k - 2), row_number() OVER (ORDER BY v DESC) FROM fo.src LIMIT 1", rows(&["4|0|1"])),
+            ("SELECT k, 1/(k - 2), sum(k) OVER (ORDER BY k DESC) FROM fo.src LIMIT 1", rows(&["4|0|4"])),
+            ("SELECT k, 1/(k - 2), row_number() OVER () FROM fo.src ORDER BY k LIMIT 1", rows(&["1|-1|1"])),
+            ("SELECT k, 1/(k - 2), rank() OVER (ORDER BY k DESC) FROM fo.src ORDER BY k DESC LIMIT 1", rows(&["4|0|1"])),
+            ("SELECT k, 1/(k - 2), row_number() OVER (ORDER BY k DESC) FROM fo.src ORDER BY k DESC LIMIT 1", rows(&["4|0|1"])),
+            // A window that reads a row past the current one, or one no B-tree orders, reads every
+            // row's WHERE first; so does an OFFSET that passes a failing row over.
+            ("SELECT k, lead(k) OVER () FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            ("SELECT k, count(*) OVER () FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            ("SELECT k, sum(v) OVER (ORDER BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            (
+                "SELECT k, sum(v) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1",
+                zero(),
+            ),
+            ("SELECT k, ntile(2) OVER () FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            ("SELECT k, rank() OVER (ORDER BY v) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            ("SELECT k, row_number() OVER () FROM fo.src WHERE 1/(k - 2) > -5 OFFSET 1 LIMIT 1", zero()),
+            ("SELECT k, percent_rank() OVER (ORDER BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+        ],
+    );
+}
+
+#[test]
+fn what_18_6_never_evaluates_is_never_made_a_shut_where_a_constant_arm_or_two_windows_one_unordered() {
+    let mut w = snail("never-made");
+    let all = || rows(&["1", "2", "3", "4"]);
+    each(
+        &mut w,
+        &[
+            // A VALUES list or a set-returning function in a subquery of a level a FALSE shuts.
+            (
+                "SELECT k FROM fo.src WHERE false AND EXISTS (SELECT 1 FROM (VALUES (1), (0)) v(x) WHERE 1/x > 0)",
+                rows(&[]),
+            ),
+            ("SELECT k FROM fo.src WHERE 1 = 2 AND k IN (SELECT 1/x FROM (VALUES (1), (0)) v(x))", rows(&[])),
+            (
+                "SELECT k FROM fo.src WHERE false AND EXISTS (SELECT 1 FROM generate_series(0, 1) g WHERE 1/g > 0)",
+                rows(&[]),
+            ),
+            // An AND or an OR settled by an arm that folds to a constant, its other arm unread.
+            ("SELECT k FROM fo.src WHERE 1/(k - 2) > 0 OR 1 = 1 ORDER BY k", all()),
+            ("SELECT k FROM fo.src WHERE 1/(k - 2) > 0 OR 2 > 1 ORDER BY k", all()),
+            ("SELECT k FROM fo.src WHERE (1/(k - 2) > 0 AND 'a' = 'b') OR k = 4", rows(&["4"])),
+            ("SELECT k FROM fo.src WHERE k = 4 OR (1/(k - 2) > 0 AND 'a' = 'b')", rows(&["4"])),
+            (
+                "SELECT k, CASE WHEN 1/(k - 2) > 0 AND 1 = 2 THEN 'x' ELSE 'y' END FROM fo.src ORDER BY k",
+                rows(&["1|y", "2|y", "3|y", "4|y"]),
+            ),
+            ("SELECT k FROM fo.src WHERE 1/(k - 2) > 0 AND (1 = 2 OR 2 = 3)", rows(&[])),
+            ("SELECT k FROM fo.src WHERE 1/(k - 2) > 0 AND 1 = NULL", rows(&[])),
+            // Two windows of which one orders nothing take their rows as their cut asks for them.
+            (
+                "SELECT k, row_number() OVER (), rank() OVER (ORDER BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1",
+                rows(&["1|1|1"]),
+            ),
+            ("SELECT k, row_number() OVER (PARTITION BY k ORDER BY v) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            ("SELECT k, rank() OVER (PARTITION BY v ORDER BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            (
+                "SELECT k, row_number() OVER (ORDER BY k), rank() OVER (ORDER BY k DESC) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1",
+                zero(),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn an_exists_no_row_may_ask_is_read_at_the_first_row_that_asks_it() {
+    let mut w = snail("first-ask");
+    w.execute("CREATE TABLE fo.t (a integer NOT NULL, b integer NOT NULL, PRIMARY KEY (a, b))")
+        .unwrap();
+    w.execute("INSERT INTO fo.t VALUES (1, 1), (1, 2), (2, 1), (3, 3), (5, 1)")
+        .unwrap();
+    let all = || rows(&["1", "2", "3", "4"]);
+    let wide = || rows(&["1|10", "2|20", "3|30", "4|40"]);
+    const FAILS: &str = "EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND 1/(t.b - 1) > 0)";
+    const MET: &str = "EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b > 1)";
+    each(
+        &mut w,
+        &[
+            // Under an OR, a CASE or in a select list, an EXISTS no row asks is never read; the
+            // rows asking held first, or its keys (two columns read make the rows the wider).
+            (&format!("SELECT k FROM fo.src s WHERE k > 0 OR {FAILS} ORDER BY k"), all()),
+            (&format!("SELECT k FROM fo.src s WHERE k > 0 OR NOT {FAILS} ORDER BY k"), all()),
+            (&format!("SELECT k, v FROM fo.src s WHERE k > 0 OR {FAILS} ORDER BY k"), wide()),
+            (&format!("SELECT k, v FROM fo.src s WHERE v > 0 OR NOT {FAILS} ORDER BY k"), wide()),
+            (&format!("SELECT count(*) FROM fo.src s WHERE k > 0 OR {FAILS}"), rows(&["4"])),
+            (
+                &format!("SELECT k, k > 0 OR {FAILS} FROM fo.src s ORDER BY k"),
+                rows(&["1|t", "2|t", "3|t", "4|t"]),
+            ),
+            (
+                &format!("SELECT k, CASE WHEN k > 0 THEN 'y' WHEN {FAILS} THEN 'n' END FROM fo.src s ORDER BY k"),
+                rows(&["1|y", "2|y", "3|y", "4|y"]),
+            ),
+            (&format!("SELECT k, {FAILS} FROM fo.src s WHERE k > 10"), rows(&[])),
+            // The first row that asks it reads it.
+            (&format!("SELECT k FROM fo.src s WHERE k > 1 OR {FAILS} ORDER BY k"), zero()),
+            (&format!("SELECT k, v FROM fo.src s WHERE k > 1 OR {FAILS} ORDER BY k"), zero()),
+            (
+                &format!("SELECT k, CASE WHEN k > 1 THEN 'y' WHEN {FAILS} THEN 'n' END FROM fo.src s ORDER BY k"),
+                zero(),
+            ),
+            (&format!("SELECT k FROM fo.src s WHERE k > 0 OR {MET} ORDER BY k"), all()),
+            (&format!("SELECT k FROM fo.src s WHERE k > 2 OR {MET} ORDER BY k"), rows(&["1", "3", "4"])),
+            (
+                &format!("SELECT k, v FROM fo.src s WHERE k > 2 OR {MET} ORDER BY k"),
+                rows(&["1|10", "3|30", "4|40"]),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn windows_along_their_partitions_that_read_no_row_ahead_take_their_rows_as_their_cut_asks() {
+    let mut w = snail("partitions-pulled");
+    for sql in [
+        "CREATE TABLE fo.t (a integer NOT NULL, b integer NOT NULL, PRIMARY KEY (a, b))",
+        "INSERT INTO fo.t VALUES (1, 1), (1, 2), (2, 1), (3, 3), (5, 1)",
+        "CREATE TABLE fo.w (id integer PRIMARY KEY, g integer, v integer)",
+        "CREATE INDEX w_g ON fo.w (g)",
+        "INSERT INTO fo.w VALUES (1, 3, 10), (2, 1, 20), (3, 2, 30), (4, 1, 40), (5, 3, 50)",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    each(
+        &mut w,
+        &[
+            // The table's order gives their partitions: no row past those the LIMIT keeps is read.
+            (
+                "SELECT k, row_number() OVER (PARTITION BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1",
+                rows(&["1|1"]),
+            ),
+            (
+                "SELECT k, 1/(k - 2), row_number() OVER (PARTITION BY k) FROM fo.src LIMIT 1",
+                rows(&["1|-1|1"]),
+            ),
+            (
+                "SELECT k, rank() OVER (PARTITION BY k), dense_rank() OVER (PARTITION BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1",
+                rows(&["1|1|1"]),
+            ),
+            (
+                "SELECT k, row_number() OVER (PARTITION BY k ORDER BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1",
+                rows(&["1|1"]),
+            ),
+            (
+                "SELECT k, lag(v) OVER (PARTITION BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1",
+                rows(&["1|NULL"]),
+            ),
+            (
+                "SELECT k, row_number() OVER (PARTITION BY k) FROM fo.src WHERE 1/(k - 3) > -5 LIMIT 2",
+                rows(&["1|1", "2|1"]),
+            ),
+            (
+                "SELECT k, row_number() OVER (PARTITION BY k) FROM fo.src WHERE 1/(k - 2) > -5 ORDER BY k LIMIT 1",
+                rows(&["1|1"]),
+            ),
+            (
+                "SELECT a, b, row_number() OVER (PARTITION BY a ORDER BY b) FROM fo.t WHERE 1/(a - 2) > -5 LIMIT 2",
+                rows(&["1|1|1", "1|2|2"]),
+            ),
+            (
+                "SELECT a, b, row_number() OVER (PARTITION BY a) FROM fo.t WHERE 1/(a - 2) > -5 LIMIT 2",
+                rows(&["1|1|1", "1|2|2"]),
+            ),
+            (
+                "SELECT g, row_number() OVER (PARTITION BY g) FROM fo.w WHERE 1/(g - 2) > -5 LIMIT 1",
+                rows(&["1|1"]),
+            ),
+            // A window that reads its partition whole, or a row past the LIMIT's, reads that row.
+            ("SELECT k, count(*) OVER (PARTITION BY k) FROM fo.src WHERE 1/(k - 2) > -5 LIMIT 1", zero()),
+            ("SELECT k, row_number() OVER (PARTITION BY k) FROM fo.src WHERE 1/(k - 3) > -5 LIMIT 3", zero()),
         ],
     );
 }

@@ -424,20 +424,46 @@ fn what_postgresql_refuses_in_a_recursion_is_refused_in_its_words() {
 }
 
 #[test]
-fn search_cycle_and_an_endless_recursion_refused_by_name() {
+fn search_and_cycle_are_read_as_postgresql_writes_them_and_an_endless_recursion_refused() {
     let path = snail("unread");
-    let e = refused(
-        &path,
-        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) \
-         SEARCH DEPTH FIRST BY n SET ordering SELECT n FROM t",
-    );
-    assert!(e.contains("SEARCH clause is not read"), "{e}");
-    let e = refused(
-        &path,
-        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) \
-         CYCLE n SET looped USING path SELECT n FROM t",
-    );
-    assert!(e.contains("CYCLE clause is not read"), "{e}");
+    // SEARCH and CYCLE, written out as 18.6's rewriter writes them: the order each sets, a cycle's
+    // mark and path, its TO and DEFAULT.
+    let tree = "WITH RECURSIVE t(n, d) AS (SELECT 1, 0 UNION ALL SELECT n * 2 + k, d + 1 FROM t, \
+         (VALUES (0), (1)) v(k) WHERE d < 2)";
+    let looped = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n % 3 + 1 FROM t)";
+    for (q, rows) in [
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SEARCH \
+             DEPTH FIRST BY n SET ordering SELECT n, array_length(ordering, 1) FROM t ORDER BY \
+             ordering DESC"
+                .to_string(),
+            "3,3 2,2 1,1",
+        ),
+        (format!("{tree} SEARCH BREADTH FIRST BY n SET o SELECT n FROM t ORDER BY o"), "1 2 3 4 5 6 7"),
+        (format!("{tree} SEARCH DEPTH FIRST BY n SET o SELECT n FROM t ORDER BY o"), "1 2 4 5 3 6 7"),
+        (
+            format!("{looped} CYCLE n SET looped USING path SELECT n, looped, array_length(path, 1) FROM t"),
+            "1,false,1 2,false,2 3,false,3 1,true,4",
+        ),
+        (
+            format!("{looped} CYCLE n SET looped TO 'y' DEFAULT 'n' USING path SELECT n, looped FROM t"),
+            "1,n 2,n 3,n 1,y",
+        ),
+    ] {
+        same(&path, &q, rows);
+    }
+    for (q, words) in [
+        (
+            format!("{looped} CYCLE x SET c USING p SELECT n FROM t"),
+            "cycle column \"x\" not in WITH query column list",
+        ),
+        (
+            "WITH t(n) AS (SELECT 1) CYCLE n SET c USING p SELECT n FROM t".to_string(),
+            "WITH query is not recursive",
+        ),
+    ] {
+        assert_eq!(refused(&path, &q), words, "{q}");
+    }
     // A derived table named search is no clause.
     same(
         &path,

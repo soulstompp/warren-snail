@@ -104,13 +104,31 @@ pub(crate) struct Target {
 }
 
 /// A sort or grouping item: the target's expression, its place in the target list (from 1), and
-/// its order.
+/// its order: descending where its operator is a `>`, and that operator's name where it is not the
+/// type's own `<` or `>`.
 #[derive(Clone, Debug)]
 pub(crate) struct Sort {
     pub expr: Node,
     pub resno: usize,
     pub desc: bool,
     pub nulls_first: bool,
+    pub using: Option<&'static str>,
+}
+
+/// An ORDER BY item's direction, as addTargetToSortList reads it: descending, and the operator
+/// USING names where it is not the type's own `<` or `>`.
+fn direction(item: &A::OrderByExpr) -> Result<(bool, Option<&'static str>)> {
+    Ok(match &item.options.sort {
+        None | Some(A::OrderBySort::Asc) => (false, None),
+        Some(A::OrderBySort::Desc) => (true, None),
+        Some(A::OrderBySort::Using(name)) => match name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.as_str()) {
+            Some("<") => (false, None),
+            Some(">") => (true, None),
+            Some("~<~") => (false, Some("~<~")),
+            Some("~>~") => (true, Some("~>~")),
+            _ => return Err(not_read(item)),
+        },
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -129,13 +147,16 @@ pub(crate) struct Frame {
     pub end: Option<Bound>,
 }
 
-/// A window clause: its name where the WINDOW clause gave one, its partition and order, its frame
-/// where one was written.
+/// A window clause: its name where the WINDOW clause gave one, the window it names and copies,
+/// its partition and order (the order copied from that window or not), its frame where one was
+/// written.
 #[derive(Clone, Debug)]
 pub(crate) struct Window {
     pub name: Option<String>,
+    pub refname: Option<String>,
     pub partition: Vec<Sort>,
     pub order: Vec<Sort>,
+    pub copied_order: bool,
     pub frame: Option<Frame>,
 }
 
@@ -339,6 +360,32 @@ impl<'p> Scope<'p> {
         }
     }
 
+    /// The whole row of the relation a name alone goes by, where no column in reach bears it, at
+    /// the nearest level that has it, as transformColumnRef reads it: a Var of no column, typed
+    /// by the relation's row type.
+    pub(crate) fn whole_row(&self, name: &str, cat: &Cat) -> Option<Node> {
+        let mut s = Some(self);
+        let mut up = 0;
+        while let Some(sc) = s {
+            let ns = sc.names.borrow();
+            if let Some(rel) = ns
+                .iter()
+                .filter(|n| n.rel_visible && n.refname == name)
+                .find_map(|n| n.cols.first().map(|c| c.rel))
+            {
+                let rtable = sc.rtable.borrow();
+                let RteKind::Relation { name, namespace, .. } = &rtable.get(rel as usize - 1)?.kind else {
+                    return None;
+                };
+                let ty = cat.row_type(super::depend::relation_oid(cat, name, *namespace))?;
+                return Some(Node::Var { attno: 0, ty, typmod: -1, rel, up, syn: (rel, 0) });
+            }
+            s = sc.parent;
+            up += 1;
+        }
+        None
+    }
+
     /// A WITH query by name, at the nearest level that has it.
     fn cte(&self, name: &str) -> Option<CteDef> {
         let mut s = Some(self);
@@ -368,9 +415,6 @@ impl<'p> Scope<'p> {
                     .ok_or_else(|| Error::new(format!("window \"{name}\" does not exist")))
             }
             A::WindowType::WindowSpec(spec) => {
-                if spec.window_name.is_some() {
-                    return Err(not_read(spec));
-                }
                 let key = spec.to_string();
                 if let Some(i) = w.iter().position(|d| d.name.is_none() && d.key == key) {
                     return Ok(i);
@@ -922,6 +966,7 @@ impl<'b> Builder<'b, '_, '_> {
                 resno: at + 1,
                 desc: false,
                 nulls_first: false,
+                using: None,
             });
         }
         Ok(at + 1)
@@ -960,6 +1005,7 @@ impl<'b> Builder<'b, '_, '_> {
                 resno,
                 desc: false,
                 nulls_first: false,
+                using: None,
             });
         }
         Ok(out)
@@ -979,16 +1025,13 @@ impl<'b> Builder<'b, '_, '_> {
                 self.cat.ty(ty).map_or("?", |t| t.name.as_str())
             )));
         }
-        let desc = match &item.options.sort {
-            None | Some(A::OrderBySort::Asc) => false,
-            Some(A::OrderBySort::Desc) => true,
-            Some(A::OrderBySort::Using(_)) => return Err(not_read(item)),
-        };
+        let (desc, using) = direction(item)?;
         Ok(Sort {
             expr: targets[at].expr.clone(),
             resno: at + 1,
             desc,
             nulls_first: item.options.nulls_first.unwrap_or(desc),
+            using,
         })
     }
 
@@ -1079,11 +1122,22 @@ impl<'b> Builder<'b, '_, '_> {
         Ok((offset, limit, ties))
     }
 
-    /// transformWindowDefinitions: each window met, its partition and order read as expressions.
+    /// transformWindowDefinitions: each window met, its partition and order read as expressions; one
+    /// naming a window met before it takes that one's partition, and its order where it writes none.
     fn windows(&self, targets: &mut Vec<Target>) -> Result<Vec<Window>> {
         let defs = self.scope.windows.borrow().clone();
-        let mut out = Vec::new();
+        let mut out: Vec<Window> = Vec::new();
         for d in defs {
+            let refname = d.spec.window_name.as_ref().map(super::analyze::folded);
+            let referred = match &refname {
+                Some(r) => Some(
+                    out.iter()
+                        .find(|w| w.name.as_deref() == Some(r.as_str()))
+                        .cloned()
+                        .ok_or_else(|| Error::new(format!("window \"{r}\" does not exist")))?,
+                ),
+                None => None,
+            };
             let mut partition = Vec::new();
             for e in &d.spec.partition_by {
                 let at = self.find_target(e, targets, false, true)?;
@@ -1093,6 +1147,7 @@ impl<'b> Builder<'b, '_, '_> {
                     resno: at + 1,
                     desc: false,
                     nulls_first: false,
+                    using: None,
                 });
             }
             let mut order = Vec::new();
@@ -1100,18 +1155,49 @@ impl<'b> Builder<'b, '_, '_> {
                 let at = self.find_target(&item.expr, targets, false, true)?;
                 order.push(self.sort(targets, at, item)?);
             }
-            let frame = d.spec.window_frame.as_ref().map(|f| self.frame(f)).transpose()?;
+            let mut copied_order = false;
+            if let (Some(r), Some(w)) = (&refname, &referred) {
+                if !partition.is_empty() {
+                    return Err(Error::new(format!(
+                        "cannot override PARTITION BY clause of window \"{r}\""
+                    )));
+                }
+                partition = w.partition.clone();
+                if !order.is_empty() && !w.order.is_empty() {
+                    return Err(Error::new(format!(
+                        "cannot override ORDER BY clause of window \"{r}\""
+                    )));
+                }
+                if order.is_empty() {
+                    order = w.order.clone();
+                    copied_order = true;
+                }
+                if w.frame.is_some() {
+                    return Err(Error::new(format!(
+                        "cannot copy window \"{r}\" because it has a frame clause{}",
+                        match d.name {
+                            Some(_) => "",
+                            None => "\nHINT:  Omit the parentheses in this OVER clause.",
+                        }
+                    )));
+                }
+            }
+            let frame = d.spec.window_frame.as_ref().map(|f| self.frame(f, &order)).transpose()?;
             out.push(Window {
                 name: d.name.clone(),
+                refname,
                 partition,
                 order,
+                copied_order,
                 frame,
             });
         }
         Ok(out)
     }
 
-    fn frame(&self, f: &A::WindowFrame) -> Result<Frame> {
+    /// transformFrameOffset: a ROWS or GROUPS offset a bigint; a RANGE offset the type of the
+    /// in_range function its window's one sort key and it choose.
+    fn frame(&self, f: &A::WindowFrame, order: &[Sort]) -> Result<Frame> {
         let units = match f.units {
             A::WindowFrameUnits::Rows => "ROWS",
             A::WindowFrameUnits::Range => "RANGE",
@@ -1120,11 +1206,63 @@ impl<'b> Builder<'b, '_, '_> {
         let a = self.analyzer();
         let bound = |b: &A::WindowFrameBound| -> Result<Bound> {
             let offset = |e: &A::Expr| -> Result<Node> {
-                if units == "RANGE" {
-                    return Err(Error::new("a RANGE frame with an offset is not printed as PostgreSQL prints it"));
-                }
                 let n = a.expr(e)?;
-                a.coerce_to_target(n, cat::INT8, -1, Context::Assignment, Form::Implicit)
+                if units != "RANGE" {
+                    if !a.can_coerce_all(&[n.ty()], &[cat::INT8], Context::Assignment) {
+                        return Err(Error::new(format!(
+                            "argument of {units} must be type bigint, not type {}",
+                            a.type_name(n.ty())
+                        )));
+                    }
+                    return a.coerce_to_target(n, cat::INT8, -1, Context::Assignment, Form::Implicit);
+                }
+                let [key] = order else {
+                    return Err(Error::new(
+                        "RANGE with offset PRECEDING/FOLLOWING mode requires exactly one ORDER BY column",
+                    ));
+                };
+                let given = n.ty();
+                let family = match key.using {
+                    Some(_) => None,
+                    None => super::defs::default_btree_family(self.cat, key.expr.ty()),
+                };
+                let column = family.map_or(key.expr.ty(), |(_, t)| t);
+                let rights = family.map_or_else(Vec::new, |(f, t)| super::defs::in_range_types(self.cat, f, t));
+                if rights.is_empty() {
+                    return Err(Error::new(format!(
+                        "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}",
+                        a.type_name(column)
+                    )));
+                }
+                let preferred = if given == cat::UNKNOWN { column } else { given };
+                let (mut chosen, mut matched) = (None, 0);
+                for r in rights {
+                    if !a.can_coerce_all(&[given], &[r], Context::Implicit) {
+                        continue;
+                    }
+                    matched += 1;
+                    if chosen != Some(preferred) {
+                        chosen = Some(r);
+                    }
+                }
+                let Some(to) = chosen else {
+                    return Err(Error::new(format!(
+                        "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {} and \
+                         offset type {}\nHINT:  Cast the offset value to an appropriate type.",
+                        a.type_name(column),
+                        a.type_name(given)
+                    )));
+                };
+                if matched != 1 && to != preferred {
+                    return Err(Error::new(format!(
+                        "RANGE with offset PRECEDING/FOLLOWING has multiple interpretations for column \
+                         type {} and offset type {}\nHINT:  Cast the offset value to the exact intended \
+                         type.",
+                        a.type_name(column),
+                        a.type_name(given)
+                    )));
+                }
+                a.coerce_to_target(n, to, -1, Context::Assignment, Form::Implicit)
             };
             Ok(match b {
                 A::WindowFrameBound::CurrentRow => Bound::CurrentRow,
@@ -2175,6 +2313,7 @@ impl Analyzer<'_, '_> {
                 name.as_str(),
                 "coalesce" | "greatest" | "least" | "nullif" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp"
             )
+            || crate::normalize::spelled(f)
         {
             return Ok(None);
         }
@@ -2215,6 +2354,7 @@ impl Analyzer<'_, '_> {
             .map(|s| crate::regs::reg_parse(crate::regs::RegKind::Namespace, &s, self.cat.release))
             .transpose()?;
         let n = self.func_call(&name, schema, nodes, e)?;
+        super::analyze::kept_call(f, &n);
         let Node::Func {
             oid,
             args,
@@ -2270,16 +2410,13 @@ impl Analyzer<'_, '_> {
         for item in order {
             let x = self.expr(&item.expr)?;
             let x = args.iter().find(|a| same(strip_implicit(a), &x)).cloned().unwrap_or(x);
-            let desc = match &item.options.sort {
-                None | Some(A::OrderBySort::Asc) => false,
-                Some(A::OrderBySort::Desc) => true,
-                Some(A::OrderBySort::Using(_)) => return Err(not_read(e)),
-            };
+            let (desc, using) = direction(item)?;
             sorts.push(Sort {
                 expr: x,
                 resno: 0,
                 desc,
                 nulls_first: item.options.nulls_first.unwrap_or(desc),
+                using,
             });
         }
         Ok(Some(Node::Agg {

@@ -79,6 +79,35 @@ pub(crate) fn default_btree_opclass(cat: &Cat, ty: u32) -> u32 {
     default_opclass(cat, ty, 403).map_or(0, |n| opclass_oid(cat.release, &n, 403))
 }
 
+/// The family and input type of a type's default B-tree operator class.
+pub(crate) fn default_btree_family(cat: &Cat, ty: u32) -> Option<(u32, u32)> {
+    let name = default_opclass(cat, ty, 403)?;
+    crate::pgcatalog::built_in("pg_opclass", cat.release).iter().find_map(|r| {
+        let get = |k: &str| r.get(k).cloned().flatten();
+        if get("opcname").as_deref() != Some(name.as_str()) || get("opcmethod").as_deref() != Some("403") {
+            return None;
+        }
+        Some((get("opcfamily")?.parse().ok()?, get("opcintype")?.parse().ok()?))
+    })
+}
+
+/// The right types of a B-tree family's in_range support functions for a left type, in the order
+/// of their OIDs, as the catalog's cache lists them.
+pub(crate) fn in_range_types(cat: &Cat, family: u32, left: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = crate::pgcatalog::built_in("pg_amproc", cat.release)
+        .iter()
+        .filter_map(|r| {
+            let get = |k: &str| r.get(k).cloned().flatten().and_then(|v| v.parse::<u32>().ok());
+            if get("amprocfamily")? != family || get("amproclefttype")? != left || get("amprocnum")? != 3 {
+                return None;
+            }
+            get("amprocrighttype")
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// A key written with a COLLATE: the key, and the collation.
 fn split_collate(key: &str) -> (String, Option<String>) {
     match super::parse_expr(key) {
@@ -488,12 +517,11 @@ fn column_list(t: &Table, cols: &[usize], period: bool) -> String {
 pub(crate) fn constraintdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<String>> {
     let catalog = cat.catalog;
     let Some(Object::Constraint(owner, name)) = catalog.oids.object(oid) else {
-        return Ok(None);
+        return released_constraintdef(cat, oid, pretty);
     };
     let mut tail = String::new();
     let body = if let Some(t) = catalog.tables.iter().find(|t| full(&t.name) == *owner) {
         let rel = catalog.oids.of(&Object::Class(owner.clone())).unwrap_or(0);
-        let own = parts(owner).1;
         if let Some(o) = t.orders.iter().find(|o| o.name == *name && (o.constraint.is_some() || o.exclusion.is_some())) {
             match (&o.constraint, &o.exclusion) {
                 (Some(k), _) => {
@@ -582,12 +610,10 @@ pub(crate) fn constraintdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<
                 tail.push_str(" NOT VALID");
             }
             s
-        } else if let Some(c) = t
-            .columns
-            .iter()
-            .find(|c| c.not_null && format!("{own}_{}_not_null", c.name) == *name)
+        } else if let Some(c) = (0..t.columns.len())
+            .find(|&c| t.columns[c].not_null && t.not_null_name(c) == *name)
         {
-            format!("NOT NULL {}", quote(&c.name))
+            format!("NOT NULL {}", quote(&t.columns[c].name))
         } else {
             return Ok(None);
         }
@@ -626,6 +652,84 @@ pub(crate) fn constraintdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<
     };
     let _ = (Context::Implicit, format_type);
     Ok(Some(format!("{body}{tail}")))
+}
+
+/// information_schema's two domain CHECKs in the words each release's information_schema.sql
+/// writes them in, by release.
+const INFORMATION_SCHEMA_CHECKS: &[(u8, &str, &str)] = &[
+    (14, "cardinal_number_domain_check", "value >= 0"),
+    (14, "yes_or_no_check", "value IN ('YES', 'NO')"),
+    (15, "cardinal_number_domain_check", "value >= 0"),
+    (15, "yes_or_no_check", "value IN ('YES', 'NO')"),
+    (16, "cardinal_number_domain_check", "value >= 0"),
+    (16, "yes_or_no_check", "value IN ('YES', 'NO')"),
+    (17, "cardinal_number_domain_check", "value >= 0"),
+    (17, "yes_or_no_check", "value IN ('YES', 'NO')"),
+    (18, "cardinal_number_domain_check", "value >= 0"),
+    (18, "yes_or_no_check", "value IN ('YES', 'NO')"),
+    (19, "cardinal_number_domain_check", "value >= 0"),
+    (19, "yes_or_no_check", "value IN ('YES', 'NO')"),
+];
+
+/// pg_get_constraintdef of a constraint of the release's own catalog: a NOT NULL, a PRIMARY KEY or
+/// a UNIQUE by its columns' names, and information_schema's two domain CHECKs read from the words
+/// the release's information_schema.sql writes them in.
+fn released_constraintdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<String>> {
+    let field = |r: &std::collections::HashMap<&str, Option<String>>, k: &str| {
+        r.get(k).cloned().flatten().unwrap_or_default()
+    };
+    let rows = crate::pgcatalog::built_in("pg_constraint", cat.release);
+    let Some(r) = rows.iter().find(|r| field(r, "oid") == oid.to_string()) else {
+        return Ok(None);
+    };
+    let columns = || {
+        let relid = field(r, "conrelid");
+        let attributes = crate::pgcatalog::built_in("pg_attribute", cat.release);
+        super::cat::text_elements(&field(r, "conkey"))
+            .iter()
+            .filter_map(|k| {
+                attributes
+                    .iter()
+                    .find(|a| field(a, "attrelid") == relid && field(a, "attnum") == *k)
+                    .map(|a| quote(&field(a, "attname")))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Ok(Some(match field(r, "contype").as_str() {
+        "n" => format!("NOT NULL {}", columns()),
+        "p" => format!("PRIMARY KEY ({})", columns()),
+        "u" => format!("UNIQUE ({})", columns()),
+        "c" => {
+            let name = field(r, "conname");
+            let Some((_, _, written)) = INFORMATION_SCHEMA_CHECKS
+                .iter()
+                .find(|(release, n, _)| *release == cat.release && *n == name)
+            else {
+                return Ok(None);
+            };
+            let ty = field(r, "contypid").parse::<u32>().unwrap_or(0);
+            let a = Analyzer {
+                cat,
+                columns: Vec::new(),
+                value: Some(cat.base_and_typmod(ty, -1)),
+                scope: None,
+            };
+            let node = a.boolean(a.expr(&super::parse_expr(written)?)?)?;
+            let mut p = Printer {
+                cat,
+                paren: pretty,
+                indent: true,
+                level: 0,
+                buf: String::new(),
+                relations: Vec::new(),
+                q: Default::default(),
+            };
+            p.expr(&node, false)?;
+            format!("CHECK ({})", p.buf)
+        }
+        _ => return Ok(None),
+    }))
 }
 
 /// An index's trees as pg_index keeps them: its key expressions as one list, none where it has

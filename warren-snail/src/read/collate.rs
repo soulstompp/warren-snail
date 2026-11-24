@@ -376,7 +376,9 @@ impl Deriving<'_> {
             | Expr::IsFalse(x)
             | Expr::IsNotFalse(x)
             | Expr::IsUnknown(x)
-            | Expr::IsNotUnknown(x) => {
+            | Expr::IsNotUnknown(x)
+            | Expr::IsNormalized { expr: x, .. }
+            | Expr::IsJson { expr: x, .. } => {
                 self.derive(x)?;
                 (Derived::none(), Derived::none())
             }

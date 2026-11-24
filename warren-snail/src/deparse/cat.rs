@@ -286,6 +286,8 @@ pub(crate) struct Cat<'a> {
     pub release: u8,
     carried: Arc<Rows>,
     own: Rows,
+    /// The schemas a name not qualified is looked for in, by their OIDs, in order.
+    searched: Vec<u32>,
 }
 
 impl<'a> Cat<'a> {
@@ -301,16 +303,35 @@ impl<'a> Cat<'a> {
             own.namespaces
                 .insert(num(&r, "oid"), field(&r, "nspname").to_string());
         }
+        let carried = carried(catalog.release);
+        let oid = |s: &str| match s {
+            "public" => catalog.oids.public(),
+            _ => {
+                let named = |rows: &Rows| rows.namespaces.iter().find(|(_, n)| *n == s).map(|(o, _)| *o);
+                named(&own).or_else(|| named(&carried))
+            }
+        };
+        let searched = crate::path::searched(|s| oid(s).is_some())
+            .iter()
+            .filter_map(|s| oid(s))
+            .collect();
         Cat {
             catalog,
             release: catalog.release,
-            carried: carried(catalog.release),
+            carried,
             own,
+            searched,
         }
     }
 
     pub(crate) fn ty(&self, oid: u32) -> Option<&Type> {
         self.own.types.get(&oid).or_else(|| self.carried.types.get(&oid))
+    }
+
+    /// The row type of a relation, by the relation's OID.
+    pub(crate) fn row_type(&self, relid: u32) -> Option<u32> {
+        let of = |rows: &Rows| rows.types.values().find(|t| t.relid == relid).map(|t| t.oid);
+        of(&self.own).or_else(|| of(&self.carried))
     }
 
     pub(crate) fn oper(&self, oid: u32) -> Option<&Oper> {
@@ -334,10 +355,20 @@ impl<'a> Cat<'a> {
             .unwrap_or_default()
     }
 
-    /// The schemas a name not qualified is looked for in, in order: pg_catalog, then public, while
-    /// one stands.
-    pub(crate) fn path(&self) -> [u32; 2] {
-        [11, self.catalog.oids.public().unwrap_or(0)]
+    /// A schema's OID by its name, the file's or the release's.
+    pub(crate) fn namespace_named(&self, name: &str) -> Option<u32> {
+        self.own
+            .namespaces
+            .iter()
+            .chain(&self.carried.namespaces)
+            .find(|(_, n)| *n == name)
+            .map(|(oid, _)| *oid)
+    }
+
+    /// The schemas a name not qualified is looked for in, in order, as the search path held gives
+    /// them: pg_catalog first unless the path names it, then each it names that stands.
+    pub(crate) fn path(&self) -> &[u32] {
+        &self.searched
     }
 
     /// The operators of a name and kind in the schemas searched, an earlier schema's hiding a later

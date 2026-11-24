@@ -88,11 +88,12 @@ fn two(name: &str) -> (PathBuf, PathBuf) {
         &[("s.a".into(), rows_of(&catalog, "s.a", &a_rows()))],
     )
     .unwrap();
-    let catalog = Catalog::parse(&format!("CREATE SCHEMA s; {B_DDL}")).unwrap();
+    // A snail is one schema: `b` lies in `r`.
+    let catalog = Catalog::parse(&format!("CREATE SCHEMA r; {}", B_DDL.replace("s.b", "r.b"))).unwrap();
     write(
         &b,
         &catalog,
-        &[("s.b".into(), rows_of(&catalog, "s.b", &b_rows()))],
+        &[("r.b".into(), rows_of(&catalog, "r.b", &b_rows()))],
     )
     .unwrap();
     (a, b)
@@ -154,6 +155,10 @@ fn alike(rows: Vec<String>) -> Vec<String> {
 
 const JOIN: &str = "SELECT a.id AS c1, a.name AS c2, b.id AS c3, b.v AS c4 FROM s.a a \
                     JOIN s.b b ON b.a_id = a.id";
+
+/// `JOIN` over the two snails `two` writes, `b` in `r`.
+const JOIN_APART: &str = "SELECT a.id AS c1, a.name AS c2, b.id AS c3, b.v AS c4 FROM s.a a \
+                          JOIN r.b b ON b.a_id = a.id";
 
 /// Held in memory, as a host's file: its pages, how many it wrote and read, and whether it is closed.
 #[derive(Default)]
@@ -218,34 +223,36 @@ fn a_join_past_its_room_reads_back_exactly_what_it_wrote() {
     let refs: Vec<&Snail> = snails.iter().collect();
     let want = whole(&snails, JOIN);
     assert_eq!(want.len(), B as usize);
-    // The sides fit the room and the answer does not: written once, read back once.
-    let mut a = begin_together(&refs, JOIN, Sizes::of(192 << 10)).unwrap();
+    // The round fits the room, `b` kept to `a`'s keys, and the answer does not: written once, read
+    // back once.
+    let mut a = begin_together(&refs, JOIN, Sizes::of(384 << 10)).unwrap();
     let (rows, batches, most) = drained(&mut a);
     assert_eq!(alike(rows), alike(want.clone()));
     let r = a.round();
     assert_eq!(r.order, "a_pkey+b_a");
+    assert!(r.entries_may > 0, "{r:?}");
     assert!(r.spill_pages_written > 0);
     assert_eq!(r.spill_pages_written, r.spill_pages_read);
     assert!(batches > 8, "{batches} batches");
     assert!(most < B as usize / 4, "{most} rows in one batch");
-    // Neither side fits: met in batches, the same rows, a side's rows past the room read once for
-    // the keys the other is kept to, and once to meet them.
+    // Past what the round would hold: the two met along their orders from the start, a block of
+    // each held, each read once, the answer past the room written once and read back once.
     let mut a = begin_together(&refs, JOIN, Sizes::of(64 << 10)).unwrap();
     let (rows, _, _) = drained(&mut a);
     assert_eq!(alike(rows), alike(want));
     let r = a.round();
-    assert_eq!(
-        r.order, "a_pkey+a_pkey+b_a",
-        "the join asked once, then taken up"
-    );
+    assert_eq!(r.order, "a_pkey+b_a");
+    assert_eq!(r.entries_may, 0, "{r:?}");
     assert!(r.spill_pages_written > 0);
-    assert!(r.spill_pages_read >= r.spill_pages_written);
-    assert!(r.spill_pages_read <= r.spill_pages_written + 32);
-    // Within the room nothing is written, its reads the whole answer's.
+    assert_eq!(r.spill_pages_written, r.spill_pages_read);
+    // Within the room nothing is written, its reads the whole answer's, its rows still handed on a
+    // block's at a time as they are made.
     let (_, whole_round): (RecordBatch, Round) = answer_together(&refs, JOIN).unwrap();
     let mut a = begin_together(&refs, JOIN, Sizes::of(128 << 20)).unwrap();
-    let (rows, _, _) = drained(&mut a);
+    let (rows, batches, most) = drained(&mut a);
     assert_eq!(rows.len(), B as usize);
+    assert!(batches > 8, "{batches} batches");
+    assert!(most < B as usize / 4, "{most} rows in one batch");
     let r = a.round();
     assert_eq!((r.spill_pages_written, r.spill_pages_read), (0, 0));
     assert_eq!(r.order, whole_round.order);
@@ -259,9 +266,9 @@ fn a_join_across_two_snails_keeps_to_its_room() {
     let (a, b) = two("across");
     let snails = opened(&[&a, &b]);
     let refs: Vec<&Snail> = snails.iter().collect();
-    let want = whole(&snails, JOIN);
+    let want = whole(&snails, JOIN_APART);
     assert_eq!(want.len(), B as usize);
-    let mut at = begin_together(&refs, JOIN, Sizes::of(64 << 10)).unwrap();
+    let mut at = begin_together(&refs, JOIN_APART, Sizes::of(64 << 10)).unwrap();
     let (rows, _, _) = drained(&mut at);
     assert_eq!(alike(rows), alike(want));
     let r = at.round();
@@ -270,7 +277,7 @@ fn a_join_across_two_snails_keeps_to_its_room() {
     assert_eq!(r.snails.len(), 2);
     assert!(r.bytes_held > 0);
     // Past the room by both sides, the pipeline over the snails' relations reads it.
-    let mut at = begin_together(&refs, JOIN, Sizes::of(8 << 10)).unwrap();
+    let mut at = begin_together(&refs, JOIN_APART, Sizes::of(8 << 10)).unwrap();
     let (rows, _, _) = drained(&mut at);
     assert_eq!(rows.len(), B as usize);
     let r = at.round();
@@ -301,13 +308,21 @@ fn a_grouping_whose_groups_pass_the_room_goes_on_past_it() {
     assert_eq!(alike(rows), alike(want));
     assert!(batches > 1, "{batches}");
     let r = a.round();
+    assert_eq!(r.order, "b_a+b_a", "stopped for its groups, then taken up");
     assert!(r.spill_pages_written > 0);
     assert_eq!(r.spill_pages_written, r.spill_pages_read);
+    // It holds less than a round with room for every group holds: the room and what is handed on
+    // from it a chunk at a time.
+    let mut all = begin_together(&refs, many, Sizes::of(128 << 20)).unwrap();
+    let _ = drained(&mut all);
+    let every = all.round();
+    assert_eq!(every.spill_pages_written, 0);
     assert!(
-        r.bytes_held < B as u64 * 16,
-        "{} held for {} groups",
+        r.bytes_held < every.bytes_held,
+        "{} held for {} groups, {} with room for all",
         r.bytes_held,
-        B
+        B,
+        every.bytes_held
     );
 
     let joined = "SELECT b.id AS c1, count(*) AS c2 FROM s.a a JOIN s.b b ON b.a_id = a.id \
@@ -315,8 +330,17 @@ fn a_grouping_whose_groups_pass_the_room_goes_on_past_it() {
     let want = whole(&snails, joined);
     let mut a = begin_together(&refs, joined, Sizes::of(64 << 10)).unwrap();
     let (rows, _, _) = drained(&mut a);
+    assert_eq!(alike(rows.clone()), alike(want.clone()));
+    let r = a.round();
+    assert!(r.spill_pages_written > 0);
+    // Over a join met as its second table is read, `b` kept to `a`'s keys: stopped for its groups
+    // as that table is read, then taken up.
+    let mut a = begin_together(&refs, joined, Sizes::of(512 << 10)).unwrap();
+    let (rows, _, _) = drained(&mut a);
     assert_eq!(alike(rows), alike(want));
     let r = a.round();
+    assert_eq!(r.order, "a_pkey+b_a+a_pkey+b_a", "{r:?}");
+    assert!(r.entries_may > 0, "{r:?}");
     assert!(r.spill_pages_written > 0);
 }
 
@@ -604,7 +628,7 @@ fn the_command_reads_a_handed_round_as_its_host_does() {
     let snails = opened(&[&a, &b]);
     let refs: Vec<&Snail> = snails.iter().collect();
     let room = 64u64 << 10;
-    let mut at = begin_together(&refs, JOIN, Sizes::of(room)).unwrap();
+    let mut at = begin_together(&refs, JOIN_APART, Sizes::of(room)).unwrap();
     assert_eq!(drained(&mut at).0.len(), B as usize);
     let host = at.round();
     assert!(host.spill_pages_written > 0);
@@ -616,7 +640,7 @@ fn the_command_reads_a_handed_round_as_its_host_does() {
         bytes.as_str(),
         "--handed",
     ];
-    let (answered, round) = command_reads(&a, "with", JOIN, &flags).unwrap();
+    let (answered, round) = command_reads(&a, "with", JOIN_APART, &flags).unwrap();
     assert_eq!(answered, B as usize);
     recorded_as(&round, &host);
     assert_eq!(
@@ -641,14 +665,16 @@ fn the_command_gives_a_round_the_room_it_names() {
     let room = 64u64 << 10;
     let mut snail = fresh(&path);
     snail.size_rounds(Sizes::of(room));
-    let (b, sized) = snail.ask(JOIN, None).unwrap();
+    // A join no order of both tables leads, past the room: its rows go past it.
+    let hashed = "SELECT a.id AS c1, b.v AS c2 FROM s.a a JOIN s.b b ON b.v = a.id";
+    let (b, sized) = snail.ask(hashed, None).unwrap();
     assert!(sized.spill_pages_written > 0);
     let (answered, round) =
-        command_reads(&path, "room", JOIN, &["--room", &room.to_string()]).unwrap();
+        command_reads(&path, "room", hashed, &["--room", &room.to_string()]).unwrap();
     assert_eq!(answered, b.num_rows());
     recorded_as(&round, &sized);
     // Unsized, nothing goes past it.
-    let (answered, round) = command_reads(&path, "unsized", JOIN, &[]).unwrap();
+    let (answered, round) = command_reads(&path, "unsized", hashed, &[]).unwrap();
     assert_eq!(answered, b.num_rows());
     assert_eq!(counted(&round, "spill_pages_written"), 0);
     for (flags, words) in [
@@ -671,7 +697,7 @@ fn the_command_gives_a_round_the_room_it_names() {
 
 /// A round that stops for its room reads a side again, and its price's most counts that: at every room
 /// from one that stops before its first side to one that never stops, its pages lie between the fewest
-/// and the most.
+/// and the most. Past a room in which it reads no side again, no larger room reads more.
 #[test]
 fn a_round_stopped_for_its_room_reads_no_more_than_the_most_its_price_gives() {
     let path = one("stopped");
@@ -683,16 +709,18 @@ fn a_round_stopped_for_its_room_reads_no_more_than_the_most_its_price_gives() {
                    GROUP BY a.g";
     let outer = "SELECT a.id AS c1, b.v AS c2 FROM s.a a LEFT JOIN s.b b ON b.a_id = a.id";
     for (q, read_again) in [
-        (JOIN, 184),
-        (by_name, 86),
-        (by_group, 173),
-        (outer, 113),
+        (JOIN, 162),
+        (by_name, 120),
+        (by_group, 157),
+        (outer, 103),
         ("SELECT id AS c1, count(*) AS c2 FROM s.b GROUP BY id", 79),
         ("SELECT g AS c1, count(*) AS c2 FROM s.a GROUP BY g", 12),
     ] {
         let priced = price_together(&refs, q).unwrap();
         let (low, high, _) = priced.column_pages();
         let mut worst = 0;
+        // The fewest pages a room read in which no side was read again.
+        let mut once: Option<u64> = None;
         for room in [4u64, 8, 16, 32, 64, 128, 192, 256, 512, 1024, 128 << 10].map(|k| k << 10) {
             let most = price_stopped(&refs, q, &priced, room)
                 .unwrap()
@@ -711,9 +739,25 @@ fn a_round_stopped_for_its_room_reads_no_more_than_the_most_its_price_gives() {
                 r.column_pages_predicted - r.column_pages_held,
                 "{q} in {room}"
             );
+            // What passes the room is written once and read back once, the round taken up or not.
+            assert_eq!(
+                r.spill_pages_read, r.spill_pages_written,
+                "{q} in {room}"
+            );
+            if let Some(once) = once {
+                assert!(
+                    r.column_pages_predicted <= once,
+                    "{q} in {room}: {} where a smaller room read each side once in {once}",
+                    r.column_pages_predicted
+                );
+            }
+            if r.column_pages_predicted <= high {
+                once = Some(once.map_or(r.column_pages_predicted, |o| o.min(r.column_pages_predicted)));
+            }
             worst = worst.max(r.column_pages_predicted);
         }
-        // The most any of these rooms read: past `high`, where a side was read again.
+        // The most any of these rooms read: past `high` only where a side was read again, a round
+        // stopped for its room and taken up, or its groups past it.
         assert_eq!(worst, read_again, "{q}");
     }
     // A join met as it reads stops before its last side: the one read again is its first, exactly.
@@ -732,4 +776,76 @@ fn a_round_stopped_for_its_room_reads_no_more_than_the_most_its_price_gives() {
             .column_pages_most,
         162
     );
+}
+
+/// A join that turns from the round that keeps a table to another's keys to the one that meets both
+/// along their orders, a table already held, meets that table as it is held: the answer of a room
+/// that holds the whole round, each table read once, in the pages that round reads.
+#[test]
+fn a_join_turned_to_its_orders_meets_the_table_it_holds_as_held() {
+    let path = one("turned");
+    let snails = opened(&[&path]);
+    let refs: Vec<&Snail> = snails.iter().collect();
+    let by_name = "SELECT a.g AS c1, count(*) AS c2 FROM s.a a JOIN s.b b ON b.a_id = a.id \
+                   GROUP BY a.g";
+    let outer = "SELECT a.id AS c1, b.v AS c2 FROM s.a a LEFT JOIN s.b b ON b.a_id = a.id";
+    // Its ON tests `a` too: `a` is held by `g` first, its key second.
+    let tested = "SELECT a.id AS c1, b.v AS c2 FROM s.a a LEFT JOIN s.b b ON b.a_id = a.id \
+                  AND a.g < 50";
+    // `a` held, then the rows met or `b` past the room; at 512 KiB both held, their rows met past it.
+    for (q, rooms) in [
+        (JOIN, &[192u64][..]),
+        (by_name, &[192, 256][..]),
+        (outer, &[192, 256, 512][..]),
+        (tested, &[192, 256, 512][..]),
+    ] {
+        let want = alike(whole(&snails, q));
+        let mut all = begin_together(&refs, q, Sizes::of(128 << 20)).unwrap();
+        let _ = drained(&mut all);
+        let all = all.round();
+        for &room in rooms {
+            let mut a = begin_together(&refs, q, Sizes::of(room << 10)).unwrap();
+            let (rows, _, _) = drained(&mut a);
+            assert_eq!(alike(rows), want, "{q} in {room} KiB");
+            let r = a.round();
+            assert_eq!(r.order, "a_pkey+b_a", "{q} in {room} KiB");
+            assert_eq!(
+                r.column_pages_predicted, all.column_pages_predicted,
+                "{q} in {room} KiB"
+            );
+            assert_eq!(r.column_pages_read, r.column_pages_predicted, "{q} in {room} KiB");
+        }
+    }
+}
+
+/// A join no two orders of its tables can meet along, stopped for its room once it has read its
+/// first table, is taken up by the pipeline's own meeting and never asked again: its first table
+/// read once more at most, the same answer.
+#[test]
+fn a_join_no_orders_meet_stopped_for_its_room_is_met_by_the_pipeline_itself() {
+    let path = one("unmet");
+    let snails = opened(&[&path]);
+    let refs: Vec<&Snail> = snails.iter().collect();
+    let q = "SELECT a.id AS c1, b.v AS c2 FROM s.a a JOIN s.b b ON b.v = a.id";
+    let want = alike(whole(&snails, q));
+    let mut all = begin_together(&refs, q, Sizes::of(128 << 20)).unwrap();
+    let _ = drained(&mut all);
+    let all = all.round();
+    assert_eq!(all.order, "a_pkey+b_a");
+    // The pages of its first table, `a`, read whole.
+    let priced = price_together(&refs, q).unwrap();
+    assert_eq!(priced.tables[0].order, "a_pkey");
+    let first = priced.tables[0].column_pages_high;
+    for room in [32u64, 64, 128, 192, 256] {
+        let mut a = begin_together(&refs, q, Sizes::of(room << 10)).unwrap();
+        let (rows, _, _) = drained(&mut a);
+        assert_eq!(alike(rows), want, "in {room} KiB");
+        let r = a.round();
+        assert_eq!(r.order, "a_pkey+a_pkey+b_a", "in {room} KiB");
+        assert_eq!(
+            r.column_pages_predicted,
+            all.column_pages_predicted + first,
+            "in {room} KiB"
+        );
+    }
 }

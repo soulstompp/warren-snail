@@ -2750,6 +2750,15 @@ fn a_set_where_18_6_refuses_one_is_refused_in_its_words() {
         ),
         ("SELECT COALESCE(generate_series(1, 2), 0)", "0A000", lateral(&not_in("COALESCE"))),
         ("SELECT id FROM sr.t WHERE id = generate_series(1, 2)", "0A000", not_in("WHERE")),
+        // One the snail does not run, a server's own, is refused where it stands all the same.
+        ("SELECT id FROM sr.t WHERE pg_ls_dir('.') IS NULL", "0A000", not_in("WHERE")),
+        ("SELECT id FROM sr.t WHERE pg_ls_waldir() IS NULL", "0A000", not_in("WHERE")),
+        (
+            "SELECT a.id FROM sr.t a JOIN sr.t b ON a.id = b.id AND pg_ls_dir('.') IS NULL",
+            "0A000",
+            not_in("JOIN conditions"),
+        ),
+        ("SELECT id FROM sr.t GROUP BY id HAVING pg_ls_dir('.') IS NULL", "0A000", not_in("HAVING")),
         (
             "SELECT (SELECT generate_series(1, 2)) AS two",
             "21000",
@@ -4010,9 +4019,7 @@ fn a_missing_relation_or_column_is_refused_in_postgresql_s_words() {
 }
 
 // A column added to a table of no rows, as 18.6 adds it: at its end, with its DEFAULT, NOT NULL and
-// IF NOT EXISTS, several a comma apart; refused in 18.6's words where its name is taken. A table that
-// holds rows keeps its columns (R12's), and a constraint, a serial, an identity or a generation
-// added with the column is refused by name, each the snail's own.
+// IF NOT EXISTS, several a comma apart; refused in 18.6's words where its name is taken.
 #[test]
 fn a_column_is_added_to_a_table_of_no_rows() {
     let mut w = snail("add-column");
@@ -4077,23 +4084,1964 @@ fn a_column_is_added_to_a_table_of_no_rows() {
             ),
         ],
     );
-    let own = "a constraint, a serial, an identity or a generation added with a column is not read";
-    for (sql, words) in [
+}
+
+// A column added to a table holding rows, as 18.6 adds it (asked 2026-11-22 in
+// `warren_snail_probe_line7`, phase 25's `ta`): every row reads its DEFAULT, made once, or a value of
+// its own where 18.6 writes each row again (a serial, an identity, a stored generation); what is
+// written with it named for the table and checked against the rows, refused in ALTER TABLE's words.
+#[test]
+fn a_column_is_added_to_a_table_holding_rows() {
+    let mut w = snail("add-column-rows");
+    for sql in [
+        "CREATE TABLE dn.r (id integer PRIMARY KEY, g integer, name text)",
+        "INSERT INTO dn.r VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z')",
+        "ALTER TABLE dn.r ADD COLUMN extra integer",
+        "ALTER TABLE dn.r ADD COLUMN d7 integer DEFAULT 7",
+        "ALTER TABLE dn.r ADD COLUMN n7 integer NOT NULL DEFAULT 7",
+        "ALTER TABLE dn.r ADD COLUMN IF NOT EXISTS e2 text DEFAULT 'q'",
+        "ALTER TABLE dn.r ADD COLUMN c text COLLATE \"C\" DEFAULT 'b'",
+        "ALTER TABLE dn.r ADD tx text",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        rows(&mut w, "SELECT * FROM dn.r ORDER BY id"),
+        [
+            "1|10|x|NULL|7|7|q|b|NULL",
+            "2|20|y|NULL|7|7|q|b|NULL",
+            "3|NULL|z|NULL|7|7|q|b|NULL"
+        ]
+    );
+    // Each DEFAULT made once kept beside its column, as 18.6's missing value.
+    let missing = |t: &str| {
+        format!(
+            "SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = '{t}'::regclass AND \
+             attnum > 0 ORDER BY attnum"
+        )
+    };
+    assert_eq!(
+        rows(&mut w, &missing("dn.r")),
+        ["id|f", "g|f", "name|f", "extra|f", "d7|t", "n7|t", "e2|t", "c|t", "tx|f"]
+    );
+    for (sql, code, words) in [
         (
-            "ALTER TABLE dn.a ADD COLUMN z integer",
-            "dn.a: it holds rows, so its columns and orders stay as written".to_string(),
+            "ALTER TABLE dn.r ADD COLUMN nn integer NOT NULL",
+            "23502",
+            "column \"nn\" of relation \"r\" contains null values",
         ),
         (
-            "ALTER TABLE dn.f ADD COLUMN p integer UNIQUE",
-            format!("ALTER TABLE dn.f ADD COLUMN p integer UNIQUE: {own}"),
-        ),
-        (
-            "ALTER TABLE dn.f ADD COLUMN s serial",
-            format!("ALTER TABLE dn.f ADD COLUMN s serial: {own}"),
+            "ALTER TABLE dn.r ADD COLUMN extra integer",
+            "42701",
+            "column \"extra\" of relation \"r\" already exists",
         ),
     ] {
-        assert_eq!(refused(&mut w, sql).1, words, "{sql}");
+        assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
     }
+    w.execute("INSERT INTO dn.r (id, g, name) VALUES (4, 40, 'w')").unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT * FROM dn.r WHERE id = 4"),
+        ["4|40|w|NULL|7|7|q|b|NULL"]
+    );
+    assert_eq!(
+        rows(&mut w, "SELECT id, g FROM dn.r WHERE g > 15 ORDER BY id"),
+        ["2|20", "4|40"]
+    );
+    for sql in [
+        "CREATE TABLE dn.s (id integer PRIMARY KEY, g integer)",
+        "INSERT INTO dn.s VALUES (1, 10), (2, 20), (3, 20)",
+        "ALTER TABLE dn.s ADD COLUMN s serial",
+        "ALTER TABLE dn.s ADD COLUMN i int GENERATED ALWAYS AS IDENTITY",
+        "ALTER TABLE dn.s ADD COLUMN i2 bigint GENERATED BY DEFAULT AS IDENTITY (START WITH 100)",
+        "ALTER TABLE dn.s ADD COLUMN gx int GENERATED ALWAYS AS (g * 2) STORED",
+        "ALTER TABLE dn.s ADD COLUMN u text UNIQUE",
+        "ALTER TABLE dn.s ADD COLUMN ck int DEFAULT 5 CHECK (ck > 0)",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, code, words) in [
+        (
+            "ALTER TABLE dn.s ADD COLUMN ck2 int DEFAULT 0 CHECK (ck2 > 0)",
+            "23514",
+            "check constraint \"s_ck2_check\" of relation \"s\" is violated by some row",
+        ),
+        (
+            "ALTER TABLE dn.s ADD COLUMN gu int UNIQUE DEFAULT 1",
+            "23505",
+            "could not create unique index \"s_gu_key\": Key (gu)=(1) is duplicated.",
+        ),
+    ] {
+        assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
+    }
+    w.execute("ALTER TABLE dn.s ADD COLUMN fk int REFERENCES dn.s (id)").unwrap();
+    assert_eq!(
+        refused(&mut w, "ALTER TABLE dn.s ADD COLUMN fk2 int DEFAULT 9 REFERENCES dn.s (id)"),
+        (
+            Some("23503"),
+            "insert or update on table \"s\" violates foreign key constraint \"s_fk2_fkey\": Key \
+             (fk2)=(9) is not present in table \"s\"."
+                .to_string()
+        )
+    );
+    w.execute("ALTER TABLE dn.s ADD COLUMN fk3 int DEFAULT 2 REFERENCES dn.s (id)").unwrap();
+    assert_eq!(
+        refused(&mut w, "ALTER TABLE dn.s ADD COLUMN p2 int PRIMARY KEY"),
+        (
+            Some("42P16"),
+            "multiple primary keys for table \"s\" are not allowed".to_string()
+        )
+    );
+    w.execute("ALTER TABLE dn.s ADD COLUMN gv int GENERATED ALWAYS AS (g + 1) VIRTUAL")
+        .unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT * FROM dn.s ORDER BY id"),
+        [
+            "1|10|1|1|100|20|NULL|5|NULL|2|11",
+            "2|20|2|2|101|40|NULL|5|NULL|2|21",
+            "3|20|3|3|102|40|NULL|5|NULL|2|21"
+        ]
+    );
+    w.execute("INSERT INTO dn.s (id, g) VALUES (4, 40)").unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT * FROM dn.s WHERE id = 4"),
+        ["4|40|4|4|103|80|NULL|5|NULL|2|41"]
+    );
+    // A serial, an identity and a generation write every row again, which clears the missing
+    // values; those added after are kept.
+    assert_eq!(
+        rows(&mut w, &missing("dn.s")),
+        ["id|f", "g|f", "s|f", "i|f", "i2|f", "gx|f", "u|f", "ck|t", "fk|f", "fk3|t", "gv|f"]
+    );
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = \
+             'dn.s'::regclass AND contype <> 'n' ORDER BY conname"
+        ),
+        [
+            "s_ck_check|c|CHECK ((ck > 0))",
+            "s_fk3_fkey|f|FOREIGN KEY (fk3) REFERENCES dn.s(id)",
+            "s_fk_fkey|f|FOREIGN KEY (fk) REFERENCES dn.s(id)",
+            "s_pkey|p|PRIMARY KEY (id)",
+            "s_u_key|u|UNIQUE (u)"
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT relname FROM pg_class WHERE relnamespace = 'dn'::regnamespace AND relkind = \
+             'S' ORDER BY 1"
+        ),
+        ["s_i2_seq", "s_i_seq", "s_s_seq"]
+    );
+    // Every page the tables held before each ALTER let go.
+    w.census().unwrap();
+    w.execute("INSERT INTO dn.s (id, g, u) VALUES (5, 50, NULL), (6, 60, NULL)").unwrap();
+    assert_eq!(
+        refused(&mut w, "INSERT INTO dn.s (id, g, fk) VALUES (7, 70, 99)"),
+        (
+            Some("23503"),
+            "insert or update on table \"s\" violates foreign key constraint \"s_fk_fkey\": Key \
+             (fk)=(99) is not present in table \"s\"."
+                .to_string()
+        )
+    );
+    // The pages the refused INSERT staged are let go with it, the session's root its round's.
+    w.census().unwrap();
+}
+
+// An index made over the rows a table holds, as 18.6 makes it (asked 2026-11-22 in
+// `warren_snail_probe_line7`, phase 25's `tb`, R12): plain, unnamed, unique, partial, with INCLUDE,
+// DESC, hash and BRIN, each read by the questions after it; a unique one over two rows sharing its
+// key refused in 18.6's words, and made once they part; CLUSTER ON one, its order the table's.
+#[test]
+fn an_index_is_made_over_the_rows_a_table_holds() {
+    let mut w = snail("index-rows");
+    for sql in [
+        "CREATE TABLE dn.q (id integer PRIMARY KEY, g integer, name text)",
+        "CREATE TABLE dn.q2 (id integer PRIMARY KEY, g integer)",
+        "INSERT INTO dn.q VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 20, 'z'), (4, NULL, 'w')",
+        "INSERT INTO dn.q2 VALUES (1, 2), (2, 1)",
+        "CREATE INDEX q_g ON dn.q (g)",
+        "CREATE INDEX ON dn.q (name)",
+        "CREATE UNIQUE INDEX q_ig ON dn.q (id, g)",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let duplicated = |name: &str, key: &str| {
+        (
+            Some("23505"),
+            format!("could not create unique index \"{name}\": Key (g)=({key}) is duplicated."),
+        )
+    };
+    assert_eq!(
+        refused(&mut w, "CREATE UNIQUE INDEX q_gu ON dn.q (g)"),
+        duplicated("q_gu", "20")
+    );
+    for sql in [
+        "CREATE INDEX q_p ON dn.q (g) WHERE g > 10",
+        "CREATE INDEX q_inc ON dn.q (g) INCLUDE (name)",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let done = w.execute("CREATE INDEX IF NOT EXISTS q_g ON dn.q (g)").unwrap();
+    assert_eq!(done.notices, ["NOTICE:  relation \"q_g\" already exists, skipping"]);
+    w.execute("CREATE INDEX q_d ON dn.q (g DESC NULLS LAST)").unwrap();
+    assert_eq!(rows(&mut w, "SELECT id FROM dn.q WHERE g = 20 ORDER BY id"), ["2", "3"]);
+    assert_eq!(
+        rows(&mut w, "SELECT id FROM dn.q WHERE g > 10 ORDER BY g DESC, id"),
+        ["2", "3"]
+    );
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT relname FROM pg_class WHERE relnamespace = 'dn'::regnamespace AND relkind = \
+             'i' AND relname LIKE 'q%' ORDER BY 1"
+        ),
+        ["q2_pkey", "q_d", "q_g", "q_ig", "q_inc", "q_name_idx", "q_p", "q_pkey"]
+    );
+    assert_eq!(
+        refused(&mut w, "CREATE UNIQUE INDEX q_nu ON dn.q (g) NULLS NOT DISTINCT"),
+        duplicated("q_nu", "20")
+    );
+    w.execute("UPDATE dn.q SET g = 30 WHERE id = 3").unwrap();
+    w.execute("CREATE UNIQUE INDEX q_gu ON dn.q (g)").unwrap();
+    assert_eq!(
+        refused(&mut w, "INSERT INTO dn.q VALUES (5, 30, 'v')"),
+        (
+            Some("23505"),
+            "duplicate key value violates unique constraint \"q_gu\": Key (g)=(30) already exists."
+                .to_string()
+        )
+    );
+    w.execute("INSERT INTO dn.q VALUES (5, NULL, 'v')").unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT id, g FROM dn.q ORDER BY id"),
+        ["1|10", "2|20", "3|30", "4|NULL", "5|NULL"]
+    );
+    for sql in [
+        "CREATE INDEX q2_g ON dn.q2 (g)",
+        "ALTER TABLE dn.q2 CLUSTER ON q2_g",
+        "CLUSTER dn.q2",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(rows(&mut w, "SELECT * FROM dn.q2"), ["2|1", "1|2"]);
+    for sql in [
+        "CREATE INDEX q_h ON dn.q USING hash (g)",
+        "CREATE INDEX q_b ON dn.q USING brin (g)",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(rows(&mut w, "SELECT id FROM dn.q WHERE g = 30"), ["3"]);
+    // Made, filled and indexed in one SERIALIZABLE transaction (R12's own form, `te`).
+    for sql in [
+        "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        "CREATE TABLE dn.notes (id int PRIMARY KEY, body text)",
+        "INSERT INTO dn.notes VALUES (1, 'a'), (2, 'b')",
+        "CREATE INDEX notes_body ON dn.notes (body)",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(rows(&mut w, "SELECT id FROM dn.notes WHERE body = 'b'"), ["2"]);
+    w.execute("COMMIT").unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT id FROM dn.notes WHERE body >= 'a' ORDER BY body DESC"),
+        ["2", "1"]
+    );
+    // R100's keys added over rows (`tf`).
+    for sql in [
+        "ALTER TABLE dn.q2 ADD UNIQUE (g)",
+        "ALTER TABLE dn.q2 ADD CONSTRAINT q2u UNIQUE (id, g)",
+        "ALTER TABLE ONLY dn.q2 ADD CONSTRAINT q2u2 UNIQUE (id, g)",
+        "CREATE TABLE dn.k (a integer, b integer)",
+        "INSERT INTO dn.k VALUES (1, NULL), (2, 5), (3, 5)",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, code, words) in [
+        (
+            "INSERT INTO dn.q2 VALUES (3, 2)",
+            "23505",
+            "duplicate key value violates unique constraint \"q2_g_key\": Key (g)=(2) already exists.",
+        ),
+        (
+            "ALTER TABLE dn.q2 ADD PRIMARY KEY (g)",
+            "42P16",
+            "multiple primary keys for table \"q2\" are not allowed",
+        ),
+        (
+            "ALTER TABLE dn.k ADD CONSTRAINT k_nn UNIQUE NULLS NOT DISTINCT (b)",
+            "23505",
+            "could not create unique index \"k_nn\": Key (b)=(5) is duplicated.",
+        ),
+    ] {
+        assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
+    }
+    w.execute("ALTER TABLE dn.k ADD PRIMARY KEY (a)").unwrap();
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid \
+             IN ('dn.q2'::regclass, 'dn.k'::regclass) AND contype IN ('p', 'u') ORDER BY 1"
+        ),
+        [
+            "k_pkey|p|PRIMARY KEY (a)",
+            "q2_g_key|u|UNIQUE (g)",
+            "q2_pkey|p|PRIMARY KEY (id)",
+            "q2u|u|UNIQUE (id, g)",
+            "q2u2|u|UNIQUE (id, g)"
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = 'dn.k'::regclass AND \
+             attnum > 0 ORDER BY attnum"
+        ),
+        ["a|t", "b|f"]
+    );
+    assert_eq!(
+        refused(&mut w, "INSERT INTO dn.k VALUES (1, 9)"),
+        (
+            Some("23505"),
+            "duplicate key value violates unique constraint \"k_pkey\": Key (a)=(1) already exists."
+                .to_string()
+        )
+    );
+    w.census().unwrap();
+}
+
+// A table holding rows renamed within its schema, as 18.6 renames it (asked 2026-11-22 in
+// `warren_snail_probe_line7`, phase 25's `tc`): its old name gone, its rows, index, constraints and
+// DEFAULT kept; a view, a foreign key and a BEGIN ATOMIC body reading it by its new name.
+#[test]
+fn a_table_holding_rows_is_renamed_and_what_reads_it_follows() {
+    let mut w = snail("rename-table");
+    for sql in [
+        "CREATE TABLE dn.p (id integer PRIMARY KEY, g integer CHECK (g > 0), name text DEFAULT 'n')",
+        "CREATE TABLE dn.ch (id integer PRIMARY KEY, p_id integer REFERENCES dn.p (id))",
+        "INSERT INTO dn.p VALUES (1, 10, 'x'), (2, 20, 'y')",
+        "INSERT INTO dn.ch VALUES (1, 1)",
+        "CREATE VIEW dn.pv AS SELECT id, g FROM dn.p WHERE g > 5",
+        "CREATE FUNCTION dn.pc() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM \
+         dn.p; END",
+        "CREATE INDEX p_g ON dn.p (g)",
+        "ALTER TABLE dn.p RENAME TO pp",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        refused(&mut w, "SELECT * FROM dn.p"),
+        (Some("42P01"), "relation \"dn.p\" does not exist".to_string())
+    );
+    for (sql, want) in [
+        ("SELECT * FROM dn.pp ORDER BY id", &["1|10|x", "2|20|y"][..]),
+        (
+            "SELECT pg_get_viewdef('dn.pv'::regclass)",
+            &[" SELECT id,\n    g\n   FROM dn.pp\n  WHERE (g > 5);"],
+        ),
+        ("SELECT * FROM dn.pv ORDER BY id", &["1|10", "2|20"]),
+        (
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ch_p_id_fkey'",
+            &["FOREIGN KEY (p_id) REFERENCES dn.pp(id)"],
+        ),
+        ("SELECT dn.pc()", &["2"]),
+        (
+            "SELECT relname FROM pg_class WHERE relnamespace = 'dn'::regnamespace AND relname IN \
+             ('ch', 'ch_pkey', 'p_g', 'p_pkey', 'pp', 'pv', 'p') ORDER BY 1",
+            &["ch", "ch_pkey", "p_g", "p_pkey", "pp", "pv"],
+        ),
+        (
+            "SELECT conname FROM pg_constraint WHERE conrelid = 'dn.pp'::regclass AND contype <> \
+             'n' ORDER BY 1",
+            &["p_g_check", "p_pkey"],
+        ),
+    ] {
+        assert_eq!(rows(&mut w, sql), want, "{sql}");
+    }
+    assert_eq!(
+        refused(&mut w, "INSERT INTO dn.ch VALUES (2, 9)"),
+        (
+            Some("23503"),
+            "insert or update on table \"ch\" violates foreign key constraint \"ch_p_id_fkey\": \
+             Key (p_id)=(9) is not present in table \"pp\"."
+                .to_string()
+        )
+    );
+    w.execute("INSERT INTO dn.pp VALUES (3, 30)").unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT * FROM dn.pp WHERE g > 15 ORDER BY id"),
+        ["2|20|y", "3|30|n"]
+    );
+    for (sql, code, words) in [
+        ("ALTER TABLE dn.pp RENAME TO ch", "42P07", "relation \"ch\" already exists"),
+        ("ALTER TABLE dn.nope RENAME TO n2", "42P01", "relation \"dn.nope\" does not exist"),
+        ("ALTER TABLE dn.pp RENAME TO pv", "42P07", "relation \"pv\" already exists"),
+    ] {
+        assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
+    }
+    let done = w.execute("ALTER TABLE IF EXISTS dn.nope RENAME TO n2").unwrap();
+    assert_eq!(done.notices, ["NOTICE:  relation \"nope\" does not exist, skipping"]);
+    // A table dropped with its rows lets every page of them go.
+    w.execute("DROP TABLE dn.ch").unwrap();
+    w.census().unwrap();
+}
+
+// A NOT NULL keeps the name it was made with through its table's RENAME, and one made later is
+// named for the table as it is named then, a number after a name another constraint of the schema
+// holds (asked 2026-11-22 in `warren_snail_probe_line7`, phase 25's rest, `w134t`).
+#[test]
+fn a_not_null_keeps_its_name_through_its_tables_rename() {
+    let mut w = snail("rename-not-null");
+    for sql in [
+        "CREATE TABLE dn.p (id integer PRIMARY KEY, g integer NOT NULL, h integer)",
+        "INSERT INTO dn.p VALUES (1, 10, NULL)",
+        "ALTER TABLE dn.p RENAME TO pp",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = \
+             'dn.pp'::regclass ORDER BY 1"
+        ),
+        ["p_g_not_null|NOT NULL g", "p_id_not_null|NOT NULL id", "p_pkey|PRIMARY KEY (id)"]
+    );
+    for sql in [
+        "CREATE TABLE dn.p (id integer NOT NULL)",
+        "ALTER TABLE dn.pp ADD COLUMN k integer NOT NULL DEFAULT 0",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, want) in [
+        (
+            "SELECT conrelid::regclass, conname FROM pg_constraint WHERE contype = 'n' AND conrelid \
+             IN ('dn.p'::regclass, 'dn.pp'::regclass) ORDER BY 2, 1",
+            &[
+                "dn.pp|p_g_not_null",
+                "dn.pp|p_id_not_null",
+                "dn.p|p_id_not_null1",
+                "dn.pp|pp_k_not_null",
+            ][..],
+        ),
+        (
+            "SELECT constraint_name, table_name FROM information_schema.table_constraints WHERE \
+             constraint_type = 'CHECK' AND table_schema = 'dn' AND table_name IN ('p', 'pp') ORDER \
+             BY 1",
+            &["p_g_not_null|pp", "p_id_not_null|pp", "p_id_not_null1|p", "pp_k_not_null|pp"],
+        ),
+        (
+            "SELECT count(*) FROM pg_depend WHERE classid = 'pg_constraint'::regclass AND objid IN \
+             (SELECT oid FROM pg_constraint WHERE contype = 'n' AND conrelid IN \
+             ('dn.p'::regclass, 'dn.pp'::regclass))",
+            &["4"],
+        ),
+    ] {
+        assert_eq!(rows(&mut w, sql), want, "{sql}");
+    }
+}
+
+// A column of a table holding rows renamed, as 18.6 renames it (asked 2026-11-22 in
+// `warren_snail_probe_line7`, phase 25's rest, `rct`): every view, body, CHECK, generation and
+// index that reads it follows it by scope, a view keeping its output names (`gg AS g`), a column
+// of the same name of another table left as it is; a body written as a string reads the old name
+// and is refused; a foreign key's columns, either side, followed; the refusals in 18.6's words.
+#[test]
+fn a_column_renamed_is_followed_by_what_reads_it() {
+    let mut w = snail("rename-column");
+    for sql in [
+        "CREATE TABLE dn.p (id integer PRIMARY KEY, g integer NOT NULL CHECK (g > 0), name text \
+         DEFAULT 'n', gx integer GENERATED ALWAYS AS (g * 2) STORED, CHECK (g < gx))",
+        "CREATE TABLE dn.ch (id integer PRIMARY KEY, p_id integer REFERENCES dn.p (id), g integer)",
+        "INSERT INTO dn.p (id, g, name) VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+        "INSERT INTO dn.ch VALUES (1, 1, 10), (2, 2, 99), (3, NULL, 30)",
+        "CREATE INDEX p_g ON dn.p (g) WHERE g > 1",
+        "CREATE UNIQUE INDEX p_name ON dn.p (name) INCLUDE (g)",
+        "CREATE VIEW dn.v1 AS SELECT id, g FROM dn.p WHERE g > 5",
+        "CREATE VIEW dn.v2 AS SELECT p.g, ch.g AS cg FROM dn.p JOIN dn.ch ON ch.p_id = p.id",
+        "CREATE VIEW dn.v3 AS SELECT id FROM dn.ch WHERE g IN (SELECT g FROM dn.p)",
+        "CREATE VIEW dn.v4 AS SELECT x.g FROM (SELECT g FROM dn.p) x",
+        "CREATE VIEW dn.v6 AS SELECT * FROM dn.p",
+        "CREATE VIEW dn.v7 AS SELECT id FROM dn.ch c WHERE EXISTS (SELECT 1 FROM dn.p WHERE p.id \
+         = c.p_id AND g = c.g)",
+        "CREATE VIEW dn.v11 AS SELECT g AS gee, p.g + 1 AS g1 FROM dn.p",
+        "CREATE VIEW dn.v12 (a, b) AS SELECT id, g FROM dn.p",
+        "CREATE VIEW dn.v13 AS SELECT g FROM dn.v1",
+        "CREATE FUNCTION dn.f1() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT sum(g) FROM dn.p; \
+         END",
+        "CREATE FUNCTION dn.f2(g integer) RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) \
+         FROM dn.p WHERE p.g = f2.g; END",
+        "CREATE FUNCTION dn.fq() RETURNS bigint LANGUAGE sql AS 'SELECT sum(g) FROM dn.p'",
+        "CREATE FUNCTION dn.fr() RETURNS integer LANGUAGE sql RETURN (SELECT max(g) FROM dn.p)",
+        "COMMENT ON COLUMN dn.p.g IS 'the g'",
+        "ALTER TABLE dn.p RENAME COLUMN g TO gg",
+        "SET search_path = dn",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, want) in [
+        ("SELECT * FROM dn.p ORDER BY id", &["1|10|x|20", "2|20|y|40", "3|30|z|60"][..]),
+        (
+            "SELECT pg_get_viewdef('dn.v1'::regclass)",
+            &[" SELECT id,\n    gg AS g\n   FROM p\n  WHERE (gg > 5);"],
+        ),
+        (
+            "SELECT pg_get_viewdef('dn.v2'::regclass)",
+            &[" SELECT p.gg AS g,\n    ch.g AS cg\n   FROM (p\n     JOIN ch ON \
+               ((ch.p_id = p.id)));"],
+        ),
+        (
+            "SELECT pg_get_viewdef('dn.v3'::regclass)",
+            &[" SELECT id\n   FROM ch\n  WHERE (g IN ( SELECT p.gg AS g\n           FROM p));"],
+        ),
+        (
+            "SELECT pg_get_viewdef('dn.v4'::regclass)",
+            &[" SELECT g\n   FROM ( SELECT p.gg AS g\n           FROM p) x;"],
+        ),
+        (
+            "SELECT pg_get_viewdef('dn.v6'::regclass)",
+            &[" SELECT id,\n    gg AS g,\n    name,\n    gx\n   FROM p;"],
+        ),
+        (
+            "SELECT pg_get_viewdef('dn.v7'::regclass)",
+            &[" SELECT id\n   FROM ch c\n  WHERE (EXISTS ( SELECT \
+               1\n           FROM p\n          WHERE ((p.id = c.p_id) AND (p.gg = c.g))));"],
+        ),
+        (
+            "SELECT pg_get_viewdef('dn.v11'::regclass)",
+            &[" SELECT gg AS gee,\n    (gg + 1) AS g1\n   FROM p;"],
+        ),
+        (
+            "SELECT pg_get_viewdef('dn.v12'::regclass)",
+            &[" SELECT id AS a,\n    gg AS b\n   FROM p;"],
+        ),
+        ("SELECT pg_get_viewdef('dn.v13'::regclass)", &[" SELECT g\n   FROM v1;"]),
+        ("SELECT * FROM dn.v1 ORDER BY 1", &["1|10", "2|20", "3|30"]),
+        ("SELECT * FROM dn.v2 ORDER BY 1", &["10|10", "20|99"]),
+        ("SELECT * FROM dn.v3 ORDER BY 1", &["1", "3"]),
+        ("SELECT * FROM dn.v4 ORDER BY 1", &["10", "20", "30"]),
+        ("SELECT * FROM dn.v6 ORDER BY 1", &["1|10|x|20", "2|20|y|40", "3|30|z|60"]),
+        ("SELECT * FROM dn.v7 ORDER BY 1", &["1"]),
+        ("SELECT * FROM dn.v11 ORDER BY 1", &["10|11", "20|21", "30|31"]),
+        ("SELECT * FROM dn.v12 ORDER BY 1", &["1|10", "2|20", "3|30"]),
+        (
+            "SELECT pg_get_indexdef('dn.p_g'::regclass)",
+            &["CREATE INDEX p_g ON dn.p USING btree (gg) WHERE (gg > 1)"],
+        ),
+        (
+            "SELECT pg_get_indexdef('dn.p_name'::regclass)",
+            &["CREATE UNIQUE INDEX p_name ON dn.p USING btree (name) INCLUDE (gg)"],
+        ),
+        (
+            "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = \
+             'dn.p'::regclass ORDER BY 1",
+            &[
+                "p_check|CHECK ((gg < gx))",
+                "p_g_check|CHECK ((gg > 0))",
+                "p_g_not_null|NOT NULL gg",
+                "p_id_not_null|NOT NULL id",
+                "p_pkey|PRIMARY KEY (id)",
+            ],
+        ),
+        (
+            "SELECT attname, pg_get_expr(adbin, adrelid) FROM pg_attrdef JOIN pg_attribute ON \
+             attrelid = adrelid AND attnum = adnum WHERE adrelid = 'dn.p'::regclass ORDER BY adnum",
+            &["name|'n'::text", "gx|(gg * 2)"],
+        ),
+        ("SELECT col_description('dn.p'::regclass, 2)", &["the g"]),
+        (
+            "SELECT pg_get_functiondef('dn.f1'::regproc)",
+            &["CREATE OR REPLACE FUNCTION dn.f1()\n RETURNS bigint\n LANGUAGE sql\nBEGIN ATOMIC\n \
+               SELECT sum(p.gg) AS sum\n    FROM p;\nEND\n"],
+        ),
+        (
+            "SELECT pg_get_functiondef('dn.f2'::regproc)",
+            &["CREATE OR REPLACE FUNCTION dn.f2(g integer)\n RETURNS bigint\n LANGUAGE sql\nBEGIN \
+               ATOMIC\n SELECT count(*) AS count\n    FROM p\n   WHERE (p.gg = f2.g);\nEND\n"],
+        ),
+        (
+            "SELECT pg_get_functiondef('dn.fr'::regproc)",
+            &["CREATE OR REPLACE FUNCTION dn.fr()\n RETURNS integer\n LANGUAGE sql\nRETURN \
+               (SELECT max(p.gg) AS max FROM p)\n"],
+        ),
+        ("SELECT dn.f1(), dn.f2(20), dn.fr()", &["60|1|30"]),
+    ] {
+        assert_eq!(rows(&mut w, sql), want, "{sql}");
+    }
+    assert_eq!(refused(&mut w, "SELECT dn.fq()").0, Some("42703"));
+    assert_eq!(
+        refused(&mut w, "INSERT INTO dn.p (id, gg) VALUES (4, 0)"),
+        (
+            Some("23514"),
+            "new row for relation \"p\" violates check constraint \"p_check\": Failing row \
+             contains (4, 0, n, 0)."
+                .to_string()
+        )
+    );
+    w.execute("INSERT INTO dn.p (id, gg, name) VALUES (4, 40, 'w')").unwrap();
+    assert_eq!(rows(&mut w, "SELECT * FROM dn.p WHERE id = 4"), ["4|40|w|80"]);
+    w.execute("ALTER TABLE dn.ch RENAME COLUMN p_id TO pid").unwrap();
+    for (sql, want) in [
+        (
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ch_p_id_fkey'",
+            &["FOREIGN KEY (pid) REFERENCES p(id)"][..],
+        ),
+        (
+            "SELECT pg_get_viewdef('dn.v2'::regclass)",
+            &[" SELECT p.gg AS g,\n    ch.g AS cg\n   FROM (p\n     JOIN ch ON \
+               ((ch.pid = p.id)));"],
+        ),
+    ] {
+        assert_eq!(rows(&mut w, sql), want, "{sql}");
+    }
+    w.execute("ALTER TABLE dn.p RENAME COLUMN id TO ident").unwrap();
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ch_p_id_fkey'"
+        ),
+        ["FOREIGN KEY (pid) REFERENCES p(ident)"]
+    );
+    assert_eq!(rows(&mut w, "SELECT * FROM dn.v7 ORDER BY 1"), ["1"]);
+    assert_eq!(
+        refused(&mut w, "INSERT INTO dn.ch VALUES (4, 9, 0)"),
+        (
+            Some("23503"),
+            "insert or update on table \"ch\" violates foreign key constraint \"ch_p_id_fkey\": \
+             Key (pid)=(9) is not present in table \"p\"."
+                .to_string()
+        )
+    );
+    for (sql, code, words) in [
+        (
+            "ALTER TABLE dn.p RENAME COLUMN gg TO name",
+            "42701",
+            "column \"name\" of relation \"p\" already exists",
+        ),
+        ("ALTER TABLE dn.p RENAME COLUMN zz TO y", "42703", "column \"zz\" does not exist"),
+        (
+            "ALTER TABLE dn.p RENAME COLUMN ctid TO c2",
+            "0A000",
+            "cannot rename system column \"ctid\"",
+        ),
+        (
+            "ALTER TABLE dn.p RENAME COLUMN gg TO ctid",
+            "42701",
+            "column name \"ctid\" conflicts with a system column name",
+        ),
+        (
+            "ALTER TABLE dn.nope RENAME COLUMN a TO b",
+            "42P01",
+            "relation \"dn.nope\" does not exist",
+        ),
+    ] {
+        assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
+    }
+    let done = w.execute("ALTER TABLE IF EXISTS dn.nope RENAME COLUMN a TO b").unwrap();
+    assert_eq!(done.notices, ["NOTICE:  relation \"nope\" does not exist, skipping"]);
+    w.execute("ALTER TABLE ONLY dn.p RENAME gg TO g3").unwrap();
+    assert_eq!(rows(&mut w, "SELECT * FROM dn.v1 ORDER BY 1"), ["1|10", "2|20", "3|30", "4|40"]);
+    // A view's own column renamed, a view reading it following it.
+    w.execute("ALTER VIEW dn.v1 RENAME COLUMN g TO g2").unwrap();
+    for (sql, want) in [
+        ("SELECT pg_get_viewdef('dn.v13'::regclass)", &[" SELECT g2 AS g\n   FROM v1;"][..]),
+        (
+            "SELECT pg_get_viewdef('dn.v1'::regclass)",
+            &[" SELECT ident AS id,\n    g3 AS g2\n   FROM p\n  WHERE (g3 > 5);"],
+        ),
+        ("SELECT * FROM dn.v13 ORDER BY 1", &["10", "20", "30", "40"]),
+    ] {
+        assert_eq!(rows(&mut w, sql), want, "{sql}");
+    }
+    w.execute("ALTER TABLE dn.v1 RENAME COLUMN g2 TO g4").unwrap();
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT attname FROM pg_attribute WHERE attrelid = 'dn.v1'::regclass ORDER BY attnum"
+        ),
+        ["id", "g4"]
+    );
+    assert_eq!(rows(&mut w, "SELECT * FROM dn.v1 ORDER BY 1"), ["1|10", "2|20", "3|30", "4|40"]);
+    for (sql, code, words) in [
+        ("ALTER VIEW dn.v1 RENAME COLUMN zz TO y", "42703", "column \"zz\" does not exist"),
+        (
+            "ALTER VIEW dn.v1 RENAME COLUMN id TO g4",
+            "42701",
+            "column \"g4\" of relation \"v1\" already exists",
+        ),
+    ] {
+        assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
+    }
+    let done = w.execute("ALTER VIEW IF EXISTS dn.nv RENAME COLUMN a TO b").unwrap();
+    assert_eq!(done.notices, ["NOTICE:  relation \"nv\" does not exist, skipping"]);
+    w.census().unwrap();
+}
+
+// A row failing several CHECKs is refused for the first by name, as 18.6 reads a relation's CHECKs
+// in the order of their names' bytes (asked 2026-11-22 in `warren_snail_probe_line7`, phase 25's
+// rest, `w135`).
+#[test]
+fn a_row_failing_several_checks_is_refused_for_the_first_by_name() {
+    let mut w = snail("checks-by-name");
+    w.execute(
+        "CREATE TABLE dn.c (id integer PRIMARY KEY, a integer, CONSTRAINT zz CHECK (a > 0), \
+         CONSTRAINT aa CHECK (a > 1), CONSTRAINT \"B\" CHECK (a > 2))",
+    )
+    .unwrap();
+    w.execute("INSERT INTO dn.c VALUES (1, 5)").unwrap();
+    for (sql, row) in [
+        ("INSERT INTO dn.c VALUES (2, 0)", "(2, 0)"),
+        ("UPDATE dn.c SET a = 1", "(1, 1)"),
+        ("UPDATE dn.c SET a = 2", "(1, 2)"),
+    ] {
+        assert_eq!(
+            refused(&mut w, sql),
+            (
+                Some("23514"),
+                format!(
+                    "new row for relation \"c\" violates check constraint \"B\": Failing row \
+                     contains {row}."
+                )
+            ),
+            "{sql}"
+        );
+    }
+}
+
+/// Each statement taken, each answer's rows, each refusal's SQLSTATE and words, in turn.
+fn asked(w: &mut Snail, steps: &[(&str, Asked)]) {
+    for (sql, want) in steps {
+        match want {
+            Asked::Taken => {
+                w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            Asked::Said(notices) => {
+                let done = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert_eq!(done.notices, *notices, "{sql}");
+            }
+            Asked::Rows(want) => assert_eq!(rows(w, sql), *want, "{sql}"),
+            Asked::Refused(code, words) => {
+                assert_eq!(refused(w, sql), (Some(*code), words.to_string()), "{sql}")
+            }
+        }
+    }
+}
+
+/// What a statement `asked` runs comes to.
+enum Asked {
+    Taken,
+    Said(&'static [&'static str]),
+    Rows(&'static [&'static str]),
+    Refused(&'static str, &'static str),
+}
+
+// A table's constraints and what of it no row reads altered on tables holding rows, as 18.6 alters
+// them (asked 2026-11-23 in `warren_snail_probe_line7`, phase 25's rest, `a3t`): SET and DROP NOT
+// NULL, an identity added to a column, a column's statistics target, storage and compression, the
+// table's storage parameters, row security, tablespace and clustering, its triggers, RENAME and
+// DROP CONSTRAINT, an EXCLUDE added; OWNER TO and SET SCHEMA refused by name. An EXCLUDE's refusal
+// is held without the DETAIL 18.6 gives (W136).
+#[test]
+fn a_tables_constraints_and_settings_are_altered_as_postgresql_alters_them() {
+    use Asked::*;
+    let mut w = snail("alter-forms");
+    let attributes = "SELECT attname, attstattarget, attstorage, attcompression FROM pg_attribute \
+                      WHERE attrelid = 'dn.s'::regclass AND attnum > 0 ORDER BY attnum";
+    let options = "SELECT reloptions FROM pg_class WHERE oid = 'dn.s'::regclass";
+    let security =
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'dn.s'::regclass";
+    let clustered = "SELECT indisclustered FROM pg_index WHERE indexrelid = 'dn.s_pkey'::regclass";
+    let constraints = "SELECT conrelid::regclass, conname FROM pg_constraint WHERE conrelid IN \
+                       ('dn.s'::regclass, 'dn.sc'::regclass) ORDER BY 2, 1";
+    let not_null = "SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = \
+                    'dn.s'::regclass AND attnum > 0 ORDER BY attnum";
+    asked(
+        &mut w,
+        &[
+            (
+                "CREATE TABLE dn.s (id integer PRIMARY KEY, g integer, name text, CONSTRAINT gpos \
+                 CHECK (g > 0))",
+                Taken,
+            ),
+            (
+                "CREATE TABLE dn.sc (id integer PRIMARY KEY, a_id integer REFERENCES dn.s (id))",
+                Taken,
+            ),
+            ("CREATE TABLE dn.x (id integer, ex int4range)", Taken),
+            (
+                "CREATE TABLE dn.y (id integer NOT NULL, k integer NOT NULL DEFAULT 3, n integer)",
+                Taken,
+            ),
+            ("INSERT INTO dn.s VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z')", Taken),
+            ("INSERT INTO dn.sc VALUES (1, 1)", Taken),
+            ("INSERT INTO dn.x VALUES (1, '[1,3)'), (2, '[5,9)')", Taken),
+            ("INSERT INTO dn.y VALUES (1, 1, 1), (2, 2, 2)", Taken),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN g SET NOT NULL",
+                Refused("23502", "column \"g\" of relation \"s\" contains null values"),
+            ),
+            ("ALTER TABLE dn.s ALTER COLUMN name SET NOT NULL", Taken),
+            ("ALTER TABLE dn.s ALTER COLUMN name SET NOT NULL", Taken),
+            (
+                "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = \
+                 'dn.s'::regclass ORDER BY 1",
+                Rows(&[
+                    "gpos|CHECK ((g > 0))",
+                    "s_id_not_null|NOT NULL id",
+                    "s_name_not_null|NOT NULL name",
+                    "s_pkey|PRIMARY KEY (id)",
+                ]),
+            ),
+            (
+                "INSERT INTO dn.s VALUES (4, 40, NULL)",
+                Refused(
+                    "23502",
+                    "null value in column \"name\" of relation \"s\" violates not-null \
+                     constraint: Failing row contains (4, 40, null).",
+                ),
+            ),
+            ("ALTER TABLE dn.s ALTER COLUMN name DROP NOT NULL", Taken),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN id DROP NOT NULL",
+                Refused("42P16", "column \"id\" is in a primary key"),
+            ),
+            ("ALTER TABLE dn.s ALTER COLUMN g DROP NOT NULL", Taken),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN zz DROP NOT NULL",
+                Refused("42703", "column \"zz\" of relation \"s\" does not exist"),
+            ),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN ctid SET NOT NULL",
+                Refused("0A000", "cannot alter system column \"ctid\""),
+            ),
+            ("INSERT INTO dn.s VALUES (4, 40, NULL)", Taken),
+            (
+                "ALTER TABLE dn.y ALTER COLUMN n ADD GENERATED ALWAYS AS IDENTITY",
+                Refused(
+                    "55000",
+                    "column \"n\" of relation \"y\" must be declared NOT NULL before identity can \
+                     be added",
+                ),
+            ),
+            (
+                "ALTER TABLE dn.y ALTER COLUMN k ADD GENERATED BY DEFAULT AS IDENTITY",
+                Refused("55000", "column \"k\" of relation \"y\" already has a default value"),
+            ),
+            (
+                "ALTER TABLE dn.y ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (START WITH 10)",
+                Taken,
+            ),
+            (
+                "ALTER TABLE dn.y ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY",
+                Refused("55000", "column \"id\" of relation \"y\" is already an identity column"),
+            ),
+            (
+                "ALTER TABLE dn.y ALTER COLUMN id DROP NOT NULL",
+                Refused("42601", "column \"id\" of relation \"y\" is an identity column"),
+            ),
+            ("SELECT pg_get_serial_sequence('dn.y', 'id')", Rows(&["dn.y_id_seq"])),
+            ("INSERT INTO dn.y (k) VALUES (5)", Taken),
+            ("SELECT * FROM dn.y ORDER BY id", Rows(&["1|1|1", "2|2|2", "10|5|NULL"])),
+            ("ALTER TABLE dn.s ALTER COLUMN g SET STATISTICS 100", Taken),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN name SET STATISTICS 20000",
+                Said(&["WARNING:  lowering statistics target to 10000"]),
+            ),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN id SET STORAGE EXTERNAL",
+                Refused("0A000", "column data type integer can only have storage PLAIN"),
+            ),
+            ("ALTER TABLE dn.s ALTER COLUMN name SET STORAGE EXTERNAL", Taken),
+            ("ALTER TABLE dn.s ALTER COLUMN name SET COMPRESSION pglz", Taken),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN name SET COMPRESSION lz4",
+                Refused(
+                    "0A000",
+                    "compression method lz4 not supported\nDETAIL:  This functionality requires \
+                     the server to be built with lz4 support.",
+                ),
+            ),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN name SET COMPRESSION zz",
+                Refused("22023", "invalid compression method \"zz\""),
+            ),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN g SET COMPRESSION pglz",
+                Refused("0A000", "column data type integer does not support compression"),
+            ),
+            (
+                "ALTER TABLE dn.s ALTER COLUMN g SET STATISTICS -2",
+                Refused("22023", "statistics target -2 is too low"),
+            ),
+            (attributes, Rows(&["id|NULL|p|", "g|100|p|", "name|10000|e|p"])),
+            ("ALTER TABLE dn.s ALTER COLUMN g SET STATISTICS -1", Taken),
+            ("ALTER TABLE dn.s ALTER COLUMN name SET STORAGE DEFAULT", Taken),
+            ("ALTER TABLE dn.s ALTER COLUMN name SET COMPRESSION default", Taken),
+            (attributes, Rows(&["id|NULL|p|", "g|NULL|p|", "name|10000|x|"])),
+            ("ALTER TABLE dn.s SET (fillfactor = 50)", Taken),
+            (
+                "ALTER TABLE dn.s SET (fillfactor = 5)",
+                Refused(
+                    "22023",
+                    "value 5 out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are \
+                     between \"10\" and \"100\".",
+                ),
+            ),
+            (
+                "ALTER TABLE dn.s SET (nope = 5)",
+                Refused("22023", "unrecognized parameter \"nope\""),
+            ),
+            ("ALTER TABLE dn.s SET (fillfactor = 70, autovacuum_enabled = false)", Taken),
+            (options, Rows(&["{fillfactor=70,autovacuum_enabled=false}"])),
+            ("ALTER TABLE dn.s RESET (fillfactor)", Taken),
+            (options, Rows(&["{autovacuum_enabled=false}"])),
+            ("ALTER TABLE dn.s RESET (autovacuum_enabled, nope)", Taken),
+            (options, Rows(&["NULL"])),
+            ("ALTER TABLE dn.s SET (toast.autovacuum_enabled = false)", Taken),
+            ("ALTER TABLE dn.s SET (parallel_workers = 2, vacuum_index_cleanup = 'off')", Taken),
+            (options, Rows(&["{parallel_workers=2,vacuum_index_cleanup=off}"])),
+            ("ALTER TABLE dn.s ENABLE ROW LEVEL SECURITY", Taken),
+            ("ALTER TABLE dn.s FORCE ROW LEVEL SECURITY", Taken),
+            (security, Rows(&["t|t"])),
+            ("SELECT count(*) FROM dn.s", Rows(&["4"])),
+            ("ALTER TABLE dn.s NO FORCE ROW LEVEL SECURITY", Taken),
+            ("ALTER TABLE dn.s DISABLE ROW LEVEL SECURITY", Taken),
+            (security, Rows(&["f|f"])),
+            ("ALTER TABLE dn.s SET TABLESPACE pg_default", Taken),
+            (
+                "ALTER TABLE dn.s SET TABLESPACE nope",
+                Refused("42704", "tablespace \"nope\" does not exist"),
+            ),
+            ("ALTER TABLE dn.s CLUSTER ON s_pkey", Taken),
+            (clustered, Rows(&["t"])),
+            ("ALTER TABLE dn.s SET WITHOUT CLUSTER", Taken),
+            (clustered, Rows(&["f"])),
+            ("ALTER TABLE dn.x ENABLE TRIGGER ALL", Taken),
+            ("ALTER TABLE dn.x DISABLE TRIGGER ALL", Taken),
+            ("ALTER TABLE dn.x DISABLE TRIGGER USER", Taken),
+            ("ALTER TABLE dn.x ENABLE TRIGGER USER", Taken),
+            (
+                "ALTER TABLE dn.x ENABLE TRIGGER nope",
+                Refused("42704", "trigger \"nope\" for table \"x\" does not exist"),
+            ),
+            ("ALTER TABLE dn.s RENAME CONSTRAINT s_pkey TO s_pk", Taken),
+            (
+                "SELECT relname FROM pg_class WHERE relnamespace = 'dn'::regnamespace AND relname \
+                 IN ('s_pk', 's_pkey', 'sc_pkey') ORDER BY 1",
+                Rows(&["s_pk", "sc_pkey"]),
+            ),
+            (
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = \
+                 'sc_a_id_fkey'",
+                Rows(&["FOREIGN KEY (a_id) REFERENCES dn.s(id)"]),
+            ),
+            ("ALTER TABLE dn.s RENAME CONSTRAINT s_id_not_null TO idnn", Taken),
+            ("ALTER TABLE dn.s RENAME CONSTRAINT gpos TO gpositive", Taken),
+            ("ALTER TABLE dn.sc RENAME CONSTRAINT sc_a_id_fkey TO cfk", Taken),
+            (
+                "ALTER TABLE dn.s RENAME CONSTRAINT nope TO x",
+                Refused("42704", "constraint \"nope\" for table \"s\" does not exist"),
+            ),
+            (
+                "ALTER TABLE dn.s RENAME CONSTRAINT gpositive TO s_pk",
+                Refused("42710", "constraint \"s_pk\" for relation \"s\" already exists"),
+            ),
+            ("ALTER TABLE dn.s RENAME CONSTRAINT gpositive TO cfk", Taken),
+            (
+                constraints,
+                Rows(&[
+                    "dn.s|cfk",
+                    "dn.sc|cfk",
+                    "dn.s|idnn",
+                    "dn.s|s_pk",
+                    "dn.sc|sc_id_not_null",
+                    "dn.sc|sc_pkey",
+                ]),
+            ),
+            (
+                "INSERT INTO dn.s VALUES (5, -1, 'w')",
+                Refused(
+                    "23514",
+                    "new row for relation \"s\" violates check constraint \"cfk\": Failing row \
+                     contains (5, -1, w).",
+                ),
+            ),
+            (
+                "ALTER TABLE dn.s DROP CONSTRAINT idnn",
+                Refused("42P16", "column \"id\" is in a primary key"),
+            ),
+            (
+                "ALTER TABLE dn.s DROP CONSTRAINT s_pk",
+                Refused(
+                    "2BP01",
+                    "cannot drop constraint s_pk on table dn.s because other objects depend on \
+                     it: constraint cfk on table dn.sc depends on index dn.s_pk\nHINT:  Use DROP \
+                     ... CASCADE to drop the dependent objects too.",
+                ),
+            ),
+            (
+                "ALTER TABLE dn.s DROP CONSTRAINT gpositive",
+                Refused("42704", "constraint \"gpositive\" of relation \"s\" does not exist"),
+            ),
+            (
+                "ALTER TABLE dn.s DROP CONSTRAINT IF EXISTS gpositive",
+                Said(&[
+                    "NOTICE:  constraint \"gpositive\" of relation \"s\" does not exist, skipping",
+                ]),
+            ),
+            ("ALTER TABLE dn.s DROP CONSTRAINT cfk", Taken),
+            ("INSERT INTO dn.s VALUES (5, -1, 'w')", Taken),
+            (
+                "INSERT INTO dn.sc VALUES (2, 9)",
+                Refused(
+                    "23503",
+                    "insert or update on table \"sc\" violates foreign key constraint \"cfk\": Key \
+                     (a_id)=(9) is not present in table \"s\".",
+                ),
+            ),
+            ("ALTER TABLE dn.sc DROP CONSTRAINT cfk", Taken),
+            ("INSERT INTO dn.sc VALUES (2, 9)", Taken),
+            ("ALTER TABLE dn.s DROP CONSTRAINT s_pk", Taken),
+            ("INSERT INTO dn.s VALUES (5, 50, 'v')", Taken),
+            (constraints, Rows(&["dn.s|idnn", "dn.sc|sc_id_not_null", "dn.sc|sc_pkey"])),
+            (
+                "SELECT relname FROM pg_class WHERE relnamespace = 'dn'::regnamespace AND relname \
+                 IN ('s_pk', 'sc_pkey') ORDER BY 1",
+                Rows(&["sc_pkey"]),
+            ),
+            (not_null, Rows(&["id|t", "g|f", "name|f"])),
+            ("ALTER TABLE dn.s DROP CONSTRAINT idnn", Taken),
+            (not_null, Rows(&["id|f", "g|f", "name|f"])),
+            ("INSERT INTO dn.s VALUES (NULL, 60, 'u')", Taken),
+            (
+                "SELECT * FROM dn.s ORDER BY id, g",
+                Rows(&[
+                    "1|10|x",
+                    "2|20|y",
+                    "3|NULL|z",
+                    "4|40|NULL",
+                    "5|-1|w",
+                    "5|50|v",
+                    "NULL|60|u",
+                ]),
+            ),
+            ("ALTER TABLE dn.x ADD EXCLUDE USING hash (id WITH =)", Taken),
+            ("ALTER TABLE dn.x ADD CONSTRAINT tx EXCLUDE USING gist (ex WITH &&)", Taken),
+            (
+                "INSERT INTO dn.x VALUES (3, '[2,4)')",
+                Refused("23P01", "conflicting key value violates exclusion constraint \"tx\""),
+            ),
+            (
+                "INSERT INTO dn.x VALUES (1, '[20,40)')",
+                Refused(
+                    "23P01",
+                    "conflicting key value violates exclusion constraint \"x_id_excl\"",
+                ),
+            ),
+            ("INSERT INTO dn.x VALUES (3, '[20,40)')", Taken),
+            (
+                "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = \
+                 'dn.x'::regclass ORDER BY 1",
+                Rows(&[
+                    "tx|EXCLUDE USING gist (ex WITH &&)",
+                    "x_id_excl|EXCLUDE USING hash (id WITH =)",
+                ]),
+            ),
+            ("CREATE TABLE dn.u (id integer, ex int4range)", Taken),
+            ("INSERT INTO dn.u VALUES (1, '[1,3)'), (2, '[2,9)')", Taken),
+            (
+                "ALTER TABLE dn.u ADD EXCLUDE USING gist (ex WITH &&)",
+                Refused("23P01", "could not create exclusion constraint \"u_ex_excl\""),
+            ),
+            ("SELECT id FROM dn.x ORDER BY id", Rows(&["1", "2", "3"])),
+        ],
+    );
+    for (sql, why) in [
+        ("ALTER TABLE dn.s OWNER TO CURRENT_USER", "a snail has no roles"),
+        ("ALTER TABLE dn.s SET SCHEMA public", "a snail is one schema"),
+    ] {
+        let e = w.execute(sql).err().unwrap_or_else(|| panic!("{sql} was taken"));
+        assert!(e.to_string().contains(why), "{sql}: {e}");
+    }
+    w.census().unwrap();
+}
+
+// A table's and an index's storage clauses read as 18.6 reads them (asked 2026-11-24 in
+// `warren_snail_probe_line7`, phase 25's rest, `e1`): a table's USING, WITH or WITHOUT OIDS and
+// TABLESPACE in the grammar's order, checked tablespace first; a column's STORAGE then COMPRESSION
+// after its type; a key's WITH and USING INDEX TABLESPACE on its index alone; CREATE INDEX's
+// TABLESPACE and ON ONLY; a NOT NULL's name as written; ADD COLUMN's alike.
+#[test]
+fn a_tables_and_an_indexs_storage_clauses_are_read_as_postgresql_reads_them() {
+    use Asked::*;
+    let mut w = snail("storage-clauses");
+    let options =
+        |t: &str| format!("SELECT reloptions FROM pg_class WHERE oid = 'dn.{t}'::regclass");
+    let (t3, t10, t13) = (options("t3"), options("t10"), options("t13"));
+    let attributes = |t: &str| {
+        format!(
+            "SELECT attname, attstorage, attcompression FROM pg_attribute WHERE attrelid = \
+             'dn.{t}'::regclass AND attnum > 0 ORDER BY attnum"
+        )
+    };
+    let (c3, n2) = (attributes("c3"), attributes("n2"));
+    let constraints = |t: &str| {
+        format!(
+            "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = \
+             'dn.{t}'::regclass ORDER BY 1"
+        )
+    };
+    let (n1, n2c) = (constraints("n1"), constraints("n2"));
+    asked(
+        &mut w,
+        &[
+            (
+                "CREATE TABLE dn.t1 (id int) TABLESPACE pg_default WITH (fillfactor = 50)",
+                Refused("42601", "syntax error at or near \"WITH\""),
+            ),
+            (
+                "CREATE TABLE dn.t2 (id int) WITH (fillfactor = 50) USING heap",
+                Refused("42601", "syntax error at or near \"USING\""),
+            ),
+            (
+                "CREATE TABLE dn.t3 (id int) USING heap WITH (fillfactor = 50) TABLESPACE \
+                 pg_default",
+                Taken,
+            ),
+            (t3.as_str(), Rows(&["{fillfactor=50}"])),
+            ("CREATE TABLE dn.t4 (id int) WITHOUT OIDS", Taken),
+            (
+                "CREATE TABLE dn.t5 (id int) WITH OIDS",
+                Refused("42601", "syntax error at or near \"OIDS\""),
+            ),
+            ("CREATE TABLE dn.t6 (id int) WITH (oids = false)", Taken),
+            (
+                "CREATE TABLE dn.t7 (id int) WITH (oids = true)",
+                Refused("0A000", "tables declared WITH OIDS are not supported"),
+            ),
+            (
+                "CREATE TABLE dn.t8 (id int) WITH (fillfactor)",
+                Refused("22023", "invalid value for integer option \"fillfactor\": true"),
+            ),
+            (
+                "CREATE TABLE dn.t9 (id int) WITH (fillfactor = 50, fillfactor = 60)",
+                Refused("22023", "parameter \"fillfactor\" specified more than once"),
+            ),
+            (
+                "CREATE TABLE dn.t10 (id int) WITH (toast.autovacuum_enabled = false, \
+                 autovacuum_enabled = off)",
+                Taken,
+            ),
+            (t10.as_str(), Rows(&["{autovacuum_enabled=off}"])),
+            (
+                "CREATE TABLE dn.t11 (id int) TABLESPACE pg_global",
+                Refused("22023", "only shared relations can be placed in pg_global tablespace"),
+            ),
+            (
+                "CREATE TABLE dn.t12 (id int) USING hash",
+                Refused("42809", "access method \"hash\" is not of type TABLE"),
+            ),
+            ("CREATE TABLE dn.t13 (id int) WITH (FillFactor = '70')", Taken),
+            (t13.as_str(), Rows(&["{fillfactor=70}"])),
+            (
+                "CREATE TABLE IF NOT EXISTS dn.t13 (id int) TABLESPACE nope",
+                Said(&["NOTICE:  relation \"t13\" already exists, skipping"]),
+            ),
+            (
+                "CREATE TABLE dn.t13 (id int) TABLESPACE nope",
+                Refused("42704", "tablespace \"nope\" does not exist"),
+            ),
+            (
+                "CREATE TABLE dn.t13 (id int) USING nope",
+                Refused("42704", "access method \"nope\" does not exist"),
+            ),
+            (
+                "CREATE TABLE dn.t15 (id int) USING nope WITH (fillfactor = 5)",
+                Refused(
+                    "22023",
+                    "value 5 out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are \
+                     between \"10\" and \"100\".",
+                ),
+            ),
+            (
+                "CREATE TABLE dn.t15 (id int) WITH (fillfactor = 5) TABLESPACE nope",
+                Refused("42704", "tablespace \"nope\" does not exist"),
+            ),
+            (
+                "CREATE TABLE dn.c1 (e text COMPRESSION pglz STORAGE EXTERNAL)",
+                Refused("42601", "syntax error at or near \"STORAGE\""),
+            ),
+            (
+                "CREATE TABLE dn.c2 (e text NOT NULL STORAGE EXTERNAL)",
+                Refused("42601", "syntax error at or near \"STORAGE\""),
+            ),
+            (
+                "CREATE TABLE dn.c3 (e text STORAGE DEFAULT COMPRESSION default, m varchar(10) \
+                 STORAGE MAIN, a int[] STORAGE EXTERNAL, n numeric STORAGE MAIN COMPRESSION pglz \
+                 NOT NULL)",
+                Taken,
+            ),
+            (c3.as_str(), Rows(&["e|x|", "m|m|", "a|e|", "n|m|p"])),
+            (
+                "CREATE TABLE dn.c4 (e text STORAGE nope)",
+                Refused("22023", "invalid storage type \"nope\""),
+            ),
+            (
+                "CREATE TABLE dn.c5 (e text COMPRESSION zz)",
+                Refused("22023", "invalid compression method \"zz\""),
+            ),
+            (
+                "CREATE TABLE dn.c6 (id serial STORAGE EXTERNAL)",
+                Refused("0A000", "column data type integer can only have storage PLAIN"),
+            ),
+            (
+                "CREATE TABLE dn.c8 (e text COLLATE \"C\" STORAGE EXTERNAL)",
+                Refused("42601", "syntax error at or near \"STORAGE\""),
+            ),
+            (
+                "CREATE TABLE dn.k1 (id int, g int, PRIMARY KEY (id) INCLUDE (g) WITH \
+                 (fillfactor = 50) USING INDEX TABLESPACE pg_default)",
+                Taken,
+            ),
+            (
+                "CREATE TABLE dn.k2 (id int, UNIQUE (id) USING INDEX TABLESPACE pg_default WITH \
+                 (fillfactor = 50))",
+                Refused("42601", "syntax error at or near \"WITH\""),
+            ),
+            (
+                "CREATE TABLE dn.k3 (id int, PRIMARY KEY (id) WITH (fillfactor = 5))",
+                Refused(
+                    "22023",
+                    "value 5 out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are \
+                     between \"10\" and \"100\".",
+                ),
+            ),
+            ("CREATE TABLE dn.k4 (id int, UNIQUE (id) WITH (deduplicate_items = off))", Taken),
+            (
+                "CREATE TABLE dn.k5 (id int, PRIMARY KEY (id) WITH (nope = 1))",
+                Refused("22023", "unrecognized parameter \"nope\""),
+            ),
+            (
+                "CREATE TABLE dn.k6 (id int UNIQUE WITH (fillfactor = 50) USING INDEX TABLESPACE \
+                 pg_default, g int PRIMARY KEY USING INDEX TABLESPACE pg_default)",
+                Taken,
+            ),
+            (
+                "CREATE TABLE dn.k7 (id int PRIMARY KEY USING INDEX TABLESPACE nope)",
+                Refused("42704", "tablespace \"nope\" does not exist"),
+            ),
+            (
+                "CREATE TABLE dn.k8 (id int, ex int4range, EXCLUDE USING gist (ex WITH &&) WITH \
+                 (fillfactor = 50) USING INDEX TABLESPACE pg_default)",
+                Taken,
+            ),
+            (
+                "CREATE TABLE dn.k9 (id int, UNIQUE (id) WITH (fillfactor = 50), UNIQUE (id) \
+                 WITH (fillfactor = 60))",
+                Taken,
+            ),
+            (
+                "CREATE TABLE dn.k11 (id int UNIQUE WITH (fillfactor))",
+                Refused("22023", "invalid value for integer option \"fillfactor\": true"),
+            ),
+            ("CREATE TABLE dn.u3 (id int)", Taken),
+            ("ALTER TABLE dn.u3 ADD PRIMARY KEY (id) WITH (fillfactor = 40)", Taken),
+            ("ALTER TABLE dn.u3 ADD UNIQUE (id) USING INDEX TABLESPACE pg_default", Taken),
+            (
+                "ALTER TABLE dn.u3 ADD CONSTRAINT t3n UNIQUE (id) USING INDEX TABLESPACE nope",
+                Refused("42704", "tablespace \"nope\" does not exist"),
+            ),
+            (
+                "SELECT c.relname, c.reloptions FROM pg_class c WHERE c.relnamespace = \
+                 'dn'::regnamespace AND c.relkind = 'i' AND (c.relname LIKE 'k%' OR \
+                 c.relname LIKE 'u3%') ORDER BY 1",
+                Rows(&[
+                    "k1_pkey|{fillfactor=50}",
+                    "k4_id_key|{deduplicate_items=off}",
+                    "k6_id_key|{fillfactor=50}",
+                    "k6_pkey|NULL",
+                    "k8_ex_excl|{fillfactor=50}",
+                    "k9_id_key|{fillfactor=50}",
+                    "u3_id_key|NULL",
+                    "u3_pkey|{fillfactor=40}",
+                ]),
+            ),
+            (
+                "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN \
+                 ('dn.k1'::regclass, 'dn.k8'::regclass) AND contype <> 'n' ORDER BY 1",
+                Rows(&[
+                    "k1_pkey|PRIMARY KEY (id) INCLUDE (g)",
+                    "k8_ex_excl|EXCLUDE USING gist (ex WITH &&) WITH (fillfactor='50')",
+                ]),
+            ),
+            (
+                "SELECT pg_get_indexdef('dn.k1_pkey'::regclass)",
+                Rows(&[
+                    "CREATE UNIQUE INDEX k1_pkey ON dn.k1 USING btree (id) INCLUDE (g) WITH \
+                     (fillfactor='50')",
+                ]),
+            ),
+            ("CREATE TABLE dn.ia (id integer PRIMARY KEY, g integer, name text)", Taken),
+            (
+                "CREATE INDEX ix1 ON dn.ia (g) INCLUDE (name) WITH (fillfactor = 50) TABLESPACE \
+                 pg_default WHERE g > 0",
+                Taken,
+            ),
+            (
+                "CREATE INDEX ix2 ON dn.ia (g) TABLESPACE pg_default WITH (fillfactor = 50)",
+                Refused("42601", "syntax error at or near \"WITH\""),
+            ),
+            (
+                "CREATE INDEX ix3 ON dn.ia (g) TABLESPACE pg_global",
+                Refused("22023", "only shared relations can be placed in pg_global tablespace"),
+            ),
+            ("CREATE INDEX ON ONLY dn.ia (g)", Taken),
+            ("CREATE UNIQUE INDEX ix4 ON ONLY dn.ia USING btree (id)", Taken),
+            ("CREATE INDEX ix5 ON ONLY dn.ia (g) TABLESPACE pg_default", Taken),
+            (
+                "CREATE INDEX IF NOT EXISTS ix5 ON dn.ia (g) TABLESPACE nope",
+                Refused("42704", "tablespace \"nope\" does not exist"),
+            ),
+            (
+                "SELECT indexrelid::regclass, pg_get_indexdef(indexrelid) FROM pg_index WHERE \
+                 indrelid = 'dn.ia'::regclass ORDER BY 1",
+                Rows(&[
+                    "dn.ia_pkey|CREATE UNIQUE INDEX ia_pkey ON dn.ia USING btree (id)",
+                    "dn.ix1|CREATE INDEX ix1 ON dn.ia USING btree (g) INCLUDE (name) WITH \
+                     (fillfactor='50') WHERE (g > 0)",
+                    "dn.ia_g_idx|CREATE INDEX ia_g_idx ON dn.ia USING btree (g)",
+                    "dn.ix4|CREATE UNIQUE INDEX ix4 ON dn.ia USING btree (id)",
+                    "dn.ix5|CREATE INDEX ix5 ON dn.ia USING btree (g)",
+                ]),
+            ),
+            (
+                "CREATE TABLE dn.n1 (id int CONSTRAINT foo NOT NULL, g int CONSTRAINT bar NOT NULL \
+                 PRIMARY KEY, h int NOT NULL)",
+                Taken,
+            ),
+            (
+                n1.as_str(),
+                Rows(&[
+                    "bar|NOT NULL g",
+                    "foo|NOT NULL id",
+                    "n1_h_not_null|NOT NULL h",
+                    "n1_pkey|PRIMARY KEY (g)",
+                ]),
+            ),
+            ("CREATE TABLE dn.n2 (id int CONSTRAINT foo NOT NULL)", Taken),
+            ("ALTER TABLE dn.n2 ADD COLUMN e text STORAGE EXTERNAL COMPRESSION pglz", Taken),
+            ("ALTER TABLE dn.n2 ADD COLUMN f int CONSTRAINT fnn NOT NULL DEFAULT 1", Taken),
+            (n2.as_str(), Rows(&["id|p|", "e|e|p", "f|p|"])),
+            (n2c.as_str(), Rows(&["fnn|NOT NULL f", "foo|NOT NULL id"])),
+            (
+                "CREATE TABLE dn.n3 (id int CONSTRAINT x NOT NULL CONSTRAINT y NOT NULL)",
+                Refused("XX000", "conflicting not-null constraint names \"x\" and \"y\""),
+            ),
+            ("CREATE TABLE dn.cv (a int, CONSTRAINT cvx CHECK (a > 0) NOT VALID)", Taken),
+            (
+                "SELECT conname, convalidated FROM pg_constraint WHERE conrelid = \
+                 'dn.cv'::regclass AND contype = 'c'",
+                Rows(&["cvx|t"]),
+            ),
+        ],
+    );
+    w.census().unwrap();
+}
+
+// A table made LIKE another as 18.6 makes it (asked 2026-11-24 in `warren_snail_probe_line7`,
+// phase 25's rest, `e2`): the source's columns in the LIKE's place with their types, collations
+// and NOT NULLs by the source's names; its DEFAULTs, generations, identity, STORAGE, COMPRESSION,
+// CHECKs, keys and indexes, and comments as the options take them, each key and index named for
+// the new table; a composite type's fields; refused as 18.6 refuses a sequence, an index, a name
+// written twice, a second primary key and a table that does not exist.
+#[test]
+fn a_table_is_made_like_another_as_postgresql_makes_it() {
+    use Asked::*;
+    let mut w = snail("like");
+    let attributes = |t: &str| {
+        format!(
+            "SELECT attname, atttypid::regtype, attnotnull, atthasdef, attgenerated, attidentity, \
+             attstorage, attcompression, attcollation::regcollation, attndims FROM pg_attribute \
+             WHERE attrelid = 'dn.{t}'::regclass AND attnum > 0 ORDER BY attnum"
+        )
+    };
+    let constraints = |t: &str| {
+        format!(
+            "SELECT conname, convalidated, conenforced, pg_get_constraintdef(oid) FROM \
+             pg_constraint WHERE conrelid = 'dn.{t}'::regclass ORDER BY conname"
+        )
+    };
+    let indexes = |t: &str| {
+        format!(
+            "SELECT c.relname, c.reloptions, pg_get_indexdef(c.oid) FROM pg_index i JOIN pg_class \
+             c ON c.oid = i.indexrelid WHERE i.indrelid = 'dn.{t}'::regclass ORDER BY 1"
+        )
+    };
+    let defaults = |t: &str| {
+        format!(
+            "SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = \
+             'dn.{t}'::regclass ORDER BY adnum"
+        )
+    };
+    let comments = |t: &str| {
+        format!(
+            "SELECT 'column ' || objsubid, description FROM pg_description WHERE objoid = \
+             'dn.{t}'::regclass UNION ALL SELECT c.conname, d.description FROM pg_description d \
+             JOIN pg_constraint c ON c.oid = d.objoid WHERE c.conrelid = 'dn.{t}'::regclass \
+             UNION ALL SELECT d.objoid::regclass::text, d.description FROM pg_description d JOIN \
+             pg_index i ON i.indexrelid = d.objoid WHERE i.indrelid = 'dn.{t}'::regclass ORDER \
+             BY 1"
+        )
+    };
+    let (q1a, q1c, q1i, q1d, q1m) =
+        (attributes("q1"), constraints("q1"), indexes("q1"), defaults("q1"), comments("q1"));
+    let (q2a, q2c, q11c, q12m) =
+        (attributes("q2"), constraints("q2"), constraints("q11"), comments("q12"));
+    asked(
+        &mut w,
+        &[
+            ("CREATE SEQUENCE dn.sq", Taken),
+            ("CREATE TYPE dn.ty AS (x int, y text)", Taken),
+            (
+                "CREATE TABLE dn.s (id integer GENERATED BY DEFAULT AS IDENTITY (START WITH 7 \
+                 INCREMENT BY 2) PRIMARY KEY, g integer DEFAULT 5 CONSTRAINT gpos CHECK (g > 0), \
+                 gone integer, name text NOT NULL, gx integer GENERATED ALWAYS AS (g * 2) STORED, \
+                 gv integer GENERATED ALWAYS AS (g + 1) VIRTUAL, s serial, e text STORAGE \
+                 EXTERNAL COMPRESSION pglz COLLATE \"C\", ex int4range, ar int[], UNIQUE NULLS \
+                 NOT DISTINCT (name) WITH (fillfactor = 70), CONSTRAINT nf CHECK (g < 1000) NOT \
+                 ENFORCED, EXCLUDE USING gist (ex WITH &&), CONSTRAINT dk UNIQUE (g) DEFERRABLE)",
+                Taken,
+            ),
+            ("ALTER TABLE dn.s DROP COLUMN gone", Taken),
+            ("ALTER TABLE dn.s ADD CONSTRAINT ne CHECK (name <> '') NOT VALID", Taken),
+            ("CREATE INDEX s_g ON dn.s (g DESC NULLS LAST) INCLUDE (name) WHERE g > 1", Taken),
+            ("CREATE INDEX s_n ON dn.s USING hash (name) WITH (fillfactor = 60)", Taken),
+            ("CREATE TABLE dn.p (id int PRIMARY KEY)", Taken),
+            ("ALTER TABLE dn.s ADD COLUMN pid int REFERENCES dn.p (id)", Taken),
+            ("COMMENT ON COLUMN dn.s.g IS 'the g'", Taken),
+            ("COMMENT ON CONSTRAINT gpos ON dn.s IS 'g positive'", Taken),
+            ("COMMENT ON INDEX dn.s_g IS 'g index'", Taken),
+            ("COMMENT ON CONSTRAINT s_name_not_null ON dn.s IS 'named'", Taken),
+            ("COMMENT ON INDEX dn.s_pkey IS 'the key'", Taken),
+            ("CREATE TABLE dn.q1 (LIKE dn.s INCLUDING ALL)", Taken),
+            (
+                q1a.as_str(),
+                Rows(&[
+                    "id|integer|t|f||d|p||-|0",
+                    "g|integer|f|t|||p||-|0",
+                    "name|text|t|f|||x||\"default\"|0",
+                    "gx|integer|f|t|s||p||-|0",
+                    "gv|integer|f|t|v||p||-|0",
+                    "s|integer|t|t|||p||-|0",
+                    "e|text|f|f|||e|p|\"C\"|0",
+                    "ex|int4range|f|f|||x||-|0",
+                    "ar|integer[]|f|f|||x||-|0",
+                    "pid|integer|f|f|||p||-|0",
+                ]),
+            ),
+            (
+                q1c.as_str(),
+                Rows(&[
+                    "gpos|t|t|CHECK ((g > 0))",
+                    "ne|t|t|CHECK ((name <> ''::text))",
+                    "nf|f|f|CHECK ((g < 1000)) NOT ENFORCED",
+                    "q1_ex_excl|t|t|EXCLUDE USING gist (ex WITH &&)",
+                    "q1_g_key|t|t|UNIQUE (g) DEFERRABLE",
+                    "q1_name_key|t|t|UNIQUE NULLS NOT DISTINCT (name)",
+                    "q1_pkey|t|t|PRIMARY KEY (id)",
+                    "s_id_not_null|t|t|NOT NULL id",
+                    "s_name_not_null|t|t|NOT NULL name",
+                    "s_s_not_null|t|t|NOT NULL s",
+                ]),
+            ),
+            (
+                q1i.as_str(),
+                Rows(&[
+                    "q1_ex_excl|NULL|CREATE INDEX q1_ex_excl ON dn.q1 USING gist (ex)",
+                    "q1_g_key|NULL|CREATE UNIQUE INDEX q1_g_key ON dn.q1 USING btree (g)",
+                    "q1_g_name_idx|NULL|CREATE INDEX q1_g_name_idx ON dn.q1 USING btree (g DESC \
+                     NULLS LAST) INCLUDE (name) WHERE (g > 1)",
+                    "q1_name_idx|{fillfactor=60}|CREATE INDEX q1_name_idx ON dn.q1 USING hash \
+                     (name) WITH (fillfactor='60')",
+                    "q1_name_key|{fillfactor=70}|CREATE UNIQUE INDEX q1_name_key ON dn.q1 USING \
+                     btree (name) NULLS NOT DISTINCT WITH (fillfactor='70')",
+                    "q1_pkey|NULL|CREATE UNIQUE INDEX q1_pkey ON dn.q1 USING btree (id)",
+                ]),
+            ),
+            (
+                "SELECT pg_get_serial_sequence('dn.q1', 'id'), pg_get_serial_sequence('dn.q1', \
+                 's')",
+                Rows(&["dn.q1_id_seq|NULL"]),
+            ),
+            (
+                "SELECT seqstart, seqincrement FROM pg_sequence WHERE seqrelid = \
+                 'dn.q1_id_seq'::regclass",
+                Rows(&["7|2"]),
+            ),
+            (
+                q1d.as_str(),
+                Rows(&["2|5", "4|(g * 2)", "5|(g + 1)", "6|nextval('dn.s_s_seq'::regclass)"]),
+            ),
+            (
+                q1m.as_str(),
+                Rows(&[
+                    "column 2|the g",
+                    "dn.q1_g_name_idx|g index",
+                    "dn.q1_pkey|the key",
+                    "gpos|g positive",
+                    "s_name_not_null|named",
+                ]),
+            ),
+            ("INSERT INTO dn.q1 (name, ex) VALUES ('x', '[1,2)')", Taken),
+            (
+                "SELECT id, g, name, gx, gv, s, e, ex, ar, pid FROM dn.q1",
+                Rows(&["7|5|x|10|6|1|NULL|[1,2)|NULL|NULL"]),
+            ),
+            (
+                "INSERT INTO dn.q1 (name, ex) VALUES ('x', '[5,6)')",
+                Refused(
+                    "23505",
+                    "duplicate key value violates unique constraint \"q1_name_key\": Key \
+                     (name)=(x) already exists.",
+                ),
+            ),
+            (
+                "INSERT INTO dn.q1 (name, ex, g) VALUES ('z', '[7,8)', -1)",
+                Refused(
+                    "23514",
+                    "new row for relation \"q1\" violates check constraint \"gpos\": Failing row \
+                     contains (11, -1, z, -2, virtual, 3, null, [7,8), null, null).",
+                ),
+            ),
+            ("CREATE TABLE dn.q2 (k int, LIKE dn.s, z text)", Taken),
+            (
+                q2a.as_str(),
+                Rows(&[
+                    "k|integer|f|f|||p||-|0",
+                    "id|integer|t|f|||p||-|0",
+                    "g|integer|f|f|||p||-|0",
+                    "name|text|t|f|||x||\"default\"|0",
+                    "gx|integer|f|f|||p||-|0",
+                    "gv|integer|f|f|||p||-|0",
+                    "s|integer|t|f|||p||-|0",
+                    "e|text|f|f|||x||\"C\"|0",
+                    "ex|int4range|f|f|||x||-|0",
+                    "ar|integer[]|f|f|||x||-|0",
+                    "pid|integer|f|f|||p||-|0",
+                    "z|text|f|f|||x||\"default\"|0",
+                ]),
+            ),
+            (
+                q2c.as_str(),
+                Rows(&[
+                    "s_id_not_null|t|t|NOT NULL id",
+                    "s_name_not_null|t|t|NOT NULL name",
+                    "s_s_not_null|t|t|NOT NULL s",
+                ]),
+            ),
+            ("INSERT INTO dn.q2 (id, name, s) VALUES (1, 'x', 2)", Taken),
+            (
+                "SELECT * FROM dn.q2",
+                Rows(&["NULL|1|NULL|x|NULL|NULL|2|NULL|NULL|NULL|NULL|NULL"]),
+            ),
+            (
+                "CREATE TABLE dn.q3 (LIKE dn.s INCLUDING ALL EXCLUDING INDEXES EXCLUDING \
+                 COMMENTS, LIKE dn.p INCLUDING INDEXES)",
+                Refused("42701", "column \"id\" specified more than once"),
+            ),
+            (
+                "CREATE TABLE dn.q5 (id2 int PRIMARY KEY, LIKE dn.p INCLUDING INDEXES)",
+                Refused("42P16", "multiple primary keys for table \"q5\" are not allowed"),
+            ),
+            ("CREATE TABLE dn.q6 (LIKE dn.p INCLUDING INDEXES, UNIQUE (id))", Taken),
+            (
+                "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = \
+                 'dn.q6'::regclass ORDER BY conname",
+                Rows(&[
+                    "p_id_not_null|NOT NULL id",
+                    "q6_id_key|UNIQUE (id)",
+                    "q6_pkey|PRIMARY KEY (id)",
+                ]),
+            ),
+            ("CREATE TABLE dn.q8 (LIKE dn.ty)", Taken),
+            (
+                "SELECT attname, atttypid::regtype FROM pg_attribute WHERE attrelid = \
+                 'dn.q8'::regclass AND attnum > 0 ORDER BY attnum",
+                Rows(&["x|integer", "y|text"]),
+            ),
+            (
+                "CREATE TABLE dn.q9 (LIKE dn.sq)",
+                Refused(
+                    "42809",
+                    "relation \"sq\" is invalid in LIKE clause\nDETAIL:  This operation is not \
+                     supported for sequences.",
+                ),
+            ),
+            (
+                "CREATE TABLE dn.q9 (LIKE dn.s_pkey)",
+                Refused(
+                    "42809",
+                    "relation \"s_pkey\" is invalid in LIKE clause\nDETAIL:  This operation is \
+                     not supported for indexes.",
+                ),
+            ),
+            (
+                "CREATE TABLE dn.q9 (LIKE dn.q9)",
+                Refused("42P01", "relation \"dn.q9\" does not exist"),
+            ),
+            (
+                "CREATE TABLE dn.q9 (LIKE dn.s INCLUDING NOPE)",
+                Refused("42601", "syntax error at or near \"NOPE\""),
+            ),
+            (
+                "CREATE TABLE dn.q10 (LIKE dn.s INCLUDING DEFAULTS)",
+                Taken,
+            ),
+            (
+                defaults("q10").as_str(),
+                Rows(&["2|5", "6|nextval('dn.s_s_seq'::regclass)"]),
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS dn.q10 (LIKE dn.nope)",
+                Said(&["NOTICE:  relation \"q10\" already exists, skipping"]),
+            ),
+            (
+                "CREATE TABLE dn.q11 (LIKE dn.s INCLUDING CONSTRAINTS, CONSTRAINT gpos CHECK (k > \
+                 0), k int)",
+                Refused("42710", "constraint \"gpos\" for relation \"q11\" already exists"),
+            ),
+            (
+                "CREATE TABLE dn.q11 (LIKE dn.s INCLUDING CONSTRAINTS, CONSTRAINT gpos2 CHECK (g \
+                 > 0))",
+                Taken,
+            ),
+            (
+                q11c.as_str(),
+                Rows(&[
+                    "gpos|t|t|CHECK ((g > 0))",
+                    "gpos2|t|t|CHECK ((g > 0))",
+                    "ne|t|t|CHECK ((name <> ''::text))",
+                    "nf|f|f|CHECK ((g < 1000)) NOT ENFORCED",
+                    "s_id_not_null|t|t|NOT NULL id",
+                    "s_name_not_null|t|t|NOT NULL name",
+                    "s_s_not_null|t|t|NOT NULL s",
+                ]),
+            ),
+            ("CREATE TABLE dn.q12 (LIKE dn.s INCLUDING COMMENTS)", Taken),
+            (q12m.as_str(), Rows(&["column 2|the g", "s_name_not_null|named"])),
+            ("CREATE TABLE dn.q14 (LIKE dn.s) WITH (fillfactor = 30)", Taken),
+            (
+                "SELECT reloptions FROM pg_class WHERE oid = 'dn.q14'::regclass",
+                Rows(&["{fillfactor=30}"]),
+            ),
+            (
+                "CREATE TABLE dn.q15 (LIKE nope)",
+                Refused("42P01", "relation \"nope\" does not exist"),
+            ),
+        ],
+    );
+    w.census().unwrap();
+}
+
+// A table CLUSTER or VACUUM FULL writes afresh keeps no missing value, as 18.6's finish_heap_swap
+// clears them (asked 2026-11-24 in `warren_snail_probe_line7`, phase 25's rest, `f5t`): a table
+// holding rows and an empty one, CLUSTER of every clustered table and VACUUM FULL's two spellings,
+// a CLUSTER rolled back keeping them; a plain VACUUM keeps them.
+#[test]
+fn a_table_written_afresh_keeps_no_missing_value() {
+    use Asked::*;
+    let mut w = snail("afresh");
+    let missing = |t: &str| {
+        format!(
+            "SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = 'dn.{t}'::regclass \
+             AND attnum > 0 ORDER BY attnum"
+        )
+    };
+    let (m, e, ww, x) = (missing("m"), missing("e"), missing("w"), missing("x"));
+    asked(
+        &mut w,
+        &[
+            ("CREATE TABLE dn.m (id int PRIMARY KEY, g int)", Taken),
+            ("INSERT INTO dn.m VALUES (1, 10), (2, 20)", Taken),
+            ("ALTER TABLE dn.m ADD COLUMN k int DEFAULT 7", Taken),
+            ("ALTER TABLE dn.m ADD COLUMN t text DEFAULT 'q'", Taken),
+            ("CREATE TABLE dn.e (id int PRIMARY KEY)", Taken),
+            ("ALTER TABLE dn.e ADD COLUMN k int DEFAULT 5", Taken),
+            (
+                "SELECT attrelid::regclass, attname, atthasmissing FROM pg_attribute WHERE \
+                 attrelid IN ('dn.m'::regclass, 'dn.e'::regclass) AND attnum > 0 ORDER BY 1, \
+                 attnum",
+                Rows(&["dn.m|id|f", "dn.m|g|f", "dn.m|k|t", "dn.m|t|t", "dn.e|id|f", "dn.e|k|t"]),
+            ),
+            ("VACUUM dn.m", Taken),
+            (m.as_str(), Rows(&["id|f", "g|f", "k|t", "t|t"])),
+            ("CLUSTER dn.m USING m_pkey", Taken),
+            (m.as_str(), Rows(&["id|f", "g|f", "k|f", "t|f"])),
+            ("SELECT * FROM dn.m ORDER BY id", Rows(&["1|10|7|q", "2|20|7|q"])),
+            ("VACUUM FULL dn.e", Taken),
+            (e.as_str(), Rows(&["id|f", "k|f"])),
+            ("CREATE TABLE dn.w (id int PRIMARY KEY)", Taken),
+            ("INSERT INTO dn.w VALUES (1)", Taken),
+            ("ALTER TABLE dn.w ADD COLUMN k int DEFAULT 3", Taken),
+            ("ALTER TABLE dn.w CLUSTER ON w_pkey", Taken),
+            ("BEGIN", Taken),
+            ("CLUSTER dn.w", Taken),
+            (ww.as_str(), Rows(&["id|f", "k|f"])),
+            ("ROLLBACK", Taken),
+            (ww.as_str(), Rows(&["id|f", "k|t"])),
+            ("CLUSTER", Taken),
+            (ww.as_str(), Rows(&["id|f", "k|f"])),
+            ("CREATE TABLE dn.x (id int PRIMARY KEY)", Taken),
+            ("ALTER TABLE dn.x ADD COLUMN k int DEFAULT 4", Taken),
+            ("VACUUM (FULL) dn.x", Taken),
+            (x.as_str(), Rows(&["id|f", "k|f"])),
+            ("INSERT INTO dn.x (id) VALUES (1)", Taken),
+            ("SELECT * FROM dn.x", Rows(&["1|4"])),
+        ],
+    );
+    w.census().unwrap();
+}
+
+// A column's type changed on a table holding rows, as 18.6 changes it (asked 2026-11-23 in
+// `warren_snail_probe_line7`, phase 25's rest, `b3t`): each row's value assigned to the new type or
+// made by the USING, an index, a CHECK, a DEFAULT and a foreign key read under it, a missing value
+// kept only where no value is written again; refused where a value is too long, where no cast is
+// assigned, where a view, a body or a generation reads the column, where a foreign key would
+// compare types that never meet.
+#[test]
+fn a_columns_type_is_changed_over_the_rows_a_table_holds() {
+    use Asked::*;
+    let mut w = snail("retype");
+    let missing = "SELECT attname, atthasmissing FROM pg_attribute WHERE attrelid = \
+                   'dn.r'::regclass AND attname = 'k'";
+    asked(
+        &mut w,
+        &[
+            (
+                "CREATE TABLE dn.r (id integer PRIMARY KEY, g integer, name text, d integer \
+                 DEFAULT 5 CHECK (d < 100), w varchar(10))",
+                Taken,
+            ),
+            (
+                "CREATE TABLE dn.rc (id integer PRIMARY KEY, r_id integer REFERENCES dn.r (id))",
+                Taken,
+            ),
+            (
+                "CREATE TABLE dn.v0 (id integer PRIMARY KEY, g integer, gx integer GENERATED \
+                 ALWAYS AS (g * 2) STORED)",
+                Taken,
+            ),
+            (
+                "INSERT INTO dn.r VALUES (1, 10, 'x', 1, 'p'), (2, 20, 'yyyy', 2, 'q'), (3, NULL, \
+                 'z', 3, NULL)",
+                Taken,
+            ),
+            ("INSERT INTO dn.rc VALUES (1, 1)", Taken),
+            ("INSERT INTO dn.v0 VALUES (1, 1)", Taken),
+            ("CREATE INDEX r_g ON dn.r (g)", Taken),
+            ("ALTER TABLE dn.r ADD COLUMN k integer DEFAULT 7", Taken),
+            ("ALTER TABLE dn.r ALTER COLUMN w TYPE varchar(20)", Taken),
+            (missing, Rows(&["k|t"])),
+            ("ALTER TABLE dn.r ALTER COLUMN g TYPE bigint", Taken),
+            (
+                "SELECT attname, atttypid::regtype, atthasmissing FROM pg_attribute WHERE attrelid \
+                 = 'dn.r'::regclass AND attnum > 0 ORDER BY attnum",
+                Rows(&[
+                    "id|integer|f",
+                    "g|bigint|f",
+                    "name|text|f",
+                    "d|integer|f",
+                    "w|character varying|f",
+                    "k|integer|f",
+                ]),
+            ),
+            (
+                "SELECT * FROM dn.r ORDER BY id",
+                Rows(&["1|10|x|1|p|7", "2|20|yyyy|2|q|7", "3|NULL|z|3|NULL|7"]),
+            ),
+            (
+                "SELECT pg_get_indexdef('dn.r_g'::regclass)",
+                Rows(&["CREATE INDEX r_g ON dn.r USING btree (g)"]),
+            ),
+            ("SELECT id FROM dn.r WHERE g = 20", Rows(&["2"])),
+            ("ALTER TABLE dn.r ALTER g TYPE text USING g::text", Taken),
+            ("SELECT id, g FROM dn.r WHERE g = '20'", Rows(&["2|20"])),
+            ("ALTER TABLE dn.r ALTER COLUMN g SET DATA TYPE numeric(10,2) USING g::numeric", Taken),
+            (
+                "SELECT * FROM dn.r ORDER BY id",
+                Rows(&["1|10.00|x|1|p|7", "2|20.00|yyyy|2|q|7", "3|NULL|z|3|NULL|7"]),
+            ),
+            (
+                "ALTER TABLE dn.r ALTER COLUMN name TYPE integer",
+                Refused(
+                    "42804",
+                    "column \"name\" cannot be cast automatically to type integer\nHINT:  You \
+                     might need to specify \"USING name::integer\".",
+                ),
+            ),
+            (
+                "ALTER TABLE dn.r ALTER COLUMN name TYPE varchar(3)",
+                Refused("22001", "value too long for type character varying(3)"),
+            ),
+            ("ALTER TABLE dn.r ALTER COLUMN name TYPE integer USING length(name)", Taken),
+            ("ALTER TABLE dn.r ALTER COLUMN d TYPE bigint", Taken),
+            ("INSERT INTO dn.r (id) VALUES (4)", Taken),
+            (
+                "INSERT INTO dn.r (id, d) VALUES (5, 200)",
+                Refused(
+                    "23514",
+                    "new row for relation \"r\" violates check constraint \"r_d_check\": Failing \
+                     row contains (5, null, null, 200, null, 7).",
+                ),
+            ),
+            (
+                "SELECT * FROM dn.r ORDER BY id",
+                Rows(&[
+                    "1|10.00|1|1|p|7",
+                    "2|20.00|4|2|q|7",
+                    "3|NULL|1|3|NULL|7",
+                    "4|NULL|NULL|5|NULL|7",
+                ]),
+            ),
+            (
+                "SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = \
+                 'dn.r'::regclass ORDER BY adnum",
+                Rows(&["4|5", "6|7"]),
+            ),
+            (
+                "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = \
+                 'dn.r'::regclass ORDER BY 1",
+                Rows(&[
+                    "r_d_check|CHECK ((d < 100))",
+                    "r_id_not_null|NOT NULL id",
+                    "r_pkey|PRIMARY KEY (id)",
+                ]),
+            ),
+            (
+                "SELECT attname, atttypid::regtype, atttypmod, attcollation FROM pg_attribute \
+                 WHERE attrelid = 'dn.r'::regclass AND attnum > 0 ORDER BY attnum",
+                Rows(&[
+                    "id|integer|-1|0",
+                    "g|numeric|655366|0",
+                    "name|integer|-1|0",
+                    "d|bigint|-1|0",
+                    "w|character varying|24|100",
+                    "k|integer|-1|0",
+                ]),
+            ),
+            (
+                "ALTER TABLE dn.r ALTER COLUMN zz TYPE integer",
+                Refused("42703", "column \"zz\" of relation \"r\" does not exist"),
+            ),
+            (
+                "ALTER TABLE dn.r ALTER COLUMN ctid TYPE integer",
+                Refused("0A000", "cannot alter system column \"ctid\""),
+            ),
+            (
+                "ALTER TABLE dn.rc ALTER COLUMN r_id TYPE text",
+                Refused(
+                    "42804",
+                    "foreign key constraint \"rc_r_id_fkey\" cannot be implemented\nDETAIL:  Key \
+                     columns \"r_id\" of the referencing table and \"id\" of the referenced table \
+                     are of incompatible types: text and integer.",
+                ),
+            ),
+            ("ALTER TABLE dn.rc ALTER COLUMN r_id TYPE bigint", Taken),
+            (
+                "INSERT INTO dn.rc VALUES (2, 9)",
+                Refused(
+                    "23503",
+                    "insert or update on table \"rc\" violates foreign key constraint \
+                     \"rc_r_id_fkey\": Key (r_id)=(9) is not present in table \"r\".",
+                ),
+            ),
+            ("SELECT * FROM dn.rc", Rows(&["1|1"])),
+            (
+                "ALTER TABLE dn.v0 ALTER COLUMN g TYPE bigint",
+                Refused(
+                    "0A000",
+                    "cannot alter type of a column used by a generated column\nDETAIL:  Column \
+                     \"g\" is used by generated column \"gx\".",
+                ),
+            ),
+            (
+                "ALTER TABLE dn.v0 ALTER COLUMN gx TYPE bigint USING 1",
+                Refused(
+                    "42611",
+                    "cannot specify USING when altering type of generated column\nDETAIL:  \
+                     Column \"gx\" is a generated column.",
+                ),
+            ),
+            ("ALTER TABLE dn.v0 ALTER COLUMN gx TYPE bigint", Taken),
+            ("SELECT * FROM dn.v0", Rows(&["1|1|2"])),
+            ("CREATE VIEW dn.rv AS SELECT id, k FROM dn.r", Taken),
+            (
+                "ALTER TABLE dn.r ALTER COLUMN k TYPE bigint",
+                Refused(
+                    "0A000",
+                    "cannot alter type of a column used by a view or rule\nDETAIL:  rule _RETURN \
+                     on view dn.rv depends on column \"k\"",
+                ),
+            ),
+            (
+                "CREATE FUNCTION dn.f() RETURNS numeric LANGUAGE sql BEGIN ATOMIC SELECT sum(d) \
+                 FROM dn.r; END",
+                Taken,
+            ),
+            (
+                "ALTER TABLE dn.r ALTER COLUMN d TYPE integer",
+                Refused(
+                    "0A000",
+                    "cannot alter type of a column used by a function or procedure\nDETAIL:  \
+                     function dn.f() depends on column \"d\"",
+                ),
+            ),
+            ("SELECT id, d FROM dn.r ORDER BY id", Rows(&["1|1", "2|2", "3|3", "4|5"])),
+        ],
+    );
+    w.census().unwrap();
+}
+
+// A stored generation added on rows, a unique index made on it and ON CONFLICT naming it, then its
+// column dropped with the index, as 18.6 does it (asked 2026-11-22 in `warren_snail_probe_line7`,
+// phase 25's `tg`, the speller's 46).
+#[test]
+fn a_keys_column_is_dropped_over_rows_and_on_conflict_names_it_no_more() {
+    let mut w = snail("drop-key-column");
+    for sql in [
+        "CREATE TABLE dn.t (id integer PRIMARY KEY, c text)",
+        "INSERT INTO dn.t VALUES (1, 'a'), (2, 'b')",
+        "ALTER TABLE dn.t ADD COLUMN k text GENERATED ALWAYS AS (upper(c)) STORED",
+        "CREATE UNIQUE INDEX t_k ON dn.t (k)",
+        "INSERT INTO dn.t (id, c) VALUES (3, 'c') ON CONFLICT (k) DO NOTHING",
+        "INSERT INTO dn.t (id, c) VALUES (4, 'a') ON CONFLICT (k) DO NOTHING",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        rows(&mut w, "SELECT * FROM dn.t ORDER BY id"),
+        ["1|a|A", "2|b|B", "3|c|C"]
+    );
+    w.execute("ALTER TABLE dn.t DROP COLUMN k").unwrap();
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT relname FROM pg_class WHERE relnamespace = 'dn'::regnamespace AND relkind = \
+             'i' AND relname LIKE 't%' ORDER BY 1"
+        ),
+        ["t_pkey"]
+    );
+    assert_eq!(
+        refused(&mut w, "INSERT INTO dn.t (id, c) VALUES (5, 'a') ON CONFLICT (k) DO NOTHING").0,
+        Some("42703")
+    );
+    w.execute("INSERT INTO dn.t (id, c) VALUES (5, 'a') ON CONFLICT (id) DO NOTHING").unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT * FROM dn.t ORDER BY id"),
+        ["1|a", "2|b", "3|c", "5|a"]
+    );
 }
 
 // A cast of an aggregate's value or of a column on one table, which the question path holds no
@@ -4779,7 +6727,7 @@ fn a_bare_group_by_all_or_distinct_is_a_syntax_error() {
     );
     assert_eq!(
         refused(&mut w, "SELECT region, count(*) FROM gs.sale GROUP BY ALL").1,
-        "GROUP BY ALL and its modifiers are not read"
+        "GROUP BY ALL is not read"
     );
 }
 
@@ -5690,6 +7638,25 @@ fn an_operator_no_form_takes_beside_a_literal_of_no_type_is_refused_before_the_l
         ("SELECT 'a' @@ 1", none("unknown", "@@", "integer")),
         ("SELECT '1' ~~ 1", none("unknown", "~~", "integer")),
         ("SELECT g FROM dn.a WHERE 'x' @@ @ g", none("unknown", "@@", "integer")),
+        // Whatever the other side, and where no row reaches the operator.
+        ("SELECT 'x' %% 1", none("unknown", "%%", "integer")),
+        ("SELECT g FROM dn.a WHERE id < 0 AND 'x' %% g", none("unknown", "%%", "integer")),
+        ("SELECT g FROM dn.a WHERE id < 0 AND g ~ 'x'", none("integer", "~", "unknown")),
+        ("SELECT 'x' ^ k FROM dn.a WHERE id < 0", none("unknown", "^", "text")),
+        ("SELECT g FROM dn.a WHERE id < 0 AND 'x' # (g > 1)", none("unknown", "#", "boolean")),
+        (
+            "SELECT g FROM dn.a WHERE id < 0 AND now() <-> 'x' IS NULL",
+            none("timestamp with time zone", "<->", "unknown"),
+        ),
+        (
+            "SELECT g FROM dn.a WHERE id < 0 AND 'x' && 'y'",
+            (
+                Some("42725"),
+                "operator is not unique: unknown && unknown\nHINT:  Could not choose a best \
+                 candidate operator. You might need to add explicit type casts."
+                    .into(),
+            ),
+        ),
         // Where a form takes the other side's type, the literal is read by it.
         (
             "SELECT 'a' + 1",
@@ -5698,6 +7665,17 @@ fn an_operator_no_form_takes_beside_a_literal_of_no_type_is_refused_before_the_l
     ] {
         assert_eq!(refused(&mut w, sql), want, "{sql}");
     }
+    // Where a form takes it, as 18.6 resolves the polymorphic forms and binds the operators.
+    answered(
+        &mut w,
+        &[
+            ("SELECT (g > 1) || 'b' FROM dn.a WHERE id = 1", &["trueb"]),
+            ("SELECT 'b' || (g > 1) FROM dn.a WHERE id = 1", &["btrue"]),
+            ("SELECT k ~~ 'x' || 'b' FROM dn.a WHERE id = 1", &["trueb"]),
+            ("SELECT true = k ~~ 'x' FROM dn.a WHERE id = 1", &["t"]),
+            ("SELECT g || 'b' FROM dn.a WHERE id = 1", &["10b"]),
+        ],
+    );
 }
 
 /// A snail holding gx.g's five types PostgreSQL subscripts from 0, at a path of the test's name.
@@ -5990,6 +7968,553 @@ fn a_relation_s_star_reads_its_whole_row() {
                 &["1|8"],
             ),
             ("SELECT count(DISTINCT a.*) FROM wr.a a", &["5"]),
+        ],
+    );
+}
+
+/// A snail holding composite columns, at a path of the test's name.
+fn composites(name: &str) -> Snail {
+    let path = tmp(&format!("reader-{name}.snail"));
+    let ddl = "CREATE SCHEMA cp;
+         CREATE TYPE cp.pair AS (a integer, b text);
+         CREATE TYPE cp.nest AS (p cp.pair, n integer);
+         CREATE TABLE cp.c (id integer PRIMARY KEY, v cp.pair, w integer);
+         CREATE TABLE cp.t (a integer, b text);
+         CREATE TABLE cp.n (id integer PRIMARY KEY, x cp.nest, ps cp.pair[]);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO cp.c VALUES (1, ROW(1, 'x'), 10), (2, ROW(2, 'y'), 20), (3, NULL, 30), \
+         (4, ROW(NULL, 'z'), 40)",
+        "INSERT INTO cp.n VALUES (1, ROW(ROW(5, 'q'), 6), ARRAY[ROW(7, 'r')::cp.pair, \
+         ROW(8, 's')::cp.pair]), (2, NULL, NULL)",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    w
+}
+
+/// A row's expansion, `(x).*`, written out as x's fields, each `(x).f` named f, where a select list,
+/// a ROW or a VALUES list holds it; of a relation's name, the relation's columns; refused anywhere
+/// else, and over no composite, as 18.6 refuses it.
+#[test]
+fn a_row_s_expansion_is_its_fields_in_a_list_of_values() {
+    let mut w = composites("expanded");
+    let all = ["1|x", "2|y", "NULL|NULL", "NULL|z"];
+    answered(
+        &mut w,
+        &[
+            ("SELECT (v).* FROM cp.c ORDER BY id", &all),
+            ("SELECT id, (v).* FROM cp.c ORDER BY id", &["1|1|x", "2|2|y", "3|NULL|NULL", "4|NULL|z"]),
+            ("SELECT (v).*, (v).a FROM cp.c ORDER BY id", &["1|x|1", "2|y|2", "NULL|NULL|NULL", "NULL|z|NULL"]),
+            ("SELECT (c.v).* FROM cp.c c ORDER BY id", &all),
+            ("SELECT ( v ) . * FROM cp.c ORDER BY id", &all),
+            ("SELECT ((v).*) FROM cp.c ORDER BY id", &all),
+            ("SELECT (v).* AS q FROM cp.c ORDER BY id", &all),
+            ("SELECT (cp.c.v).* FROM cp.c ORDER BY id", &all),
+            ("SELECT (ROW(1, 'x')::cp.pair).*", &["1|x"]),
+            ("SELECT (NULL::cp.pair).*", &["NULL|NULL"]),
+            ("SELECT ('(3,w)'::cp.pair).*", &["3|w"]),
+            ("SELECT (ROW(1, 2)).*", &["1|2"]),
+            ("SELECT (r).* FROM (SELECT ROW(1, 'x'::text) AS r) s", &["1|x"]),
+            ("SELECT * FROM (SELECT (v).* FROM cp.c) s ORDER BY a NULLS FIRST, b", &["NULL|z", "NULL|NULL", "1|x", "2|y"]),
+            ("SELECT (x).* FROM (SELECT v AS x FROM cp.c) s ORDER BY 1, 2", &["1|x", "2|y", "NULL|z", "NULL|NULL"]),
+            ("SELECT a FROM (SELECT (v).* FROM cp.c) s WHERE b = 'y'", &["2"]),
+            ("SELECT count(*) FROM (SELECT (v).* FROM cp.c) s", &["4"]),
+            ("WITH q AS (SELECT (v).* FROM cp.c) SELECT b FROM q ORDER BY b", &["x", "y", "z", "NULL"]),
+            ("WITH w AS (SELECT v FROM cp.c) SELECT (v).* FROM w ORDER BY 1, 2", &["1|x", "2|y", "NULL|z", "NULL|NULL"]),
+            ("SELECT (v).* FROM cp.c WHERE (v).a > 1", &["2|y"]),
+            ("SELECT (v).* FROM cp.c ORDER BY (v).b", &["1|x", "2|y", "NULL|z", "NULL|NULL"]),
+            ("SELECT DISTINCT (v).* FROM cp.c ORDER BY 1, 2", &["1|x", "2|y", "NULL|z", "NULL|NULL"]),
+            ("SELECT (v).* FROM cp.c ORDER BY 1 LIMIT 2", &["1|x", "2|y"]),
+            ("SELECT (v).* FROM cp.c GROUP BY v ORDER BY 1 NULLS FIRST, 2", &["NULL|z", "NULL|NULL", "1|x", "2|y"]),
+            ("SELECT (v).*, count(*) FROM cp.c GROUP BY v ORDER BY 1 NULLS FIRST, 2", &["NULL|z|1", "NULL|NULL|1", "1|x|1", "2|y|1"]),
+            (
+                "SELECT (v).* FROM cp.c UNION ALL SELECT 9, 'n' ORDER BY 1 NULLS FIRST, 2",
+                &["NULL|z", "NULL|NULL", "1|x", "2|y", "9|n"],
+            ),
+            (
+                "(SELECT (v).* FROM cp.c WHERE id = 1) UNION (SELECT (v).* FROM cp.c WHERE id = 2) ORDER BY 1",
+                &["1|x", "2|y"],
+            ),
+            ("SELECT id FROM cp.c WHERE (2, 'y') IN (SELECT (v).* FROM cp.c) ORDER BY id", &["1", "2", "3", "4"]),
+            ("SELECT id FROM cp.c c WHERE EXISTS (SELECT (c.v).* FROM cp.t) ORDER BY id", &[]),
+            (
+                "SELECT (c1.v).*, (c2.v).* FROM cp.c c1 JOIN cp.c c2 ON c2.id = c1.id + 1 ORDER BY c1.id",
+                &["1|x|2|y", "2|y|NULL|NULL", "NULL|NULL|NULL|z"],
+            ),
+            // A relation's name, or its star, is its columns; a field selected by a relation's name
+            // is the field.
+            ("SELECT (c).* FROM cp.c c ORDER BY id", &["1|(1,x)|10", "2|(2,y)|20", "3|NULL|30", "4|(,z)|40"]),
+            ("SELECT (c.*).* FROM cp.c c WHERE id = 1", &["1|(1,x)|10"]),
+            ("SELECT y FROM (SELECT (c).* FROM cp.c AS c(x, y, z) WHERE x = 1) s", &["(1,x)"]),
+            ("SELECT y FROM (SELECT (c.*).* FROM cp.c AS c(x, y, z) WHERE x = 1) s", &["(1,x)"]),
+            ("SELECT (s).* FROM (SELECT c FROM cp.c c WHERE id = 2) s", &["(2,\"(2,y)\",20)"]),
+            ("SELECT (s.c).* FROM (SELECT c FROM cp.c c WHERE id = 2) s", &["2|(2,y)|20"]),
+            ("SELECT (x).n FROM cp.n ORDER BY id", &["6", "NULL"]),
+            ("SELECT (x).* FROM cp.n ORDER BY id", &["(5,q)|6", "NULL|NULL"]),
+            ("SELECT ((x).p).* FROM cp.n ORDER BY id", &["5|q", "NULL|NULL"]),
+            ("SELECT ((x).p).a, (x).* FROM cp.n ORDER BY id", &["5|(5,q)|6", "NULL|NULL|NULL"]),
+            ("SELECT ((n).x).* FROM cp.n n WHERE id = 1", &["(5,q)|6"]),
+            ("SELECT (ps[1]).* FROM cp.n ORDER BY id", &["7|r", "NULL|NULL"]),
+            // Inside ROW, in any clause, and in a VALUES list.
+            ("SELECT row_to_json(ROW((v).*)) FROM cp.c WHERE id = 1", &["{\"f1\":1,\"f2\":\"x\"}"]),
+            ("SELECT ROW((v).*, w) FROM cp.c ORDER BY id", &["(1,x,10)", "(2,y,20)", "(,,30)", "(,z,40)"]),
+            ("SELECT ROW((c).*) FROM cp.c c WHERE id = 1", &["(1,\"(1,x)\",10)"]),
+            ("SELECT id FROM cp.c WHERE ROW((v).*) IS NOT NULL ORDER BY id", &["1", "2"]),
+            ("VALUES ((ROW(1, 'x')::cp.pair).*)", &["1|x"]),
+        ],
+    );
+    let not_here = (Some("0A000"), "row expansion via \"*\" is not supported here".to_string());
+    for (sql, want) in [
+        ("SELECT id FROM cp.c WHERE (v).* IS NULL", not_here.clone()),
+        ("SELECT (v).*::text FROM cp.c", not_here.clone()),
+        ("SELECT ARRAY[(v).*] FROM cp.c", not_here.clone()),
+        ("SELECT coalesce((v).*) FROM cp.c", not_here.clone()),
+        ("SELECT (v).* FROM cp.c ORDER BY (v).*", not_here.clone()),
+        ("SELECT 1 FROM cp.c HAVING count((v).*) > 0", not_here),
+        ("SELECT (w).* FROM cp.c", (Some("42809"), "type integer is not composite".into())),
+        ("SELECT ((v).a).* FROM cp.c", (Some("42809"), "type integer is not composite".into())),
+        ("SELECT (ps).* FROM cp.n", (Some("42809"), "type cp.pair[] is not composite".into())),
+        ("SELECT (nosuch).* FROM cp.c", (Some("42703"), "column \"nosuch\" does not exist".into())),
+        (
+            "SELECT (v).* FROM cp.c c1 JOIN cp.c c2 USING (id)",
+            (Some("42702"), "column reference \"v\" is ambiguous".into()),
+        ),
+        (
+            "SELECT (cp.c).* FROM cp.c",
+            (Some("42P01"), "missing FROM-clause entry for table \"cp\"".into()),
+        ),
+        (
+            "SELECT (SELECT (c.v).* FROM cp.c d WHERE d.id = 1) FROM cp.c c",
+            (Some("42601"), "subquery must return only one column".into()),
+        ),
+        (
+            "SELECT (ROW(1, 'x')).*",
+            (Some("XX000"), "failed to find conversion function from unknown to text".into()),
+        ),
+    ] {
+        assert_eq!(refused(&mut w, sql), want, "{sql}");
+    }
+}
+
+/// An INSERT's rows and its RETURNING expand a row as a question's select list does, over the
+/// file's tables; over a subquery, its width not known before its rows, the snail's own refusal.
+#[test]
+fn an_insert_s_rows_and_its_returning_expand_a_row() {
+    let mut w = composites("expanded-insert");
+    w.execute("BEGIN").unwrap();
+    for sql in [
+        "INSERT INTO cp.t SELECT (v).* FROM cp.c",
+        "INSERT INTO cp.t SELECT (ROW(7, 'k')::cp.pair).*",
+        "INSERT INTO cp.t VALUES ((ROW(3, 'v')::cp.pair).*)",
+        "INSERT INTO cp.t SELECT (v).* FROM cp.c WHERE id = 1 UNION ALL SELECT (v).* FROM cp.c WHERE id = 2",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(
+        &mut w,
+        &[(
+            "SELECT * FROM cp.t ORDER BY a NULLS FIRST, b",
+            &["NULL|z", "NULL|NULL", "1|x", "1|x", "2|y", "2|y", "3|v", "7|k"],
+        )],
+    );
+    answered(
+        &mut w,
+        &[(
+            "INSERT INTO cp.c VALUES (6, ROW(6, 'g'), 60) RETURNING (v).* AS q, (c).*",
+            &["6|g|6|(6,g)|60"],
+        )],
+    );
+    assert_eq!(
+        refused(&mut w, "INSERT INTO cp.t (a) SELECT (v).* FROM cp.c"),
+        (Some("42601"), "INSERT has more expressions than target columns".into())
+    );
+    w.execute("ROLLBACK").unwrap();
+}
+
+/// An INSERT's question over a derived table or a WITH query: a star or a row's expansion counted
+/// and typed from its select list before any row, as 18.6's analyser reads it; the answers 18.6's.
+#[test]
+fn an_insert_s_question_over_a_derived_table_is_typed_before_its_rows() {
+    let mut w = composites("expanded-derived");
+    for sql in [
+        "INSERT INTO cp.t SELECT (x).* FROM (SELECT v AS x FROM cp.c) s",
+        "INSERT INTO cp.t SELECT * FROM (SELECT w, 'd' || id AS k FROM cp.c WHERE id < 3) s",
+        "INSERT INTO cp.t SELECT s.* FROM (SELECT id + 100, (v).b FROM cp.c WHERE id = 2) AS s (m, n)",
+        "INSERT INTO cp.t SELECT * FROM (SELECT (v).* FROM cp.c WHERE id = 4) q",
+        "INSERT INTO cp.t WITH g AS (SELECT 5 AS a, 'g'::text AS b) SELECT g.* FROM g",
+        "INSERT INTO cp.t SELECT * FROM (SELECT 9, 'u')",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(
+        &mut w,
+        &[(
+            "SELECT * FROM cp.t ORDER BY a NULLS FIRST, b NULLS FIRST",
+            &[
+                "NULL|NULL", "NULL|z", "NULL|z", "1|x", "2|y", "5|g", "9|u", "10|d1", "20|d2",
+                "102|y",
+            ],
+        )],
+    );
+    assert_eq!(
+        refused(&mut w, "INSERT INTO cp.t SELECT * FROM (SELECT 1, 'a', 3) s"),
+        (Some("42601"), "INSERT has more expressions than target columns".into())
+    );
+}
+
+/// A snail holding arrays, at a path of the test's name.
+fn arrays_held(name: &str) -> Snail {
+    let path = tmp(&format!("reader-{name}.snail"));
+    let ddl = "CREATE SCHEMA pt;
+         CREATE TABLE pt.a (id integer PRIMARY KEY, a integer[], t text[], m integer[], \
+         d integer[] DEFAULT '{1,2,3}');";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute(
+        "INSERT INTO pt.a VALUES (1, '{1,2,3}', '{a,b}', '{{1,2},{3,4}}', '{9}'), \
+         (2, NULL, NULL, NULL, NULL), (3, '{}', '{}', '{}', '{}'), \
+         (4, '[0:1]={5,6}', '{x}', '{{1,2,3}}', '{}')",
+    )
+    .unwrap();
+    w
+}
+
+/// Each write in a transaction rolled back, its RETURNING's rows, or its refusal.
+fn written_back(w: &mut Snail, writes: &[&str]) -> Result<Vec<String>, (Option<&'static str>, String)> {
+    w.execute("BEGIN").unwrap();
+    let mut out = Vec::new();
+    for write in writes {
+        match w.execute(write) {
+            Ok(d) => {
+                if let Some(b) = d.answer {
+                    out.extend(w.text_of(&b).unwrap().into_iter().map(|r| {
+                        r.into_iter()
+                            .map(|v| v.unwrap_or_else(|| "NULL".into()))
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    }));
+                }
+            }
+            Err(e) => {
+                w.execute("ROLLBACK").unwrap();
+                return Err((e.sqlstate(), e.to_string()));
+            }
+        }
+    }
+    w.execute("ROLLBACK").unwrap();
+    Ok(out)
+}
+
+/// An array's element or slice assigned as 18.6's array subscripting assigns it: the array extended
+/// past either end, NULL between; made from NULL or from no elements, each lower bound the
+/// subscript; a slice's bound left out the array's own; and refused as 18.6 refuses each.
+#[test]
+fn an_array_s_element_or_slice_is_assigned_as_postgresql_assigns_it() {
+    let mut w = arrays_held("array-assigned");
+    let ok = |r: &[&str]| Ok(r.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let no = |code: &'static str, words: &str| Err((Some(code), words.to_string()));
+    let at = |set: &str, id: i32, column: &str| format!("UPDATE pt.a SET {set} WHERE id = {id} RETURNING {column}");
+    for (writes, want) in [
+        (
+            vec![at("a[1] = 10", 1, "a"), at("a[5] = 50", 1, "a"), at("a[0] = 0", 1, "a"), at("a[-2] = -2", 1, "a")],
+            ok(&["{10,2,3}", "{10,2,3,NULL,50}", "[0:5]={0,10,2,3,NULL,50}", "[-2:5]={-2,NULL,0,10,2,3,NULL,50}"]),
+        ),
+        (
+            vec![at("a[1] = 1", 2, "a"), at("t[3] = 'c'", 2, "t"), at("a[2] = 2", 3, "a"), at("a[1] = NULL", 2, "a")],
+            ok(&["{1}", "[3:3]={c}", "[2:2]={2}", "{NULL}"]),
+        ),
+        (
+            vec![
+                at("a[2:3] = '{20,30}'", 1, "a"),
+                at("a[2:5] = '{20,30,40,50}'", 1, "a"),
+                at("a[:2] = '{8,9}'", 1, "a"),
+                at("a[4:] = '{8,9}'", 1, "a"),
+                at("a[:] = '{4,5,6,7,8,9}'", 1, "a"),
+                at("a[8:9] = '{8,9}'", 1, "a"),
+                at("a[-1:0] = '{-1,0,99}'", 1, "a"),
+            ],
+            ok(&[
+                "{1,20,30}",
+                "{1,20,30,40,50}",
+                "{8,9,30,40,50}",
+                "{8,9,30,8,9}",
+                "{4,5,6,7,8}",
+                "{4,5,6,7,8,NULL,NULL,8,9}",
+                "[-1:9]={-1,0,4,5,6,7,8,NULL,NULL,8,9}",
+            ]),
+        ),
+        (
+            vec![
+                at("a[1:2] = '{1,2}'", 2, "a"),
+                at("a[3:4] = '{1,2}'", 3, "a"),
+                at("a[1:2] = NULL", 1, "a"),
+                at("a[1:2] = '{{7,8}}'", 1, "a"),
+            ],
+            ok(&["{1,2}", "[3:4]={1,2}", "{1,2,3}", "{7,8,3}"]),
+        ),
+        (vec![at("a[1:1] = NULL::int[]", 2, "a")], ok(&["{}"])),
+        (vec![at("a[-2147483648] = 1", 2, "a")], ok(&["[-2147483648:-2147483648]={1}"])),
+        (
+            vec![
+                at("m[1][2] = 9", 1, "m"),
+                at("m[1:2][1] = '{7,8}'", 1, "m"),
+                at("m[2:2] = '{5,6}'", 1, "m"),
+                at("m[1:1][1:2] = '{8,9}'", 4, "m"),
+                at("m[1:2][1:1] = '{7,8}'", 2, "m"),
+            ],
+            ok(&["{{1,9},{3,4}}", "{{7,9},{8,4}}", "{{7,9},{5,6}}", "{{8,9,3}}", "{{7},{8}}"]),
+        ),
+        (
+            vec![
+                at("a[1] = 1.5", 1, "a"),
+                at("t[2] = 7", 1, "t"),
+                at("a[1] = 1, a[2] = a[1] + 100", 1, "a"),
+                at("a[2:3] = ARRAY[1.5, 2.5]", 1, "a"),
+                at("a['2'] = 9", 1, "a"),
+                at("a[2.6] = 8", 1, "a"),
+                at("a[1:1] = '{9}', a[3] = 7", 1, "a"),
+                at("a[200000000] = 1", 3, "a"),
+                at("a[3] = 7", 4, "a"),
+            ],
+            ok(&[
+                "{2,2,3}",
+                "{a,7}",
+                "{1,102,3}",
+                "{1,2,3}",
+                "{1,9,3}",
+                "{1,9,8}",
+                "{9,9,7}",
+                "[200000000:200000000]={1}",
+                "[0:3]={5,6,NULL,7}",
+            ]),
+        ),
+        (
+            vec!["INSERT INTO pt.a (id, a) VALUES (1, '{0}') ON CONFLICT (id) DO UPDATE SET a[4] = 4 RETURNING a".into()],
+            ok(&["{1,2,3,4}"]),
+        ),
+        (vec![at("a[2:3] = '{20}'", 1, "a")], no("2202E", "source array too small")),
+        (vec![at("a[1:2] = '{}'", 1, "a")], no("2202E", "source array too small")),
+        (vec![at("a[3:2] = '{20}'", 1, "a")], no("2202E", "upper bound cannot be less than lower bound")),
+        (
+            vec![at("a[:2] = '{1,2}'", 2, "a")],
+            no(
+                "2202E",
+                "array slice subscript must provide both boundaries\nDETAIL:  When assigning to a \
+                 slice of an empty array value, slice boundaries must be fully specified.",
+            ),
+        ),
+        (vec![at("a[NULL] = 1", 1, "a")], no("22004", "array subscript in assignment must not be null")),
+        (vec![at("a[NULL:2] = '{1,2}'", 1, "a")], no("22004", "array subscript in assignment must not be null")),
+        (vec![at("a[1][1] = 5", 1, "a")], no("2202E", "wrong number of array subscripts")),
+        (vec![at("a[1:2][1:1] = '{7,8}'", 1, "a")], no("2202E", "wrong number of array subscripts")),
+        (vec![at("m[1] = 9", 1, "m")], no("2202E", "wrong number of array subscripts")),
+        (vec![at("m[3][1] = 9", 1, "m")], no("2202E", "array subscript out of range")),
+        (vec![at("m[1:1][4:5] = '{8,9}'", 4, "m")], no("2202E", "array subscript out of range")),
+        (vec![at("a[1] = 'x'", 1, "a")], no("22P02", "invalid input syntax for type integer: \"x\"")),
+        (vec![at("a['x'] = 9", 1, "a")], no("22P02", "invalid input syntax for type integer: \"x\"")),
+        (vec![at("a[true] = 9", 1, "a")], no("42804", "array subscript must have type integer")),
+        (vec![at("a[2147483647] = 1", 1, "a")], no("54000", "array size exceeds the maximum allowed (134217727)")),
+        (vec![at("a[0:2147483647] = '{1}'", 1, "a")], no("54000", "array size exceeds the maximum allowed (134217727)")),
+        (vec![at("a[2147483647] = 1", 3, "a")], no("54000", "array lower bound is too large: 2147483647")),
+        (vec![at("a[1] = DEFAULT", 1, "a")], no("0A000", "cannot set an array element to DEFAULT")),
+        (
+            vec![at("a[1] = now()", 1, "a")],
+            no(
+                "42804",
+                "subscripted assignment to \"a\" requires type integer but expression is of type \
+                 timestamp with time zone\nHINT:  You will need to rewrite or cast the expression.",
+            ),
+        ),
+        (
+            vec![at("a[1:2] = 5", 1, "a")],
+            no(
+                "42804",
+                "subscripted assignment to \"a\" requires type integer[] but expression is of type \
+                 integer\nHINT:  You will need to rewrite or cast the expression.",
+            ),
+        ),
+        (vec![at("a[1] = 1, a = '{2}'", 1, "a")], no("42601", "multiple assignments to same column \"a\"")),
+    ] {
+        let writes: Vec<&str> = writes.iter().map(String::as_str).collect();
+        assert_eq!(written_back(&mut w, &writes), want, "{writes:?}");
+    }
+}
+
+/// An INSERT's subscripted column assigned into NULL, its assignments to one column in their order,
+/// as 18.6 assigns them; a list of columns in parentheses a SET assigns from a row, each its value.
+#[test]
+fn an_insert_s_subscripted_column_and_a_set_s_list_are_assigned_in_turn() {
+    let mut w = arrays_held("insert-assigned");
+    let ok = |r: &[&str]| Ok(r.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let no = |code: &'static str, words: &str| Err((Some(code), words.to_string()));
+    for (write, want) in [
+        ("INSERT INTO pt.a (id, a[2]) VALUES (9, 5) RETURNING id, a", ok(&["9|[2:2]={5}"])),
+        ("INSERT INTO pt.a (id, a[1], a[2]) VALUES (9, 5, 6) RETURNING id, a", ok(&["9|{5,6}"])),
+        ("INSERT INTO pt.a (id, a[1:2]) VALUES (9, '{7,8}') RETURNING id, a", ok(&["9|{7,8}"])),
+        ("INSERT INTO pt.a (id, a[1]) SELECT 9, 10 RETURNING id, a", ok(&["9|{10}"])),
+        ("INSERT INTO pt.a (id, a[1]) VALUES (9, 5), (10, NULL) RETURNING id, a", ok(&["9|{5}", "10|{NULL}"])),
+        ("INSERT INTO pt.a (id, d[1]) VALUES (9, 5) RETURNING id, d", ok(&["9|{5}"])),
+        ("INSERT INTO pt.a (id, a[2:3], t[1]) VALUES (9, ARRAY[1, 2], 'q') RETURNING id, a, t", ok(&["9|[2:3]={1,2}|{q}"])),
+        ("INSERT INTO pt.a (id, a[1], t[1], a[2]) VALUES (9, 1, 'q', 2) RETURNING a, t", ok(&["{1,2}|{q}"])),
+        ("INSERT INTO pt.a (id, m[1][2]) VALUES (9, 5) RETURNING m", ok(&["[1:1][2:2]={{5}}"])),
+        ("INSERT INTO pt.a (id, a[0:1]) VALUES (10, '{1,2,3}') RETURNING a", ok(&["[0:1]={1,2}"])),
+        (
+            "INSERT INTO pt.a (id, a[2]) SELECT id + 10, a[1] FROM pt.a WHERE id < 3 ORDER BY id RETURNING id, a",
+            ok(&["11|[2:2]={1}", "12|[2:2]={NULL}"]),
+        ),
+        (
+            "INSERT INTO pt.a (id, a[1]) SELECT 20, 1 UNION ALL SELECT 21, 2 RETURNING id, a",
+            ok(&["20|{1}", "21|{2}"]),
+        ),
+        ("INSERT INTO pt.a (id, a[1], a) VALUES (9, 5, '{1}')", no("42701", "column \"a\" specified more than once")),
+        ("INSERT INTO pt.a (id, id[1]) VALUES (9, 1)", no("42701", "column \"id\" specified more than once")),
+        ("INSERT INTO pt.a (id, nosuch[1]) VALUES (9, 1)", no("42703", "column \"nosuch\" of relation \"a\" does not exist")),
+        ("INSERT INTO pt.a (id, a[1]) VALUES (9, DEFAULT)", no("0A000", "cannot set an array element to DEFAULT")),
+        ("INSERT INTO pt.a (id, a[1]) VALUES (9, 1, 2)", no("42601", "INSERT has more expressions than target columns")),
+        (
+            "INSERT INTO pt.a (id, a[:1]) VALUES (9, '{1}')",
+            no(
+                "2202E",
+                "array slice subscript must provide both boundaries\nDETAIL:  When assigning to a \
+                 slice of an empty array value, slice boundaries must be fully specified.",
+            ),
+        ),
+        // A list of columns in parentheses.
+        ("UPDATE pt.a SET (a, t) = ('{1}', '{x}') WHERE id = 1 RETURNING id, a, t", ok(&["1|{1}|{x}"])),
+        ("UPDATE pt.a SET (a, t) = ROW('{1}', '{x}') WHERE id = 1 RETURNING id, a, t", ok(&["1|{1}|{x}"])),
+        ("UPDATE pt.a SET (a, t) = (DEFAULT, '{x}') WHERE id = 1 RETURNING id, a, t", ok(&["1|NULL|{x}"])),
+        ("UPDATE pt.a SET (a) = ROW('{1}') WHERE id = 1 RETURNING id, a", ok(&["1|{1}"])),
+        ("UPDATE pt.a SET (a[1], a[3]) = (10, 30) WHERE id = 1 RETURNING id, a", ok(&["1|{10,2,30}"])),
+        ("UPDATE pt.a SET (d, a[1]) = (DEFAULT, 5) WHERE id = 1 RETURNING id, a, d", ok(&["1|{5,2,3}|{1,2,3}"])),
+        (
+            "UPDATE pt.a x SET (a[2], t[1]) = (x.id * 10, x.t[2]) WHERE id = 1 RETURNING id, a, t",
+            ok(&["1|{1,10,3}|{b,b}"]),
+        ),
+        ("UPDATE pt.a SET (a[1:2]) = ROW('{7,8}') WHERE id = 1 RETURNING id, a", ok(&["1|{7,8,3}"])),
+        (
+            "UPDATE pt.a SET (a, t) = ('{1}') WHERE id = 1",
+            no("0A000", "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"),
+        ),
+        (
+            "UPDATE pt.a SET (a) = ('{1}') WHERE id = 1",
+            no("0A000", "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"),
+        ),
+        (
+            "UPDATE pt.a SET (a, t) = ('{1}', '{x}', 3) WHERE id = 1",
+            no("42601", "number of columns does not match number of values"),
+        ),
+        ("UPDATE pt.a SET (a, a[1]) = ('{1}', 2) WHERE id = 1", no("42601", "multiple assignments to same column \"a\"")),
+    ] {
+        assert_eq!(written_back(&mut w, &[write]), want, "{write}");
+    }
+    // A list a sub-SELECT assigns, read once a row for all its columns.
+    assert_eq!(
+        written_back(
+            &mut w,
+            &["UPDATE pt.a SET (a, t) = (SELECT a, t FROM pt.a WHERE id = 4) WHERE id = 1 RETURNING id, a, t"]
+        ),
+        Ok(vec!["1|[0:1]={5,6}|{x}".to_string()])
+    );
+}
+
+/// A list of columns set from one sub-SELECT, read once a row for all of them, its columns
+/// assigned in turn: correlated, finding no row (each NULL), uncorrelated (made once for the
+/// statement), and refused as 18.6 refuses it; the answers 18.6's.
+#[test]
+fn a_list_of_columns_is_set_from_one_sub_select_once_a_row() {
+    let path = tmp("reader-one-select.snail");
+    let ddl = "CREATE SCHEMA u;
+         CREATE TABLE u.t (id integer PRIMARY KEY, a integer, b text, c numeric);
+         CREATE TABLE u.s (k integer, x integer, y text);
+         CREATE SEQUENCE u.q;";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO u.t VALUES (1, 0, 'o', 1.5), (2, 0, 'o', 2.5), (3, 0, 'o', 3.5)",
+        "INSERT INTO u.s VALUES (1, 10, 'p'), (2, 20, 'q'), (2, 21, 'r')",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    let ran = written_back(
+        &mut w,
+        &[
+            "UPDATE u.t SET (a, b) = (SELECT x, y FROM u.s WHERE s.k = t.id AND x < 21) WHERE id < 3",
+            "UPDATE u.t SET (b, a) = (SELECT y || 'z', x + 1 FROM u.s WHERE s.k = 9) WHERE id = 3",
+            "UPDATE u.t SET c = c * 2, (a) = (SELECT nextval('u.q')) RETURNING id, a, b, c",
+        ],
+    );
+    assert_eq!(
+        ran,
+        Ok(["1|1|p|3.0", "2|1|q|5.0", "3|1|NULL|7.0"].map(String::from).to_vec())
+    );
+    let no = |code: &'static str, text: &str| Err((Some(code), text.to_string()));
+    for (write, want) in [
+        (
+            "UPDATE u.t SET (a, b) = (SELECT x FROM u.s WHERE k = 1)",
+            no("42601", "number of columns does not match number of values"),
+        ),
+        (
+            "UPDATE u.t SET (a, b) = (SELECT x, y FROM u.s WHERE k = 2)",
+            no("21000", "more than one row returned by a subquery used as an expression"),
+        ),
+    ] {
+        assert_eq!(written_back(&mut w, &[write]), want, "{write}");
+    }
+    let (_, text) = written_back(&mut w, &["UPDATE u.t SET (a, b) = (SELECT y, x FROM u.s WHERE k = 1)"])
+        .unwrap_err();
+    assert!(
+        text.starts_with("column \"a\" is of type integer but expression is of type text"),
+        "{text}"
+    );
+}
+
+const CW_DDL: &str = "CREATE SCHEMA cw;
+     CREATE TABLE cw.kj (id integer PRIMARY KEY, j json);
+     CREATE TABLE cw.nj (id integer, j json);
+     CREATE TABLE cw.kr (id integer PRIMARY KEY, r regclass);
+     CREATE TABLE cw.ki (id integer PRIMARY KEY, i2 smallint);";
+
+#[test]
+fn a_where_s_cast_or_null_test_of_an_expression_is_read_over_the_rows_as_postgresql_reads_it() {
+    let path = tmp("reader-cast-where.snail");
+    write(&path, &Catalog::parse(CW_DDL).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO cw.kj VALUES (1, '[1]'), (2, '[2]'), (3, NULL)",
+        "INSERT INTO cw.nj VALUES (1, '[1]'), (2, '[2]')",
+        "INSERT INTO cw.kr VALUES (1, 'cw.kj'), (2, 'cw.ki')",
+        "INSERT INTO cw.ki VALUES (1, 1), (2, 2), (3, NULL)",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    let changed = |w: &mut Snail, sql: &str| w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+    // A column's cast in a WHERE, of a json and a reg* column, in a question and in a write's,
+    // over a table with a key and one with none.
+    answered(&mut w, &[("SELECT id FROM cw.kj WHERE j::text = '[1]' ORDER BY id", &["1"])]);
+    assert_eq!(changed(&mut w, "UPDATE cw.kj SET j = '[4]' WHERE j::text = '[1]'"), 1);
+    assert_eq!(changed(&mut w, "UPDATE cw.nj SET j = '[4]' WHERE j::text = '[1]'"), 1);
+    assert_eq!(changed(&mut w, "DELETE FROM cw.nj WHERE j::text = '[2]'"), 1);
+    answered(
+        &mut w,
+        &[
+            ("SELECT id, j::text FROM cw.kj ORDER BY id", &["1|[4]", "2|[2]", "3|NULL"]),
+            ("SELECT id, j::text FROM cw.nj ORDER BY id", &["1|[4]"]),
+            ("SELECT count(*) FROM cw.kr WHERE r::text = 'cw.kj'", &["1"]),
+            ("SELECT count(*) FROM cw.kr k WHERE k.r::text = 'cw.kj'", &["1"]),
+        ],
+    );
+    // A comparison tested for NULL or UNKNOWN is read a row at a time, as a sum is.
+    answered(
+        &mut w,
+        &[
+            ("SELECT id FROM cw.ki WHERE (i2 = 1) IS NOT NULL ORDER BY id", &["1", "2"]),
+            ("SELECT id FROM cw.ki WHERE (i2 = 1) IS NULL ORDER BY id", &["3"]),
+            ("SELECT id FROM cw.ki WHERE (i2 = 1) IS UNKNOWN ORDER BY id", &["3"]),
+            ("SELECT id FROM cw.ki WHERE (i2 = 1) IS NOT UNKNOWN AND id > 1 ORDER BY id", &["2"]),
+            ("SELECT id FROM cw.ki WHERE NOT ((i2 > 1) IS NULL) ORDER BY id", &["1", "2"]),
+            ("SELECT count(*) FROM cw.ki WHERE (i2 = 1) IS NOT NULL", &["2"]),
         ],
     );
 }

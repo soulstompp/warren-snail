@@ -233,6 +233,31 @@ fn using_and_natural_merge_the_columns_they_meet_on() {
         "SELECT id, t.id, u.id FROM a.t t FULL JOIN a.u u USING (id) WHERE id > 4 ORDER BY 1",
         &["5,5,5", "6,-,6"],
     );
+    // The merged column is of the two sides' common type: the side kept coerced to it where its own
+    // type is not it, under JOIN, RIGHT JOIN and FULL JOIN alike (18.6's answers).
+    let typed = "WITH x AS (SELECT t.id FROM a.t t), y AS (SELECT u.id::numeric AS id FROM a.u u)";
+    let quarters = [
+        "0.25000000000000000000",
+        "0.50000000000000000000",
+        "0.75000000000000000000",
+        "1.00000000000000000000",
+        "1.2500000000000000",
+    ];
+    same(
+        &path,
+        &format!("{typed} SELECT id / 4 FROM x JOIN y USING (id) ORDER BY 1"),
+        &quarters,
+    );
+    same(
+        &path,
+        &format!("{typed} SELECT id / 4 FROM y RIGHT JOIN x USING (id) ORDER BY 1"),
+        &quarters,
+    );
+    same(
+        &path,
+        &format!("{typed} SELECT id / 4 FROM x FULL JOIN y USING (id) WHERE id > 4 ORDER BY 1"),
+        &["1.2500000000000000", "1.5000000000000000"],
+    );
     // NATURAL on no column in common is a product.
     same(&path, "SELECT count(*) FROM a.t NATURAL JOIN a.k", &["15"]);
     same(

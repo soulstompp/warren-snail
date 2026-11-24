@@ -433,6 +433,30 @@ thread_local! {
     /// The literals a fold is typing, by the number each mark carries: its text, and each type and
     /// text a coercion of it gave.
     static MARKED: RefCell<Option<Vec<Marked>>> = const { RefCell::new(None) };
+    /// The calls an analysis resolved while they are kept: each call by its place and its name,
+    /// and the OID of the function it chose.
+    static CALLS: RefCell<Option<Vec<(u64, String, u32)>>> = const { RefCell::new(None) };
+}
+
+/// What `f` gives, with every call the analyses under it resolved: each by the place
+/// `pinned::placed` marked it with and its name, and the OID of the function it chose.
+pub(crate) fn calls_kept<T>(f: impl FnOnce() -> T) -> (T, Vec<(u64, String, u32)>) {
+    let before = CALLS.with(|c| c.replace(Some(Vec::new())));
+    let out = f();
+    let kept = CALLS.with(|c| c.replace(before)).unwrap_or_default();
+    (out, kept)
+}
+
+/// A call resolved, kept where calls are, where it is marked with its place.
+pub(crate) fn kept_call(f: &sqlparser::ast::Function, n: &Node) {
+    let (Node::Func { oid, .. }, Some(place)) = (n, crate::pinned::place_of(f)) else {
+        return;
+    };
+    CALLS.with(|c| {
+        if let Some(calls) = c.borrow_mut().as_mut() {
+            calls.push((place, crate::catalog::object_name(&f.name), *oid));
+        }
+    });
 }
 
 /// A literal a fold is typing: its text, and each type and text a coercion of it gave.
@@ -615,6 +639,22 @@ impl Analyzer<'_, '_> {
                 Node::BoolTest {
                     arg: Box::new(arg),
                     test,
+                }
+            }
+            // A call of pg_catalog's is_normalized in SQL's own spelling, of the text and the form
+            // it names; IS NOT its NOT.
+            E::IsNormalized { expr, form, negated } => {
+                let mut args = vec![self.expr(expr)?];
+                if form.is_some() {
+                    args.push(unknown(Some(crate::normalize::Form::of(form.as_ref()).name().into())));
+                }
+                let call = self.sql_call("is_normalized", args, e)?;
+                match negated {
+                    false => call,
+                    true => Node::Bool {
+                        op: BoolOp::Not,
+                        args: vec![call],
+                    },
                 }
             }
             E::IsDistinctFrom(a, b) | E::IsNotDistinctFrom(a, b) => {
@@ -932,6 +972,10 @@ impl Analyzer<'_, '_> {
         if let Some(s) = self.scope {
             return s
                 .column(names)
+                .or_else(|| match names {
+                    [n] => s.whole_row(n, self.cat),
+                    _ => None,
+                })
                 .ok_or_else(|| Error::new(format!("column \"{}\" does not exist: {e}", names.join("."))));
         }
         let name = names.last().map(String::as_str).unwrap_or("");
@@ -1734,6 +1778,12 @@ impl Analyzer<'_, '_> {
                 agree(&mut elem, s)?;
             }
         }
+        // A multirange's ranges' subtype, which an element and a range beside it share.
+        if let Some(m) = multirange {
+            if let Some(s) = super::range_subtype(self.cat, m) {
+                agree(&mut elem, s)?;
+            }
+        }
         // The element anynonarray and anyenum stand for is no array, and an enum.
         if let Some(e) = elem {
             let e = self.cat.base(e);
@@ -2070,7 +2120,9 @@ impl Analyzer<'_, '_> {
             }
             let nodes = args.iter().map(|x| self.expr(x)).collect::<Result<Vec<_>>>()?;
             let schema = schema.map(|s| self.schema_oid(&s)).transpose()?;
-            return self.func_call_named(&name, schema, nodes, names);
+            let n = self.func_call_named(&name, schema, nodes, names)?;
+            kept_call(f, &n);
+            return Ok(n);
         }
         if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
             return Err(not_read(e));
@@ -2093,12 +2145,25 @@ impl Analyzer<'_, '_> {
                     let nodes = args.iter().map(|x| self.expr(x)).collect::<Result<Vec<_>>>()?;
                     return self.keyword_call(&name, nodes);
                 }
+                // NORMALIZE(…), its form a keyword.
+                "normalize" if crate::normalize::spelled(f) => {
+                    let mut nodes = Vec::with_capacity(args.len());
+                    for (i, x) in args.iter().enumerate() {
+                        nodes.push(match crate::normalize::keyword_at(f, i, x) {
+                            Some(form) => unknown(Some(form.name().into())),
+                            None => self.expr(x)?,
+                        });
+                    }
+                    return self.sql_call("normalize", nodes, e);
+                }
                 _ => {}
             }
         }
         let nodes = args.iter().map(|x| self.expr(x)).collect::<Result<Vec<_>>>()?;
         let schema = schema.map(|s| self.schema_oid(&s)).transpose()?;
-        self.func_call(&name, schema, nodes, e)
+        let n = self.func_call(&name, schema, nodes, e)?;
+        kept_call(f, &n);
+        Ok(n)
     }
 
     fn keyword_call(&self, name: &str, nodes: Vec<Node>) -> Result<Node> {
@@ -2165,7 +2230,7 @@ impl Analyzer<'_, '_> {
     /// candidate whose parameters take the arguments by place, then by name at a place none took,
     /// every parameter left one with a DEFAULT; the arguments coerced in the call's order, each
     /// given by name kept with its name.
-    fn func_call_named(&self, name: &str, schema: Option<u32>, args: Vec<Node>, names: Vec<Option<String>>) -> Result<Node> {
+    pub(crate) fn func_call_named(&self, name: &str, schema: Option<u32>, args: Vec<Node>, names: Vec<Option<String>>) -> Result<Node> {
         let actual: Vec<u32> = args.iter().map(Node::ty).collect();
         let candidates = self.cat.procs_named(name, schema);
         // Each candidate that matches: its declared types in the call's order, and the parameter
@@ -2312,6 +2377,19 @@ impl Analyzer<'_, '_> {
                 actual.iter().map(|&t| self.type_name(t)).collect::<Vec<_>>().join(", ")
             )));
         };
+        // Two functions of one schema whose arguments come to the same list, one by its DEFAULTs,
+        // are not told apart, as 18.6's FuncnameGetCandidates marks them.
+        let twin = forms.iter().any(|f| {
+            f.0 != forms[c].0
+                && f.1 == forms[c].1
+                && candidates[f.0].namespace == candidates[forms[c].0].namespace
+        });
+        if twin {
+            return Err(Error::new(format!(
+                "function {name}({}) is not unique{FUNCTION_NOT_UNIQUE}",
+                actual.iter().map(|&t| self.type_name(t)).collect::<Vec<_>>().join(", ")
+            )));
+        }
         let (pi, mut declared, spread) = forms[c].clone();
         let p = candidates[pi];
         let ty = self.generic(&actual, &mut declared, p.result)?;
@@ -2522,6 +2600,22 @@ pub(crate) fn binary_name(op: &BinaryOperator) -> Option<String> {
             B::QuestionAnd => "?&",
             B::QuestionPipe => "?|",
             B::PGOverlap => "&&",
+            B::DoubleHash => "##",
+            B::AndLt => "&<",
+            B::AndGt => "&>",
+            B::QuestionDash => "?-",
+            B::AndLtPipe => "&<|",
+            B::PipeAndGt => "|&>",
+            B::LtDashGt => "<->",
+            B::LtCaret => "<^",
+            B::GtCaret => ">^",
+            B::QuestionHash => "?#",
+            B::QuestionDoublePipe => "?||",
+            B::QuestionDashPipe => "?-|",
+            B::TildeEq => "~=",
+            B::LtLtPipe => "<<|",
+            B::PipeGtGt => "|>>",
+            B::Custom(name) => return Some(name.clone()),
             B::PGCustomBinaryOperator(p) if p.len() == 1 => return Some(p[0].clone()),
             _ => return None,
         }

@@ -336,7 +336,7 @@ impl Snail {
                 .iter()
                 .position(|o| o.table_order)
                 .ok_or_else(|| Error::new(format!("{} has no order of its own", table.name)))?;
-            let unclean = self.unclean(ti, oi)?;
+            let unclean = self.unclean(ti, oi, false)?;
             let pruned = unclean.len() as u64;
             if pruned > 0 {
                 if self.writer.is_none() {
@@ -354,7 +354,7 @@ impl Snail {
                     )));
                 }
                 self.prune(unclean)?;
-                if !self.unclean(ti, oi)?.is_empty() {
+                if !self.unclean(ti, oi, false)?.is_empty() {
                     return Err(Error::new(format!(
                         "{}: a block another writer holds was not pruned on its way out",
                         table.name
@@ -379,13 +379,14 @@ impl Snail {
         Ok((head, level))
     }
 
-    /// The blocks of an order holding a dead row or a row past their sorted ones.
-    fn unclean(&self, ti: usize, oi: usize) -> Result<Vec<Wasted>> {
+    /// The blocks of an order holding a dead row or a row past their sorted ones; with `every`,
+    /// each of its blocks.
+    pub(super) fn unclean(&self, ti: usize, oi: usize, every: bool) -> Result<Vec<Wasted>> {
         let (head, blocks) = self.blocks_of(&self.catalog.tables[ti], oi)?;
         let mut out = Vec::new();
         for e in blocks {
             let map = read_map(&self.reader, &e, &head.level_text)?;
-            if !map.dead.is_empty() || map.sorted < map.rows() {
+            if every || !map.dead.is_empty() || map.sorted < map.rows() {
                 out.push(Wasted {
                     table: ti,
                     order: oi,

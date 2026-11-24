@@ -2002,21 +2002,23 @@ fn a_question_with_no_limit_or_as_many_rows_as_the_table_goes_by_pages_and_its_r
     let every = "SELECT id FROM s.t ORDER BY v <-> point '(1500,1500)', id LIMIT 16384";
     let (got, round) = along(&mut fresh(&path), every, None);
     assert_eq!((got, round.order.as_str()), (key.clone(), "t_pkey"));
-    // Past its room a sort spills, and the strand reads nothing more and holds a ring of blocks.
+    // Past its room a sort spills, and the strand's walk more: it holds each row it has read and not
+    // handed on whole, where the sort holds each as one string of bytes. So the table's own order
+    // and a sort, the pages the strand would read and fewer written.
     let dir = tmp("plane-near-all-spill");
     std::fs::create_dir_all(&dir).unwrap();
     let mut s = fresh(&path);
     s.size_rounds(warren_snail::room::Sizes::of(131_072).in_dir(&dir));
     let (got, round) = along(&mut s, q, None);
     assert_eq!(got, key);
-    assert_eq!(round.order, "t_gist", "{round:?}");
+    assert_eq!(round.order, "t_pkey", "{round:?}");
     assert_eq!(round.column_pages_read, whole.column_pages_read, "{round:?}");
     assert_eq!(round.spill_pages_written, round.spill_pages_read, "{round:?}");
     let mut s = fresh(&path);
     s.size_rounds(warren_snail::room::Sizes::of(131_072).in_dir(&dir));
-    let (got, by_key) = along(&mut s, q, Some("t_pkey"));
+    let (got, by_strand) = along(&mut s, q, Some("t_gist"));
     assert_eq!(got, key);
-    assert!(by_key.spill_pages_written > round.spill_pages_written, "{by_key:?} {round:?}");
+    assert!(by_strand.spill_pages_written > round.spill_pages_written, "{by_strand:?} {round:?}");
     // At a room smaller than a block's rows what the walk holds is written, once, and read back once.
     let mut s = fresh(&path);
     s.size_rounds(warren_snail::room::Sizes::of(16_384).in_dir(&dir));
@@ -2158,7 +2160,7 @@ fn a_condition_keeps_a_row_from_the_rows_asked_for_and_the_walk_goes_on_past_it(
     // Asked with a parameter for its point or its count, as a statement's binds reach it.
     let q = "SELECT id FROM s.t ORDER BY v <-> $1, id LIMIT $2";
     let (b, round) = fresh(&path)
-        .ask_with(q, None, &["(1500,1500)".into(), "5".into()])
+        .ask_with(q, None, &["(1500,1500)", "5"])
         .unwrap();
     let plain = "SELECT id FROM s.t ORDER BY v <-> point '(1500,1500)', id LIMIT 5";
     let (key, _) = along(&mut fresh(&path), plain, Some("t_pkey"));
@@ -2262,7 +2264,10 @@ fn a_strand_of_several_levels_and_a_partial_one_give_a_distance_where_they_hold_
     let (_, round) = along(&mut fresh(&path), q, None);
     assert_eq!(round.order, "t_vb", "{round:?}");
     let e = fresh(&path).ask(q, Some("t_part")).unwrap_err().to_string();
-    assert!(e.contains("a pipeline reads its table along its own order"), "{e}");
+    assert!(
+        e.contains("t_part holds only the rows its predicate admits, WHERE id >= 1000, which the question does not imply"),
+        "{e}"
+    );
 }
 
 #[cfg(feature = "standalone")]

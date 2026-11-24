@@ -242,6 +242,25 @@ fn the_numbers_functions_take_the_form_postgresql_resolves() {
         refused(&mut snail, "ln(0)"),
         "cannot take logarithm of zero"
     );
+    // Each in 18.6's words and with its SQLSTATE, a row's value or a constant alike.
+    for (expr, code, words) in [
+        ("ln(0)", "2201E", "cannot take logarithm of zero"),
+        ("ln(-1)", "2201E", "cannot take logarithm of a negative number"),
+        ("ln(0::numeric)", "2201E", "cannot take logarithm of zero"),
+        ("ln(-1::numeric)", "2201E", "cannot take logarithm of a negative number"),
+        ("log(0)", "2201E", "cannot take logarithm of zero"),
+        ("log(10, 0)", "2201E", "cannot take logarithm of zero"),
+        ("log(-2::float8)", "2201E", "cannot take logarithm of a negative number"),
+        ("log10(0)", "2201E", "cannot take logarithm of zero"),
+        ("ln(d - 2.5)", "2201E", "cannot take logarithm of zero"),
+        ("ln(n - 2.5)", "2201E", "cannot take logarithm of zero"),
+        ("sqrt(-d)", "2201F", "cannot take square root of a negative number"),
+        ("power(0, -1)", "2201F", "zero raised to a negative power is undefined"),
+        ("power(0::numeric, -1)", "2201F", "zero raised to a negative power is undefined"),
+    ] {
+        let e = one(&mut snail, expr).unwrap_err();
+        assert_eq!((e.sqlstate(), e.to_string().as_str()), (Some(code), words), "{expr}");
+    }
 }
 
 #[test]
@@ -822,6 +841,285 @@ fn initcap_and_casefold_map_case_under_each_collation_s_own_rules() {
                 ],
             ),
         ],
+    );
+}
+
+#[cfg(feature = "standalone")]
+/// Texts with combining marks out of order, in order and blocked, Hangul jamo and syllables,
+/// compatibility forms, singletons, exclusions and the quick check's MAYBE: each in NFC, NFD, NFKC
+/// and NFKD, and whether it is in each, PostgreSQL 18.6's answers.
+const NORMALIZED: [(&str, [&str; 4], [bool; 4]); 33] = [
+    ("a\u{301}", ["\u{e1}", "a\u{301}", "\u{e1}", "a\u{301}"], [false, true, false, true]),
+    ("\u{e1}", ["\u{e1}", "a\u{301}", "\u{e1}", "a\u{301}"], [true, false, true, false]),
+    ("\u{212b}", ["\u{c5}", "A\u{30a}", "\u{c5}", "A\u{30a}"], [false, false, false, false]),
+    ("\u{1e9b}\u{323}", ["\u{1e9b}\u{323}", "\u{17f}\u{323}\u{307}", "\u{1e69}", "s\u{323}\u{307}"], [true, false, false, false]),
+    ("\u{fb01}", ["\u{fb01}", "\u{fb01}", "fi", "fi"], [true, true, false, false]),
+    ("\u{d55c}", ["\u{d55c}", "\u{1112}\u{1161}\u{11ab}", "\u{d55c}", "\u{1112}\u{1161}\u{11ab}"], [true, false, true, false]),
+    ("\u{1112}\u{1161}\u{11ab}", ["\u{d55c}", "\u{1112}\u{1161}\u{11ab}", "\u{d55c}", "\u{1112}\u{1161}\u{11ab}"], [false, true, false, true]),
+    ("\u{1112}\u{1161}", ["\u{d558}", "\u{1112}\u{1161}", "\u{d558}", "\u{1112}\u{1161}"], [false, true, false, true]),
+    ("\u{ac00}\u{11a7}", ["\u{ac00}\u{11a7}", "\u{1100}\u{1161}\u{11a7}", "\u{ac00}\u{11a7}", "\u{1100}\u{1161}\u{11a7}"], [true, false, true, false]),
+    ("\u{ac00}\u{11a8}", ["\u{ac01}", "\u{1100}\u{1161}\u{11a8}", "\u{ac01}", "\u{1100}\u{1161}\u{11a8}"], [false, false, false, false]),
+    ("a\u{302}\u{323}", ["\u{1ead}", "a\u{323}\u{302}", "\u{1ead}", "a\u{323}\u{302}"], [false, false, false, false]),
+    ("\u{1e0b}\u{323}", ["\u{1e0d}\u{307}", "d\u{323}\u{307}", "\u{1e0d}\u{307}", "d\u{323}\u{307}"], [false, false, false, false]),
+    ("q\u{307}\u{323}", ["q\u{323}\u{307}", "q\u{323}\u{307}", "q\u{323}\u{307}", "q\u{323}\u{307}"], [false, false, false, false]),
+    ("\u{2126}", ["\u{3a9}", "\u{3a9}", "\u{3a9}", "\u{3a9}"], [false, false, false, false]),
+    ("\u{344}", ["\u{308}\u{301}", "\u{308}\u{301}", "\u{308}\u{301}", "\u{308}\u{301}"], [false, false, false, false]),
+    ("\u{958}", ["\u{915}\u{93c}", "\u{915}\u{93c}", "\u{915}\u{93c}", "\u{915}\u{93c}"], [false, false, false, false]),
+    ("\u{2460}", ["\u{2460}", "\u{2460}", "1", "1"], [true, true, false, false]),
+    ("\u{3300}", ["\u{3300}", "\u{3300}", "\u{30a2}\u{30d1}\u{30fc}\u{30c8}", "\u{30a2}\u{30cf}\u{309a}\u{30fc}\u{30c8}"], [true, true, false, false]),
+    (
+        "\u{fdfa}",
+        [
+            "\u{fdfa}",
+            "\u{fdfa}",
+            "\u{635}\u{644}\u{649} \u{627}\u{644}\u{644}\u{647} \u{639}\u{644}\u{64a}\u{647} \u{648}\u{633}\u{644}\u{645}",
+            "\u{635}\u{644}\u{649} \u{627}\u{644}\u{644}\u{647} \u{639}\u{644}\u{64a}\u{647} \u{648}\u{633}\u{644}\u{645}",
+        ],
+        [true, true, false, false],
+    ),
+    ("e\u{301}\u{301}", ["\u{e9}\u{301}", "e\u{301}\u{301}", "\u{e9}\u{301}", "e\u{301}\u{301}"], [false, true, false, true]),
+    ("\u{1100}\u{1161}\u{11a8}x", ["\u{ac01}x", "\u{1100}\u{1161}\u{11a8}x", "\u{ac01}x", "\u{1100}\u{1161}\u{11a8}x"], [false, true, false, true]),
+    ("", ["", "", "", ""], [true, true, true, true]),
+    ("abc", ["abc", "abc", "abc", "abc"], [true, true, true, true]),
+    ("\u{1f600}", ["\u{1f600}", "\u{1f600}", "\u{1f600}", "\u{1f600}"], [true, true, true, true]),
+    ("\u{f73}", ["\u{f71}\u{f72}", "\u{f71}\u{f72}", "\u{f71}\u{f72}", "\u{f71}\u{f72}"], [false, false, false, false]),
+    ("\u{2000}", ["\u{2002}", "\u{2002}", " ", " "], [false, false, false, false]),
+    ("x\u{301}", ["x\u{301}", "x\u{301}", "x\u{301}", "x\u{301}"], [true, true, true, true]),
+    ("\u{1161}", ["\u{1161}", "\u{1161}", "\u{1161}", "\u{1161}"], [true, true, true, true]),
+    ("\u{301}a", ["\u{301}a", "\u{301}a", "\u{301}a", "\u{301}a"], [true, true, true, true]),
+    ("\u{c5}\u{301}\u{327}", ["\u{1fa}\u{327}", "A\u{327}\u{30a}\u{301}", "\u{1fa}\u{327}", "A\u{327}\u{30a}\u{301}"], [false, false, false, false]),
+    ("a\u{315}\u{316}", ["a\u{316}\u{315}", "a\u{316}\u{315}", "a\u{316}\u{315}", "a\u{316}\u{315}"], [false, false, false, false]),
+    ("a\u{316}\u{315}", ["a\u{316}\u{315}", "a\u{316}\u{315}", "a\u{316}\u{315}", "a\u{316}\u{315}"], [true, true, true, true]),
+    ("a\u{305}\u{301}", ["a\u{305}\u{301}", "a\u{305}\u{301}", "a\u{305}\u{301}", "a\u{305}\u{301}"], [true, true, true, true]),
+];
+
+#[test]
+#[cfg(feature = "standalone")]
+fn normalize_and_is_normalized_answer_in_every_form_as_18_6_s_tables_give_it() {
+    let mut snail = numbers("normalized");
+    let truth = |b: bool| Some(if b { "true" } else { "false" });
+    for (text, normal, is) in NORMALIZED {
+        let text = format!("'{text}'");
+        for (k, form) in ["NFC", "NFD", "NFKC", "NFKD"].into_iter().enumerate() {
+            for call in [
+                format!("normalize({text}, {form})"),
+                format!("pg_catalog.normalize({text}, '{form}')"),
+            ] {
+                assert_eq!(
+                    one(&mut snail, &call).unwrap().as_deref(),
+                    Some(normal[k]),
+                    "{call}"
+                );
+            }
+            for call in [
+                format!("{text} IS {form} NORMALIZED"),
+                format!("is_normalized({text}, '{}')", form.to_lowercase()),
+            ] {
+                assert_eq!(
+                    one(&mut snail, &call).unwrap().as_deref(),
+                    truth(is[k]),
+                    "{call}"
+                );
+            }
+            let not = format!("{text} IS NOT {form} NORMALIZED");
+            assert_eq!(
+                one(&mut snail, &not).unwrap().as_deref(),
+                truth(!is[k]),
+                "{not}"
+            );
+        }
+        // NFC where no form is named.
+        assert_eq!(
+            one(&mut snail, &format!("normalize({text})"))
+                .unwrap()
+                .as_deref(),
+            Some(normal[0])
+        );
+        assert_eq!(
+            one(&mut snail, &format!("{text} IS NORMALIZED"))
+                .unwrap()
+                .as_deref(),
+            truth(is[0])
+        );
+        assert_eq!(
+            one(&mut snail, &format!("is_normalized({text})"))
+                .unwrap()
+                .as_deref(),
+            truth(is[0])
+        );
+    }
+    // A string's cast to text, a bpchar's blanks trimmed; a NULL NULL.
+    for (expr, want) in [
+        ("normalize('a\u{301} '::char(3)) || '|'", Some("\u{e1}|")),
+        ("'a\u{301}'::varchar(5) IS NFD NORMALIZED", Some("true")),
+        ("'a'::\"char\" IS NORMALIZED", Some("true")),
+        ("'ab'::name IS NFKC NORMALIZED", Some("true")),
+        ("normalize(NULL, NFD)", None),
+        ("NULL::text IS NOT NORMALIZED", None),
+        ("pg_catalog.normalize('a', NULL)", None),
+    ] {
+        assert_eq!(one(&mut snail, expr).unwrap().as_deref(), want, "{expr}");
+    }
+    // NORMALIZE(…) names pg_catalog's, its form a keyword; IS NORMALIZED alike.
+    for (expr, said) in [
+        (
+            "pg_catalog.normalize('a', 'xyz')",
+            "invalid normalization form: xyz".to_string(),
+        ),
+        (
+            "pg_catalog.is_normalized('a', '')",
+            "invalid normalization form: ".to_string(),
+        ),
+        ("normalize(1)", no_function("pg_catalog.normalize(integer)")),
+        (
+            "normalize(1::bigint, NFKD)",
+            no_function("pg_catalog.normalize(bigint, unknown)"),
+        ),
+        ("is_normalized(1)", no_function("is_normalized(integer)")),
+        (
+            "1 IS NFD NORMALIZED",
+            no_function("pg_catalog.is_normalized(integer, unknown)"),
+        ),
+        (
+            "ARRAY['a'] IS NORMALIZED",
+            no_function("pg_catalog.is_normalized(text[])"),
+        ),
+        (
+            "normalize('a', 'NFC')",
+            "syntax error at or near \"'NFC'\"".to_string(),
+        ),
+        (
+            "normalize('a', x)",
+            "syntax error at or near \"x\"".to_string(),
+        ),
+        (
+            "normalize('a', \"NFC\")",
+            "syntax error at or near \"\"NFC\"\"".to_string(),
+        ),
+        (
+            "normalize('a', NFC, 1)",
+            "syntax error at or near \",\"".to_string(),
+        ),
+        (
+            "normalize('a', NFC + 1)",
+            "syntax error at or near \"+\"".to_string(),
+        ),
+        ("normalize()", "syntax error at or near \")\"".to_string()),
+        (
+            "normalize(DISTINCT 'a')",
+            "syntax error at or near \"DISTINCT\"".to_string(),
+        ),
+    ] {
+        assert_eq!(refused(&mut snail, expr), said, "{expr}");
+    }
+    assert_eq!(
+        snail
+            .ask("SELECT normalize('a', NFC) OVER ()", None)
+            .unwrap_err()
+            .to_string(),
+        "syntax error at or near \"OVER\""
+    );
+    // Named as 18.6 names them: the function's name, and a NOT's none.
+    let (b, _) = snail
+        .ask(
+            "SELECT normalize('a', NFC), 'x' IS NORMALIZED, 'x' IS NOT NFD NORMALIZED, \
+             is_normalized('x'), pg_catalog.normalize('a', 'nfkd')",
+            None,
+        )
+        .unwrap();
+    let names: Vec<&str> = b
+        .schema_ref()
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "normalize",
+            "is_normalized",
+            "?column?",
+            "is_normalized",
+            "normalize"
+        ]
+    );
+    // A CHECK, a DEFAULT and a generated column read them as a question does.
+    let mut snail = snail_of(
+        "normalized-check",
+        "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, t text CHECK (t IS NFC NORMALIZED), \
+         u text DEFAULT normalize('\u{fb01}', NFKC), w boolean GENERATED ALWAYS AS (t IS NOT NFD NORMALIZED) STORED);",
+        &["INSERT INTO s.t (id, t) VALUES (1, '\u{e1}')"],
+    );
+    assert_eq!(
+        snail.execute("INSERT INTO s.t (id, t) VALUES (2, 'a\u{301}')").unwrap_err().to_string(),
+        "new row for relation \"t\" violates check constraint \"t_t_check\": Failing row contains (2, a\u{301}, fi, f)."
+    );
+    let (b, _) = snail
+        .ask("SELECT id, t, u, w::text FROM s.t", None)
+        .unwrap();
+    assert_eq!(
+        (texts(&b, 1), texts(&b, 2), texts(&b, 3)),
+        (
+            vec![Some("\u{e1}".to_string())],
+            vec![Some("fi".to_string())],
+            vec![Some("true".to_string())]
+        )
+    );
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_normalize_call_s_syntax_error_names_the_token_where_postgresql_s_grammar_stops() {
+    let mut snail = numbers("normalize-stops");
+    // 18.6's words: the token as the statement writes it, where its grammar stops reading
+    // `NORMALIZE ( a_expr [, form] )`.
+    for (call, near) in [
+        ("normalize('a', null)", "null"),
+        ("normalize('a', nfc and true)", "and"),
+        ("normalize('a', array[1])", "array"),
+        ("normalize('a', interval '1 day')", "interval"),
+        ("normalize('a', case when true then 1 end)", "case"),
+        ("normalize('a') over ()", "over"),
+        ("normalize('a', NFC) filter (where true)", "filter"),
+        ("normalize('a', nfc) within group (order by 1)", "within"),
+        ("normalize(distinct 'a')", "distinct"),
+        ("normalize(all 'a')", "all"),
+        // O45: a query in no parentheses, at its first word.
+        ("normalize(select 1)", "select"),
+        ("normalize(SELECT 1)", "SELECT"),
+        ("normalize(with x as (select 1) select 1)", "with"),
+        ("normalize('a' order by 1)", "order"),
+        ("normalize('a', nfc order by 1)", "order"),
+        ("normalize(a => 'x')", "=>"),
+        ("normalize(a := 'x')", ":="),
+        ("normalize('a', E'NFC')", "E'NFC'"),
+        ("normalize('a',   'NFC' )", "'NFC'"),
+        ("normalize('a', \"NFC\")", "\"NFC\""),
+        ("normalize('a', NFC, 1)", ","),
+        ("normalize('a', nfc::text)", "::"),
+        ("normalize('a', -1)", "-"),
+        ("normalize('a', not x)", "not"),
+        ("normalize('a', $$NFC$$)", "$$NFC$$"),
+        ("normalize()", ")"),
+        ("normalize('a', nfc) ignore nulls", "nulls"),
+        ("normalize('a', nfd /* c */ , 1)", ","),
+        ("normalize('a', 'NFC' || 'x')", "'NFC'"),
+    ] {
+        assert_eq!(
+            snail.ask(&format!("SELECT {call}"), None).unwrap_err().to_string(),
+            format!("syntax error at or near \"{near}\""),
+            "{call}"
+        );
+    }
+    // Read whole: the form's keyword in any case, after a comment, and a call beside it stopping.
+    let (b, _) = snail.ask("SELECT normalize('a', nFc), NORMALIZE('a', Nfkd) IS NFKD normalized", None).unwrap();
+    assert_eq!(b.num_rows(), 1);
+    assert_eq!(
+        snail
+            .ask("SELECT normalize('a',\n   /* c */ nfd   ) , normalize('b', x)", None)
+            .unwrap_err()
+            .to_string(),
+        "syntax error at or near \"x\""
     );
 }
 

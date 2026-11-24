@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The transaction as it stood when a savepoint was named.
 pub(super) struct Savepoint {
-    name: String,
+    pub(super) name: String,
     rebased: BTreeMap<(usize, usize), Vec<Rebased>>,
     staged: u64,
     root: Root,

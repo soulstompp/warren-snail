@@ -231,8 +231,8 @@ pub fn column_byte_key(column: &crate::catalog::Column, key: &[u8]) -> KeyValue 
 /// The sublevels a level of a string type, bytea or a bit string is cut on so that a value keyed
 /// by `key` lies whole on them, at least `had`: one more than its bits, a bit a rung, or than a bit
 /// varying's bits; a composed value's on its structure, its key written as hex. `BYTES_LEVEL`
-/// beside them for a level keyed by bytes, as `had` says of a string under a library collation,
-/// and `BITS_LEVEL` where `had` holds it.
+/// beside them for a level keyed by bytes, as `had` says of a string under a library collation;
+/// `BITS_LEVEL`, which an earlier build may have left in `had`, left out.
 pub fn rungs_for(ty: ColumnType, key: &[u8], had: u32) -> u32 {
     use crate::directory::{BITS_LEVEL, BYTES_LEVEL};
     let n = match ty {
@@ -243,7 +243,7 @@ pub fn rungs_for(ty: ColumnType, key: &[u8], had: u32) -> u32 {
         }
         _ => 8 * key.len() as u32 + 1,
     };
-    let n = n.max(had & !(BYTES_LEVEL | BITS_LEVEL)) | (had & BITS_LEVEL);
+    let n = n.max(had & !(BYTES_LEVEL | BITS_LEVEL));
     if ty.keyed_by_bytes() || had & BYTES_LEVEL != 0 {
         n | BYTES_LEVEL
     } else {
@@ -1006,9 +1006,11 @@ mod tests {
     fn text_is_cut_by_its_bits_and_an_ended_value_comes_first() {
         let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (s text NOT NULL, PRIMARY KEY (s));").unwrap();
         let t = &c.tables[0];
-        // Three bytes and one more, a bit a rung.
-        let sublevels = Sublevels::new(&t.orders[0], t, &[25 | crate::directory::BITS_LEVEL]);
+        // Three bytes and one more, a bit a rung; a level an earlier build marked is read alike.
+        let sublevels = Sublevels::new(&t.orders[0], t, &[25]);
         assert_eq!(sublevels.len(), 25);
+        let marked = Sublevels::new(&t.orders[0], t, &[25 | crate::directory::BITS_LEVEL]);
+        assert_eq!(marked.len(), 25);
         let bits = |s: &str| {
             (0..25)
                 .map(|r| sublevels.value(&[KeyValue::Text(s.into())], r))
@@ -1092,7 +1094,7 @@ mod tests {
             .collect();
         let text = keys
             .iter()
-            .fold(crate::directory::BITS_LEVEL | 1, |had, k| match k {
+            .fold(1, |had, k| match k {
                 KeyValue::Text(s) => rungs_for(ty, s.as_bytes(), had),
                 _ => had,
             });
@@ -1130,12 +1132,13 @@ mod tests {
         let c = Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.t (a text NOT NULL, PRIMARY KEY (a));").unwrap();
         let t = &c.tables[0];
         let values = ["", "a", "a\u{1}", "ab", "b", "\u{7f}", "\u{80}"];
+        // The mark an earlier build left beside a level's sublevels is left out as it is cut again.
         let text = values
             .iter()
             .fold(crate::directory::BITS_LEVEL | 1, |had, v| {
                 rungs_for(t.columns[0].ty, v.as_bytes(), had)
             });
-        assert_eq!(text & !crate::directory::BITS_LEVEL, 8 * 2 + 1);
+        assert_eq!(text, 8 * 2 + 1);
         let sublevels = Sublevels::new(&t.orders[0], t, &[text]);
         let rungs: Vec<Vec<i64>> = values
             .iter()
@@ -1148,6 +1151,19 @@ mod tests {
         assert_eq!(rungs[1][..9], [0, 1, 1, 0, 0, 0, 0, 1, -1]);
         assert!(rungs.windows(2).all(|w| w[0] < w[1]));
         assert!(rungs.iter().flatten().all(|v| (-1..=1).contains(v)));
+    }
+
+    #[test]
+    fn each_level_is_marked_by_what_keys_it_and_nothing_beside() {
+        let c = Catalog::parse(
+            "CREATE SCHEMA s; CREATE TABLE s.t (a text NOT NULL, b bytea NOT NULL, \
+             c bit varying(9) NOT NULL, d integer NOT NULL, PRIMARY KEY (a, b, c, d));",
+        )
+        .unwrap();
+        let t = &c.tables[0];
+        // Text on one sublevel; bytea and a bit string keyed by their bytes, marked so; an integer 0.
+        let bytes = crate::directory::BYTES_LEVEL | 1;
+        assert_eq!(crate::write::level_kinds(t, &t.orders[0]), vec![1, bytes, bytes, 0]);
     }
 
     #[test]

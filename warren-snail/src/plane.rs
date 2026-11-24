@@ -143,7 +143,7 @@ pub(crate) fn widen_corners(lo: &mut Vec<u8>, hi: &mut Vec<u8>, l: &[u8], h: &[u
 /// The operators the plane's operator classes take, by the column's type and the value's: each
 /// operator of `pg_amop` for `point_ops`, `quad_point_ops`, `kd_point_ops`, `box_ops`, `circle_ops`,
 /// `poly_ops` and BRIN's `box_inclusion_ops` but `<->`.
-pub(crate) fn takes(column: GeoKind, op: &str, value: GeoKind) -> bool {
+pub fn takes(column: GeoKind, op: &str, value: GeoKind) -> bool {
     use GeoKind::{Box, Circle, Point, Polygon};
     match (column, value) {
         (Point, Point) => ["<<", ">>", "~=", "<<|", "|>>", "<^", ">^"].contains(&op),
@@ -159,7 +159,7 @@ pub(crate) fn takes(column: GeoKind, op: &str, value: GeoKind) -> bool {
 
 /// The operator a value on the left reads as, the column on its left; none where it has no such
 /// form.
-pub(crate) fn commuted(op: &str) -> Option<&'static str> {
+pub fn commuted(op: &str) -> Option<&'static str> {
     Some(match op {
         "@>" => "<@",
         "<@" => "@>",

@@ -424,6 +424,36 @@ pub fn as_text(c: &Cell, dict: &Dict) -> Cell {
     }
 }
 
+/// How a column is read as a plain value, as `held::Plain` holds it: an integer of its width in
+/// bits, or text (none); not at all for any other type, nor for text of a collation, a library, a
+/// domain or dimensions of its own.
+pub(super) fn plain_kind(col: &crate::catalog::Column) -> Option<Option<u32>> {
+    if col.collation.is_some() || col.library.is_some() || col.domain.is_some() || col.dims != 0 {
+        return None;
+    }
+    match col.ty {
+        ColumnType::Int2 => Some(Some(16)),
+        ColumnType::Int4 => Some(Some(32)),
+        ColumnType::Int8 => Some(Some(64)),
+        ColumnType::Text(None) => Some(None),
+        _ => None,
+    }
+}
+
+/// A plain column's cell as the value its answer's batch gives it, read back: an integer at its
+/// column's width, a text, NULL for any other cell.
+pub(super) fn plain_value(c: &Cell, width: Option<u32>) -> super::pipeline::Value {
+    use super::pipeline::Value;
+    match (c, width) {
+        (Cell::Int(v), Some(16)) => Value::Int(i64::from(*v as i16)),
+        (Cell::Int(v), Some(32)) => Value::Int(i64::from(*v as i32)),
+        (Cell::Int(v), Some(_)) => Value::Int(*v),
+        (Cell::Text(t), None) => Value::Text(t.as_str().into()),
+        (Cell::Keyed(k), None) => Value::Text(k.image.as_str().into()),
+        _ => Value::Null,
+    }
+}
+
 /// Whether two sets of dictionaries are the same ones.
 pub fn same(a: &[Dict], b: &[Dict]) -> bool {
     a.len() == b.len()
@@ -694,6 +724,12 @@ impl Answer {
 
     pub fn add(&mut self, cells: &[Cell]) {
         self.add_times(cells, 1);
+    }
+
+    /// Whether it folds the rows it is given into groups, keeping none of them: `n` rows of one
+    /// row's cells are then taken as one row `n` times over.
+    pub(super) fn folds(&self) -> bool {
+        matches!(self.body, Body::Groups { .. })
     }
 
     /// Adds `n` rows of these cells.
@@ -1029,6 +1065,35 @@ impl Answer {
             }
             _ => {}
         }
+    }
+
+    /// Its rows as values, each the value its batch would give, where it gathers rows whose every
+    /// column is one `plain_kind` reads and no order sorts them; none otherwise, the answer kept.
+    pub(super) fn plain_rows(
+        &mut self,
+        tables: &[&Table],
+        select: &Select,
+        order: &[Sort],
+    ) -> Option<Vec<Vec<super::pipeline::Value>>> {
+        let (Select::Rows(keys), true, Body::Rows(_)) = (select, order.is_empty(), &self.body)
+        else {
+            return None;
+        };
+        let widths: Vec<Option<u32>> = keys
+            .iter()
+            .map(|(_, k)| match k {
+                Key::Column(c) => plain_kind(tables[c.side].column_at(c.column)),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let Body::Rows(rows) = std::mem::replace(&mut self.body, Body::Rows(Vec::new())) else {
+            unreachable!("rows, matched above")
+        };
+        Some(
+            rows.iter()
+                .map(|r| r.iter().zip(&widths).map(|(c, w)| plain_value(c, *w)).collect())
+                .collect(),
+        )
     }
 
     /// The answer as Arrow columns, one for each item of the select list, in the order asked.

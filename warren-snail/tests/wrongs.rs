@@ -531,14 +531,17 @@ mod written {
     }
 
     #[test]
-    fn select_into_makes_no_table_and_says_why() {
+    fn select_into_makes_its_table_as_postgresql_makes_it() {
         let mut w = Snail::open_writing(&made("into")).unwrap();
-        for sql in ["SELECT id, g INTO q FROM s.a", "SELECT id INTO UNLOGGED TABLE q FROM s.a"] {
-            let e = w.execute(sql).err().unwrap().to_string();
-            assert!(e.starts_with("SELECT … INTO is not read"), "{sql}: {e}");
+        for sql in ["SELECT id, g INTO s.q FROM s.a", "SELECT id INTO UNLOGGED TABLE s.q2 FROM s.a"] {
+            let done = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!((done.statement, done.rows), ("SELECT", 6), "{sql}");
         }
-        assert!(w.catalog.table("q").is_none());
-        assert_eq!(column(&mut w, "SELECT count(*) FROM s.a"), "6");
+        assert_eq!(column(&mut w, "SELECT count(*) FROM s.q"), "6");
+        assert_eq!(
+            column(&mut w, "SELECT count(*) FROM pg_class WHERE oid = 's.q2'::regclass AND relpersistence = 'u'"),
+            "1"
+        );
     }
 
     #[test]
@@ -575,4 +578,65 @@ mod written {
             ]
         );
     }
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn default_outside_an_insert_s_values_or_an_assignment_is_refused_as_postgresql_refuses_it() {
+    let mut w = Snail::open_writing(&made("defaults")).unwrap();
+    // 18.6: SQLSTATE 42601 wherever parse analysis meets DEFAULT outside its places.
+    for sql in [
+        "SELECT DEFAULT",
+        "SELECT 1, DEFAULT",
+        "SELECT DEFAULT FROM s.t",
+        "SELECT id FROM s.t WHERE n = DEFAULT",
+        "SELECT id FROM s.t ORDER BY DEFAULT",
+        "SELECT (DEFAULT)",
+        "SELECT DEFAULT + 1",
+        "VALUES (DEFAULT)",
+        "SELECT * FROM (VALUES (DEFAULT)) v",
+        "INSERT INTO s.t SELECT id, DEFAULT, 'x' FROM s.a",
+        "INSERT INTO s.t SELECT * FROM (VALUES (9, DEFAULT, 'x')) v",
+        "UPDATE s.t SET n = DEFAULT + 1",
+        "UPDATE s.t SET n = DEFAULT WHERE id = DEFAULT",
+        "DELETE FROM s.t WHERE id = DEFAULT",
+        "INSERT INTO s.t VALUES (9, DEFAULT, 'x') RETURNING DEFAULT",
+    ] {
+        let e = w.execute(sql).map(|_| ()).unwrap_err();
+        assert_eq!(
+            (e.to_string(), e.sqlstate()),
+            ("DEFAULT is not allowed in this context".to_string(), Some("42601")),
+            "{sql}"
+        );
+    }
+    // Phase 8's reading 3: refused where parse analysis reaches it, after the relations the
+    // statement names, a missing one refused first (18.6, 2026-11-16).
+    for (sql, why, code) in [
+        ("SELECT DEFAULT FROM missing", "relation \"missing\" does not exist", "42P01"),
+        ("SELECT DEFAULT FROM s.t, missing", "relation \"missing\" does not exist", "42P01"),
+        ("INSERT INTO missing SELECT DEFAULT", "relation \"missing\" does not exist", "42P01"),
+        ("UPDATE missing SET n = DEFAULT + 1", "relation \"missing\" does not exist", "42P01"),
+        ("SELECT 1 FROM s.t WHERE DEFAULT", "DEFAULT is not allowed in this context", "42601"),
+    ] {
+        let e = w.execute(sql).map(|_| ()).unwrap_err();
+        assert_eq!((e.to_string(), e.sqlstate()), (why.to_string(), Some(code)), "{sql}");
+    }
+    let e = w.execute("SELECT \"default\"").map(|_| ()).unwrap_err();
+    assert_eq!(
+        (e.to_string(), e.sqlstate()),
+        ("column \"default\" does not exist".to_string(), Some("42703"))
+    );
+    // Taken where 18.6 takes it: an INSERT's VALUES item, an assigned value whole or in a row, a
+    // WITH's INSERT.
+    for sql in [
+        "INSERT INTO s.t VALUES (6, DEFAULT, 'x')",
+        "UPDATE s.t SET (n, e) = (DEFAULT, 'y') WHERE id = 6",
+        "WITH x AS (INSERT INTO s.t VALUES (7, DEFAULT, 'z') RETURNING id) SELECT id FROM x",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        rows(&mut w, "SELECT id, n, e FROM s.t WHERE id >= 6 ORDER BY id"),
+        [["6", "NULL", "y"], ["7", "NULL", "z"]]
+    );
 }

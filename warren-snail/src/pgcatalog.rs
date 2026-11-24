@@ -266,6 +266,16 @@ pub(crate) fn answered(table: &str) -> Result<()> {
     }
 }
 
+/// The columns of a catalog table only a running server could fill, under a release.
+pub(crate) fn servers_columns(table: &str, release: u8) -> Vec<String> {
+    crate::rowtypes::fields_at(table, release)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(n, t)| t.is_none_or(|t| servers_column(n, t).is_some()))
+        .map(|(n, _)| n)
+        .collect()
+}
+
 /// What a column of a catalog table holds that only a running server could fill, where it does.
 fn servers_column(column: &str, ty: ColumnType) -> Option<&'static str> {
     use crate::textual::Internal;
@@ -290,12 +300,22 @@ fn servers_column(column: &str, ty: ColumnType) -> Option<&'static str> {
 }
 
 /// A catalog table as a relation: its columns' names and types, each column's refusal where only a
-/// server could fill it, and its rows.
+/// server could fill it, its rows, and the objects whose rows deparse does not read, left out.
 pub(crate) struct Relation {
     pub(crate) names: Vec<String>,
     pub(crate) types: Vec<ColumnType>,
     pub(crate) refused: Vec<Option<String>>,
     pub(crate) rows: Vec<Vec<Option<String>>>,
+    pub(crate) unread: Vec<Unread>,
+}
+
+/// An object of the file's whose rows of a catalog table deparse does not read: its refusal, and
+/// the columns its rows hold each with the object's value, any one of which a statement holding it
+/// to other values asks none of them by.
+#[derive(Clone, Debug)]
+pub(crate) struct Unread {
+    pub(crate) why: String,
+    pub(crate) keys: Vec<(&'static str, String)>,
 }
 
 /// The key of one of PostgreSQL's unique catalog indexes that an object's row takes: the index, the
@@ -563,14 +583,47 @@ pub(crate) fn relation(catalog: &Catalog, table: &str) -> Result<Relation> {
     }
     let file = File::of(catalog);
     rows.extend(file.rows(table)?);
+    let mut unread = file.unread.take();
+    // A domain's DEFAULT deparse does not read leaves its row out.
     if table == "pg_type" {
-        for r in rows.iter_mut() {
+        let mut kept = Vec::with_capacity(rows.len());
+        for mut r in rows {
             if let Some(Some(h)) = r.get("typdefaultbin").cloned() {
-                let text = crate::deparse::text_of_tree(catalog, &h, 0, false)
-                    .map_err(|e| Error::new(format!("typdefault {h}: {e}")))?;
-                r.insert("typdefault", text);
+                // Printed as its DEFAULT was set, under the search path then.
+                let oid: u32 = r.get("oid").cloned().flatten().and_then(|o| o.parse().ok()).unwrap_or(0);
+                let path = match catalog.oids.object(oid) {
+                    Some(Object::Type(n)) => catalog.domains.iter().find(|d| crate::oids::full(&d.name) == *n),
+                    _ => None,
+                }
+                .and_then(|d| d.default_path.as_deref());
+                let _path = crate::path::held(Some(path.unwrap_or(crate::path::DEFAULT)));
+                match crate::deparse::text_of_tree(catalog, &h, 0, false) {
+                    Ok(text) => {
+                        r.insert("typdefault", text);
+                    }
+                    Err(e) => {
+                        let oid = r.get("oid").cloned().flatten().and_then(|o| o.parse().ok()).unwrap_or(0);
+                        let what = match catalog.oids.object(oid) {
+                            Some(Object::Type(n)) => format!("type {n}"),
+                            _ => format!("type {oid}"),
+                        };
+                        // Its row's every value but its DEFAULT's.
+                        let keys = r
+                            .iter()
+                            .filter(|(k, _)| !matches!(**k, "typdefault" | "typdefaultbin"))
+                            .filter_map(|(k, v)| v.clone().map(|v| (*k, v)))
+                            .collect();
+                        unread.push(Unread {
+                            why: crate::pgcatalog::unread(&what, e).0,
+                            keys,
+                        });
+                        continue;
+                    }
+                }
             }
+            kept.push(r);
         }
+        rows = kept;
     }
     let rows = rows
         .into_iter()
@@ -581,11 +634,12 @@ pub(crate) fn relation(catalog: &Catalog, table: &str) -> Result<Relation> {
         types,
         refused,
         rows,
+        unread,
     })
 }
 
-/// Whether a carried row is the release's `public`'s, which a DROP SCHEMA public takes: its row of
-/// pg_namespace, its comment and its initial privileges.
+/// Whether a carried row is the release's `public`'s, which a snail of another schema gives up: its
+/// row of pg_namespace, its comment and its initial privileges.
 fn of_public(table: &str, r: &HashMap<&str, Option<String>>) -> bool {
     let is = |c: &str, v: u32| r.get(c).cloned().flatten() == Some(v.to_string());
     match table {
@@ -597,21 +651,40 @@ fn of_public(table: &str, r: &HashMap<&str, Option<String>>) -> bool {
     }
 }
 
-/// The rows of a catalog table the file's own objects make, none for a table they make none of or
-/// where a view among them is not read.
+/// The rows of a catalog table the file's own objects make, none for a table they make none of; an
+/// object's whose rows deparse does not read left out.
 pub(crate) fn file_rows(catalog: &Catalog, table: &str) -> Vec<Row> {
     File::of(catalog).rows(table).unwrap_or_default()
 }
 
-/// The rows of a catalog table the file's own objects make, refused where a view among them is not
-/// read.
+/// The rows of a catalog table the file's own objects make, refused by the first object whose rows
+/// deparse does not read.
 pub(crate) fn file_rows_read(catalog: &Catalog, table: &str) -> Result<Vec<Row>> {
-    File::of(catalog).rows(table)
+    let file = File::of(catalog);
+    let rows = file.rows(table)?;
+    match file.unread.take().into_iter().next() {
+        Some(u) => Err(Error::new(u.why)),
+        None => Ok(rows),
+    }
 }
 
 /// The OID of a column's type, as pg_attribute's atttypid gives it.
 pub(crate) fn type_oid_of(catalog: &Catalog, ty: ColumnType, domain: Option<&str>) -> u32 {
     File::of(catalog).facts(ty, domain).oid
+}
+
+/// A storage parameter as reloptions' text writes it, `k=v`, quoted where an array's element is.
+fn reloption(k: &str, v: &str) -> String {
+    let s = format!("{k}={v}");
+    match s.chars().any(|c| "{}\",\\".contains(c) || c.is_whitespace()) {
+        true => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        false => s,
+    }
+}
+
+/// A column type's storage, as pg_type's typstorage gives it.
+pub(crate) fn type_storage_of(catalog: &Catalog, ty: ColumnType, domain: Option<&str>) -> char {
+    File::of(catalog).facts(ty, domain).storage.chars().next().unwrap_or('p')
 }
 
 /// A row of the file's own, each field by its column's name: a column it leaves out is NULL.
@@ -689,6 +762,8 @@ struct File<'a> {
     catalog: &'a Catalog,
     release: u8,
     types: std::sync::Arc<HashMap<u32, HashMap<&'static str, Option<String>>>>,
+    /// The objects whose rows deparse did not read, as the tables were made.
+    unread: std::cell::RefCell<Vec<Unread>>,
 }
 
 /// A release's built-in rows of pg_type by OID, read once.
@@ -786,6 +861,25 @@ impl<'a> File<'a> {
             catalog,
             release: catalog.release,
             types,
+            unread: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// What deparse read of an object's rows; where it did not, none, the object noted by its
+    /// refusal and by the keys each of its rows holds.
+    fn note<T>(&self, read: Result<T>, objects: &[Vec<(&'static str, String)>]) -> Option<T> {
+        match read {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let mut unread = self.unread.borrow_mut();
+                for keys in objects {
+                    unread.push(Unread {
+                        why: e.0.clone(),
+                        keys: keys.clone(),
+                    });
+                }
+                None
+            }
         }
     }
 
@@ -1149,11 +1243,11 @@ impl<'a> File<'a> {
                     .levels
                     .iter()
                     .map(|l| match l {
-                        crate::catalog::Level::Column(c) => *c as i16 + 1,
+                        crate::catalog::Level::Column(c) => tb.number(*c),
                         _ => 0,
                     })
                     .collect(),
-                include: o.include.iter().map(|&c| c as i16 + 1).collect(),
+                include: o.include.iter().map(|&c| tb.number(c)).collect(),
                 unique: o.unique,
                 primary: o.constraint.as_ref().is_some_and(|k| k.primary),
                 exclusion: o.exclusion.is_some(),
@@ -1178,7 +1272,7 @@ impl<'a> File<'a> {
                     .levels
                     .iter()
                     .map(|l| match l {
-                        crate::catalog::Level::Column(c) => *c as i16 + 1,
+                        crate::catalog::Level::Column(c) => tb.number(*c),
                         _ => 0,
                     })
                     .collect(),
@@ -1196,15 +1290,15 @@ impl<'a> File<'a> {
             let coll = self.column_collation(&tb.columns[e.column]);
             match out.iter_mut().find(|x| x.name == e.index) {
                 Some(x) => {
-                    x.keys.push(e.column as i16 + 1);
+                    x.keys.push(tb.number(e.column));
                     x.collations.push(coll);
                 }
                 None => out.push(IndexFacts {
                     name: e.index.clone(),
                     method: e.method,
                     collations: vec![coll],
-                    keys: vec![e.column as i16 + 1],
-                    include: e.include.iter().map(|&c| c as i16 + 1).collect(),
+                    keys: vec![tb.number(e.column)],
+                    include: e.include.iter().map(|&c| tb.number(c)).collect(),
                     unique: false,
                     primary: false,
                     exclusion: false,
@@ -1222,14 +1316,28 @@ impl<'a> File<'a> {
         let mut out = Vec::new();
         for tb in self.tables() {
             let name = full(&tb.name);
+            let materialized = self.catalog.materialized(&tb.name);
             let mut r = self.class(
                 &name,
-                'r',
+                if materialized.is_some() { 'm' } else { 'r' },
                 self.oid(Object::Type(name.clone())),
                 0,
-                tb.own_columns().len(),
+                tb.natts(),
             );
+            // A materialized view keeps its question as a view's rule, and says whether its rows
+            // are made.
+            if let Some(m) = materialized {
+                r.insert("relhasrules", Some("t".into()));
+                r.insert("relispopulated", Some(t(m.populated)));
+                r.insert("relreplident", Some("d".into()));
+            }
             let indexes = self.indexes_of(tb);
+            let persistence = match self.catalog.unlogged.contains(&tb.name) {
+                true => "u",
+                false if crate::path::is_temp(parts(&name).0) => "t",
+                false => "p",
+            };
+            r.insert("relpersistence", Some(persistence.into()));
             r.insert("relhasindex", Some(t(!indexes.is_empty())));
             r.insert("relchecks", Some(tb.checks.len().to_string()));
             // An enforced foreign key gives both its tables PostgreSQL's triggers that check it.
@@ -1240,22 +1348,55 @@ impl<'a> File<'a> {
                         .any(|f| f.enforced && full(&f.parent) == name)
                 });
             r.insert("relhastriggers", Some(t(checked)));
+            let set = &tb.settings;
+            r.insert("relrowsecurity", Some(t(set.row_security)));
+            r.insert("relforcerowsecurity", Some(t(set.force_row_security)));
+            if !set.options.is_empty() {
+                let items: Vec<String> = set.options.iter().map(|(k, v)| reloption(k, v)).collect();
+                r.insert("reloptions", Some(format!("{{{}}}", items.join(","))));
+            }
             out.push(r);
             let schema = parts(&name).0;
             for i in indexes {
                 let n = i.keys.len() + i.include.len();
-                out.push(self.class(&format!("{schema}.{}", i.name), 'i', 0, am_oid(i.method), n));
+                let mut r = self.class(&format!("{schema}.{}", i.name), 'i', 0, am_oid(i.method), n);
+                r.insert("relpersistence", Some(persistence.into()));
+                // Its storage parameters, in the order they were set, as reloptions holds them.
+                let options = tb
+                    .orders
+                    .iter()
+                    .filter(|o| o.name == i.name)
+                    .map(|o| &o.options)
+                    .chain(tb.brins.iter().filter(|b| b.name == i.name).map(|b| &b.options))
+                    .chain(tb.element_keys.iter().filter(|e| e.index == i.name).map(|e| &e.options))
+                    .next();
+                if let Some(o) = options.filter(|o| !o.is_empty()) {
+                    let items: Vec<String> = o.iter().map(|(k, v)| reloption(k, v)).collect();
+                    r.insert("reloptions", Some(format!("{{{}}}", items.join(","))));
+                }
+                out.push(r);
             }
         }
         for s in &self.catalog.sequences {
-            out.push(self.class(&full(&s.name), 'S', 0, 0, 3));
+            let mut r = self.class(&full(&s.name), 'S', 0, 0, 3);
+            if s.unlogged {
+                r.insert("relpersistence", Some("u".into()));
+            }
+            if crate::path::is_temp(parts(&full(&s.name)).0) {
+                r.insert("relpersistence", Some("t".into()));
+            }
+            out.push(r);
         }
         for v in &self.catalog.views {
             let name = full(&v.name);
             let reltype = self.oid(Object::Type(name.clone()));
             let mut r = self.class(&name, 'v', reltype, 0, v.columns.len());
-            if let Some(option) = v.check_option {
-                r.insert("reloptions", Some(format!("{{check_option={option}}}")));
+            if crate::path::is_temp(parts(&name).0) {
+                r.insert("relpersistence", Some("t".into()));
+            }
+            if !v.options.is_empty() {
+                let items: Vec<String> = v.options.iter().map(|(k, o)| format!("{k}={o}")).collect();
+                r.insert("reloptions", Some(format!("{{{}}}", items.join(","))));
             }
             out.push(r);
         }
@@ -1683,13 +1824,56 @@ impl<'a> File<'a> {
         for tb in self.tables() {
             let n = full(&tb.name);
             let rel = self.oid(Object::Class(n.clone()));
+            // Each dropped place: its number and what pg_attribute keeps of its column's type.
+            for d in &tb.dropped {
+                out.push(row(&[
+                    ("attrelid", rel.to_string()),
+                    ("attname", format!("........pg.dropped.{}........", d.number)),
+                    ("atttypid", "0".into()),
+                    ("attlen", d.len.to_string()),
+                    ("attnum", d.number.to_string()),
+                    ("atttypmod", d.typmod.to_string()),
+                    ("attndims", d.ndims.to_string()),
+                    ("attbyval", t(d.byval)),
+                    ("attalign", d.align.to_string()),
+                    ("attstorage", d.storage.to_string()),
+                    ("attcompression", d.compression.clone()),
+                    ("attnotnull", "f".into()),
+                    ("atthasdef", "f".into()),
+                    ("atthasmissing", "f".into()),
+                    ("attidentity", String::new()),
+                    ("attgenerated", String::new()),
+                    ("attisdropped", "t".into()),
+                    ("attislocal", "t".into()),
+                    ("attinhcount", "0".into()),
+                    ("attcollation", d.collation.to_string()),
+                ]));
+            }
             for (i, c) in tb.own_columns().iter().enumerate() {
-                let mut r = self.attribute(rel, i as i16 + 1, &c.name, c.ty, c.domain.as_deref());
+                let mut r = self.attribute(rel, tb.number(i), &c.name, c.ty, c.domain.as_deref());
                 r.insert("attndims", Some(c.dims.to_string()));
                 r.insert("attcollation", Some(self.column_collation(c).to_string()));
                 r.insert("attnotnull", Some(t(c.not_null)));
                 // A generation is held in pg_attrdef as a DEFAULT is.
                 r.insert("atthasdef", Some(t(c.default.is_some() || c.generated.is_some())));
+                let number = tb.number(i) as u32;
+                let missing = self
+                    .catalog
+                    .missing
+                    .iter()
+                    .any(|(m, k, _)| *m == tb.name && *k == number);
+                r.insert("atthasmissing", Some(t(missing)));
+                // What ALTER TABLE set of the column, over what its type gives it.
+                r.insert("attstattarget", None);
+                if let Some(s) = tb.settings.column(tb.number(i)) {
+                    r.insert("attstattarget", s.statistics.map(|n| n.to_string()));
+                    if let Some(x) = s.storage {
+                        r.insert("attstorage", Some(x.to_string()));
+                    }
+                    if let Some(x) = s.compression {
+                        r.insert("attcompression", Some(x.to_string()));
+                    }
+                }
                 r.insert(
                     "attidentity",
                     Some(match &c.identity {
@@ -1718,14 +1902,16 @@ impl<'a> File<'a> {
             for i in self.indexes_of(tb) {
                 let rel = self.oid(Object::Class(format!("{schema}.{}", i.name)));
                 let cat = cat.get_or_insert_with(|| crate::deparse::cat::Cat::of(self.catalog));
-                let classes = crate::deparse::defs::index_classes(cat, rel)
-                    .map_err(|e| unread(&format!("index {schema}.{}", i.name), e))?
-                    .map(|(c, _)| c)
-                    .unwrap_or_default();
+                let read = crate::deparse::defs::index_classes(cat, rel)
+                    .map_err(|e| unread(&format!("index {schema}.{}", i.name), e));
+                let Some(classes) = self.note(read, &[vec![("attrelid", rel.to_string())]]) else {
+                    continue;
+                };
+                let classes = classes.map(|(c, _)| c).unwrap_or_default();
                 for (k, &col) in i.keys.iter().chain(&i.include).enumerate() {
                     let (name, ty, domain, dims) = match col {
                         c if c > 0 => {
-                            let c = &tb.columns[c as usize - 1];
+                            let c = &tb.columns[tb.numbered(c).unwrap_or(c as usize - 1)];
                             (c.name.clone(), c.ty, c.domain.as_deref(), Some(c.dims))
                         }
                         _ => ("expr".to_string(), ColumnType::Text(None), None, None),
@@ -1774,7 +1960,10 @@ impl<'a> File<'a> {
             let mut views = || -> Result<()> {
                 for v in &self.catalog.views {
                     let rel = self.oid(Object::Class(full(&v.name)));
-                    let (q, cols) = crate::deparse::query::view_query(&cat, v).map_err(|e| unread_view(v, e))?;
+                    let read = crate::deparse::query::view_query(&cat, v).map_err(|e| unread_view(v, e));
+                    let Some((q, cols)) = self.note(read, &[vec![("attrelid", rel.to_string())]]) else {
+                        continue;
+                    };
                     for (i, ((name, typid, typmod), t)) in cols.iter().zip(q.output()).enumerate() {
                         let coll = crate::deparse::depend::output_collation(&cat, &q, &t.expr)?;
                         out.push(self.attribute_of(rel, i as i16 + 1, name, *typid, *typmod, coll, 0));
@@ -1817,8 +2006,8 @@ impl<'a> File<'a> {
                             self.oid(Object::Default(n.clone(), c.name.clone())).to_string(),
                         ),
                         ("adrelid", rel.to_string()),
-                        ("adnum", (i + 1).to_string()),
-                        ("adbin", crate::deparse::tree_handle("attrdef", rel, i as i64 + 1)),
+                        ("adnum", tb.number(i).to_string()),
+                        ("adbin", crate::deparse::tree_handle("attrdef", rel, i64::from(tb.number(i)))),
                     ]));
                 }
             }
@@ -1898,9 +2087,18 @@ impl<'a> File<'a> {
                 // Its keys: the columns its expression reads, each once, in the order met; refused
                 // by its name where deparse does not read its expression.
                 let keys = match cat.as_ref() {
-                    Some(cat) => crate::deparse::stored_tree(cat, "check", rel, ci as i64)
-                        .map(|node| crate::deparse::depend::columns_read(&node))
-                        .map_err(|e| unread(&format!("constraint {} on table {n}", c.name), e))?,
+                    Some(cat) => {
+                        let read = crate::deparse::stored_tree(cat, "check", rel, ci as i64)
+                            .map(|node| crate::deparse::depend::columns_read(&node))
+                            .map(|read| read.iter().map(|&k| tb.number(k as usize - 1)).collect())
+                            .map_err(|e| unread(&format!("constraint {} on table {n}", c.name), e));
+                        let con = self.oid(Object::Constraint(n.clone(), c.name.clone()));
+                        let keys = vec![("oid", con.to_string()), ("conrelid", rel.to_string()), ("conname", c.name.clone())];
+                        match self.note(read, &[keys]) {
+                            Some(keys) => keys,
+                            None => continue,
+                        }
+                    }
                     None => Vec::new(),
                 };
                 let mut r = self.constraint(&n, &c.name, 'c', rel, 0, &keys, false);
@@ -1910,14 +2108,19 @@ impl<'a> File<'a> {
                 out.push(r);
             }
             for f in &tb.foreign_keys {
-                let keys: Vec<i16> = f.columns.iter().map(|&c| c as i16 + 1).collect();
+                let keys: Vec<i16> = f.columns.iter().map(|&c| tb.number(c)).collect();
                 let parent = full(&f.parent);
                 let mut r = self.constraint(&n, &f.name, 'f', rel, 0, &keys, false);
                 r.insert(
                     "confrelid",
                     Some(self.oid(Object::Class(parent.clone())).to_string()),
                 );
-                let pkeys: Vec<i16> = f.parent_columns.iter().map(|&c| c as i16 + 1).collect();
+                let ptable = self.catalog.tables.iter().find(|x| full(&x.name) == parent);
+                let pkeys: Vec<i16> = f
+                    .parent_columns
+                    .iter()
+                    .map(|&c| ptable.map_or(c as i16 + 1, |p| p.number(c)))
+                    .collect();
                 r.insert(
                     "confkey",
                     Some(format!(
@@ -1954,19 +2157,30 @@ impl<'a> File<'a> {
                 r.insert("conperiod", Some(t(f.period)));
                 if let crate::catalog::Action::SetNull(c) | crate::catalog::Action::SetDefault(c) = &f.on_delete {
                     if !c.is_empty() {
-                        let k: Vec<String> = c.iter().map(|x| (x + 1).to_string()).collect();
+                        let k: Vec<String> = c.iter().map(|&x| tb.number(x).to_string()).collect();
                         r.insert("confdelsetcols", Some(format!("{{{}}}", k.join(","))));
                     }
                 }
                 out.push(r);
             }
+            // A foreign key on a table of a snail the round does not hold: its row refused by its
+            // name where a statement asks it.
+            for x in tb.crossing.iter().filter(|x| !tb.foreign_keys.iter().any(|f| f.name == x.name)) {
+                let con = self.oid(Object::Constraint(n.clone(), x.name.clone()));
+                let keys = vec![("oid", con.to_string()), ("conrelid", rel.to_string()), ("conname", x.name.clone())];
+                let why = Error::new(format!(
+                    "it references {}, of a snail this round does not hold",
+                    x.parent
+                ));
+                let what = format!("foreign key {} on table {n}", x.name);
+                self.note::<()>(Err(unread(&what, why)), &[keys]);
+            }
             for c in tb.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
                 if self.release < 18 {
                     break;
                 }
-                let own = parts(&n).1;
-                let cname = format!("{own}_{}_not_null", c.1.name);
-                out.push(self.constraint(&n, &cname, 'n', rel, 0, &[c.0 as i16 + 1], false));
+                let cname = tb.not_null_name(c.0);
+                out.push(self.constraint(&n, &cname, 'n', rel, 0, &[tb.number(c.0)], false));
             }
         }
         for d in &self.catalog.domains {
@@ -2115,17 +2329,17 @@ impl<'a> File<'a> {
                 self.oid(Object::Trigger(table.to_string(), name.to_string(), place)),
             )
         };
-        // A stored tree deparse does not read refuses the catalog by its object's name, never left
-        // out.
-        let tree = |kind: &str, oid: u32, part: i64, what: &dyn Fn() -> String| {
-            crate::deparse::stored_tree(&cat, kind, oid, part).map_err(|e| unread(&what(), e))
+        // A stored tree deparse does not read: its object's rows left out, the object noted.
+        let tree = |kind: &str, oid: u32, part: i64, what: &dyn Fn() -> String, of: Addr| {
+            let read = crate::deparse::stored_tree(&cat, kind, oid, part).map_err(|e| unread(&what(), e));
+            self.note(read, &[vec![("classid", of.class.to_string()), ("objid", of.oid.to_string())]])
         };
         for tb in self.tables() {
             let n = full(&tb.name);
             let rel = class(&n);
             out.many(rel, vec![schema_of(&n)], 'n');
             for (i, c) in tb.own_columns().iter().enumerate() {
-                let col = Addr::column(rel.oid, i as i32 + 1);
+                let col = Addr::column(rel.oid, tb.number(i).into());
                 out.one(col, Addr::of(d::TYPE, self.facts(c.ty, c.domain.as_deref()).oid), 'n');
                 if let Some(k) = collation(self.column_collation(c)) {
                     out.one(col, k, 'n');
@@ -2139,30 +2353,33 @@ impl<'a> File<'a> {
                 }
                 let def = Addr::of(d::ATTRDEF, self.oid(Object::Default(n.clone(), c.name.clone())));
                 let generated = if c.generated.is_some() { 'i' } else { 'a' };
-                out.one(def, Addr::column(rel.oid, i as i32 + 1), generated);
-                let node = tree("attrdef", rel.oid, i as i64 + 1, &|| {
+                out.one(def, Addr::column(rel.oid, tb.number(i).into()), generated);
+                let Some(node) = tree("attrdef", rel.oid, tb.number(i).into(), &|| {
                     format!("default value for column {} of table {n}", c.name)
-                })?;
+                }, def) else {
+                    continue;
+                };
                 let (own, other) = d::single_rel(&cat, &node, rel.oid);
                 out.all(def, &own, 'n');
                 out.all(def, &other, 'n');
             }
             if self.release >= 18 {
-                let own = parts(&n).1;
-                for (i, c) in tb.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
-                    let con = constraint(&n, &format!("{own}_{}_not_null", c.name));
-                    out.one(con, Addr::column(rel.oid, i as i32 + 1), 'a');
+                for (i, _) in tb.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
+                    let con = constraint(&n, &tb.not_null_name(i));
+                    out.one(con, Addr::column(rel.oid, tb.number(i).into()), 'a');
                 }
             }
             for (ci, k) in tb.checks.iter().enumerate() {
                 let con = constraint(&n, &k.name);
-                let node = tree("check", rel.oid, ci as i64, &|| {
+                let Some(node) = tree("check", rel.oid, ci as i64, &|| {
                     format!("constraint {} on table {n}", k.name)
-                })?;
+                }, con) else {
+                    continue;
+                };
                 let cols = d::columns_read(&node);
                 let keys = match cols.is_empty() {
                     true => vec![rel],
-                    false => cols.iter().map(|&c| Addr::column(rel.oid, c.into())).collect(),
+                    false => cols.iter().map(|&c| Addr::column(rel.oid, tb.number(c as usize - 1).into())).collect(),
                 };
                 out.many(con, keys, 'a');
                 let (own, other) = d::single_rel(&cat, &node, rel.oid);
@@ -2198,7 +2415,9 @@ impl<'a> File<'a> {
                     if !has {
                         continue;
                     }
-                    let node = tree(kind, index.oid, 0, &|| format!("index {schema}.{}", i.name))?;
+                    let Some(node) = tree(kind, index.oid, 0, &|| format!("index {schema}.{}", i.name), index) else {
+                        continue;
+                    };
                     let (own, other) = d::single_rel(&cat, &node, rel.oid);
                     out.all(index, &own, 'a');
                     out.all(index, &other, 'n');
@@ -2206,14 +2425,15 @@ impl<'a> File<'a> {
             }
             for f in &tb.foreign_keys {
                 let con = constraint(&n, &f.name);
-                let keys = f.columns.iter().map(|&c| Addr::column(rel.oid, c as i32 + 1)).collect();
+                let keys = f.columns.iter().map(|&c| Addr::column(rel.oid, tb.number(c).into())).collect();
                 out.many(con, keys, 'a');
                 let parent = full(&f.parent);
                 let prel = class(&parent);
+                let ptable = self.catalog.tables.iter().find(|x| full(&x.name) == parent);
                 let mut refs: Vec<Addr> = f
                     .parent_columns
                     .iter()
-                    .map(|&c| Addr::column(prel.oid, c as i32 + 1))
+                    .map(|&c| Addr::column(prel.oid, ptable.map_or(c as i32 + 1, |p| p.number(c).into())))
                     .collect();
                 refs.push(class(&format!("{}.{}", parts(&parent).0, f.key)));
                 out.many(con, refs, 'n');
@@ -2238,30 +2458,61 @@ impl<'a> File<'a> {
                 .tables
                 .iter()
                 .find(|x| full(&x.name) == owner)
-                .and_then(|x| x.columns.iter().position(|y| y.name == *c));
+                .and_then(|x| x.columns.iter().position(|y| y.name == *c).map(|i| x.number(i)));
             if let Some(i) = column {
                 let kind = if s.identity { 'i' } else { 'a' };
-                out.one(seq, Addr::column(class(&owner).oid, i as i32 + 1), kind);
+                out.one(seq, Addr::column(class(&owner).oid, i.into()), kind);
             }
         }
         for v in &self.catalog.views {
             let n = full(&v.name);
             let view = class(&n);
             out.many(view, vec![schema_of(&n)], 'n');
-            let (q, cols) = crate::deparse::query::view_query(&cat, v).map_err(|e| unread_view(v, e))?;
-            for (i, ((_, t, _), target)) in cols.iter().zip(q.output()).enumerate() {
-                let col = Addr::column(view.oid, i as i32 + 1);
-                out.one(col, Addr::of(d::TYPE, *t), 'n');
-                if let Some(k) = collation(d::output_collation(&cat, &q, &target.expr)?) {
-                    out.one(col, k, 'n');
+            let rule = Addr::of(d::REWRITE, self.oid(Object::Rule(n.clone())));
+            let read = crate::deparse::query::view_query(&cat, v).map_err(|e| unread_view(v, e));
+            let objects = [
+                vec![("classid", d::CLASS.to_string()), ("objid", view.oid.to_string())],
+                vec![("classid", d::REWRITE.to_string()), ("objid", rule.oid.to_string())],
+            ];
+            let read = self.note(read, &objects);
+            if let Some((q, cols)) = &read {
+                for (i, ((_, t, _), target)) in cols.iter().zip(q.output()).enumerate() {
+                    let col = Addr::column(view.oid, i as i32 + 1);
+                    out.one(col, Addr::of(d::TYPE, *t), 'n');
+                    if let Some(k) = collation(d::output_collation(&cat, q, &target.expr)?) {
+                        out.one(col, k, 'n');
+                    }
                 }
             }
             out.one(ty(&n), view, 'i');
             out.one(array(&n), ty(&n), 'i');
-            let rule = Addr::of(d::REWRITE, self.oid(Object::Rule(n.clone())));
             out.one(rule, view, 'i');
+            let Some((q, _)) = &read else {
+                continue;
+            };
             // Before 16 a view's question kept OLD and NEW, the view itself, in its range table.
-            let mut refs = d::of_query(&cat, &q);
+            let mut refs = d::of_query(&cat, q);
+            if self.release < 16 {
+                refs.push(view);
+                refs = d::eliminated(refs);
+            }
+            out.all(rule, &refs, 'n');
+        }
+        // A materialized view's rule, as a view's; the table that holds its rows is its relation.
+        for m in &self.catalog.materialized {
+            let v = &m.view;
+            let n = full(&v.name);
+            let view = class(&n);
+            let rule = Addr::of(d::REWRITE, self.oid(Object::Rule(n.clone())));
+            let read = crate::deparse::query::view_query(&cat, v).map_err(|e| unread_view(v, e));
+            let objects =
+                [vec![("classid", d::REWRITE.to_string()), ("objid", rule.oid.to_string())]];
+            let read = self.note(read, &objects);
+            out.one(rule, view, 'i');
+            let Some((q, _)) = &read else {
+                continue;
+            };
+            let mut refs = d::of_query(&cat, q);
             if self.release < 16 {
                 refs.push(view);
                 refs = d::eliminated(refs);
@@ -2346,8 +2597,9 @@ impl<'a> File<'a> {
             refs.extend(coll);
             out.many(typ, refs, 'n');
             if dm.default.is_some() {
-                let node = tree("domaindefault", typ.oid, 0, &|| format!("type {n}"))?;
-                out.all(typ, &d::of_expr(&cat, &node), 'n');
+                if let Some(node) = tree("domaindefault", typ.oid, 0, &|| format!("type {n}"), typ) {
+                    out.all(typ, &d::of_expr(&cat, &node), 'n');
+                }
             }
             out.many(array(&n), coll.into_iter().collect(), 'n');
             out.one(array(&n), typ, 'i');
@@ -2361,8 +2613,10 @@ impl<'a> File<'a> {
                 out.one(con, typ, 'a');
                 let node = tree("domaincheck", typ.oid, ki as i64, &|| {
                     format!("constraint {} on domain {n}", k.name)
-                })?;
-                out.all(con, &d::of_expr(&cat, &node), 'n');
+                }, con);
+                if let Some(node) = node {
+                    out.all(con, &d::of_expr(&cat, &node), 'n');
+                }
             }
         }
         for f in &self.catalog.functions {
@@ -2380,16 +2634,20 @@ impl<'a> File<'a> {
             // A body or a DEFAULT deparse does not read refuses the catalog by the function's name.
             let shown = f.args.iter().map(|t| t.pg_name()).collect::<Vec<_>>().join(", ");
             let unread_function = |e: Error| unread(&format!("function {n}({shown})"), e);
+            let objects = [vec![("classid", d::PROC.to_string()), ("objid", p.oid.to_string())]];
             let body = match crate::deparse::funcs::own_body(&cat, f) {
                 Ok(Some(q)) => d::of_query(&cat, &q),
                 Ok(None) => Vec::new(),
-                Err(e) => return Err(unread_function(e)),
+                Err(e) => self.note(Err(unread_function(e)), &objects).unwrap_or_default(),
             };
             let defaults = match f.defaults.is_empty() {
                 true => Vec::new(),
-                false => crate::deparse::defaults_of(&cat, f)
-                    .map(|nodes| d::of_expr(&cat, &crate::deparse::analyze::Node::List(nodes)))
-                    .map_err(unread_function)?,
+                false => {
+                    let read = crate::deparse::defaults_of(&cat, f)
+                        .map(|nodes| d::of_expr(&cat, &crate::deparse::analyze::Node::List(nodes)))
+                        .map_err(unread_function);
+                    self.note(read, &objects).unwrap_or_default()
+                }
             };
             if self.release >= 19 {
                 refs.extend(body);
@@ -2420,9 +2678,13 @@ impl<'a> File<'a> {
                 let vector = |k: &[i16]| k.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
                 let all: Vec<i16> = i.keys.iter().chain(&i.include).copied().collect();
                 let ioid = self.oid(Object::Class(format!("{schema}.{}", i.name)));
-                let (classes, options) = crate::deparse::defs::index_classes(&cat, ioid)
-                    .map_err(|e| unread(&format!("index {schema}.{}", i.name), e))?
-                    .unwrap_or_else(|| (vec![0; i.keys.len()], vec![0; i.keys.len()]));
+                let read = crate::deparse::defs::index_classes(&cat, ioid)
+                    .map_err(|e| unread(&format!("index {schema}.{}", i.name), e));
+                let Some(classes) = self.note(read, &[vec![("indexrelid", ioid.to_string()), ("indrelid", rel.to_string())]]) else {
+                    continue;
+                };
+                let (classes, options) =
+                    classes.unwrap_or_else(|| (vec![0; i.keys.len()], vec![0; i.keys.len()]));
                 let words = |v: Vec<String>| v.join(" ");
                 out.push(row(&[
                     ("indexrelid", ioid.to_string()),
@@ -2504,6 +2766,22 @@ impl<'a> File<'a> {
             .collect()
     }
 
+    /// The version of a collation's order its library gives, as PostgreSQL records it: an ICU
+    /// collator's, a libc locale's but C's and POSIX's; none for one of the snail's byte order, or
+    /// in a build without the feature `collations`.
+    fn collation_version(&self, c: &crate::catalog::Collation) -> Option<String> {
+        let locale = c.lc_collate.as_deref().or(c.locale.as_deref()).unwrap_or("");
+        let plain = locale.eq_ignore_ascii_case("c")
+            || locale.to_ascii_lowercase().starts_with("c.")
+            || locale.eq_ignore_ascii_case("posix");
+        if c.provider == "builtin" || (c.provider != "icu" && plain) {
+            return None;
+        }
+        let spec = c.spec(&self.catalog.collations)?;
+        let (_, collator) = crate::collations::open(&spec, &c.name).ok()?;
+        Some(collator.version().to_string())
+    }
+
     fn collations(&self) -> Vec<Row> {
         self.catalog
             .collations
@@ -2523,11 +2801,22 @@ impl<'a> File<'a> {
                     ("collowner", "10".into()),
                     ("collprovider", provider.into()),
                     ("collisdeterministic", t(c.deterministic)),
-                    ("collencoding", "-1".into()),
+                    ("collencoding", if provider == "c" { "6" } else { "-1" }.into()),
                 ]);
-                r.insert("collcollate", c.lc_collate.clone());
-                r.insert("collctype", c.lc_ctype.clone());
-                r.insert("colllocale", c.locale.clone());
+                // A libc collation's locale is its LC_COLLATE and LC_CTYPE; another's, its locale.
+                match provider {
+                    "c" => {
+                        r.insert("collcollate", c.lc_collate.clone().or_else(|| c.locale.clone()));
+                        r.insert("collctype", c.lc_ctype.clone().or_else(|| c.locale.clone()));
+                        r.insert("colllocale", None);
+                    }
+                    _ => {
+                        r.insert("collcollate", c.lc_collate.clone());
+                        r.insert("collctype", c.lc_ctype.clone());
+                        r.insert("colllocale", c.locale.clone());
+                    }
+                }
+                r.insert("collversion", self.collation_version(c));
                 r.insert("colliculocale", c.locale.clone().filter(|_| provider == "i"));
                 r.insert("collicurules", c.rules.clone());
                 r
@@ -2563,15 +2852,15 @@ impl<'a> File<'a> {
                 ("pronamespace", self.namespace(schema).to_string()),
                 ("proowner", "10".into()),
                 ("prolang", "14".into()),
-                ("procost", "100".into()),
-                ("prorows", "0".into()),
+                ("procost", f.cost.to_string()),
+                ("prorows", f.rows.to_string()),
                 ("provariadic", "0".into()),
-                ("prosupport", "0".into()),
-                ("prokind", "f".into()),
-                ("prosecdef", "f".into()),
-                ("proleakproof", "f".into()),
+                ("prosupport", f.support.to_string()),
+                ("prokind", f.kind.to_string()),
+                ("prosecdef", t(f.definer)),
+                ("proleakproof", t(f.leakproof)),
                 ("proisstrict", t(f.strict)),
-                ("proretset", "f".into()),
+                ("proretset", t(f.retset)),
                 ("provolatile", f.volatility.to_string()),
                 ("proparallel", f.parallel.to_string()),
                 ("pronargs", f.args.len().to_string()),
@@ -2580,9 +2869,38 @@ impl<'a> File<'a> {
                 ("proargtypes", args.join(" ")),
                 ("prosrc", f.source.clone()),
             ];
+            // Each parameter in the order written, its mode and its name, where any is other than
+            // IN: the IN and INOUT ones from the inputs, the OUT ones from the outputs.
+            let (mut inputs, mut outputs) = (f.args.iter().zip(&f.arg_names), f.outputs.iter());
+            let mut all = Vec::with_capacity(f.modes.len());
+            for &m in &f.modes {
+                let (t, n) = match m {
+                    'o' | 't' => outputs.next().map(|(n, t)| (*t, n.clone())),
+                    'b' => {
+                        outputs.next();
+                        inputs.next().map(|(t, n)| (*t, n.clone()))
+                    }
+                    _ => inputs.next().map(|(t, n)| (*t, n.clone())),
+                }
+                .unwrap_or((f.returns, None));
+                all.push((m, t, n));
+            }
+            if all.iter().any(|(m, _, _)| *m != 'i') {
+                let types: Vec<String> =
+                    all.iter().map(|(_, t, _)| self.facts(*t, None).oid.to_string()).collect();
+                let modes: Vec<String> = all.iter().map(|(m, _, _)| m.to_string()).collect();
+                fields.push(("proallargtypes", format!("{{{}}}", types.join(","))));
+                fields.push(("proargmodes", format!("{{{}}}", modes.join(","))));
+            }
+            // Each setting its SET clauses hold through a call, as `name=value`.
+            if !f.config.is_empty() {
+                let set: Vec<String> = f.config.iter().map(|(n, v)| format!("{n}={v}")).collect();
+                fields.push(("proconfig", text_array(&set)));
+            }
             // Every parameter's name where any has one, an empty one for each that has none.
-            if f.arg_names.iter().any(Option::is_some) {
-                let names: Vec<String> = f.arg_names.iter().map(|n| n.clone().unwrap_or_default()).collect();
+            if all.iter().any(|(_, _, n)| n.is_some()) {
+                let names: Vec<String> =
+                    all.iter().map(|(_, _, n)| n.clone().unwrap_or_default()).collect();
                 fields.push(("proargnames", text_array(&names)));
             }
             // The DEFAULTs and a body in SQL's own words are parse trees, each named by its object.
@@ -2750,6 +3068,7 @@ impl<'a> File<'a> {
         self.catalog
             .views
             .iter()
+            .chain(self.catalog.materialized.iter().map(|m| &m.view))
             .map(|v| {
                 let n = full(&v.name);
                 row(&[
@@ -2832,7 +3151,12 @@ pub(crate) fn attcollation_of(catalog: &Catalog, relid: u32, attno: i32) -> Resu
     let at = (attno - 1) as usize;
     if let Some(Object::Class(n)) = catalog.oids.object(relid) {
         if let Some(t) = catalog.tables.iter().find(|t| full(&t.name) == *n) {
-            return Ok(t.columns.get(at).map_or(0, |c| f.column_collation(c)));
+            // A dropped place keeps the collation its column had.
+            if let Some(d) = t.dropped.iter().find(|d| i32::from(d.number) == attno) {
+                return Ok(d.collation);
+            }
+            let held = i16::try_from(attno).ok().and_then(|a| t.numbered(a));
+            return Ok(held.map_or(0, |c| f.column_collation(&t.columns[c])));
         }
         for ty in &catalog.types {
             if let crate::catalog::TypeKind::Composite { fields } = &ty.kind {
@@ -2868,9 +3192,9 @@ fn unread_view(v: &crate::catalog::View, e: Error) -> Error {
 }
 
 /// The refusal of a catalog's rows where deparse does not read an object they are made from, by the
-/// object's name and why.
+/// object's name and why, its stored expression as written.
 fn unread(what: &str, e: Error) -> Error {
-    Error::new(format!("the {what} is not read: {}", e.0))
+    Error::new(format!("the {what} is not read: {}", crate::pinned::as_written(&e.0)))
 }
 
 /// What a range's row of pg_range says of it.
@@ -2991,12 +3315,101 @@ pub(crate) fn relation_in_view(catalog: &Catalog, table: &str) -> Result<Relatio
             .collect(),
         refused: vec![None; fields.len()],
         rows,
+        unread: Vec::new(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table holding a dropped place at 1 (a `text COLLATE "C"`), its keys, INCLUDE, predicate,
+    /// CHECK, DEFAULT, generation, foreign keys each way and view: every number the catalog gives
+    /// is 18.6's after the same DDL and `DROP COLUMN gone` (a comment's, fixed as the DDL is read,
+    /// held where the statement drops it).
+    #[test]
+    fn every_number_past_a_dropped_place_is_postgresql_s() {
+        let mut catalog = Catalog::parse(
+            "CREATE SCHEMA s;
+             CREATE TABLE s.p (id integer PRIMARY KEY, x text, y integer UNIQUE);
+             CREATE TABLE s.t (id integer PRIMARY KEY, a integer NOT NULL DEFAULT 5, b text,
+               c integer GENERATED ALWAYS AS (a * 2) STORED, r integer REFERENCES s.p (y),
+               CHECK (a > 0));
+             CREATE INDEX t_b ON s.t (b) INCLUDE (a) WHERE a > 1;
+             CREATE TABLE s.q (k integer PRIMARY KEY, tid integer REFERENCES s.t (id));
+             COMMENT ON COLUMN s.t.b IS 'bee';
+             CREATE VIEW s.v AS SELECT a, b FROM s.t;",
+        )
+        .unwrap();
+        let t = catalog.tables.iter_mut().find(|t| t.name == "s.t").unwrap();
+        t.dropped = vec![crate::catalog::Dropped::new(1, -1, false, 'i', 'x', "", 950, -1, 0)];
+        let rel = catalog
+            .oids
+            .of(&Object::Class("s.t".into()))
+            .unwrap()
+            .to_string();
+        let f = File::of(&catalog);
+        let get = |r: &Row, k: &str| r.get(k).cloned().flatten().unwrap_or_default();
+        let of = |table: &str, key: &str, keys: &[&str]| -> Vec<String> {
+            let mut got: Vec<String> = f
+                .rows(table)
+                .unwrap()
+                .iter()
+                .filter(|r| get(r, key) == rel)
+                .map(|r| keys.iter().map(|k| get(r, k)).collect::<Vec<_>>().join("|"))
+                .collect();
+            got.sort();
+            got
+        };
+        let attributes = [
+            "attnum", "attname", "attisdropped", "atttypid", "attlen", "attbyval", "attalign",
+            "attstorage", "attcollation", "atttypmod", "attndims", "attnotnull", "atthasdef",
+        ];
+        let mut rows: Vec<String> = of("pg_attribute", "attrelid", &attributes)
+            .into_iter()
+            .filter(|r| !r.starts_with('-'))
+            .collect();
+        rows.sort_by_key(|r| r.split('|').next().unwrap().parse::<i32>().unwrap());
+        assert_eq!(
+            rows,
+            [
+                "1|........pg.dropped.1........|t|0|-1|f|i|x|950|-1|0|f|f",
+                "2|id|f|23|4|t|i|p|0|-1|0|t|f",
+                "3|a|f|23|4|t|i|p|0|-1|0|t|t",
+                "4|b|f|25|-1|f|i|x|100|-1|0|f|f",
+                "5|c|f|23|4|t|i|p|0|-1|0|f|t",
+                "6|r|f|23|4|t|i|p|0|-1|0|f|f",
+            ]
+        );
+        assert_eq!(of("pg_class", "oid", &["relnatts"]), ["6"]);
+        assert_eq!(of("pg_index", "indrelid", &["indkey"]), ["2", "4 3"]);
+        assert_eq!(of("pg_attrdef", "adrelid", &["adnum"]), ["3", "5"]);
+        assert_eq!(
+            of("pg_constraint", "conrelid", &["conname", "conkey", "confkey"]),
+            ["t_a_check|{3}|", "t_a_not_null|{3}|", "t_id_not_null|{2}|", "t_pkey|{2}|", "t_r_fkey|{6}|{3}"]
+        );
+        let q = catalog.oids.of(&Object::Class("s.q".into())).unwrap().to_string();
+        let fk: Vec<String> = f
+            .rows("pg_constraint")
+            .unwrap()
+            .iter()
+            .filter(|r| get(r, "conrelid") == q && get(r, "contype") == "f")
+            .map(|r| get(r, "confkey"))
+            .collect();
+        assert_eq!(fk, ["{2}"]);
+        let mut subids: Vec<String> = f
+            .rows("pg_depend")
+            .unwrap()
+            .iter()
+            .filter(|r| get(r, "refobjid") == rel && get(r, "refobjsubid") != "0")
+            .map(|r| format!("{}{}", get(r, "refobjsubid"), get(r, "deptype")))
+            .collect();
+        subids.sort();
+        assert_eq!(
+            subids,
+            ["2a", "2a", "2n", "3a", "3a", "3a", "3a", "3a", "3n", "3n", "3n", "4a", "4n", "5i", "6a"]
+        );
+    }
 
     #[test]
     fn the_carried_catalog_reads_back_each_release() {

@@ -28,9 +28,9 @@ fn made(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// A copy of a file `made` names, where a test may write.
-fn copied(name: &str) -> PathBuf {
-    let path = tmp(&format!("formats-{name}"));
+/// A copy of a file `made` names, where a test may write: each test's at a path of its own, `by`.
+fn copied(name: &str, by: &str) -> PathBuf {
+    let path = tmp(&format!("formats-{by}-{name}"));
     std::fs::copy(made(name), &path).unwrap();
     path
 }
@@ -38,7 +38,7 @@ fn copied(name: &str) -> PathBuf {
 #[test]
 fn a_snail_0_1_x_made_is_refused_by_name_as_it_is_opened_and_left_as_it_was() {
     for (name, version, format) in MADE {
-        let path = copied(name);
+        let path = copied(name, "opened");
         let before = std::fs::read(&path).unwrap();
         assert_eq!(before[8..12], format.to_le_bytes(), "{version}");
         let says = format!("the snail is of format {format}, {WAY}");
@@ -77,7 +77,7 @@ fn a_snail_0_1_x_made_is_refused_by_name_as_it_is_opened_and_left_as_it_was() {
 #[test]
 fn the_command_refuses_a_snail_0_1_x_made_by_name() {
     for (name, version, format) in MADE {
-        let path = copied(name);
+        let path = copied(name, "command");
         let dir = tmp(&format!("formats-{version}-out"));
         let says = format!("the snail is of format {format}, {WAY}\n");
         for args in [

@@ -1495,6 +1495,23 @@ impl ForeignKey {
     }
 }
 
+/// A foreign key whose parent lies in another snail: made in a round holding both, checked only
+/// in such a round, a write to its table refused by name where its snail is read alone. It checks
+/// its rows and acts on none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Crossing {
+    pub name: String,
+    /// The table's referencing columns, in the order written.
+    pub columns: Vec<usize>,
+    /// The parent, by its schema and name as written.
+    pub parent: String,
+    /// The parent's columns as written; none for its primary key's.
+    pub parent_columns: Option<Vec<String>>,
+    /// MATCH FULL, as `ForeignKey::full`.
+    pub full: bool,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Table {
@@ -1507,6 +1524,8 @@ pub struct Table {
     pub release: u8,
     /// Its foreign keys, each referencing a table of the file.
     pub foreign_keys: Vec<ForeignKey>,
+    /// Its foreign keys whose parents lie in other snails.
+    pub crossing: Vec<Crossing>,
     /// The lc_monetary its money reads and prints under: the file's.
     pub monetary: crate::monetary::Monetary,
     /// Its BRIN indexes, which no order stands for.
@@ -1517,12 +1536,152 @@ pub struct Table {
     pub element_keys: Vec<ElementKey>,
     /// Whose element strand it is, where it is one: the table an index names.
     pub elements_of: Option<String>,
+    /// The places its DDL dropped a column from, by their numbers, rising: no column takes one
+    /// again, and each column past one is numbered past it.
+    pub dropped: Vec<Dropped>,
+    /// The names its NOT NULL constraints were made with, by their columns' names: each keeps its
+    /// name through a RENAME of its table or its column.
+    pub not_null_names: Vec<(String, String)>,
+    /// What ALTER TABLE set of it that no row reads, as pg_class and pg_attribute keep it.
+    pub settings: Settings,
+}
+
+/// What ALTER TABLE sets of a table that no row reads: its storage parameters and row security, as
+/// pg_class keeps them, and each column's statistics target, storage and compression, as
+/// pg_attribute keeps them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// Its storage parameters, in the order they were set, as reloptions holds them.
+    pub options: Vec<(String, String)>,
+    pub row_security: bool,
+    pub force_row_security: bool,
+    /// Each column's, by its number.
+    pub columns: Vec<ColumnSettings>,
+}
+
+/// What ALTER TABLE set of a column: each none where it stands as its type gives it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnSettings {
+    pub number: i16,
+    pub statistics: Option<i16>,
+    pub storage: Option<char>,
+    pub compression: Option<char>,
+}
+
+impl Settings {
+    /// What is set of the column numbered `n`.
+    pub fn column(&self, n: i16) -> Option<&ColumnSettings> {
+        self.columns.iter().find(|c| c.number == n)
+    }
+
+    /// What is set of the column numbered `n`, made where nothing was.
+    pub fn column_mut(&mut self, n: i16) -> &mut ColumnSettings {
+        if let Some(at) = self.columns.iter().position(|c| c.number == n) {
+            return &mut self.columns[at];
+        }
+        self.columns.push(ColumnSettings {
+            number: n,
+            ..ColumnSettings::default()
+        });
+        self.columns.last_mut().unwrap()
+    }
+}
+
+/// A place a table's column was dropped from: its number, and what pg_attribute keeps of the
+/// column's type there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Dropped {
+    pub number: i16,
+    pub len: i16,
+    pub byval: bool,
+    pub align: char,
+    pub storage: char,
+    pub compression: String,
+    pub collation: u32,
+    pub typmod: i32,
+    pub ndims: i16,
+}
+
+/// The number the catalog gives the column at place `c` among those a table holds, past its
+/// dropped places (rising by number): one past the numbers before it.
+pub fn number_past(dropped: &[Dropped], c: usize) -> i16 {
+    let mut n = c as i16 + 1;
+    for d in dropped {
+        if d.number <= n {
+            n += 1;
+        }
+    }
+    n
+}
+
+impl Dropped {
+    /// A place at a number, with the facts pg_attribute keeps there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        number: i16,
+        len: i16,
+        byval: bool,
+        align: char,
+        storage: char,
+        compression: &str,
+        collation: u32,
+        typmod: i32,
+        ndims: i16,
+    ) -> Dropped {
+        Dropped {
+            number,
+            len,
+            byval,
+            align,
+            storage,
+            compression: compression.to_string(),
+            collation,
+            typmod,
+            ndims,
+        }
+    }
 }
 
 impl Table {
     /// Whether it is a table a DDL names, rather than an index's element strand.
     pub fn declared(&self) -> bool {
         self.elements_of.is_none()
+    }
+
+    /// The number the catalog gives the column at place `c` among those it holds: one past the
+    /// numbers before it, a dropped place's among them.
+    pub fn number(&self, c: usize) -> i16 {
+        number_past(&self.dropped, c)
+    }
+
+    /// The name of the NOT NULL constraint of the column at place `c`: the one it was made with, or
+    /// where none is kept, the one its table and column give it.
+    pub fn not_null_name(&self, c: usize) -> String {
+        let column = &self.columns[c].name;
+        match self.not_null_names.iter().find(|(x, _)| x == column) {
+            Some((_, name)) => name.clone(),
+            None => {
+                let name = crate::oids::full(&self.name);
+                format!("{}_{column}_not_null", crate::oids::parts(&name).1)
+            }
+        }
+    }
+
+    /// The place among the columns it holds of the column the catalog numbers `n`: none where `n`
+    /// is a dropped place's, or past every column.
+    pub fn numbered(&self, n: i16) -> Option<usize> {
+        if n < 1 || self.dropped.iter().any(|d| d.number == n) {
+            return None;
+        }
+        let before = self.dropped.iter().filter(|d| d.number < n).count();
+        let c = n as usize - 1 - before;
+        (c < self.own_columns().len()).then_some(c)
+    }
+
+    /// How many numbers the catalog gives its columns: those it holds and its dropped places.
+    pub fn natts(&self) -> usize {
+        self.own_columns().len() + self.dropped.len()
     }
 
     /// The columns its DDL declares: every one but the number a table with no column of a B-tree
@@ -1554,7 +1713,7 @@ impl Table {
     }
 
     /// Whether another reading of the table holds the same columns and orders: a row written for one
-    /// is written the same for the other.
+    /// is written the same for the other, each column under its number.
     pub(crate) fn same_shape(&self, other: &Table) -> bool {
         self.columns.len() == other.columns.len()
             && self
@@ -1562,6 +1721,7 @@ impl Table {
                 .iter()
                 .zip(&other.columns)
                 .all(|(a, b)| a.name == b.name && a.ty == b.ty && a.not_null == b.not_null)
+            && self.dropped.iter().map(|d| d.number).eq(other.dropped.iter().map(|d| d.number))
             && self.brins == other.brins
             && self.orders.len() == other.orders.len()
             && self.orders.iter().zip(&other.orders).all(|(a, b)| {
@@ -1838,6 +1998,9 @@ pub struct Domain {
     /// The name its NOT NULL is given, where it is given one.
     pub not_null_name: Option<String>,
     pub checks: Vec<DomainCheck>,
+    /// The search path its DEFAULT was set under, as written; none for the default. pg_type's
+    /// typdefault is its DEFAULT as printed under it.
+    pub default_path: Option<String>,
 }
 
 /// The type a sequence counts in.
@@ -1896,6 +2059,8 @@ pub struct Sequence {
     pub is_called: bool,
     /// The identity column it hands values out to.
     pub identity: bool,
+    /// Made or set UNLOGGED, alone or with the table that owns it.
+    pub unlogged: bool,
 }
 
 /// A collation the DDL declares.
@@ -2052,11 +2217,20 @@ pub fn bytes_casing(name: &str, declared: &[Collation]) -> Option<Casing> {
         "pg_c_utf8" => Some(Casing::Simple),
         "pg_unicode_fast" => Some(Casing::Full),
         "C.utf8" | "default" => Some(Casing::Libc),
-        _ => declared
-            .iter()
-            .find(|c| c.name == name)
-            .and_then(|c| c.bytes_casing(declared)),
+        _ => declared_collation(name, declared).and_then(|c| c.bytes_casing(declared)),
     }
+}
+
+/// The collation of `declared` a name a statement writes finds, as the search path finds it.
+fn declared_collation<'d>(name: &str, declared: &'d [Collation]) -> Option<&'d Collation> {
+    let key = crate::path::found(
+        name,
+        |_| true,
+        |k| declared.iter().any(|c| c.name == k),
+        |_| false,
+    )?
+    .own()?;
+    declared.iter().find(|c| c.name == key)
 }
 
 /// The library collation the name names, where it orders text otherwise than by its bytes: one
@@ -2065,7 +2239,7 @@ pub fn bytes_casing(name: &str, declared: &[Collation]) -> Option<Casing> {
 /// only one the machine's libraries hold; without it, any other name, which it cannot look up.
 pub fn library_spec(name: &str, declared: &[Collation]) -> Option<crate::collations::Spec> {
     use crate::collations::Spec;
-    if let Some(c) = declared.iter().find(|c| c.name == name) {
+    if let Some(c) = declared_collation(name, declared) {
         return c.spec(declared);
     }
     let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
@@ -2102,6 +2276,20 @@ pub struct View {
     pub query: String,
     /// Its WITH CHECK OPTION, as PostgreSQL's reloptions write it: `cascaded` or `local`.
     pub check_option: Option<&'static str>,
+    /// Its options as reloptions holds them, in order, its CHECK OPTION among them.
+    pub options: Vec<(String, String)>,
+    /// Why it is not read where its snail is read alone: it names what another snail holds, and
+    /// is read only in a round holding that snail too.
+    pub elsewhere: Option<String>,
+}
+
+/// A materialized view: its definition, kept as a view's is, over the table that holds its rows,
+/// and whether those rows are made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Materialized {
+    pub view: View,
+    pub populated: bool,
 }
 
 /// How a function's body is written: a string after AS, which pg_proc's prosrc holds, or in SQL's
@@ -2114,23 +2302,35 @@ pub enum BodyForm {
     Atomic,
 }
 
-/// A function written in SQL whose body is one expression over its arguments.
+/// A function written in SQL whose body is one statement or expression over its arguments.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Function {
     pub name: String,
+    /// Its input parameters' types: IN and INOUT, those a call gives.
     pub args: Vec<ColumnType>,
-    /// Each parameter's name as its DDL gives it, folded as an identifier is; none where it has
-    /// none.
+    /// Each input parameter's name as its DDL gives it, folded as an identifier is; none where it
+    /// has none.
     pub arg_names: Vec<Option<String>>,
+    /// Its output parameters, OUT, INOUT and RETURNS TABLE's columns, each its name and type, in
+    /// their order.
+    pub outputs: Vec<(Option<String>, ColumnType)>,
+    /// Each parameter's mode in the order written, as pg_proc's proargmodes says it: i, o, b, or t
+    /// for a column of RETURNS TABLE.
+    pub modes: Vec<char>,
+    /// Whether it returns a set (SETOF or TABLE), `returns` the type of each of its rows.
+    pub retset: bool,
     /// The DEFAULTs of its last parameters, as written, in their order.
     pub defaults: Vec<Expr>,
     pub body: Expr,
     /// How its body is written.
     pub form: BodyForm,
-    /// Its body's one statement as written: the string after AS, `SELECT` and the expression after
-    /// RETURN, or the statement inside BEGIN ATOMIC.
+    /// Its body's last statement as written: the string after AS, `SELECT` and the expression after
+    /// RETURN, or the statement inside BEGIN ATOMIC; of one statement the string after AS whole.
     pub statement: String,
+    /// The statements before its body's last, each as written, which a call runs in turn before
+    /// it; none for a body of one.
+    pub before: Vec<String>,
     /// What it returns, as RETURNS declares it.
     pub returns: ColumnType,
     /// How its answer may change, as pg_proc's provolatile says it: i, s or v.
@@ -2139,8 +2339,28 @@ pub struct Function {
     pub strict: bool,
     /// Whether it may run in a parallel worker, as pg_proc's proparallel says it: s, r or u.
     pub parallel: char,
+    /// What it is, as pg_proc's prokind says it: f a function, p a procedure, which CALL alone
+    /// calls, w a window function.
+    pub kind: char,
+    /// What a call is estimated to cost, as pg_proc's procost holds it.
+    pub cost: f32,
+    /// The rows a set it returns is estimated at, as pg_proc's prorows holds it: 0 for no set.
+    pub rows: f32,
+    /// Whether it runs with its owner's rights (SECURITY DEFINER): recorded alone, since a snail
+    /// has no roles and every call runs with the same rights.
+    pub definer: bool,
+    /// Whether it reveals nothing of its arguments but through its result (LEAKPROOF).
+    pub leakproof: bool,
+    /// The settings its SET clauses hold through each call, each its name as pg_proc's proconfig
+    /// writes it and its value.
+    pub config: Vec<(String, String)>,
+    /// Its planner support function, by its OID in the release's catalog: 0 for none.
+    pub support: u32,
     /// The string after AS, which pg_proc's prosrc holds; empty for a body in SQL's own words.
     pub source: String,
+    /// Why it is not called where its snail is read alone: its body names what another snail
+    /// holds, and is read only in a round holding that snail too.
+    pub elsewhere: Option<String>,
 }
 
 impl Function {
@@ -2164,6 +2384,8 @@ pub struct Catalog {
     pub collations: Vec<Collation>,
     /// The views the DDL creates, each read as a step of the question that names it.
     pub views: Vec<View>,
+    /// The materialized views the DDL creates, each a table of `tables` by its name.
+    pub materialized: Vec<Materialized>,
     /// The PostgreSQL release the file's OIDs came from, whose catalog names its reg* values.
     pub release: u8,
     /// The lc_monetary the file's money was written under, which every money value a statement
@@ -2175,6 +2397,14 @@ pub struct Catalog {
     pub collation: String,
     /// The OIDs its DDL handed its objects, from 16384 on, in the order of its statements.
     pub oids: std::sync::Arc<crate::oids::Oids>,
+    /// The keys of its tables made or set UNLOGGED, their indexes UNLOGGED with them.
+    pub unlogged: Vec<String>,
+    /// The schemas of the snails opened beside it in a round across several, each of which stands
+    /// as its own does; none for a snail read alone.
+    pub beside: Vec<String>,
+    /// Each added column's missing value, as the file's root keeps it: its table, its column's
+    /// number and its bytes.
+    pub missing: Vec<(String, u32, Vec<u8>)>,
 }
 
 /// A DDL read a statement at a time: the catalog of the statements taken, and each statement taken
@@ -2246,6 +2476,7 @@ impl Sequence {
             last_value: 1,
             is_called: false,
             identity: false,
+            unlogged: false,
         };
         s.set(options, true)?;
         Ok(s)
@@ -2401,12 +2632,19 @@ impl Sequence {
     }
 }
 
-/// Whether a column's qualifier `q` finds the table `table` as PostgreSQL's parser looks a
-/// qualifier up: by its schema and name, or by its name alone where the search path, `public`,
-/// holds the table.
+/// Whether a column's qualifier `q` finds the table the catalog keys `table` as PostgreSQL's parser
+/// looks a qualifier up: by its schema and name, or by its name alone where the search path finds
+/// the table by it, among the held file's relations (`public` alone where none is held).
 pub(crate) fn found_by_qualifier(table: &str, q: &str) -> bool {
-    match table.rsplit_once('.') {
-        Some((schema, bare)) => q == table || (schema == "public" && q == bare),
+    match q.split_once('.') {
+        Some((schema, name)) => crate::path::key(schema, name) == table,
+        None if crate::oids::held_each(|_| ()).is_some() => {
+            let stands = |f: &str| {
+                crate::oids::held_oid(&crate::oids::Object::Class(f.to_string()))
+                    .is_ok_and(|o| o.is_some())
+            };
+            crate::path::full_found(q, stands) == Some(crate::oids::full(table))
+        }
         None => q == table,
     }
 }
@@ -2560,9 +2798,12 @@ pub fn held_type(dt: &DataType) -> Result<ColumnType> {
                 }
                 other => match crate::regs::RegKind::of_type_name(other) {
                     Some(kind) => ColumnType::Reg(kind, crate::regs::LATEST),
-                    None => {
-                        return Err(Error::new(format!("the type {} is not held", spelled(dt))))
-                    }
+                    None => match in_pg_catalog(name, args) {
+                        Some(t) => return held_type(&t),
+                        None => {
+                            return Err(Error::new(format!("the type {} is not held", spelled(dt))))
+                        }
+                    },
                 },
             }
         }
@@ -2576,8 +2817,14 @@ pub fn held_type(dt: &DataType) -> Result<ColumnType> {
                     })?;
                     ColumnType::Bpchar(Some(type_length(length, "char", MAX_LENGTH)?))
                 }
-                _ => return Err(Error::new(format!("the type {} is not held", spelled(dt)))),
+                _ => match in_pg_catalog(name, args) {
+                    Some(t) => return held_type(&t),
+                    None => return Err(Error::new(format!("the type {} is not held", spelled(dt)))),
+                },
             }
+        }
+        DataType::Custom(name, args) if in_pg_catalog(name, args).is_some() => {
+            return held_type(&in_pg_catalog(name, args).unwrap());
         }
         DataType::Numeric(info) | DataType::Decimal(info) => {
             let (p, s) = match info {
@@ -2610,6 +2857,28 @@ pub fn held_type(dt: &DataType) -> Result<ColumnType> {
             )))
         }
     })
+}
+
+/// A type named in pg_catalog, as its built-in name alone reads it: none where the name is in no
+/// schema or another, or the name alone reads as no type of PostgreSQL's grammar's own.
+pub(crate) fn in_pg_catalog(name: &sqlparser::ast::ObjectName, args: &[String]) -> Option<DataType> {
+    let [schema, bare] = name.0.as_slice() else {
+        return None;
+    };
+    let (Some(schema), Some(bare)) = (schema.as_ident(), bare.as_ident()) else {
+        return None;
+    };
+    if ident(schema) != "pg_catalog" || bare.quote_style.is_some() {
+        return None;
+    }
+    let written = match args {
+        [] => bare.value.clone(),
+        args => format!("{}({})", bare.value, args.join(", ")),
+    };
+    match crate::ddl::parse_type(&written).ok()? {
+        DataType::Custom(..) => None,
+        t => Some(t),
+    }
 }
 
 /// The most characters a string type's modifier names, and a bit string's eighth of its bits:
@@ -2766,6 +3035,19 @@ pub(crate) const TEXT_OPCLASSES: [&str; 4] = [
     "varchar_pattern_ops",
 ];
 
+/// The function of the file's a call's name finds along the search path held, by its key; none
+/// where it finds none of them.
+pub(crate) fn function_found<'f>(functions: &'f [Function], written: &str) -> Option<&'f Function> {
+    let key = crate::path::found_call(
+        written,
+        |_| true,
+        |k| functions.iter().any(|g| g.name == k),
+        |_| false,
+    )?
+    .own()?;
+    functions.iter().find(|g| g.name == key)
+}
+
 /// The shape of an expression over one table's columns. `alias` is the name the statement gives the
 /// table; `env` holds the shapes of a function's arguments while its body is read.
 pub fn shape(
@@ -2896,9 +3178,7 @@ pub fn shape(
         } => scaled(expr, inner, table, alias, columns, functions, collations, env),
         Expr::Function(f) => {
             let name = object_name(&f.name);
-            let function = functions
-                .iter()
-                .find(|g| g.name == name)
+            let function = function_found(functions, &name)
                 .ok_or_else(|| Error::new(format!("{name} is no function the DDL declares")))?;
             let args = match &f.args {
                 FunctionArguments::List(list) => &list.args,
@@ -3071,6 +3351,8 @@ impl Catalog {
     /// time the clock gives (`now`, `today`), in a CHECK, a DEFAULT, a generated column, a domain,
     /// an index or a view.
     pub fn parse(ddl: &str) -> Result<Catalog> {
+        // A DDL given whole is read from the default search path, its own lines setting another.
+        let _path = crate::path::held(None);
         let ddl = crate::deparse::fold::folded(ddl, 0, 0, &|_| Ok(()))?;
         let ddl = ddl.as_ref();
         let reading = crate::ddl::read_ddl(ddl, true)?;
@@ -3162,17 +3444,117 @@ impl Catalog {
         crate::ddl::function_statements(&self.ddl)
     }
 
-    pub fn table(&self, name: &str) -> Option<&Table> {
-        self.tables.iter().find(|t| t.name == name)
+    /// A table by the key the catalog holds it by.
+    pub fn table(&self, key: &str) -> Option<&Table> {
+        self.tables.iter().find(|t| t.name == key)
     }
 
-    /// A view by its name, or the last part of it.
-    pub fn view(&self, name: &str) -> Option<&View> {
-        self.views.iter().find(|v| v.name == name).or_else(|| {
-            self.views
-                .iter()
-                .find(|v| v.name.rsplit('.').next() == Some(name))
-        })
+    /// The materialized view a table of the catalog is, by its key; none for any other table.
+    pub fn materialized(&self, key: &str) -> Option<&Materialized> {
+        self.materialized.iter().find(|m| m.view.name == key)
+    }
+
+    /// A view by the key the catalog holds it by.
+    pub fn view_keyed(&self, key: &str) -> Option<&View> {
+        self.views.iter().find(|v| v.name == key)
+    }
+
+    /// The relation a name a statement writes finds, as the search path finds it: a table, a view
+    /// or a sequence of the file by its key, or one of pg_catalog's by its name.
+    pub(crate) fn relation_found(&self, written: &str) -> Option<crate::path::Found> {
+        crate::path::found(
+            written,
+            |s| self.schema_stands(s),
+            |k| {
+                self.tables.iter().any(|t| t.name == k && t.declared())
+                    || self.views.iter().any(|v| v.name == k)
+                    || self.sequences.iter().any(|s| s.name == k)
+            },
+            |n| crate::pgcatalog::table_named(n).is_some(),
+        )
+    }
+
+    /// The key of the file's relation a name a statement writes finds.
+    pub(crate) fn relation_key(&self, written: &str) -> Option<String> {
+        self.relation_found(written)?.own()
+    }
+
+    /// The table a name a statement writes finds, as the search path finds it.
+    pub fn table_named(&self, written: &str) -> Option<&Table> {
+        self.table(&self.relation_key(written)?)
+    }
+
+    /// The place among `tables` of the table a name a statement writes finds.
+    pub(crate) fn table_place(&self, written: &str) -> Option<usize> {
+        let key = self.relation_key(written)?;
+        self.tables.iter().position(|t| t.name == key)
+    }
+
+    /// The view a name a statement writes finds, as the search path finds it.
+    pub fn view(&self, written: &str) -> Option<&View> {
+        self.view_keyed(&self.relation_key(written)?)
+    }
+
+    /// The sequence a name a statement writes finds, as the search path finds it.
+    pub fn sequence_named(&self, written: &str) -> Option<&Sequence> {
+        self.sequence(&self.relation_key(written)?)
+    }
+
+    /// Whether a schema stands for a name to be found in: one of the release's carried catalog; the
+    /// snail's own, `public` where its DDL names no other; or the schema of a snail opened beside
+    /// it.
+    pub(crate) fn schema_stands(&self, schema: &str) -> bool {
+        let made = || {
+            self.oids
+                .of(&crate::oids::Object::Namespace(schema.to_string()))
+                .is_some()
+        };
+        let beside = || self.beside.iter().any(|s| s == schema);
+        match schema {
+            "public" => !self.oids.public_dropped() || made() || beside(),
+            _ => self.holds_schema(schema) || made() || beside(),
+        }
+    }
+
+    /// Whether it holds an object of any kind by the key the catalog holds it by: a table, a view,
+    /// a sequence, a type, a domain, a function or a collation.
+    pub(crate) fn holds_key(&self, key: &str) -> bool {
+        self.tables.iter().any(|t| t.declared() && t.name == key)
+            || self.views.iter().any(|v| v.name == key)
+            || self.sequences.iter().any(|s| s.name == key)
+            || self.types.iter().any(|t| t.name == key)
+            || self.domains.iter().any(|d| d.name == key)
+            || self.functions.iter().any(|f| f.name == key)
+            || self.collations.iter().any(|c| c.name == key)
+    }
+
+    /// The schema the snail is: the one its DDL names, `public` where it names none.
+    pub fn schema(&self) -> String {
+        let named = self
+            .tables
+            .iter()
+            .filter(|t| t.declared())
+            .map(|t| &t.name)
+            .chain(self.sequences.iter().map(|s| &s.name))
+            .chain(self.views.iter().map(|v| &v.name))
+            .chain(self.types.iter().map(|t| &t.name))
+            .chain(self.domains.iter().map(|d| &d.name))
+            .chain(self.functions.iter().map(|f| &f.name))
+            .chain(self.collations.iter().map(|c| &c.name))
+            .map(|n| crate::path::parts(n).0)
+            .find(|s| !s.starts_with("pg_") || crate::path::is_temp(s));
+        let made = || {
+            self.oids.each().find_map(|(_, o)| match o {
+                crate::oids::Object::Namespace(n) if !n.starts_with("pg_") || crate::path::is_temp(n) => {
+                    Some(n.clone())
+                }
+                _ => None,
+            })
+        };
+        named
+            .map(str::to_string)
+            .or_else(made)
+            .unwrap_or_else(|| "public".to_string())
     }
 
     /// Whether a schema of that name is the database's own, or one an object of the file names.
@@ -3314,6 +3696,24 @@ impl Catalog {
 mod tests {
     use super::*;
     use sqlparser::dialect::PostgreSqlDialect;
+
+    /// Each column numbered past the dropped places before it, a place's number no column's, and
+    /// the count every number.
+    #[test]
+    fn a_column_is_numbered_past_the_places_before_it() {
+        let mut c = Catalog::parse("CREATE TABLE t (a integer, b text, c integer);").unwrap();
+        let t = &mut c.tables[0];
+        let place = |n| Dropped::new(n, 4, true, 'i', 'p', "", 0, -1, 0);
+        t.dropped = vec![place(1), place(3), place(4)];
+        assert_eq!((0..3).map(|i| t.number(i)).collect::<Vec<_>>(), [2, 5, 6]);
+        assert_eq!(
+            (0..8).map(|n| t.numbered(n)).collect::<Vec<_>>(),
+            [None, None, Some(0), None, None, Some(1), Some(2), None]
+        );
+        assert_eq!(t.natts(), 6);
+        t.dropped.clear();
+        assert_eq!((t.number(2), t.numbered(3), t.natts()), (3, Some(2), 3));
+    }
     use sqlparser::parser::Parser;
     use sqlparser::tokenizer::Tokenizer;
 
@@ -3355,14 +3755,14 @@ mod tests {
     fn the_functions_come_back_as_they_are_written_in_their_order() {
         let clock = "CREATE FUNCTION s.clock(timestamptz) RETURNS timestamp\n    LANGUAGE sql \
                      IMMUTABLE AS $$ SELECT $1 AT TIME ZONE 'UTC' $$;";
-        let day = "CREATE FUNCTION r.day(timestamptz) RETURNS date LANGUAGE sql IMMUTABLE \
+        let day = "CREATE FUNCTION s.day(timestamptz) RETURNS date LANGUAGE sql IMMUTABLE \
                    AS $$ SELECT ($1 AT TIME ZONE 'UTC')::date $$;";
         let c = Catalog::parse(&format!(
-            "{TABLE}\n{clock}\nCREATE INDEX i ON s.t (at);\nCREATE SCHEMA r;\n{day}\nALTER TABLE s.t CLUSTER ON i;"
+            "{TABLE}\n{clock}\nCREATE INDEX i ON s.t (at);\n{day}\nALTER TABLE s.t CLUSTER ON i;"
         ))
         .unwrap();
         let names: Vec<&str> = c.functions.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["s.clock", "r.day"]);
+        assert_eq!(names, ["s.clock", "s.day"]);
         assert_eq!(c.function_statements().unwrap(), [clock, day]);
     }
 
@@ -3638,7 +4038,7 @@ mod tests {
         assert_eq!(read[4].1, None);
         assert_eq!(
             r.catalog.tables[0]
-                .order("tp")
+                .order("tq")
                 .unwrap()
                 .predicate
                 .as_deref(),
@@ -3652,7 +4052,8 @@ mod tests {
             "{:?}",
             r.statements[6].notices
         );
-        assert!(read[6].1.unwrap().contains("is not read"));
+        // ALTER INDEX … RENAME TO, taken as 18.6 takes it.
+        assert_eq!(read[6], ("s.tp", None));
         // The statements taken are a DDL of their own, which reads as the catalog they made.
         let again = Catalog::parse(&r.catalog.ddl).unwrap();
         assert_eq!(again.facts(), r.catalog.facts());
@@ -3714,13 +4115,20 @@ mod tests {
         .unwrap();
         let checks: Vec<&str> = c.tables[0].checks.iter().map(|k| k.name.as_str()).collect();
         assert_eq!(checks, ["t_a_check", "t_a_check1"]);
-        // A column read under IS NORMALIZED names its check, as 18.6 names it.
+        // A column read under IS NORMALIZED or IS JSON names its check, as 18.6 names it.
         let c = Catalog::parse(
             "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, t text CHECK (t IS NFC NORMALIZED));",
         )
         .unwrap();
         let checks: Vec<&str> = c.tables[0].checks.iter().map(|k| k.name.as_str()).collect();
         assert_eq!(checks, ["t_t_check"]);
+        let c = Catalog::parse(
+            "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, t text CHECK (t IS JSON), \
+             u text CHECK (u IS NOT JSON ARRAY WITH UNIQUE KEYS), v text, CHECK (v IS JSON));",
+        )
+        .unwrap();
+        let checks: Vec<&str> = c.tables[0].checks.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(checks, ["t_t_check", "t_u_check", "t_v_check"]);
     }
 
     #[test]

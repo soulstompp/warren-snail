@@ -146,9 +146,7 @@ pub(super) fn parse_copy(
             }
             let n = parts.join(".");
             let ti = catalog
-                .tables
-                .iter()
-                .position(|t| t.name == n)
+                .table_place(&n)
                 .ok_or_else(|| Error::new(format!("relation \"{n}\" does not exist")))?;
             if matches!(tok(i), Some(Token::LParen)) {
                 i += 1;
@@ -792,7 +790,7 @@ fn csv_rows(data: &str, c: &Copy) -> Result<Vec<Vec<(String, bool)>>> {
                     .map(|&k| format!("\"{by}\".\"{}\"", t.columns[k].name.replace('"', "\"\"")))
                     .collect();
                 (
-                    format!("SELECT {} FROM {}", list.join(", "), t.name),
+                    format!("SELECT {} FROM {}", list.join(", "), crate::path::spelled(&t.name)),
                     cols.iter().map(|&k| t.columns[k].name.clone()).collect(),
                 )
             }
@@ -1104,6 +1102,9 @@ impl Snail {
 
     /// Runs COPY … FROM STDIN with the rows `input` holds, as a client's COPY data hands them.
     pub fn execute_copy(&mut self, sql: &str, input: &[u8]) -> Result<super::Done> {
+        if self.across.is_some() {
+            return self.across_temp(|s| s.execute_copy(sql, input));
+        }
         self.session.copy_input = Some(input.to_vec());
         let done = self.execute(sql);
         self.session.copy_input = None;

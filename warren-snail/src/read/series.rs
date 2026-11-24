@@ -171,7 +171,8 @@ pub(super) fn series(given: Vec<(Value, bool)>, ty: Option<ColumnType>) -> Resul
                 ))),
             };
             let clock = match zone {
-                [Value::Text(name) | Value::Str(_, name)] => Clock::Named(zone_named(name)?),
+                [Value::Text(name)] => Clock::Named(zone_named(name)?),
+                [Value::Str(_, name)] => Clock::Named(zone_named(name)?),
                 _ if super::clock::base(ty) == C::Timestamptz => Clock::Session,
                 _ => Clock::Plain,
             };

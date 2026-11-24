@@ -254,7 +254,7 @@ impl Agg {
                             s.push_str(&d);
                         }
                         s.push_str(&v.text().unwrap_or_default());
-                        Value::Text(s)
+                        Value::Text(s.into())
                     }
                 });
                 return Ok(());

@@ -430,7 +430,7 @@ pub fn value_of(d: &Datum, ty: ColumnType) -> Value {
         (Datum::Text(s), ColumnType::Textual(_) | ColumnType::Internal(_)) => {
             Value::Typed(ty, s.clone())
         }
-        (Datum::Text(s), _) => Value::Text(s.clone()),
+        (Datum::Text(s), _) => Value::Text(s.as_str().into()),
         (Datum::Bytes(k), ty) if ty.is_bits() => Value::Bits(ty, k.clone()),
         (Datum::Bytes(b), ColumnType::Geometric(k)) => {
             crate::geo::geo_of_bytes(k, b).map_or(Value::Null, Value::Geometric)
@@ -457,7 +457,7 @@ pub fn assign_value(v: Value, to: ColumnType, what: &str) -> Result<Datum> {
             Datum::Text(v.text().unwrap_or_default()),
             ColumnType::NumericText(None),
         ),
-        Value::Text(s) => (Datum::Text(s), ColumnType::Text(None)),
+        Value::Text(s) => (Datum::Text(s.to_string()), ColumnType::Text(None)),
         Value::Bytes(b) => (Datum::Bytes(b), ColumnType::Bytes),
         Value::Bool(b) => (Datum::Int(b as i64), ColumnType::Boolean),
         Value::Uuid(k) => (Datum::Wide(k), ColumnType::Uuid),
@@ -485,6 +485,25 @@ pub fn assign_value(v: Value, to: ColumnType, what: &str) -> Result<Datum> {
         ),
     };
     assign(d, from, to, what)
+}
+
+/// A row's value of a column whose type an ALTER TABLE changes, the row as its table `x` stood:
+/// its USING read on the row, or the column's own value at place `from`, assigned to the column
+/// `to` as it is now.
+pub fn retyped(
+    x: &Table,
+    row: &Row,
+    from: usize,
+    using: Option<&sqlparser::ast::Expr>,
+    to: &crate::catalog::Column,
+) -> Result<Datum> {
+    match using {
+        Some(e) => {
+            let v = eval_on(e, &names(x), &values(x, row), x.release, &Casings::of_table(x, &[]))?;
+            assign_value(v, to.ty, &to.name)
+        }
+        None => assign(row[from].clone(), x.columns[from].ty, to.ty, &to.name),
+    }
 }
 
 fn names(table: &Table) -> Vec<String> {
@@ -560,7 +579,9 @@ pub fn set_to(
 }
 
 /// The value an UPDATE sets column `c` of a row to, as `set_to` reads it, a call of the file's
-/// function whose body reads relations asking `reads`.
+/// function whose body reads relations asking `reads`; each name `beside` gives read as the value
+/// `read` gives it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn set_to_reading(
     table: &Table,
     row: &Row,
@@ -569,18 +590,22 @@ pub(super) fn set_to_reading(
     by: &str,
     types: &super::typed::Types,
     reads: &dyn super::relations::Reads,
+    (beside, read): (&[(String, ColumnType)], &[Value]),
 ) -> Result<Datum> {
     let col = &table.columns[c];
     let columns = table
         .columns
         .iter()
         .map(|c| (Some(by.to_string()), c.name.clone()))
+        .chain(beside.iter().map(|(n, _)| (None, n.clone())))
         .collect();
+    let mut row = values(table, row);
+    row.extend(read.iter().cloned());
     assign_value(
         super::pipeline::eval_typed_reading(
             e,
             columns,
-            &values(table, row),
+            &row,
             table.release,
             &Casings::of_table(table, &[]),
             types,
@@ -591,6 +616,32 @@ pub(super) fn set_to_reading(
     )
 }
 
+/// Whether a condition a write reads on each row it found, as it comes to it, holds of `row`, read
+/// as `set_to_reading` reads an expression on it.
+pub(super) fn holds_reading(
+    table: &Table,
+    row: &Row,
+    e: &sqlparser::ast::Expr,
+    by: &str,
+    reads: &dyn super::relations::Reads,
+) -> Result<bool> {
+    let columns = table
+        .columns
+        .iter()
+        .map(|c| (Some(by.to_string()), c.name.clone()))
+        .collect();
+    let v = super::pipeline::eval_typed_reading(
+        e,
+        columns,
+        &values(table, row),
+        table.release,
+        &Casings::of_table(table, &[]),
+        &set_typed(table, e, by)?,
+        reads,
+    )?;
+    Ok(matches!(v, Value::Bool(true)))
+}
+
 /// The types of an UPDATE's SET expression and each expression in it, before any row is read, as
 /// PostgreSQL's parser types it over the table's columns named as `by` names them.
 pub fn set_typed(
@@ -598,10 +649,21 @@ pub fn set_typed(
     e: &sqlparser::ast::Expr,
     by: &str,
 ) -> Result<super::typed::Types> {
+    set_typed_beside(table, e, by, &[])
+}
+
+/// The same, each name `beside` gives read as a column of its type.
+pub(super) fn set_typed_beside(
+    table: &Table,
+    e: &sqlparser::ast::Expr,
+    by: &str,
+    beside: &[(String, ColumnType)],
+) -> Result<super::typed::Types> {
     let columns: Vec<super::typed::TypedColumn> = table
         .columns
         .iter()
         .map(|c| (Some(by.to_string()), c.name.clone(), Some(c.ty)))
+        .chain(beside.iter().map(|(n, ty)| (None, n.clone(), Some(*ty))))
         .collect();
     super::pipeline::typed_on(e, &columns, table.release)
 }
@@ -624,10 +686,31 @@ pub fn check_option(
     )? {
         Value::Bool(true) => Ok(()),
         _ => Err(Error::new(format!(
-            "new row violates check option for view \"{view}\": Failing row contains {}.",
+            "new row violates check option for view \"{view}\"\nDETAIL:  Failing row contains {}.",
             failing_row(table, row)
         ))),
     }
+}
+
+/// An expression of ON CONFLICT DO UPDATE as written, the table named with its schema reading the
+/// row held, as its own name `by` does.
+pub(super) fn by_its_name(table: &Table, e: &sqlparser::ast::Expr, by: &str) -> sqlparser::ast::Expr {
+    let mut e = super::spelled::expr_written(e);
+    let _ = sqlparser::ast::visit_expressions_mut(&mut e, |x| {
+        if let sqlparser::ast::Expr::CompoundIdentifier(parts) = x {
+            if let [s, t, c] = parts.as_slice() {
+                let named = format!("{}.{}", crate::catalog::ident(s), crate::catalog::ident(t));
+                if crate::path::names_key(&named, &table.name) {
+                    *x = sqlparser::ast::Expr::CompoundIdentifier(vec![
+                        sqlparser::ast::Ident::new(by),
+                        c.clone(),
+                    ]);
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    e
 }
 
 /// An expression of ON CONFLICT DO UPDATE, read on the row the table holds, by the name `by` reads
@@ -639,23 +722,7 @@ pub fn on_conflict(
     e: &sqlparser::ast::Expr,
     by: &str,
 ) -> Result<Value> {
-    // The table named with its schema reads the row held, as its own name does.
-    let mut e = super::spelled::expr_written(e);
-    let _ = sqlparser::ast::visit_expressions_mut(&mut e, |x| {
-        if let sqlparser::ast::Expr::CompoundIdentifier(parts) = x {
-            if let [s, t, c] = parts.as_slice() {
-                let named = format!("{}.{}", crate::catalog::ident(s), crate::catalog::ident(t));
-                if named == table.name {
-                    *x = sqlparser::ast::Expr::CompoundIdentifier(vec![
-                        sqlparser::ast::Ident::new(by),
-                        c.clone(),
-                    ]);
-                }
-            }
-        }
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    let e = &e;
+    let e = &by_its_name(table, e, by);
     let mut columns = Vec::new();
     let mut row = Vec::new();
     for (q, r) in [(by, held), ("excluded", proposed)] {
@@ -737,7 +804,10 @@ pub(super) fn check_reading(
     let full = with_virtual(table, row)?;
     let names = names(table);
     let vals = values(table, &full);
-    for k in table.checks.iter().filter(|k| k.enforced) {
+    // In the order of their names, as 18.6 reads a relation's CHECKs.
+    let mut checks: Vec<_> = table.checks.iter().filter(|k| k.enforced).collect();
+    checks.sort_by(|a, b| a.name.cmp(&b.name));
+    for k in checks {
         match super::pipeline::eval_on_reading(
             &k.expr,
             &names,

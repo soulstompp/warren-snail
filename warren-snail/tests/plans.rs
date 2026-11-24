@@ -162,12 +162,23 @@ fn past_the_room_a_read_in_part_lets_its_maps_go_and_reads_them_again_when_it_re
     );
     assert_eq!(small.directory_pages, small.directory_pages_predicted);
     whole_pages_read(&snail, before, &small);
-    // Given a round's room of nothing, every map a block read in part is read twice.
+    // Given half that room, more of the maps a block read in part are read twice.
+    let mut half = fresh(&path);
+    half.size_rounds(Sizes::of(16 << 10));
+    let (_, r) = half.ask(KEPT, None).unwrap();
+    exact(KEPT, &r);
+    assert_eq!(r.order, whole.order, "{r:?}");
+    assert!(r.entries_may > 0, "{r:?}");
+    assert!(r.directory_pages > small.directory_pages, "{r:?}");
+    // Given a room of nothing, no table is kept to another's keys: the two are met along their
+    // orders, a block of each held, the same answer, `b`'s blocks past `a`'s last key left unread.
     let mut none = fresh(&path);
     none.size_rounds(Sizes::of(0));
-    let (_, r) = none.ask(KEPT, None).unwrap();
-    exact(KEPT, &r);
-    assert!(r.directory_pages >= small.directory_pages, "{r:?}");
+    let (b, r) = none.ask(KEPT, None).unwrap();
+    assert_eq!(b.num_rows(), answer.num_rows());
+    assert_eq!(r.order, whole.order, "{r:?}");
+    assert!(r.column_pages_unread > 0, "{r:?}");
+    assert_eq!(whole.column_pages_unread, 0, "{whole:?}");
 }
 
 #[test]

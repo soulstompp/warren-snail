@@ -34,7 +34,8 @@ struct Proc {
     argnames: Option<Vec<String>>,
     src: String,
     bin: Option<String>,
-    config: bool,
+    /// Each setting its SET clauses hold, as proconfig keeps it: `name=value`.
+    config: Option<Vec<String>>,
     built_in: bool,
 }
 
@@ -81,7 +82,7 @@ fn proc_of(cat: &Cat, oid: u32) -> Option<Proc> {
         argnames: f("proargnames").map(|s| elements(&s)),
         src: f("prosrc").unwrap_or_default(),
         bin: f("probin"),
-        config: f("proconfig").is_some(),
+        config: f("proconfig").map(|s| elements(&s)),
         built_in,
     })
 }
@@ -162,20 +163,34 @@ fn arguments(cat: &Cat, p: &Proc, table: bool, defaults: bool) -> Result<(String
     Ok((out, printed))
 }
 
-/// print_function_arguments of a function of the file's: each parameter, its name where it has
-/// one, and the DEFAULTs of the last ones, printed from their trees.
+/// print_function_arguments of a function of the file's: each parameter, its mode and its name
+/// where it has them, and the DEFAULTs of the last inputs, printed from their trees.
 fn own_arguments(cat: &Cat, p: &Proc) -> Result<(String, usize)> {
     let texts = own_defaults(cat, p)?;
     let lack = p.argtypes.len().saturating_sub(texts.len());
-    let mut out = Vec::with_capacity(p.argtypes.len());
-    for (i, &t) in p.argtypes.iter().enumerate() {
-        let mut s = String::new();
+    let types = p.allargtypes.clone().unwrap_or_else(|| p.argtypes.clone());
+    let mut out = Vec::with_capacity(types.len());
+    let mut input = 0;
+    for (i, &t) in types.iter().enumerate() {
+        let mode = p.argmodes.as_ref().and_then(|m| m.get(i).copied()).unwrap_or('i');
+        let mut s = match mode {
+            't' => continue,
+            'i' if p.kind == 'p' => "IN ",
+            'b' => "INOUT ",
+            'o' => "OUT ",
+            'v' => "VARIADIC ",
+            _ => "",
+        }
+        .to_string();
         if let Some(n) = p.argnames.as_ref().and_then(|n| n.get(i)).filter(|n| !n.is_empty()) {
             s.push_str(&format!("{} ", quote(n)));
         }
         s.push_str(&format_type_be(cat, t));
-        if i >= lack {
-            s.push_str(&format!(" DEFAULT {}", texts[i - lack]));
+        if mode != 'o' {
+            if input >= lack {
+                s.push_str(&format!(" DEFAULT {}", texts[input - lack]));
+            }
+            input += 1;
         }
         out.push(s);
     }
@@ -213,6 +228,7 @@ pub(crate) fn body_query(cat: &Cat, f: &crate::catalog::Function) -> Result<supe
         return Err(Error::new(format!("{}'s body is not one question", f.name)));
     };
     let mut q = (**q).clone();
+    crate::pinned::placed(&mut q);
     if !is_return {
         if let A::SetExpr::Select(s) = q.body.as_mut() {
             for item in &mut s.projection {
@@ -228,6 +244,8 @@ pub(crate) fn body_query(cat: &Cat, f: &crate::catalog::Function) -> Result<supe
             }
         }
     }
+    // A subquery's column keeps the name its words give it, a parameter's among them.
+    let _ = A::VisitMut::visit(&mut q, &mut Figured { cat, depth: 0 });
     let relations = crate::read::own::relations_of(cat.catalog);
     crate::read::own::parameters_named(&mut q, &f.name, &f.arg_names, Some(&relations), &|n| {
         A::Expr::Value(A::Value::Placeholder(format!("${n}")).with_empty_span())
@@ -246,6 +264,53 @@ pub(crate) fn body_query(cat: &Cat, f: &crate::catalog::Function) -> Result<supe
         }
     }
     Ok(query)
+}
+
+/// Each select list's column inside a body's statement named as FigureColname names it from the
+/// words written, before a parameter's name in it is read as `$n`.
+struct Figured<'a> {
+    cat: &'a Cat<'a>,
+    depth: usize,
+}
+
+impl sqlparser::ast::VisitorMut for Figured<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &mut sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
+        use sqlparser::ast as A;
+        fn named(cat: &Cat, body: &mut A::SetExpr) {
+            match body {
+                A::SetExpr::Select(s) => {
+                    for item in &mut s.projection {
+                        if let A::SelectItem::UnnamedExpr(e) = item {
+                            let (name, _) = super::query::figure(cat, e, None);
+                            if name != "?column?" {
+                                *item = A::SelectItem::ExprWithAlias {
+                                    expr: e.clone(),
+                                    alias: A::Ident::with_quote('"', name),
+                                };
+                            }
+                        }
+                    }
+                }
+                A::SetExpr::SetOperation { left, right, .. } => {
+                    named(cat, left);
+                    named(cat, right);
+                }
+                _ => {}
+            }
+        }
+        self.depth += 1;
+        if self.depth > 1 {
+            named(self.cat, &mut q.body);
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
+        self.depth -= 1;
+        std::ops::ControlFlow::Continue(())
+    }
 }
 
 /// print_function_sqlbody of a function of the file's: RETURN and its expression, or BEGIN ATOMIC,
@@ -273,6 +338,14 @@ fn own_sqlbody(cat: &Cat, p: &Proc) -> Result<Option<String>> {
     };
     if atomic {
         printer.buf.push_str("BEGIN ATOMIC\n");
+        for statement in &f.before {
+            let earlier = crate::catalog::Function {
+                statement: statement.clone(),
+                ..f.clone()
+            };
+            printer.query_def(std::rc::Rc::new(body_query(cat, &earlier)?), None, false, 1)?;
+            printer.buf.push_str(";\n");
+        }
     }
     printer.query_def(q, None, false, if atomic { 1 } else { 0 })?;
     if atomic {
@@ -281,11 +354,42 @@ fn own_sqlbody(cat: &Cat, p: &Proc) -> Result<Option<String>> {
     Ok(Some(printer.buf))
 }
 
+/// A function of the file's body in SQL's own words printed plain as `own_sqlbody` prints it, with
+/// no RETURN, or BEGIN ATOMIC and END, around it: what the function keeps once a column its body
+/// reads is renamed.
+pub(crate) fn body_text(cat: &Cat, f: &crate::catalog::Function) -> Result<String> {
+    let names = f
+        .arg_names
+        .iter()
+        .any(Option::is_some)
+        .then(|| f.arg_names.iter().map(|n| n.clone().unwrap_or_default()).collect());
+    let own = crate::oids::parts(&crate::oids::full(&f.name)).1.to_string();
+    let q = std::rc::Rc::new(body_query(cat, f)?);
+    let mut printer = Printer {
+        cat,
+        paren: false,
+        indent: false,
+        level: 0,
+        buf: String::new(),
+        relations: Vec::new(),
+        q: super::viewdef::Ctx {
+            function: Some(std::rc::Rc::new((own, names))),
+            wrap: -1,
+            ..Default::default()
+        },
+    };
+    printer.query_def(q, None, false, 0)?;
+    let text = printer.buf.trim();
+    Ok(text.strip_prefix("RETURN ").unwrap_or(text).to_string())
+}
+
 /// The tree of a function of the file's body, read as `body_query` reads it: what pg_depend
-/// records the function depends on.
+/// records the function depends on. None for a routine returning void whose last statement is
+/// not a question, which deparse does not read.
 pub(crate) fn own_body(cat: &Cat, f: &crate::catalog::Function) -> Result<Option<super::query::Query>> {
     match f.form {
         crate::catalog::BodyForm::Quoted => Ok(None),
+        _ if matches!(f.body, sqlparser::ast::Expr::Value(_)) && f.kind == 'p' => Ok(None),
         _ => body_query(cat, f).map(Some),
     }
 }
@@ -339,9 +443,6 @@ fn functiondef(cat: &Cat, p: &Proc) -> Result<String> {
         if let Some(t) = carried(cat, &format!("fndef {}", p.oid)) {
             return Ok(t);
         }
-    }
-    if p.config {
-        return Err(Error::new(format!("{}'s SET clauses are not printed as PostgreSQL prints them", p.name)));
     }
     let function = p.kind != 'p';
     let mut buf = format!(
@@ -400,6 +501,15 @@ fn functiondef(cat: &Cat, p: &Proc) -> Result<String> {
     }
     if buf.len() != before {
         buf.push('\n');
+    }
+    // Each setting on its line, a list's elements each quoted.
+    for item in p.config.iter().flatten() {
+        let (name, value) = item.split_once('=').unwrap_or((item, ""));
+        let quoted: Vec<String> = match name == "search_path" {
+            true => value.split(", ").map(super::print::literal).collect(),
+            false => vec![super::print::literal(value)],
+        };
+        buf.push_str(&format!(" SET {} TO {}\n", quote(name), quoted.join(", ")));
     }
     if !p.built_in && p.lang == 14 {
         if let Some(body) = own_sqlbody(cat, p)? {

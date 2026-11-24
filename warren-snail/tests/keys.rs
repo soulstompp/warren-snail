@@ -10,8 +10,8 @@ use arrow::array::{Array, RecordBatch};
 use std::sync::mpsc;
 use std::time::Duration;
 use warren_snail::catalog::{Action, Catalog};
-use warren_snail::read::Snail;
-use weather::{tmp, write};
+use warren_snail::read::{Snail, Snails};
+use weather::{tmp, write, written_apart, Session};
 
 fn made(name: &str, ddl: &str) -> std::path::PathBuf {
     let path = tmp(&format!("{name}.snail"));
@@ -19,11 +19,11 @@ fn made(name: &str, ddl: &str) -> std::path::PathBuf {
     path
 }
 
-fn run(w: &mut Snail, sql: &str) {
+fn run(w: &mut impl Session, sql: &str) {
     w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
-fn refused(w: &mut Snail, sql: &str, why: &str) {
+fn refused(w: &mut impl Session, sql: &str, why: &str) {
     let e = w
         .execute(sql)
         .err()
@@ -421,18 +421,20 @@ fn a_deferred_key_is_checked_at_the_commit_and_one_that_fails_rolls_it_back() {
 fn set_constraints_finds_a_name_in_its_schema_or_the_first_on_the_search_path_holding_it() {
     // Each taken or refused as PostgreSQL 18.6 and 19 RC1 took or refused it, in their words, on
     // 28818 and 28819 (2026-10-31). A table naming no schema lies in public.
-    let path = made(
+    let paths = written_apart(
         "keys-set-constraints",
-        "CREATE SCHEMA s; CREATE TABLE parent (id integer PRIMARY KEY);
-         CREATE TABLE child (id integer PRIMARY KEY, p integer,
-             CONSTRAINT k_fk FOREIGN KEY (p) REFERENCES parent (id) DEFERRABLE, CONSTRAINT k_check CHECK (id > 0));
-         CREATE TABLE s.parent (id integer PRIMARY KEY);
-         CREATE TABLE s.child (id integer PRIMARY KEY, p integer, q integer,
-             CONSTRAINT k_fk FOREIGN KEY (p) REFERENCES s.parent (id),
-             CONSTRAINT s_fk FOREIGN KEY (q) REFERENCES s.parent (id) DEFERRABLE, CONSTRAINT s_ex EXCLUDE (q WITH =));
-         CREATE DOMAIN s.pos AS integer CONSTRAINT pos_check CHECK (VALUE > 0);",
+        &[
+            "CREATE TABLE parent (id integer PRIMARY KEY);
+             CREATE TABLE child (id integer PRIMARY KEY, p integer,
+                 CONSTRAINT k_fk FOREIGN KEY (p) REFERENCES parent (id) DEFERRABLE, CONSTRAINT k_check CHECK (id > 0));",
+            "CREATE SCHEMA s; CREATE TABLE s.parent (id integer PRIMARY KEY);
+             CREATE TABLE s.child (id integer PRIMARY KEY, p integer, q integer,
+                 CONSTRAINT k_fk FOREIGN KEY (p) REFERENCES s.parent (id),
+                 CONSTRAINT s_fk FOREIGN KEY (q) REFERENCES s.parent (id) DEFERRABLE, CONSTRAINT s_ex EXCLUDE (q WITH =));
+             CREATE DOMAIN s.pos AS integer CONSTRAINT pos_check CHECK (VALUE > 0);",
+        ],
     );
-    let mut w = Snail::open_writing(&path).unwrap();
+    let mut w = Snails::open_writing(&[paths[0].as_path(), paths[1].as_path()]).unwrap();
     for (sql, why) in [
         (
             "SET CONSTRAINTS s_fk IMMEDIATE",
@@ -519,9 +521,9 @@ fn set_constraints_finds_a_name_in_its_schema_or_the_first_on_the_search_path_ho
     run(&mut w, "INSERT INTO s.parent (id) VALUES (8)");
     run(&mut w, "COMMIT");
     drop(w);
-    let mut s = Snail::open(&path).unwrap();
+    let mut s = Snail::open(&paths[1]).unwrap();
     assert_eq!(rows(&mut s, "SELECT id, q FROM s.child"), ["1,8"]);
-    assert!(rows(&mut s, "SELECT id FROM child").is_empty());
+    assert!(rows(&mut Snail::open(&paths[0]).unwrap(), "SELECT id FROM child").is_empty());
 }
 
 #[test]

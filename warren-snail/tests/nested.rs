@@ -12,18 +12,24 @@ use arrow::util::display::array_value_to_string;
 use warren_snail::catalog::Catalog;
 use warren_snail::values::Values;
 use warren_snail::write::Rows;
-use weather::{fresh, tmp, write};
+use weather::{fresh_together, tmp, write};
 
 const DDL: &str = "CREATE SCHEMA r; CREATE TABLE r.t (id integer NOT NULL, g integer, v text, PRIMARY KEY (id));
      CREATE TABLE r.u (id integer NOT NULL, t_id integer, amount integer, PRIMARY KEY (id));
      CREATE TABLE r.p (id integer NOT NULL, parent integer, PRIMARY KEY (id));
-     CREATE TABLE items (id integer NOT NULL, name text, PRIMARY KEY (id));
      CREATE VIEW r.vw AS WITH c AS (SELECT id, g FROM r.t WHERE g > 1) SELECT id, g * 10 AS g10 FROM c;";
+
+/// The table in the default schema, a snail of its own.
+const PUBLIC_DDL: &str = "CREATE TABLE items (id integer NOT NULL, name text, PRIMARY KEY (id));";
+
+/// The snail of `r` and the snail of `public`, opened together.
+struct Both([std::path::PathBuf; 2]);
 
 /// Rows grouped by g, one with g NULL; amounts on them, one on no row and one on a row missing; a
 /// tree by its parent; a table in the default schema; and a view whose question has a WITH.
-fn snail(name: &str) -> std::path::PathBuf {
+fn snail(name: &str) -> Both {
     let path = tmp(&format!("nested-{name}.snail"));
+    let public = tmp(&format!("nested-{name}-public.snail"));
     let int = |v: &[Option<i64>]| Values::Int(v.to_vec());
     let text = |v: &[Option<&str>]| Values::Text(v.iter().map(|s| s.map(str::to_string)).collect());
     let t = Rows {
@@ -80,15 +86,11 @@ fn snail(name: &str) -> std::path::PathBuf {
     write(
         &path,
         &catalog,
-        &[
-            ("r.t".into(), t),
-            ("r.u".into(), u),
-            ("r.p".into(), p),
-            ("items".into(), items),
-        ],
+        &[("r.t".into(), t), ("r.u".into(), u), ("r.p".into(), p)],
     )
     .unwrap();
-    path
+    write(&public, &Catalog::parse(PUBLIC_DDL).unwrap(), &[("items".into(), items)]).unwrap();
+    Both([path, public])
 }
 
 type Row = Vec<Option<String>>;
@@ -117,9 +119,9 @@ fn want(rows: &str) -> Vec<Row> {
 
 /// A question's answer, in its order, its rows those written; every table read its predicted
 /// pages, less those held.
-fn same(path: &std::path::Path, q: &str, expected: &str) {
-    let (b, round) = fresh(path)
-        .ask(q, None)
+fn same(path: &Both, q: &str, expected: &str) {
+    let (b, round) = fresh_together(&[&path.0[0], &path.0[1]])
+        .ask(q)
         .unwrap_or_else(|e| panic!("{q}: {e}"));
     assert_eq!(rows(&b), want(expected), "{q}");
     assert_eq!(
@@ -129,8 +131,8 @@ fn same(path: &std::path::Path, q: &str, expected: &str) {
     );
 }
 
-fn refused(path: &std::path::Path, q: &str) -> String {
-    match fresh(path).ask(q, None) {
+fn refused(path: &Both, q: &str) -> String {
+    match fresh_together(&[&path.0[0], &path.0[1]]).ask(q) {
         Ok((b, _)) => panic!("{q}: answered {:?}", rows(&b)),
         Err(e) => e.to_string(),
     }

@@ -184,7 +184,7 @@ fn document(v: &Value, quoted: bool, jsonb: bool) -> Result<String> {
             if jsonb {
                 j::jsonb_in(s)
             } else {
-                j::json_check(s).map(|_| s.clone())
+                j::json_check(s).map(|_| s.to_string())
             }
         }
         other => Err(Error::new(format!(
@@ -253,7 +253,7 @@ fn path_args(name: &str, args: &[(Value, bool)]) -> Result<(String, String, Stri
         (Value::Typed(ColumnType::Textual(Textual::Jsonpath), s), _) => s.clone(),
         (Value::Text(s), true) => {
             crate::jsonpath::jsonpath_in(s)?;
-            s.clone()
+            s.to_string()
         }
         (other, _) => {
             return Err(Error::new(format!(
@@ -309,7 +309,7 @@ pub(super) fn call(name: &str, args: &[(Value, bool)]) -> Result<Option<Value>> 
         ("jsonb_array_length", 1) => Value::Int(i64::from(j::jsonb_array_length(&doc(0, true)?)?)),
         ("json_strip_nulls", 1 | 2) => json(j::json_strip_nulls(&doc(0, false)?, pretty(1)?)?),
         ("jsonb_strip_nulls", 1 | 2) => jsonb(j::jsonb_strip_nulls(&doc(0, true)?, pretty(1)?)?),
-        ("jsonb_pretty", 1) => Value::Text(j::jsonb_pretty(&doc(0, true)?)?),
+        ("jsonb_pretty", 1) => Value::Text(j::jsonb_pretty(&doc(0, true)?)?.into()),
         ("jsonb_set", 3 | 4) => jsonb(j::jsonb_set(
             &doc(0, true)?,
             &path(&args[1].0)?,
@@ -466,11 +466,11 @@ pub(super) fn sets(name: &str, args: &[(Value, bool)]) -> Result<Option<Vec<Valu
     Ok(Some(match name {
         "json_object_keys" => j::json_object_keys(&d)?
             .into_iter()
-            .map(Value::Text)
+            .map(Value::from_text)
             .collect(),
         "jsonb_object_keys" => j::jsonb_object_keys(&d)?
             .into_iter()
-            .map(Value::Text)
+            .map(Value::from_text)
             .collect(),
         "json_each" | "jsonb_each" => {
             let (ty, pairs) = if binary {
@@ -507,7 +507,7 @@ pub(super) fn sets(name: &str, args: &[(Value, bool)]) -> Result<Option<Vec<Valu
             };
             elements
                 .into_iter()
-                .map(|e| e.map_or(Value::Null, Value::Text))
+                .map(|e| e.map_or(Value::Null, Value::from_text))
                 .collect()
         }
     }))

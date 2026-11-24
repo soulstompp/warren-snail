@@ -3,7 +3,7 @@
 "bit"(integer,integer)		type	an operator's, a cast's or an index's
 "char"(integer)		type	an operator's, a cast's or an index's
 "char"(text)		type	an operator's, a cast's or an index's
-"current_schema"()		server	sessions
+"current_schema"()		type	settings
 "current_user"()		server	roles and privileges
 "extract"(text,date)		type	time
 "extract"(text,interval)		type	time
@@ -508,7 +508,7 @@ cume_dist("any")		type	aggregates
 cume_dist()		type	window functions
 current_database()		server	sessions
 current_query()		server	sessions
-current_schemas(boolean)		server	sessions
+current_schemas(boolean)		type	settings
 current_setting(text)		type	settings
 current_setting(text,boolean)		type	settings
 currtid2(text,tid)		server	the server's catalog
@@ -1860,7 +1860,7 @@ pg_input_error_info(text,text)	16-19	type	input and output
 pg_input_is_valid(text,text)	16-19	type	input and output
 pg_is_in_backup()	14	server	WAL and replication
 pg_is_in_recovery()		server	WAL and replication
-pg_is_other_temp_schema(oid)		server	sessions
+pg_is_other_temp_schema(oid)		type	settings
 pg_is_wal_replay_paused()		server	WAL and replication
 pg_isolation_test_session_is_blocked(integer,integer[])		server	locks
 pg_jit_available()		server	the server itself
@@ -1913,7 +1913,7 @@ pg_mcv_list_in(cstring)		type	input and output
 pg_mcv_list_items(pg_mcv_list)		server	statistics and sizes
 pg_mcv_list_out(pg_mcv_list)		type	input and output
 pg_mcv_list_send(pg_mcv_list)		type	input and output
-pg_my_temp_schema()		server	sessions
+pg_my_temp_schema()		type	settings
 pg_ndistinct_in(cstring)		type	input and output
 pg_ndistinct_out(pg_ndistinct)		type	input and output
 pg_ndistinct_send(pg_ndistinct)		type	input and output

@@ -33,6 +33,9 @@ pub(super) struct Prepared {
     pub(super) source: String,
     /// When the PREPARE ran: its statement's clock.
     pub(super) at: i64,
+    /// How long the catalog's DDL was when the PREPARE ran: a declaration since may change the
+    /// columns it returns.
+    pub(super) catalog_at: usize,
 }
 
 /// How a parameter's value is written where a reference to it stands.
@@ -461,8 +464,8 @@ pub(super) fn rows(name: &str, given: usize, ty: Option<ColumnType>) -> Result<O
         let mut items = Vec::with_capacity(fields.len());
         for f in fields {
             let v = match f.name.as_str() {
-                "name" => Value::Text(n.clone()),
-                "statement" => Value::Text(p.source.clone()),
+                "name" => Value::Text(n.clone().into()),
+                "statement" => Value::Text(p.source.clone().into()),
                 "prepare_time" => Value::Scalar(ColumnType::Timestamptz, p.at),
                 "parameter_types" => regtypes(f.ty, oids)?,
                 "result_types" => match &p.results {
@@ -572,6 +575,7 @@ pub(super) fn prepare(
                 statement: body.to_string(),
                 source: source.to_string(),
                 at,
+                catalog_at: catalog.ddl.len(),
             }
         }
         Err(e) if params::refuses(&e) => return Err(e),
@@ -602,6 +606,7 @@ pub(super) fn prepare(
                 statement: body.to_string(),
                 source: source.to_string(),
                 at,
+                catalog_at: catalog.ddl.len(),
             }
         }
     };
@@ -707,8 +712,31 @@ pub(super) fn deallocate(kept: &mut Kept, name: Option<&str>) -> Result<()> {
 impl Snail {
     pub(super) fn execute_prepared(&mut self, name: &str, args: &[String]) -> Result<super::Done> {
         let text = bound(&self.session.prepared, &self.catalog, name, args)?;
+        result_unchanged(&self.session.prepared, &self.catalog, name)?;
         // Its type names were read, and warned of, where it was prepared.
         self.executed_with(&text, &[])
+    }
+}
+
+/// Refuses, as PostgreSQL's plan cache does, a statement whose rows a declaration since its
+/// PREPARE gave other columns: a `SELECT *` over a table a column was added to or dropped from.
+/// Where the statement no longer reads, its execution says why.
+pub(super) fn result_unchanged(kept: &Kept, catalog: &Catalog, name: &str) -> Result<()> {
+    let Some(p) = kept.get(name) else {
+        return Ok(());
+    };
+    let (Some(was), Some(oids)) = (&p.results, &p.oids) else {
+        return Ok(());
+    };
+    if p.catalog_at == catalog.ddl.len() {
+        return Ok(());
+    }
+    let Ok(now) = crate::deparse::params::reading(catalog, &p.statement, oids, true) else {
+        return Ok(());
+    };
+    match now.results.as_ref() == Some(was) {
+        true => Ok(()),
+        false => Err(Error::coded("0A000", "cached plan must not change result type")),
     }
 }
 

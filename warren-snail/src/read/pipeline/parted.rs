@@ -6,7 +6,8 @@
 //! partitions whole, and for a subquery's table met by its keys.
 
 use super::{eval, grouped_key, key_under, Frame, Key, Relation, Value};
-use crate::read::spill::{row_width, Parts, Queue, CHUNK};
+use crate::read::held::Columns;
+use crate::read::spill::{Packed, Packer, Parts, Queue, CHUNK};
 use crate::room::{current, Room};
 use crate::Result;
 use sqlparser::ast::Expr;
@@ -14,19 +15,29 @@ use std::collections::BinaryHeap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-/// A row held: its key's hash, the place it came in, the row, and the bytes it holds.
+/// A row held: its key's hash, the place it came in, and the row as one string of bytes.
 struct Held {
     hash: u64,
     seq: u64,
-    row: Vec<Value>,
-    bytes: u64,
+    row: Packed,
 }
 
-/// The rows of one pass, each with its key's hash, in the order they came: every row of a key whose
-/// hash lies below `below`, or of every key left where it is none. They hold their room until it
-/// is dropped.
+impl Held {
+    fn of(hash: u64, seq: u64, row: Packed) -> Held {
+        Held { hash, seq, row }
+    }
+
+    /// The bytes it holds.
+    fn bytes(&self) -> u64 {
+        (std::mem::size_of::<Held>() + self.row.len()) as u64
+    }
+}
+
+/// The rows of one pass, held column-wise, in the order they came: every row of a key whose hash
+/// lies below `below`, or of every key left where it is none. They hold their room until it is
+/// dropped.
 pub(in crate::read) struct Pass {
-    pub(in crate::read) rows: Vec<(u64, Vec<Value>)>,
+    pub(in crate::read) rows: Columns,
     pub(in crate::read) below: Option<u64>,
     bytes: u64,
     room: Option<Rc<Room>>,
@@ -57,6 +68,7 @@ pub(in crate::read) struct Parted {
     queue: Queue,
     carried: Vec<Held>,
     seq: u64,
+    packer: Packer,
     pub(super) order: Option<usize>,
 }
 
@@ -82,7 +94,12 @@ pub(in crate::read) fn key_hash(k: &[Key], salt: u32) -> u64 {
 }
 
 fn bytes_of(rows: &[Held]) -> u64 {
-    rows.iter().map(|h| h.bytes).sum()
+    rows.iter().map(|h| h.bytes()).sum()
+}
+
+/// The bytes a part's rows take held here: each as the spill wrote it, and its place.
+fn held_as_packed(run: &crate::read::spill::Run) -> u64 {
+    run.written() + run.len() as u64 * std::mem::size_of::<Held>() as u64
 }
 
 impl Parted {
@@ -100,6 +117,7 @@ impl Parted {
             queue: Queue::default(),
             carried: Vec::new(),
             seq: 0,
+            packer: Packer::default(),
             order: None,
         }
     }
@@ -108,8 +126,14 @@ impl Parted {
     /// less than a chunk; else written, or the row of the greatest hash held written to make room
     /// for it where its own is less.
     pub(in crate::read) fn push(&mut self, hash: u64, row: Vec<Value>) -> Result<()> {
-        let bytes = row_width(&row);
-        let seq = self.seq;
+        let packed = self.packer.pack(&row);
+        self.place(hash, packed, Some(row))
+    }
+
+    /// A row more as one string of bytes, `whole` the row where it is at hand.
+    fn place(&mut self, hash: u64, packed: Packed, whole: Option<Vec<Value>>) -> Result<()> {
+        let h = Held::of(hash, self.seq, packed);
+        let bytes = h.bytes();
         self.seq += 1;
         if let Some(room) = self.room.clone() {
             loop {
@@ -126,23 +150,24 @@ impl Parted {
                 match self.heap.peek() {
                     Some(&(top, _)) if hash < top => {
                         let (_, at) = self.heap.pop().expect("a row is held");
-                        let h = self.held[at].take().expect("a row is held");
+                        let out = self.held[at].take().expect("a row is held");
                         self.free.push(at);
-                        self.held_bytes -= h.bytes;
-                        room.let_go(h.bytes);
-                        self.write(h.hash, h.row)?;
+                        self.held_bytes -= out.bytes();
+                        room.let_go(out.bytes());
+                        let row = self.packer.unpack(&out.row)?;
+                        self.write(out.hash, row)?;
                     }
-                    _ => return self.write(hash, row),
+                    _ => {
+                        let row = match whole {
+                            Some(row) => row,
+                            None => self.packer.unpack(&h.row)?,
+                        };
+                        return self.write(hash, row);
+                    }
                 }
             }
         }
         self.held_bytes += bytes;
-        let h = Held {
-            hash,
-            seq,
-            row,
-            bytes,
-        };
         let at = match self.free.pop() {
             Some(at) => {
                 self.held[at] = Some(h);
@@ -181,13 +206,17 @@ impl Parted {
                 r.let_go(bytes);
             }
             let free = self.room.as_ref().map_or(u64::MAX, |r| r.free_bytes());
-            let next = self.queue.next(free.saturating_sub(bytes).max(CHUNK));
+            let n = carried.len() as u64;
+            let next = self
+                .queue
+                .next(free.saturating_sub(bytes).max(CHUNK), &held_as_packed);
             for h in carried {
-                self.push(h.hash, h.row)?;
+                self.place(h.hash, h.row, None)?;
             }
-            if let Some((lo, hi, total, runs)) = next {
+            if let Some((lo, hi, rows, runs)) = next {
                 self.range = (lo, hi);
-                self.expected = Some(total + bytes);
+                self.expected = None;
+                self.rows_to_come = Some(rows + n);
                 for run in runs {
                     run.each_chunk(&mut |c| {
                         for r in c {
@@ -204,11 +233,24 @@ impl Parted {
         self.free.clear();
         self.held_bytes = 0;
         rows.sort_by_key(|h| h.seq);
-        let pass = |rows: Vec<Held>, below: Option<u64>, room: &Option<Rc<Room>>| Pass {
-            bytes: bytes_of(&rows),
-            rows: rows.into_iter().map(|h| (h.hash, h.row)).collect(),
-            below,
-            room: room.clone(),
+        // A pass's rows held column-wise, each row's string of bytes let go as it is read.
+        let pass = |rows: Vec<Held>, below: Option<u64>, this: &Parted| -> Result<Pass> {
+            let packed = bytes_of(&rows);
+            let mut held = Columns::default();
+            let mut bytes = 0;
+            for h in rows {
+                bytes += held.hold(this.packer.unpack(&h.row)?);
+            }
+            if let Some(r) = &this.room {
+                r.let_go(packed);
+                r.hold_anyway(bytes);
+            }
+            Ok(Pass {
+                rows: held,
+                below,
+                bytes,
+                room: this.room.clone(),
+            })
         };
         let Some(written) = self.writing.take() else {
             if rows.is_empty() && self.queue.is_empty() {
@@ -216,7 +258,7 @@ impl Parted {
             }
             // Nothing written with them: the next part's first hash bounds them.
             let below = self.queue.front().map(|(lo, _)| lo);
-            return Ok(Some(pass(rows, below, &self.room)));
+            return Ok(Some(pass(rows, below, self)?));
         };
         written.into_queue(self.range.1, &mut self.queue)?;
         let last = rows.iter().map(|h| h.hash).max();
@@ -224,31 +266,27 @@ impl Parted {
             rows.into_iter().partition(|h| Some(h.hash) != last);
         if !done.is_empty() {
             self.carried = carried;
-            return Ok(Some(pass(done, last, &self.room)));
+            return Ok(Some(pass(done, last, self)?));
         }
         // One key past the room by itself: its rows held whole, the rest of its part read again.
         let mut whole = carried;
         let mut last = last;
-        let Some((lo, hi, total, runs)) = self.queue.next(0) else {
-            return Ok(Some(pass(whole, None, &self.room)));
+        let Some((lo, hi, rows, runs)) = self.queue.next(0, &held_as_packed) else {
+            return Ok(Some(pass(whole, None, self)?));
         };
         self.range = (lo, hi);
-        self.expected = Some(total);
+        self.expected = None;
+        self.rows_to_come = Some(rows);
         for run in runs {
             run.each_chunk(&mut |c| {
                 for r in c {
                     let hash = hash_of(&r)?;
                     if *last.get_or_insert(hash) == hash {
-                        let bytes = row_width(&r);
+                        let h = Held::of(hash, 0, self.packer.pack(&r));
                         if let Some(room) = &self.room {
-                            room.hold_anyway(bytes);
+                            room.hold_anyway(h.bytes());
                         }
-                        whole.push(Held {
-                            hash,
-                            seq: 0,
-                            row: r,
-                            bytes,
-                        });
+                        whole.push(h);
                     } else {
                         self.push(hash, r)?;
                     }
@@ -257,7 +295,7 @@ impl Parted {
             })?;
         }
         let below = last.map(|h| h.saturating_add(1));
-        Ok(Some(pass(whole, below, &self.room)))
+        Ok(Some(pass(whole, below, self)?))
     }
 
     /// Hands `fold` the rows a partition at a time or more, each partition whole: every row, in the
@@ -271,12 +309,57 @@ impl Parted {
         let mut spilled = false;
         while let Some(mut pass) = self.pass(&mut |r| hash_of(r))? {
             spilled |= pass.below.is_some();
-            let rows = std::mem::take(&mut pass.rows);
-            fold(Relation {
-                names: Vec::new(),
-                rows: rows.into_iter().map(|(_, r)| r).collect(),
-                order: order.filter(|_| !spilled),
-            })?;
+            let held = std::mem::take(&mut pass.rows);
+            // The windows read a pass's rows whole, flying while they are folded, where the room
+            // has room for them so; past that, as many whole partitions at a time as it has room
+            // for, each in the order its first row came.
+            let free = self.room.as_ref().map_or(u64::MAX, |r| r.free_bytes());
+            let most = held.len() as u64
+                * (std::mem::size_of::<Vec<Value>>() + held.width() * std::mem::size_of::<Value>())
+                    as u64
+                + held.bytes();
+            if most <= free {
+                let rows: Vec<Vec<Value>> = held.rows().collect();
+                let _flying = crate::room::flying(crate::read::spill::rows_width(&rows));
+                fold(Relation {
+                    names: Vec::new(),
+                    rows,
+                    order: order.filter(|_| !spilled),
+                })?;
+                continue;
+            }
+            let _index = crate::room::holding(held.len() as u64 * 4);
+            let free = self.room.as_ref().map_or(u64::MAX, |r| r.free_bytes());
+            let mut parts: Vec<(Vec<u32>, u64)> = Vec::new();
+            let mut of_hash: std::collections::HashMap<u64, usize> = Default::default();
+            for i in 0..held.len() {
+                let row = held.row(i);
+                let p = *of_hash.entry(hash_of(&row)?).or_insert_with(|| {
+                    parts.push((Vec::new(), 0));
+                    parts.len() - 1
+                });
+                parts[p].0.push(i as u32);
+                parts[p].1 += crate::read::spill::row_width(&row);
+            }
+            let whole = parts.len() == 1;
+            let mut hand = |at: Vec<u32>, bytes: u64| -> Result<()> {
+                let rows: Vec<Vec<Value>> = at.into_iter().map(|i| held.row(i as usize)).collect();
+                let _flying = crate::room::flying(bytes);
+                fold(Relation {
+                    names: Vec::new(),
+                    rows,
+                    order: order.filter(|_| !spilled && whole),
+                })
+            };
+            let (mut group, mut bytes) = (Vec::new(), 0);
+            for (at, w) in parts {
+                if !group.is_empty() && bytes + w > free {
+                    hand(std::mem::take(&mut group), std::mem::take(&mut bytes))?;
+                }
+                group.extend(at);
+                bytes += w;
+            }
+            hand(group, bytes)?;
         }
         Ok(spilled)
     }

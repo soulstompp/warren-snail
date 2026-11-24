@@ -337,6 +337,120 @@ fn a_power_takes_the_form_postgresql_resolves_double_precision_unless_a_numeric_
     assert_eq!(at(&path, 1, "NULL ^ 2").unwrap(), "-");
 }
 
+/// A side of an integer operator: a column of `s.t` or an integer literal, its width in bits and
+/// its value on each row (none where NULL).
+fn integer_side(side: &str) -> (u32, Vec<Option<i64>>) {
+    let columns = ["i2", "i2b", "i4", "i4b", "i8"];
+    match columns.iter().position(|c| *c == side) {
+        Some(at) => (
+            [16, 16, 32, 32, 64][at],
+            ROWS.iter()
+                .map(|r| r[at + 1].map(|v| v.parse().unwrap()))
+                .collect(),
+        ),
+        None => (32, vec![Some(side.parse().unwrap()); ROWS.len()]),
+    }
+}
+
+/// An integer operator's value as PostgreSQL's computes it: in the wider of its two sides' widths,
+/// refused past that width's range in its words; a division or a remainder by zero refused; a
+/// remainder by -1 is 0.
+fn integer_op(op: &str, a: i64, b: i64, width: u32) -> Result<i64, String> {
+    let (lo, hi, name) = match width {
+        16 => (i64::from(i16::MIN), i64::from(i16::MAX), "smallint"),
+        32 => (i64::from(i32::MIN), i64::from(i32::MAX), "integer"),
+        _ => (i64::MIN, i64::MAX, "bigint"),
+    };
+    let held = |v: Option<i64>| {
+        v.filter(|v| (lo..=hi).contains(v))
+            .ok_or_else(|| format!("{name} out of range"))
+    };
+    match op {
+        "+" => held(a.checked_add(b)),
+        "-" => held(a.checked_sub(b)),
+        "*" => held(a.checked_mul(b)),
+        "/" | "%" if b == 0 => Err("division by zero".to_string()),
+        "/" => held(a.checked_div(b)),
+        "%" if b == -1 => Ok(0),
+        _ => Ok(a % b),
+    }
+}
+
+#[test]
+fn the_integers_arithmetic_and_comparisons_answer_in_the_wider_width_over_every_pair() {
+    let path = snail("integers");
+    let sides = ["i2", "i2b", "i4", "i4b", "i8", "1", "0"];
+    let pairs = sides
+        .iter()
+        .flat_map(|a| sides.iter().map(move |b| (*a, *b)))
+        .filter(|(a, b)| a != b && !(a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok()));
+    for (a, b) in pairs {
+        let ((wa, xs), (wb, ys)) = (integer_side(a), integer_side(b));
+        // Each row alone: a value past its width is refused for the statement.
+        for op in ["+", "-", "*", "/", "%"] {
+            let expr = format!("{a} {op} {b}");
+            for (r, (x, y)) in xs.iter().zip(&ys).enumerate() {
+                let want = match (x, y) {
+                    (Some(x), Some(y)) => integer_op(op, *x, *y, wa.max(wb)).map(|v| v.to_string()),
+                    _ => Ok("-".to_string()),
+                };
+                assert_eq!(at(&path, r as i64 + 1, &expr), want, "{expr} on row {}", r + 1);
+            }
+        }
+        for (op, holds) in [
+            ("=", (|a, b| a == b) as fn(i64, i64) -> bool),
+            ("<>", |a, b| a != b),
+            ("<", |a, b| a < b),
+            ("<=", |a, b| a <= b),
+            (">", |a, b| a > b),
+            (">=", |a, b| a >= b),
+        ] {
+            let expr = format!("{a} {op} {b}");
+            let want: Vec<String> = xs
+                .iter()
+                .zip(&ys)
+                .map(|(x, y)| match (x, y) {
+                    (Some(x), Some(y)) => holds(*x, *y).to_string(),
+                    _ => "-".to_string(),
+                })
+                .collect();
+            // As a plain question and a WITH step, and in a WHERE, the rows where it holds.
+            let mut snail = fresh(&path);
+            let mut ask = |q: String| {
+                let (b, _) = snail.ask(&q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+                rows(&b)
+            };
+            let plain = ask(format!("SELECT ({expr})::text FROM s.t ORDER BY id"));
+            let stepped = ask(format!(
+                "WITH w AS (SELECT * FROM s.t) SELECT ({expr})::text FROM w ORDER BY id"
+            ));
+            let kept = ask(format!("SELECT id FROM s.t WHERE {expr} ORDER BY id"));
+            assert_eq!((&plain, &stepped), (&want, &want), "{expr}");
+            let held: Vec<String> = (1..=want.len())
+                .filter(|r| want[r - 1] == "true")
+                .map(|r| r.to_string())
+                .collect();
+            assert_eq!(kept, held, "{expr}");
+        }
+    }
+    // A NULL of an integer type on either side.
+    assert_eq!(at(&path, 3, "i4 + NULL::int4").unwrap(), "-");
+    assert_eq!(at(&path, 3, "NULL::int8 < i2").unwrap(), "-");
+    // Each cast reads its own target: the second, past a smallint, refused.
+    assert_eq!(at(&path, 3, "i4::int8 + 1").unwrap(), "2147483648");
+    assert_eq!(
+        at(&path, 3, "i4::int8 + i4::int2").unwrap_err(),
+        "smallint out of range"
+    );
+    // The law's form, folded: a truth cast to an integer, summed and compared (18.6's answers, as
+    // every answer here).
+    let mut snail = fresh(&path);
+    let q = "SELECT count(*) FILTER (WHERE (i4 > 0)::int + (i8 > 0)::int <> 1), \
+             sum((i2 < i4b)::int + (i8 >= i2b)::int) FROM s.t";
+    let (b, _) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(rows(&b), strs(&["4|4"]), "{q}");
+}
+
 #[test]
 fn the_integers_bit_operators_answer_in_the_wider_width_either_way_round() {
     let path = snail("bits");

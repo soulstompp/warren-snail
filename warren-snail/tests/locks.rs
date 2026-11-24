@@ -107,7 +107,7 @@ fn an_update_sets_each_column_to_an_expression_of_the_row_s_old_values() {
     let d = w
         .execute_with(
             "UPDATE a.inv SET qty = qty - $1, price = price * 2, note = note || '-' || qty WHERE id = $2",
-            &["3".into(), "1".into()],
+            &["3", "1"],
         )
         .unwrap();
     assert_eq!(d.rows, 1);
@@ -172,7 +172,7 @@ fn an_insert_takes_expressions_over_a_join_and_its_parameters() {
         .execute_with(
             "INSERT INTO a.dst (id, w, s) SELECT u.id + 100, u.w * $1, t.name || '-' || u.w \
              FROM a.t t JOIN a.u u ON u.t_id = t.id WHERE t.g < $2",
-            &["2".into(), "3".into()],
+            &["2", "3"],
         )
         .unwrap();
     assert_eq!(d.rows, 3);
@@ -194,7 +194,7 @@ fn an_insert_takes_expressions_over_a_join_and_its_parameters() {
         "{e}"
     );
     let e = w
-        .execute_with("INSERT INTO a.dst (id) VALUES ($2)", &["5".into()])
+        .execute_with("INSERT INTO a.dst (id) VALUES ($2)", &["5"])
         .unwrap_err();
     assert_eq!(e.to_string(), "there is no parameter $2");
 }
@@ -220,7 +220,7 @@ fn a_question_among_a_writer_s_statements_reads_the_transaction_s_own_rows() {
         .unwrap();
     assert_eq!(d.rows, 1, "another writer reads what is committed");
     let d = w
-        .execute_with("SELECT t.name FROM a.t t WHERE t.id = $1", &["4".into()])
+        .execute_with("SELECT t.name FROM a.t t WHERE t.id = $1", &["4"])
         .unwrap();
     assert_eq!(shown(d.answer.as_ref().unwrap()), ["four"]);
     // A question that fails fails the transaction, as PostgreSQL's does.
@@ -571,6 +571,28 @@ fn repeatable_read_reads_the_first_statement_s_snapshot_and_refuses_a_row_change
     assert_eq!(rows(&mut a, count), ["5"]);
 }
 
+// PostgreSQL 18.6 (28818, 2026-11-20): a TRUNCATE waiting for a writer's INSERT empties the table
+// once that writer commits, the row it inserted among them, into a table that held a row and into
+// one that held none.
+#[test]
+fn truncate_after_a_wait_takes_every_row_the_newest_root_holds() {
+    let path = made("truncate-wait");
+    let mut w = Snail::open_writing(&path).unwrap();
+    run(&mut w, "CREATE TABLE a.e (id integer NOT NULL, PRIMARY KEY (id))");
+    for (insert, table) in [
+        ("INSERT INTO a.dst (id, w, s) VALUES (2, 2, 'y')", "a.dst"),
+        ("INSERT INTO a.e VALUES (1)", "a.e"),
+    ] {
+        run(&mut w, "BEGIN");
+        run(&mut w, insert);
+        let rx = later(&path, vec![format!("TRUNCATE {table}")]);
+        assert!(waits(&rx), "{table}");
+        run(&mut w, "COMMIT");
+        assert_eq!(next(&rx).map(|d| d.statement), Ok("TRUNCATE TABLE"), "{table}");
+        assert_eq!(rows(&mut w, &format!("SELECT count(*) FROM {table}")), ["0"], "{table}");
+    }
+}
+
 #[test]
 fn repeatable_read_waits_for_a_writer_of_its_row_and_is_refused_once_that_writer_commits() {
     let path = made("repeatable-waits");
@@ -647,4 +669,63 @@ fn a_block_s_lock_is_its_table_s_wherever_each_writer_s_catalog_lays_it() {
         rows(&mut a, "SELECT (SELECT count(*) FROM a.m1) || ',' || (SELECT count(*) FROM a.m2)"),
         ["1,1"]
     );
+}
+
+/// A host that waits as it is told: each slot list it is asked to wait for kept, the first two waits
+/// let go so that the lock is asked for again, any later one ended by the host's word.
+struct Waiting {
+    asked: std::sync::Arc<std::sync::Mutex<Vec<Vec<u64>>>>,
+}
+
+impl warren_snail::carry::Host for Waiting {
+    fn carry(&mut self, _: &warren_snail::carry::Commit) -> warren_snail::Result<()> {
+        Ok(())
+    }
+
+    fn wait_for(
+        &self,
+        slots: &[u64],
+        _since: std::time::Instant,
+    ) -> Option<warren_snail::Result<()>> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(slots.to_vec());
+        Some(match asked.len() {
+            1 | 2 => Ok(()),
+            _ => Err(warren_snail::Error::new("the host ends the wait")),
+        })
+    }
+}
+
+/// A writer carried by a host waits for a row another writer holds the host's way: the host told
+/// the slot of the writer holding it, the row asked for again after each wait, the statement failing
+/// by the host's word; once the holder ends, a transaction that locked and wrote nothing writing no
+/// root, the row taken at once, the host not asked.
+#[test]
+fn a_hosts_writer_waits_for_a_held_row_the_hosts_way() {
+    let path = made("host_wait");
+    let generation = Snail::open(&path).unwrap().generation();
+    let mut holder = Snail::open_writing(&path).unwrap();
+    run(&mut holder, "BEGIN");
+    run(&mut holder, "SELECT id FROM a.t WHERE id = 1 FOR UPDATE");
+    let slot = holder.writer_slot().unwrap();
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.carried_by(Box::new(Waiting {
+        asked: asked.clone(),
+    }))
+    .unwrap();
+    assert_ne!(w.writer_slot(), Some(slot));
+    run(&mut w, "BEGIN");
+    assert_eq!(
+        refused(&mut w, "SELECT id FROM a.t WHERE id = 1 FOR SHARE"),
+        "the host ends the wait"
+    );
+    assert_eq!(*asked.lock().unwrap(), vec![vec![slot]; 3]);
+    run(&mut w, "ROLLBACK");
+    run(&mut holder, "COMMIT");
+    assert_eq!(Snail::open(&path).unwrap().generation(), generation);
+    run(&mut w, "BEGIN");
+    run(&mut w, "SELECT id FROM a.t WHERE id = 1 FOR SHARE");
+    run(&mut w, "ROLLBACK");
+    assert_eq!(asked.lock().unwrap().len(), 3);
 }

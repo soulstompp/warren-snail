@@ -435,6 +435,73 @@ fn a_statement_routes_a_row_into_a_partial_strand_and_out_as_its_predicate_says(
     assert_eq!(n, 1535);
 }
 
+// 18.6 on 28818 (2026-11-18): a predicate's part over no column (a call of an immutable function, or
+// of a stable one its body makes a constant, an operator over values) read as the value it gives,
+// as its planner folds it; a volatile one refused in its words.
+#[cfg(feature = "standalone")]
+#[test]
+fn a_partial_index_s_predicate_over_a_call_is_read_as_the_value_the_call_gives() {
+    let path = tmp("partial-call.snail");
+    let catalog = Catalog::parse(
+        "CREATE FUNCTION f() RETURNS integer LANGUAGE sql IMMUTABLE RETURN 5; \
+         CREATE FUNCTION f2(i integer) RETURNS integer LANGUAGE sql IMMUTABLE RETURN i * 2; \
+         CREATE FUNCTION fs() RETURNS integer LANGUAGE sql STABLE RETURN 5; \
+         CREATE TABLE t (id integer PRIMARY KEY, x integer);",
+    )
+    .unwrap();
+    write(&path, &catalog, &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for st in [
+        "CREATE INDEX t_x ON t (x) WHERE x > f()",
+        "CREATE INDEX t_x2 ON t (id) WHERE x < f2(10) + 1",
+        "CREATE INDEX t_s ON t (x) WHERE x > fs()",
+        "CREATE INDEX t_n ON t (x) WHERE x > 2 + 3",
+        "INSERT INTO t SELECT i, i FROM generate_series(1, 30) i",
+    ] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    assert_eq!(
+        w.execute("CREATE INDEX t_v ON t (x) WHERE x > random()").unwrap_err().to_string(),
+        "functions in index predicate must be marked IMMUTABLE"
+    );
+    let answered = |w: &mut Snail, q: &str| {
+        let b = w.execute(q).unwrap_or_else(|e| panic!("{q}: {e}")).answer.unwrap();
+        w.text_of(&b).unwrap().into_iter().flatten().flatten().collect::<Vec<_>>()
+    };
+    for (q, want) in [
+        ("SELECT count(*) FROM t WHERE x > 6", "24"),
+        ("SELECT count(*) FROM t WHERE x >= 6", "25"),
+        ("SELECT count(*) FROM t WHERE x > 4", "26"),
+        (
+            "SELECT pg_get_indexdef('t_x'::regclass)",
+            "CREATE INDEX t_x ON public.t USING btree (x) WHERE (x > f())",
+        ),
+        (
+            "SELECT pg_get_indexdef('t_x2'::regclass)",
+            "CREATE INDEX t_x2 ON public.t USING btree (id) WHERE (x < (f2(10) + 1))",
+        ),
+    ] {
+        assert_eq!(answered(&mut w, q), [want], "{q}");
+    }
+    w.execute("UPDATE t SET x = 1 WHERE id = 30").unwrap();
+    w.execute("DELETE FROM t WHERE id = 29").unwrap();
+    assert_eq!(answered(&mut w, "SELECT count(*) FROM t WHERE x > 6"), ["22"]);
+    drop(w);
+    // The rows each partial strand holds: x over 5, 6 to 28; x under 21, 1 to 20 and 30.
+    let s = fresh(&path);
+    let held = |order: &str, column: &str| -> u64 {
+        s.blocks()
+            .unwrap()
+            .iter()
+            .filter(|r| r.order == order && r.column == column)
+            .map(|r| r.rows)
+            .sum()
+    };
+    assert_eq!(held("t_x", "x"), 23);
+    assert_eq!(held("t_s", "x"), 23);
+    assert_eq!(held("t_x2", "id"), 21);
+}
+
 #[test]
 fn a_gist_or_sp_gist_index_is_held_on_a_range_a_multirange_an_inet_text_and_the_plane() {
     let table = "CREATE SCHEMA s; CREATE TABLE s.t (id int PRIMARY KEY, r int4range, m int4multirange, n inet, \

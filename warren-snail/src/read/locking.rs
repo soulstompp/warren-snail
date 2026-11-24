@@ -234,7 +234,7 @@ struct Plan {
 
 /// The columns that know a table's rows: its first unique order of plain NOT NULL columns, or
 /// else every column it stores.
-pub(crate) fn key_columns(table: &Table) -> Vec<usize> {
+pub fn key_columns(table: &Table) -> Vec<usize> {
     table
         .orders
         .iter()
@@ -298,18 +298,32 @@ fn key_bytes(key: &[Datum]) -> Vec<u8> {
     out
 }
 
+/// Whether a LIMIT's or an OFFSET's expression is one `count` reads off its text.
+fn written_out(e: &Expr) -> bool {
+    match e {
+        Expr::Value(v) => matches!(v.value, Value::Number(..) | Value::Null | Value::Placeholder(_)),
+        Expr::Identifier(i) => i.value.eq_ignore_ascii_case("all"),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => matches!(expr.as_ref(), Expr::Value(v) if matches!(v.value, Value::Number(..))),
+        _ => false,
+    }
+}
+
 /// A number a LIMIT or an OFFSET gives: written out, or a parameter; none for NULL or ALL.
-fn count(e: &Expr, params: &[String], what: &str) -> Result<Option<u64>> {
+fn count(e: &Expr, params: &[Option<String>], what: &str) -> Result<Option<u64>> {
     let text = match e {
         Expr::Value(v) => match &v.value {
             Value::Number(s, _) => s.clone(),
             Value::Null => return Ok(None),
             Value::Placeholder(p) => {
                 let n: usize = p.trim_start_matches('$').parse().unwrap_or(0);
-                params
-                    .get(n.wrapping_sub(1))
-                    .cloned()
-                    .ok_or_else(|| Error::new(format!("there is no parameter {p}")))?
+                match params.get(n.wrapping_sub(1)) {
+                    Some(Some(given)) => given.clone(),
+                    Some(None) => return Ok(None),
+                    None => return Err(Error::new(format!("there is no parameter {p}"))),
+                }
             }
             _ => {
                 return Err(Error::new(format!(
@@ -341,8 +355,52 @@ fn count(e: &Expr, params: &[String], what: &str) -> Result<Option<u64>> {
 }
 
 impl Snail {
+    /// A locking question's LIMIT and OFFSET where one is no number written out: each read as the
+    /// question reads it, over none of its rows, refused in its words where it refuses them and
+    /// its calls moving no sequence; then each made once.
+    fn counts_asked(
+        &self,
+        written: &sqlparser::ast::Query,
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+        params: &[Option<String>],
+    ) -> Result<(Option<u64>, u64)> {
+        let mut shut = written.clone();
+        if let SetExpr::Select(s) = shut.body.as_mut() {
+            s.selection = Some(Expr::Value(Value::Boolean(false).into()));
+        }
+        {
+            let _probing = super::sequences::probing();
+            self.answer_with(&shut.to_string(), None, params)?;
+        }
+        let item = |e: Option<&Expr>| match e {
+            Some(e) if !written_out(e) => format!("CAST(({e}) AS bigint)"),
+            _ => "NULL".to_string(),
+        };
+        let (b, _) =
+            self.answer_with(&format!("SELECT {}, {}", item(limit), item(offset)), None, params)?;
+        let made = self.text_of(&b)?;
+        let read = |e: Option<&Expr>, at: usize, what: &str| -> Result<Option<u64>> {
+            let Some(e) = e else { return Ok(None) };
+            if written_out(e) {
+                return count(e, params, what);
+            }
+            match made.first().and_then(|r| r.get(at)).cloned().flatten() {
+                None => Ok(None),
+                Some(t) => match t.parse::<i64>() {
+                    Ok(n) if n < 0 => Err(Error::new(format!("{what} must not be negative"))),
+                    Ok(n) => Ok(Some(n as u64)),
+                    Err(_) => Err(Error::new(format!(
+                        "invalid input syntax for type bigint: \"{t}\""
+                    ))),
+                },
+            }
+        };
+        Ok((read(limit, 0, "LIMIT")?, read(offset, 1, "OFFSET")?.unwrap_or(0)))
+    }
+
     /// The plan of a locking question, refused in PostgreSQL's words where PostgreSQL refuses it.
-    fn lock_plan(&self, l: &Locking, params: &[String], whole: bool) -> Result<Plan> {
+    fn lock_plan(&self, l: &Locking, params: &[Option<String>], whole: bool) -> Result<Plan> {
         let first = l.clauses[0].strength.words();
         let bound = crate::grammar::bound(&l.question);
         let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&l.question))?;
@@ -350,6 +408,7 @@ impl Snail {
             [Sql::Query(q)] => (**q).clone(),
             _ => return Err(Error::new(format!("{first} is read only on a SELECT"))),
         };
+        let written = q.clone();
         // A VALUES list is read whole, its lengths, its values' types, its ORDER BY and its LIMIT,
         // before its locking clause is refused; read so, its calls move no sequence.
         if let SetExpr::Values(_) = q.body.as_ref() {
@@ -383,7 +442,7 @@ impl Snail {
             for f in sides {
                 if let TableFactor::Table { name, .. } = f {
                     let n = crate::catalog::object_name(name);
-                    if !self.catalog.tables.iter().any(|t| t.name == n) {
+                    if self.catalog.table_named(&n).is_none() {
                         return Err(Error::new(format!("relation \"{n}\" does not exist")));
                     }
                 }
@@ -459,9 +518,7 @@ impl Snail {
                 let n = crate::catalog::object_name(name);
                 let ti = self
                     .catalog
-                    .tables
-                    .iter()
-                    .position(|t| t.name == n)
+                    .table_place(&n)
                     .ok_or_else(|| Error::new(format!("relation \"{n}\" does not exist")))?;
                 let by = match alias {
                     Some(a) => crate::catalog::ident(&a.name),
@@ -550,11 +607,16 @@ impl Snail {
                 offset: o,
                 limit_by,
             }) if limit_by.is_empty() => {
-                if let Some(e) = &l {
-                    limit = count(e, params, "LIMIT")?;
-                }
-                if let Some(o) = &o {
-                    offset = count(&o.value, params, "OFFSET")?.unwrap_or(0);
+                let o = o.as_ref().map(|o| &o.value);
+                if l.iter().chain(o).all(written_out) {
+                    if let Some(e) = &l {
+                        limit = count(e, params, "LIMIT")?;
+                    }
+                    if let Some(o) = o {
+                        offset = count(o, params, "OFFSET")?.unwrap_or(0);
+                    }
+                } else {
+                    (limit, offset) = self.counts_asked(&written, l.as_ref(), o, params)?;
                 }
             }
             Some(other) => return Err(Error::new(format!("{other} is not read beside {first}"))),
@@ -577,7 +639,7 @@ impl Snail {
         &mut self,
         l: Locking,
         order: Option<&str>,
-        params: &[String],
+        params: &[Option<String>],
     ) -> Result<(RecordBatch, Round)> {
         if self.writer.is_none() {
             return Err(Error::new(format!(
@@ -605,7 +667,7 @@ impl Snail {
         &mut self,
         l: &Locking,
         order: Option<&str>,
-        params: &[String],
+        params: &[Option<String>],
     ) -> Result<(RecordBatch, Round)> {
         let repeatable = self.levels.repeatable(self.begun.is_some());
         let plan = self.lock_plan(l, params, repeatable)?;
@@ -624,7 +686,7 @@ impl Snail {
         }
         let mut found: Option<HashSet<Vec<Datum>>> = None;
         'round: loop {
-            let base = self.root.generation;
+            let base = self.root.turn;
             let (batch, round) = self.answer_with(&plan.asked, order, params)?;
             let width = batch.num_columns() - plan.appended;
             let rows: Vec<Row> =
@@ -700,7 +762,7 @@ impl Snail {
             // A commit since the round's root: at READ COMMITTED the rows are found again on the
             // newest root; at REPEATABLE READ a row locked that another transaction changed since
             // is refused.
-            if self.reader.peek_root()?.generation != base {
+            if self.reader.peek_root()?.turn != base {
                 if !repeatable {
                     self.renew_for_question()?;
                     continue;

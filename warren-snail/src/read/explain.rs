@@ -1,6 +1,7 @@
 //! EXPLAIN, as the snail reads it: the snail's round, as `read` prints it. A question on one table
-//! is priced from its directory before it runs; with ANALYZE any statement runs, and its round, or a
-//! write's pages, are printed as they came. Text, a line a row of `QUERY PLAN`, or JSON.
+//! is priced from its directory before it runs, and a write on one table names its table and prices
+//! the question it reads its rows by, nothing run; with ANALYZE any statement runs, and its round, or
+//! a write's pages, are printed as they came. Text, a line a row of `QUERY PLAN`, or JSON.
 
 use super::{Round, Snail};
 use crate::catalog::order_shown;
@@ -216,6 +217,21 @@ pub(super) trait Runs {
     fn ask_round(&mut self, sql: &str) -> Result<(arrow::array::RecordBatch, Round)>;
     fn run(&mut self, sql: &str) -> Result<super::Done>;
     fn priced(&mut self, sql: &str) -> Result<super::Price>;
+    /// The columns a table of the snails stores, by its name: none where none holds it.
+    fn columns_of(&self, table: &str) -> Option<Vec<String>>;
+}
+
+/// The columns a table of the catalog stores, each quoted: those a generated column is computed
+/// from, never the column itself.
+pub(super) fn stored_columns(catalog: &crate::catalog::Catalog, table: &str) -> Option<Vec<String>> {
+    let t = catalog.tables.iter().find(|t| t.name == table)?;
+    Some(
+        t.columns
+            .iter()
+            .filter(|c| !c.is_virtual())
+            .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
+            .collect(),
+    )
 }
 
 impl Runs for Snail {
@@ -227,6 +243,108 @@ impl Runs for Snail {
     }
     fn priced(&mut self, sql: &str) -> Result<super::Price> {
         self.price(sql, None)
+    }
+    fn columns_of(&self, table: &str) -> Option<Vec<String>> {
+        stored_columns(&self.catalog, table)
+    }
+}
+
+/// A question on one table priced from its directory, as EXPLAIN without ANALYZE prints it.
+fn priced_lines(r: &mut dyn Runs, sql: &str, e: &Explain, lines: &mut Vec<String>) -> Result<()> {
+    let p = r.priced(sql).map_err(|why| {
+        Error::new(format!(
+            "EXPLAIN without ANALYZE prices a question on one table from its directory alone: \
+             {why}; EXPLAIN ANALYZE runs it and prints its round"
+        ))
+    })?;
+    lines.push(format!(
+        "Snail round along {}: {} to {} rows, about {}",
+        order_shown(&p.order),
+        p.rows_low,
+        p.rows_high,
+        p.rows_estimate
+    ));
+    if e.costs {
+        lines.push(format!(
+            "  Pages: {} of the directory, {} of page maps, {} of columns predicted; {} blocks",
+            p.directory_pages, p.map_pages, p.column_pages, p.blocks
+        ));
+    }
+    if e.verbose {
+        for c in &p.consulted {
+            lines.push(format!(
+                "  Order {}: {} pages of its directory; {} to {} column pages by its directory, {}",
+                order_shown(&c.order),
+                c.directory_pages,
+                c.low,
+                c.high,
+                c.exact
+                    .map_or("left unread".to_string(), |x| format!("{x} predicted"))
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A write as EXPLAIN without ANALYZE prices it, nothing run: its command, the table it writes, and
+/// the question it reads its rows by. An INSERT's is its question, none for VALUES alone; an
+/// UPDATE's or a DELETE's is its table's rows by its WHERE, every column of them, as the blocks they
+/// lie in are written whole. One reading another relation is a question on more than one table.
+fn written_question(
+    r: &dyn Runs,
+    first: &str,
+    sql: &str,
+) -> Result<(&'static str, String, Option<String>)> {
+    use sqlparser::ast::{Expr, FromTable, SetExpr, Statement, TableFactor};
+    let several = || {
+        Error::new(
+            "EXPLAIN without ANALYZE prices a question on one table from its directory alone: \
+             the write reads another relation; EXPLAIN ANALYZE runs it and prints its pages",
+        )
+    };
+    let rows = |verb: &'static str, t: &TableFactor, selection: &Option<Expr>| {
+        let TableFactor::Table { name, .. } = t else {
+            return Err(several());
+        };
+        let table = crate::catalog::object_name(name);
+        let columns = r
+            .columns_of(&table)
+            .ok_or_else(|| Error::new(format!("relation \"{table}\" does not exist")))?
+            .join(", ");
+        let question = match selection {
+            Some(w) => format!("SELECT {columns} FROM {t} WHERE {w}"),
+            None => format!("SELECT {columns} FROM {t}"),
+        };
+        Ok((verb, table, Some(question)))
+    };
+    // An INSERT's OVERRIDING clause read off it, its question as written.
+    let tokens = sqlparser::tokenizer::Tokenizer::new(&crate::grammar::POSTGRES, sql).tokenize()?;
+    let read_off = super::statement::overriding(&tokens)?.map(|(text, _)| text);
+    let sql = read_off.as_deref().unwrap_or(sql);
+    match super::image::parse_sql(sql)?.as_slice() {
+        [Statement::Insert(i)] => {
+            let question = i
+                .source
+                .as_ref()
+                .filter(|q| q.with.is_some() || !matches!(q.body.as_ref(), SetExpr::Values(_)))
+                .map(|q| q.to_string());
+            Ok(("INSERT", i.table.to_string(), question))
+        }
+        [Statement::Update(u)] => match (&u.from, u.table.joins.is_empty()) {
+            (None, true) => rows("UPDATE", &u.table.relation, &u.selection),
+            _ => Err(several()),
+        },
+        [Statement::Delete(d)] => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &d.from;
+            match (from.as_slice(), &d.using) {
+                ([t], None) if t.joins.is_empty() => rows("DELETE", &t.relation, &d.selection),
+                _ => Err(several()),
+            }
+        }
+        _ => Err(Error::new(format!(
+            "EXPLAIN of {first} without ANALYZE is refused: its pages are known as it runs; EXPLAIN \
+             ANALYZE runs it and prints them"
+        ))),
     }
 }
 
@@ -251,44 +369,13 @@ pub(super) fn explain(r: &mut dyn Runs, e: &Explain) -> Result<super::Done> {
         let mut lines = Vec::new();
         let began = std::time::Instant::now();
         match (e.analyze, question) {
-            (false, true) => {
-                let p = r.priced(&e.statement).map_err(|why| {
-                    Error::new(format!(
-                        "EXPLAIN without ANALYZE prices a question on one table from its directory \
-                         alone: {why}; EXPLAIN ANALYZE runs it and prints its round"
-                    ))
-                })?;
-                lines.push(format!(
-                    "Snail round along {}: {} to {} rows, about {}",
-                    order_shown(&p.order), p.rows_low, p.rows_high, p.rows_estimate
-                ));
-                if e.costs {
-                    lines.push(format!(
-                        "  Pages: {} of the directory, {} of page maps, {} of columns predicted; {} \
-                         blocks",
-                        p.directory_pages, p.map_pages, p.column_pages, p.blocks
-                    ));
-                }
-                if e.verbose {
-                    for c in &p.consulted {
-                        lines.push(format!(
-                            "  Order {}: {} pages of its directory; {} to {} column pages by its \
-                             directory, {}",
-                            order_shown(&c.order),
-                            c.directory_pages,
-                            c.low,
-                            c.high,
-                            c.exact
-                                .map_or("left unread".to_string(), |x| format!("{x} predicted"))
-                        ));
-                    }
-                }
-            }
+            (false, true) => priced_lines(r, &e.statement, e, &mut lines)?,
             (false, false) => {
-                return Err(Error::new(
-                    "EXPLAIN of a write without ANALYZE is refused: a write's pages are known as it \
-                     runs; EXPLAIN ANALYZE runs it and prints them",
-                ))
+                let (verb, table, question) = written_question(r, &first, &e.statement)?;
+                lines.push(format!("Snail write: {verb} on {table}"));
+                if let Some(q) = question {
+                    priced_lines(r, &q, e, &mut lines)?;
+                }
             }
             (true, true) => {
                 let (batch, round) = r.ask_round(&e.statement)?;

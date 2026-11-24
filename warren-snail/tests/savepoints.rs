@@ -635,14 +635,18 @@ fn prepared_statements_cursors_copy_and_explain_read_across_snails() {
         .unwrap();
     let d = w.execute("EXECUTE j(2)").unwrap();
     assert_eq!(bag(d.answer.as_ref().unwrap()), [vec![Some("two".into()), Some("dos".into())]]);
-    // The session's prepared statements are read on one snail at a time: across several, a file's
-    // own types would name one OID twice.
+    // The session's prepared statements are read across the snails, each type by the OID the session
+    // shows it.
     for sql in [
-        "SELECT name FROM pg_prepared_statements",
-        "SELECT name FROM pg_prepared_statement()",
+        "SELECT name, parameter_types::text FROM pg_prepared_statements",
+        "SELECT name, parameter_types::text FROM pg_prepared_statement()",
     ] {
-        let e = w.execute(sql).unwrap_err().to_string();
-        assert!(e.contains("read on one snail at a time"), "{sql}: {e}");
+        let d = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(
+            bag(d.answer.as_ref().unwrap()),
+            [vec![Some("j".into()), Some("{integer}".into())]],
+            "{sql}"
+        );
     }
     w.execute("BEGIN").unwrap();
     w.execute("DECLARE c SCROLL CURSOR FOR SELECT t.k, t.v FROM a.t t ORDER BY t.k")

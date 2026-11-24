@@ -29,6 +29,10 @@ const FAILED: &str = "could not serialize access due to read/write dependencies 
 /// default `max_pred_locks_per_relation` promotes a relation's.
 const MARKS_AN_ORDER: usize = 32;
 
+/// The rows a transaction's writes mark on one order; each statement past them marks the gaps of the
+/// blocks its rows lie in instead.
+const ROWS_AN_ORDER: usize = 512;
+
 /// What a mark stands for, by its block's byte or its row's: a block's rows and the gaps between its
 /// keys at once; those gaps alone; or one row. PostgreSQL's monitor marks an index's leaf page for its
 /// gaps and a heap tuple for its row, and a block is both at once.
@@ -57,6 +61,33 @@ fn read_marks(
         }
         None => vec![(block, Mark::Block(block))],
     }
+}
+
+/// What a walk marks of the block it looked at `i`th (`Walk::marks`), its byte `block`: where it
+/// read an OR of keys together (`Walk::points`), the block's gap and the row of each of those keys
+/// that lies in it, as a walk of each key alone marks them, none where none does; otherwise as
+/// `read_marks`.
+fn walk_marks(
+    table: u64,
+    walk: &Walk,
+    i: usize,
+    block: u64,
+    point: Option<&[crate::places::KeyValue]>,
+) -> Vec<(u64, Mark)> {
+    let Some(keys) = &walk.points else {
+        return read_marks(table, walk.order, block, point);
+    };
+    let lo = (i > 0).then(|| walk.marks[i].as_slice());
+    let hi = walk.marks.get(i + 1).map(Vec::as_slice);
+    let mut out = Vec::new();
+    for key in keys.within(lo, hi) {
+        if out.is_empty() {
+            out.push((lock::gap_byte(block), Mark::Gap(block)));
+        }
+        let row = lock::row_byte(table, walk.order, key);
+        out.push((row, Mark::Row(row)));
+    }
+    out
 }
 
 /// What a write of one order tests: every block it changes, by its rows and its gaps; each row of the
@@ -234,6 +265,8 @@ pub(super) struct Serial {
     whole: BTreeSet<(u64, usize)>,
     /// The blocks and orders it wrote, by their bytes.
     wrote: BTreeSet<u64>,
+    /// How many rows it marked as written, by table and order.
+    rows: BTreeMap<(usize, usize), usize>,
     /// Where it passed its commit's test, the generation of this file its commit makes.
     commit_at: Option<u64>,
 }
@@ -421,7 +454,7 @@ pub(super) fn snapshot_taken(snails: &mut [&mut Snail], begun: bool) -> Result<(
                         s.renew()?;
                     }
                     order = order.max(s.root.clock);
-                    parts.push(s.root.generation);
+                    parts.push(s.root.turn);
                     if read_only {
                         for (slot, other) in lock::serials(file)? {
                             if other != id
@@ -468,6 +501,7 @@ pub(super) fn snapshot_taken(snails: &mut [&mut Snail], begun: bool) -> Result<(
                 marks: BTreeMap::new(),
                 whole: BTreeSet::new(),
                 wrote: BTreeSet::new(),
+                rows: BTreeMap::new(),
                 commit_at: None,
             });
         }
@@ -975,9 +1009,9 @@ impl Snail {
             if !walk.empty && (walk.upper || walk.marks.is_empty()) {
                 m.read(&t.name, &order.name, None)?;
             }
-            for first in &walk.marks {
+            for (i, first) in walk.marks.iter().enumerate() {
                 let b = self.block_read_byte(table, walk.order, first);
-                for (byte, _) in read_marks(key, walk.order, b, walk.point(order)) {
+                for (byte, _) in walk_marks(key, walk, i, b, walk.point(order)) {
                     m.read(&t.name, &order.name, Some(byte))?;
                 }
             }
@@ -1024,12 +1058,16 @@ impl Snail {
             let mut whole = !walk.empty && (walk.upper || walk.marks.is_empty());
             if !whole {
                 let held = s.marks.entry(key).or_default();
-                for first in &walk.marks {
+                // Past the marks an order holds, the order whole: no more marked one by one.
+                'blocks: for (i, first) in walk.marks.iter().enumerate() {
                     let b = self.block_read_byte(table, walk.order, first);
-                    for (byte, mark) in read_marks(key.0, walk.order, b, point) {
+                    for (byte, mark) in walk_marks(key.0, walk, i, b, point) {
                         if held.insert(byte) {
                             lock::mark_read(file, self.slot, byte, true)?;
                             fresh.push((byte, mark));
+                            if held.len() > MARKS_AN_ORDER {
+                                break 'blocks;
+                            }
                         }
                     }
                 }
@@ -1092,10 +1130,37 @@ impl Snail {
         Ok(())
     }
 
+    /// A write whose rows would take the transaction's row marks on the order past `ROWS_AN_ORDER`,
+    /// its rows marked by the gaps of the blocks they lie in; none where the write stays within them.
+    fn rows_capped(&self, table: usize, order: usize, w: &Written) -> Option<Written> {
+        if w.rows.is_empty() {
+            return None;
+        }
+        let mut guard = self.serial.borrow_mut();
+        let s = guard.as_mut().filter(|s| s.t.borrow().active)?;
+        let fresh = w.rows.iter().filter(|r| !s.wrote.contains(r)).count();
+        let held = s.rows.entry((table, order)).or_default();
+        if *held + fresh <= ROWS_AN_ORDER {
+            *held += fresh;
+            return None;
+        }
+        let mut landed = w.landed.clone();
+        landed.extend(&w.blocks);
+        landed.sort_unstable();
+        landed.dedup();
+        Some(Written {
+            blocks: w.blocks.clone(),
+            rows: Vec::new(),
+            landed,
+        })
+    }
+
     /// A write of the transaction changes these blocks of an order, these rows, and lands keys in these
     /// blocks: each block's marks tested, each row's, the gaps' of those it lands in, and the marks on
     /// what they were cut from and on the order whole. A transaction someone doomed fails here.
     pub(super) fn mark_wrote(&self, table: usize, order: usize, w: &Written) -> Result<()> {
+        let capped = self.rows_capped(table, order, w);
+        let w = capped.as_ref().unwrap_or(w);
         if self.committing {
             return self.wrote_at_commit(w);
         }
@@ -1499,7 +1564,7 @@ impl Snail {
         if !active {
             return Ok(());
         }
-        let generation = self.reader.peek_root()?.generation + 1;
+        let generation = self.reader.peek_root()?.turn + 1;
         self.serial_commit_tested(generation)
     }
 

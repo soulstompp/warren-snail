@@ -10,7 +10,7 @@ use crate::read::spill::Rows;
 use crate::read::walk::KeySet;
 use crate::Result;
 use sqlparser::ast::{BinaryOperator, Expr};
-use std::collections::HashSet;
+use crate::read::held::{Columns, KeySet as Keys};
 use std::rc::Rc;
 
 /// What rows made before a table hold of the columns it meets them on: the table's places in the
@@ -19,19 +19,22 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub(in crate::read) struct Keep {
     pub(in crate::read) places: Vec<usize>,
-    pub(in crate::read) values: Rc<Vec<Vec<Value>>>,
+    pub(in crate::read) values: Rc<Columns>,
     pub(in crate::read) nulls_meet: bool,
     /// What the keys hold in the round's room.
     _held: Rc<crate::room::Holding>,
 }
 
 impl Keep {
-    /// These values of the columns at `places`, kept as they are given.
+    /// These values of the columns at `places`, kept as they are given, their keys held twice as
+    /// the walk finds rows by them.
     pub(in crate::read) fn of_values(places: Vec<usize>, values: Vec<Vec<Value>>) -> Keep {
-        let held: u64 = values
-            .iter()
-            .map(|v| 3 * crate::read::spill::row_width(v))
-            .sum();
+        let mut keys = Keys::default();
+        for v in &values {
+            keys.insert(&v.iter().map(pipeline::key).collect::<Vec<_>>());
+        }
+        let values: Columns = values.into_iter().collect();
+        let held = values.bytes() + 2 * keys.bytes();
         Keep {
             places,
             values: Rc::new(values),
@@ -41,15 +44,15 @@ impl Keep {
     }
 
     /// What `made` holds, each row `of` read on it, each set of values once: none where they do not
-    /// fit the round's room, a key set being held three ways as the walk finds rows by it.
+    /// fit the round's room, its keys held twice as the walk finds rows by them.
     pub(in crate::read) fn of_rows(
         places: Vec<usize>,
         made: &Rows,
         nulls_meet: bool,
         of: &mut dyn FnMut(&[Value]) -> Result<Vec<Value>>,
     ) -> Result<Option<Keep>> {
-        let mut seen: HashSet<Vec<Key>> = HashSet::new();
-        let mut values = Vec::new();
+        let mut seen = Keys::default();
+        let mut values = Columns::default();
         let mut held = crate::room::holding(0);
         let mut over = false;
         made.each_chunk(&mut |c| {
@@ -58,8 +61,11 @@ impl Keep {
                     break;
                 }
                 let v = of(r)?;
-                if seen.insert(v.iter().map(pipeline::key).collect()) {
-                    if !held.fits(3 * crate::read::spill::row_width(&v)) {
+                let k: Vec<Key> = v.iter().map(pipeline::key).collect();
+                if seen.ask(&k).is_none() {
+                    let w = values.width_of(&v) + 2 * seen.width();
+                    seen.hold();
+                    if !held.fits(w) {
                         over = true;
                         break;
                     }
@@ -79,7 +85,7 @@ impl Keep {
 
 /// The value a level of `column` keys from a value, where a kept read finds rows by it: none where
 /// no value of the level is it.
-fn kept_value(v: &Value, c: &Column) -> Option<KeyValue> {
+pub(in crate::read) fn kept_value(v: &Value, c: &Column) -> Option<KeyValue> {
     let ty = c.ty;
     let of_bytes = |b: &[u8]| -> Option<KeyValue> {
         let key = crate::strings::column_key(ty, c.orderer().ok()?, b);
@@ -163,7 +169,7 @@ fn numeric_key(v: &Value, ty: ColumnType) -> Option<KeyValue> {
 /// the node's first.
 pub(in crate::read) struct Kept {
     pub(in crate::read) set: Option<KeySet>,
-    keys: HashSet<Vec<Key>>,
+    keys: Keys,
     at: Vec<usize>,
     nulls_meet: bool,
 }
@@ -178,9 +184,9 @@ impl Kept {
                 if crate::catalog::is_system(cols[i]) {
                     return false;
                 }
-                keep.values.iter().all(|r| match r[i].is_null() {
-                    true => !keep.nulls_meet,
-                    false => kept_value(&r[i], &table.columns[cols[i]]).is_some(),
+                (0..keep.values.len()).all(|at| match keep.values.value(at, i) {
+                    Value::Null => !keep.nulls_meet,
+                    v => kept_value(&v, &table.columns[cols[i]]).is_some(),
                 })
             })
             .collect();
@@ -203,7 +209,7 @@ impl Kept {
         let set = (!best.is_empty()).then(|| {
             KeySet::new(
                 best.iter().map(|&i| cols[i]).collect(),
-                keep.values.iter().filter_map(|r| {
+                keep.values.rows().filter_map(|r| {
                     best.iter()
                         .map(|&i| match r[i].is_null() {
                             true => None,
@@ -213,12 +219,14 @@ impl Kept {
                 }),
             )
         });
-        let keys = keep
+        let mut keys = Keys::default();
+        for r in keep
             .values
-            .iter()
+            .rows()
             .filter(|r| keep.nulls_meet || !r.iter().any(|v| v.is_null()))
-            .map(|r| r.iter().map(pipeline::key).collect())
-            .collect();
+        {
+            keys.insert(&r.iter().map(pipeline::key).collect::<Vec<_>>());
+        }
         Kept {
             set,
             keys,
@@ -346,6 +354,35 @@ impl Reading<'_> {
             })
             .collect();
         self.keep_of_pairs(&pairs, made, 0, false)
+    }
+
+    /// The columns of a relation among the FROM's items that a conjunct of WHERE meets by = with
+    /// columns before it: each pair its place and the place before it.
+    pub(super) fn met_before(&self, item: &Node) -> Vec<(usize, usize)> {
+        let conds = self.wheres.clone();
+        self.equal_places(&conds, 0, self.from.outer_at)
+            .into_iter()
+            .filter_map(|(x, y)| {
+                let in_item = |p: usize| (item.at..item.at + item.width).contains(&p);
+                match (in_item(x), in_item(y)) {
+                    (true, false) if y < item.at => Some((x, y)),
+                    (false, true) if x < item.at => Some((y, x)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The FROM's first item, a table, kept to the keys of `rows`, the rows of an item after it at
+    /// `at` that WHERE meets it on: `pairs` each the item's place and the table's.
+    pub(super) fn keep_for_first(
+        &self,
+        pairs: &[(usize, usize)],
+        rows: &Rows,
+        at: usize,
+    ) -> Result<Option<Keep>> {
+        let pairs: Vec<(usize, usize)> = pairs.iter().map(|&(x, y)| (y, x)).collect();
+        self.keep_of_pairs(&pairs, rows, at, false)
     }
 
     fn keep_of_pairs(

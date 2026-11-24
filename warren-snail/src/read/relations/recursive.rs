@@ -171,7 +171,8 @@ pub(super) fn lift(
     let mut theirs = visible.to_vec();
     if let Some(w) = &own {
         if w.cte_tables.iter().any(|c| super::writes(&c.query)) {
-            return Err(Error::new(
+            return Err(Error::coded(
+                "0A000",
                 "WITH clause containing a data-modifying statement must be at the top level",
             ));
         }
@@ -494,7 +495,7 @@ pub(in crate::read) fn unread_clauses(sql: &str) -> Result<()> {
 /// A recursive query made: its non-recursive term, then round by round its recursive term over
 /// the rows the round before added, until a round adds none.
 pub(in crate::read) fn make(
-    making: &mut Making<'_, '_>,
+    making: &mut Making<'_, '_, '_>,
     step: &Step,
     before: &mut [Step],
 ) -> Result<Made> {
@@ -548,7 +549,7 @@ pub(in crate::read) fn make(
         .iter()
         .map(|k| making.casings.carried_under(k))
         .collect::<Result<Vec<_>>>()?;
-    let mut seen: HashSet<Vec<pipeline::Key>> = HashSet::new();
+    let mut seen = crate::read::held::KeySet::default();
     let mut seen_held = crate::room::holding(0);
     // Each row of a term in the recursion's types, where it is new: a place of its own.
     let mut fresh = |rows: &Rows, from: &[Option<ColumnType>], untyped: &[Untyped]| -> Result<Run> {
@@ -558,11 +559,11 @@ pub(in crate::read) fn make(
                 in_types(&mut row, from, untyped, &types)?;
                 if !rec.all {
                     let k = pipeline::row_key(&row, &under)?;
-                    if seen.contains(&k) {
+                    if seen.ask(&k).is_some() {
                         continue;
                     }
-                    seen_held.more(crate::read::spill::row_width(&row));
-                    seen.insert(k);
+                    seen_held.more(seen.width());
+                    seen.hold();
                 }
                 run.push(row)?;
             }
@@ -610,7 +611,7 @@ pub(in crate::read) fn make(
             let overall = crate::read::typed::common_type(&[left, right], "UNION")?;
             // A literal is read in the type found before any row, as PostgreSQL's parser reads it.
             if let Untyped::Literal(s) = &r.untyped[c] {
-                coerce(Value::Text(s.clone()), overall, true)?;
+                coerce(Value::Text(s.clone().into()), overall, true)?;
             }
             if overall != types[c] {
                 return Err(Error::new(format!(
@@ -664,4 +665,3 @@ pub(in crate::read) fn make(
     made.kept = Some(all);
     Ok(made)
 }
-

@@ -329,7 +329,7 @@ pub(super) fn arrays(
             match (&v, v.is_null()) {
                 (_, true) => Value::Null,
                 (Value::Composed(ty, c), _) if *ty == oidvector() => {
-                    Value::Text(oid_types(&c.item, super::handed::release_held()))
+                    Value::Text(oid_types(&c.item, super::handed::release_held()).into())
                 }
                 _ => return Err(no_such(name, std::slice::from_ref(&v))),
             }
@@ -374,7 +374,7 @@ pub(super) fn arrays(
                 part_of(elem, v.clone(), *q)
             };
             match (name, args.len()) {
-                ("array_dims", 1) => a::dims_text(item).map_or(Value::Null, Value::Text),
+                ("array_dims", 1) => a::dims_text(item).map_or(Value::Null, Value::from_text),
                 ("array_ndims", 1) => int4(a::ndims(item)),
                 ("cardinality", 1) => int4(a::cardinality(item)),
                 ("array_length" | "array_lower" | "array_upper", 2) => {
@@ -438,7 +438,8 @@ pub(super) fn arrays(
                         return Ok(Some(Value::Null));
                     };
                     let null = values.get(2).and_then(text);
-                    a::to_string(elem, item, &d, null.as_deref()).map_or(Value::Null, Value::Text)
+                    a::to_string(elem, item, &d, null.as_deref())
+                        .map_or(Value::Null, Value::from_text)
                 }
                 _ => return Err(no_such(name, &values)),
             }

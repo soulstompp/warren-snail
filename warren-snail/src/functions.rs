@@ -319,6 +319,7 @@ const HELD: &[&str] = &[
     "every(boolean)",
     "\"left\"(text,integer)",
     "\"like\"(text,text)",
+    "\"normalize\"(text,text)",
     "\"overlay\"(bytea,bytea,integer)",
     "\"overlay\"(bytea,bytea,integer,integer)",
     "\"overlay\"(text,text,integer)",
@@ -348,6 +349,7 @@ const HELD: &[&str] = &[
     "format(text)",
     "format(text,\"any\")",
     "initcap(text)",
+    "is_normalized(text,text)",
     "length(bytea)",
     "length(character)",
     "length(text)",
@@ -813,9 +815,15 @@ pub fn named(name: &str, release: u8) -> impl Iterator<Item = &'static Function>
 }
 
 /// The part of the server a function reads, where every function of its name the release defines
-/// is the server's own.
+/// is the server's own; a word of SQL's grammar by the function it calls (CURRENT_ROLE and USER
+/// `current_user`, CURRENT_CATALOG `current_database`).
 pub fn server_family(name: &str, release: u8) -> Option<&'static str> {
-    let mut of = named(name, release).peekable();
+    let called = match name {
+        "current_role" | "user" => "current_user",
+        "current_catalog" => "current_database",
+        other => other,
+    };
+    let mut of = named(called, release).peekable();
     of.peek()?;
     let mut family = None;
     for f in of {

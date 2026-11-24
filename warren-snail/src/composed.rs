@@ -1001,7 +1001,20 @@ pub fn scalar_in(ty: ColumnType, s: &str) -> Result<Datum> {
         ColumnType::Composed(r) => match r.def() {
             Composed::Enum { name, labels } => {
                 Datum::Int(labels.iter().position(|l| l == s).ok_or_else(|| {
-                    Error::new(format!("invalid input value for enum {name}: \"{s}\""))
+                    // Named as format_type_be names it, by the search path.
+                    let shown = crate::oids::held_oid(&crate::oids::Object::Type(
+                        crate::oids::full(name),
+                    ))
+                    .ok()
+                    .flatten()
+                    .map_or_else(
+                        || name.clone(),
+                        |o| {
+                            let release = crate::read::handed::release_held();
+                            crate::regs::reg_text(crate::regs::RegKind::Type, o, release)
+                        },
+                    );
+                    Error::new(format!("invalid input value for enum {shown}: \"{s}\""))
                 })? as i64)
             }
             _ => Datum::Compound(Arc::new(Compound::new(ty, text_in(ty, s)?))),
@@ -1376,6 +1389,24 @@ fn array_in(element: ColumnType, s: &str) -> Result<Item> {
         dims: found,
         lower,
     })
+}
+
+/// An anonymous row's text, as `record_out` writes it, read field by field as the types given:
+/// each field's value, NULL where it is written as nothing.
+pub fn row_text_in(types: &[ColumnType], s: &str) -> Result<Vec<Datum>> {
+    let fields: Vec<Field> = types
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| Field::new(&format!("f{}", i + 1), ty))
+        .collect();
+    let Item::Record(items) = record_in(&fields, s)? else {
+        unreachable!("a record's fields")
+    };
+    Ok(items
+        .iter()
+        .zip(types)
+        .map(|(item, &ty)| datum_of(ty, item))
+        .collect())
 }
 
 /// A composite's text read as `record_in` reads it: its fields between parentheses, each as written
@@ -3776,19 +3807,40 @@ pub fn resolve(dt: &sqlparser::ast::DataType) -> Option<ColumnType> {
             if crate::rowtypes::is_row_type(&n) {
                 return crate::rowtypes::row_type_at(&n, crate::read::handed::release_held()).ok();
             }
-            if let Some(t) = crate::read::handed::table_row(&n) {
+            // A table's row type by the table's key, `public.a` being `a`.
+            if let Some(t) = crate::read::handed::table_row(&crate::path::keyed(&n)) {
                 return Some(t);
             }
             let all = held().read().unwrap();
-            let mut found = all
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| !matches!(d, Composed::Array { .. }) && d.pg_name() == n);
-            let first = found.next()?;
-            found
-                .next()
-                .is_none()
-                .then(|| ColumnType::Composed(TypeRef(first.0 as u32)))
+            // Its key: by its schema where it names one, else the first schema the search path
+            // searches that holds one of the name.
+            let keyed = |key: &str| {
+                let found: Vec<usize> = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| !matches!(d, Composed::Array { .. }) && d.pg_name() == key)
+                    .map(|(at, _)| at)
+                    .collect();
+                let at = match found.as_slice() {
+                    [one] => *one,
+                    // An enum given a label holds its forms before and after under its name: the
+                    // one the snail the round reads now holds.
+                    _ => {
+                        let now = crate::read::handed::enum_labels(key)?;
+                        *found.iter().find(|&&at| {
+                            matches!(&all[at], Composed::Enum { labels, .. } if *labels == now)
+                        })?
+                    }
+                };
+                Some(ColumnType::Composed(TypeRef(at as u32)))
+            };
+            match n.split_once('.') {
+                Some((s, own)) => keyed(&crate::path::key(s, own)),
+                None => crate::path::searched(|_| true)
+                    .iter()
+                    .filter(|s| *s != "pg_catalog")
+                    .find_map(|s| keyed(&crate::path::key(s, &n))),
+            }
         }
         _ => None,
     }

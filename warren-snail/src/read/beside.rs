@@ -53,9 +53,36 @@ pub(super) struct OwnRows {
     keys: HashMap<(usize, Vec<KeyValue>), i64>,
     /// The bytes of its rows' values, for the room.
     bytes: u64,
+    /// For each change, the block of the snapshot its row taken lay in, as a ctid numbers it, where
+    /// its finder found it by its ctid.
+    tids: Vec<Option<u32>>,
+    /// Each block the transaction wrote of its table's order, as a ctid numbers it, and the block
+    /// of the snapshot it stands for.
+    were: HashMap<u64, u64>,
 }
 
 impl OwnRows {
+    /// The block of the snapshot that a block of the transaction's version stands for, both as a
+    /// ctid numbers them.
+    pub(super) fn snapshot_tid(&self, b: u64) -> u64 {
+        self.were.get(&b).copied().unwrap_or(b)
+    }
+
+    /// Each row of the snapshot the transaction took, with the block it lay in, where its finder
+    /// found it by its ctid.
+    fn found_at(&self) -> Option<Vec<(Row, u32)>> {
+        let found: Vec<(Row, u32)> = self
+            .changes
+            .iter()
+            .zip(&self.tids)
+            .filter_map(|(c, t)| match (c, t) {
+                (Some(Change::Delete(o) | Change::Replace(o, _)), Some(t)) => Some((o.clone(), *t)),
+                _ => None,
+            })
+            .collect();
+        (!found.is_empty()).then_some(found)
+    }
+
     /// Whether a row is one the transaction wrote.
     pub(super) fn holds(&self, r: &Row) -> bool {
         self.written.get(r).is_some_and(|at| !at.is_empty())
@@ -66,7 +93,9 @@ impl OwnRows {
         self.changes.iter().any(Option::is_some)
     }
 
-    fn add(&mut self, c: Change) {
+    /// A statement's change added, with the block of the snapshot its row taken lay in, where
+    /// known.
+    fn add(&mut self, c: Change, tid: Option<u32>) {
         let weigh = |r: &Row| r.iter().map(datum_bytes).sum::<u64>();
         self.bytes += match &c {
             Change::Insert(r) | Change::Delete(r) => weigh(r),
@@ -88,6 +117,7 @@ impl OwnRows {
             },
             None => {
                 self.changes.push(None);
+                self.tids.push(tid.filter(|_| from.is_some()));
                 (from, self.changes.len() - 1)
             }
         };
@@ -258,7 +288,13 @@ impl Snail {
         }
         self.told_of_writes(ti, table, &changes)?;
         self.keys_named(ti, table, &changes)?;
-        self.rows_kept(table, &changes)?;
+        let mut tids: HashMap<Row, Vec<u32>> = HashMap::new();
+        if let Some((_, found)) = self.routed.as_ref().filter(|(t, _)| *t == ti) {
+            for (row, b) in found {
+                tids.entry(row.clone()).or_default().push(*b);
+            }
+        }
+        self.rows_kept(table, &changes, tids)?;
         self.keys_unique(table, &changes)?;
         let mut stage = self.reader.stage();
         let mut orders = 0;
@@ -280,7 +316,7 @@ impl Snail {
         }
         let from = self.own_from.as_ref().unwrap_or(&self.root);
         let newest = self.reader.peek_root()?;
-        if newest.generation == from.generation {
+        if newest.turn == from.turn {
             return Ok(Since::Same);
         }
         let table = &self.catalog.tables[ti];
@@ -296,19 +332,23 @@ impl Snail {
             return Ok(Since::Deleted);
         }
         let mut seen = self.top_on(from, table, order)?;
-        let mut by_block: BTreeMap<Vec<usize>, Vec<&Row>> = BTreeMap::new();
+        // A key lies in each block of its run, one block but where blocks share it.
+        let mut by_run: BTreeMap<Vec<Vec<usize>>, Vec<&Row>> = BTreeMap::new();
         for r in rows {
             let key = key_of(table, order, r)?;
-            let mut path = Vec::new();
-            self.locate(&mut top, &head, &key, &mut path)?;
+            let run = self.blocks_of_key(&mut top, &head, &key)?;
             if let Some((sh, st)) = seen.as_mut().filter(|(_, st)| !st.entries.is_empty()) {
-                let mut sp = Vec::new();
-                self.locate(st, sh, &key, &mut sp)?;
-                if entry_at(st, &sp).child == entry_at(&top, &path).child {
+                let was = self.blocks_of_key(st, sh, &key)?;
+                let same = was.len() == run.len()
+                    && was
+                        .iter()
+                        .zip(&run)
+                        .all(|(w, p)| entry_at(st, w).child == entry_at(&top, p).child);
+                if same {
                     continue;
                 }
             }
-            by_block.entry(path).or_default().push(r);
+            by_run.entry(run).or_default().push(r);
         }
         let held =
             |r: &Row| -> Vec<Datum> { order.columns.iter().map(|&c| r[c].clone()).collect() };
@@ -317,23 +357,30 @@ impl Snail {
             .filter_map(|c| order.slot(c))
             .collect();
         let types: Vec<_> = order.columns.iter().map(|&c| table.columns[c].ty).collect();
-        for (path, rows) in by_block {
-            let map = read_map(&self.reader, entry_at(&top, &path), &head.level_text)?;
-            let columns = self.block_columns(table, order, &map)?;
-            let positions = map.rows() as usize;
-            let at = |p: usize| -> Vec<Datum> {
-                columns
+        for (run, rows) in by_run {
+            let mut blocks = Vec::with_capacity(run.len());
+            for path in &run {
+                let map = read_map(&self.reader, entry_at(&top, path), &head.level_text)?;
+                let columns = self.block_columns(table, order, &map)?;
+                let gone: HashSet<u32> = map.dead.iter().copied().collect();
+                blocks.push((map, columns, gone));
+            }
+            let at = |b: usize, p: usize| -> Vec<Datum> {
+                blocks[b]
+                    .1
                     .iter()
                     .zip(&types)
                     .map(|(v, &ty)| datum_typed(v, p, ty))
                     .collect()
             };
-            let gone: HashSet<u32> = map.dead.iter().copied().collect();
-            let dead = |p: usize| gone.contains(&(p as u32));
+            let dead = |b: usize, p: usize| blocks[b].2.contains(&(p as u32));
+            let each = || {
+                (0..blocks.len()).flat_map(|b| (0..blocks[b].0.rows() as usize).map(move |p| (b, p)))
+            };
             // How many live rows hold each row's values: of rows alike, each found is one of them.
             let mut live: HashMap<Vec<Datum>, usize> = HashMap::new();
-            for p in (0..positions).filter(|&p| !dead(p)) {
-                *live.entry(at(p)).or_default() += 1;
+            for (b, p) in each().filter(|&(b, p)| !dead(b, p)) {
+                *live.entry(at(b, p)).or_default() += 1;
             }
             for r in rows {
                 let values = held(r);
@@ -341,13 +388,14 @@ impl Snail {
                     *n -= 1;
                     continue;
                 }
-                let same_key = |p: usize| {
-                    let a = at(p);
+                let same_key = |b: usize, p: usize| {
+                    let a = at(b, p);
                     identity.iter().all(|&s| a[s] == values[s]) && a != values
                 };
-                let chained = |p: usize| map.chains.iter().any(|(c, _)| *c as usize == p);
-                let updated = (0..positions).any(|p| !dead(p) && same_key(p))
-                    || (0..positions).any(|p| dead(p) && chained(p) && at(p) == values);
+                let chained =
+                    |b: usize, p: usize| blocks[b].0.chains.iter().any(|(c, _)| *c as usize == p);
+                let updated = each().any(|(b, p)| !dead(b, p) && same_key(b, p))
+                    || each().any(|(b, p)| dead(b, p) && chained(b, p) && at(b, p) == values);
                 return Ok(if updated {
                     Since::Updated
                 } else {
@@ -376,40 +424,43 @@ impl Snail {
         if top.entries.is_empty() {
             return Ok(Vec::new());
         }
-        let mut by_block: BTreeMap<Vec<usize>, Vec<(&Row, usize)>> = BTreeMap::new();
+        let mut by_run: BTreeMap<Vec<Vec<usize>>, Vec<(&Row, usize)>> = BTreeMap::new();
         for &(r, n) in rows {
             let key = key_of(table, order, r)?;
-            let mut path = Vec::new();
-            self.locate(&mut top, &head, &key, &mut path)?;
-            by_block.entry(path).or_default().push((r, n));
+            let run = self.blocks_of_key(&mut top, &head, &key)?;
+            by_run.entry(run).or_default().push((r, n));
         }
         let held =
             |r: &Row| -> Vec<Datum> { order.columns.iter().map(|&c| r[c].clone()).collect() };
         let types: Vec<_> = order.columns.iter().map(|&c| table.columns[c].ty).collect();
         let mut keys = Vec::new();
-        for (path, rows) in by_block {
-            let map = read_map(&self.reader, entry_at(&top, &path), &head.level_text)?;
-            if map.chains.is_empty() {
-                continue;
-            }
-            let columns = self.block_columns(table, order, &map)?;
-            let dead: HashSet<u32> = map.dead.iter().copied().collect();
-            let at = |p: usize| -> Vec<Datum> {
-                columns
-                    .iter()
-                    .zip(&types)
-                    .map(|(v, &ty)| datum_typed(v, p, ty))
-                    .collect()
-            };
-            for (r, n) in rows {
-                let values = held(r);
-                keys.extend(
-                    map.chains
+        for (run, mut rows) in by_run {
+            for path in &run {
+                let map = read_map(&self.reader, entry_at(&top, path), &head.level_text)?;
+                if map.chains.is_empty() {
+                    continue;
+                }
+                let columns = self.block_columns(table, order, &map)?;
+                let dead: HashSet<u32> = map.dead.iter().copied().collect();
+                let at = |p: usize| -> Vec<Datum> {
+                    columns
                         .iter()
-                        .filter(|(p, _)| dead.contains(p) && at(*p as usize) == values)
-                        .take(n)
-                        .map(|(_, to)| to.clone()),
-                );
+                        .zip(&types)
+                        .map(|(v, &ty)| datum_typed(v, p, ty))
+                        .collect()
+                };
+                for (r, n) in rows.iter_mut() {
+                    let values = held(r);
+                    let before = keys.len();
+                    keys.extend(
+                        map.chains
+                            .iter()
+                            .filter(|(p, _)| dead.contains(p) && at(*p as usize) == values)
+                            .take(*n)
+                            .map(|(_, to)| to.clone()),
+                    );
+                    *n -= keys.len() - before;
+                }
             }
         }
         Ok(keys)
@@ -437,12 +488,17 @@ impl Snail {
             match self.top_on(&newest, table, order)? {
                 Some((head, mut top)) if !top.entries.is_empty() => {
                     for e in &effects {
-                        let mut path = Vec::new();
-                        self.locate(&mut top, &head, &e.key, &mut path)?;
-                        let b = lock::block_byte_of(key, oi, &entry_at(&top, &path).first);
-                        w.blocks.push(b);
-                        if e.lands {
-                            w.landed.push(b);
+                        // A row deleted may lie in any block of its key's run.
+                        let mut run = self.blocks_of_key(&mut top, &head, &e.key)?;
+                        if !e.delete {
+                            run.drain(..run.len() - 1);
+                        }
+                        for path in &run {
+                            let b = lock::block_byte_of(key, oi, &entry_at(&top, path).first);
+                            w.blocks.push(b);
+                            if e.lands {
+                                w.landed.push(b);
+                            }
                         }
                     }
                 }
@@ -505,8 +561,15 @@ impl Snail {
         Ok(())
     }
 
-    /// A statement's rows added to what the transaction's rows have come to.
-    fn rows_kept(&mut self, table: &Table, changes: &[Change]) -> Result<()> {
+    /// A statement's rows added to what the transaction's rows have come to, each row of the
+    /// snapshot it takes with the block of the snapshot it lay in, from the block of the
+    /// transaction's version `tids` gives it by its ctid.
+    fn rows_kept(
+        &mut self,
+        table: &Table,
+        changes: &[Change],
+        mut tids: HashMap<Row, Vec<u32>>,
+    ) -> Result<()> {
         let unique: Vec<(usize, &Order, Option<super::partial::Predicate>)> = table
             .orders
             .iter()
@@ -536,7 +599,11 @@ impl Snail {
                     *own.keys.entry((*oi, key_of(table, order, n)?)).or_default() += 1;
                 }
             }
-            own.add(c.clone());
+            let tid = old
+                .and_then(|o| tids.get_mut(o))
+                .and_then(Vec::pop)
+                .and_then(|b| u32::try_from(own.snapshot_tid(u64::from(b))).ok());
+            own.add(c.clone(), tid);
         }
         Ok(())
     }
@@ -671,13 +738,31 @@ impl Snail {
             head = first;
         } else {
             let mut by_block: BTreeMap<Vec<usize>, Vec<super::change::Effect>> = BTreeMap::new();
+            let mut taken = BTreeMap::new();
+            let mut found = self.routed_on(ti, order);
             for e in effects {
                 let mut path = Vec::new();
-                self.locate(&mut top, &head, &e.key, &mut path)?;
+                if e.delete {
+                    path = self.holding(
+                        &mut top,
+                        &head,
+                        (table, order),
+                        &e,
+                        &mut taken,
+                        found.as_mut(),
+                    )?;
+                } else {
+                    self.locate(&mut top, &head, &e.key, &mut path)?;
+                }
                 by_block.entry(path).or_default().push(e);
             }
+            let linked = order.table_order && super::change::shares_blocks(table);
             for (path, effects) in by_block {
                 let entry = entry_at(&top, &path).clone();
+                let was = match linked {
+                    true => self.tid_of_block(&entry, &head)?,
+                    false => None,
+                };
                 let (new, _) = self.write_block_afresh(
                     w,
                     table,
@@ -687,6 +772,17 @@ impl Snail {
                     effects,
                     Writing::Beside,
                 )?;
+                // Each block written stands for the block of the snapshot the one it replaces did,
+                // so that a row a later statement finds in it is taken from that block at commit.
+                if let Some(was) = was {
+                    let mut now = Vec::with_capacity(new.len());
+                    for n in &new {
+                        now.extend(self.tid_of_block(n, &head)?);
+                    }
+                    let own = self.own.entry(table.name.clone()).or_default();
+                    let snapshot = own.snapshot_tid(was);
+                    own.were.extend(now.into_iter().map(|b| (b, snapshot)));
+                }
                 if let Some(n) = new.first().filter(|n| n.first != entry.first) {
                     let was = self.block_read_byte(ti, oi, &entry.first);
                     self.first_bytes
@@ -706,6 +802,12 @@ impl Snail {
         let (bytes, _) = build_from(head, top.entries, top.height, &mut |b| w.place(b))?;
         self.root.orders[at].2 = w.place(&bytes)?;
         Ok(true)
+    }
+
+    /// A block's number as a ctid gives it on the version the transaction reads.
+    fn tid_of_block(&self, entry: &crate::directory::Entry, head: &Head) -> Result<Option<u64>> {
+        let map = read_map(&self.reader, entry, &head.level_text)?;
+        Ok(super::walk::tid_block(&map, self.root.pages))
     }
 
     /// The lock byte a read of a block marks: the first key the transaction's snapshot gives it,
@@ -757,7 +859,7 @@ impl Snail {
                     .iter()
                     .position(|t| t.name == *name)
                     .ok_or_else(concurrent_update)?;
-                self.apply(ti, rows.came_to())?;
+                self.apply_found(ti, rows.came_to(), rows.found_at())?;
                 if self.stale {
                     break;
                 }

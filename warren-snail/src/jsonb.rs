@@ -487,6 +487,65 @@ pub fn json_check(s: &str) -> Result<()> {
     parse(&mut Lexer::new(s, false), &mut Check)
 }
 
+/// What IS JSON asks of a root: any value, a scalar, an array or an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonShape {
+    Value,
+    Scalar,
+    Array,
+    Object,
+}
+
+/// IS JSON of a text or a json, as `ExecEvalJsonIsPredicate` tests one: the text JSON, its root of
+/// the shape asked, and where `unique` no object holding a key twice, its keys read de-escaped as
+/// `json_validate` reads them.
+pub fn is_json(s: &str, shape: JsonShape, unique: bool) -> bool {
+    let read = match unique {
+        true => parse(&mut Lexer::new(s, true), &mut Unique::default()),
+        false => parse(&mut Lexer::new(s, false), &mut Check),
+    };
+    read.is_ok() && root_is(s, shape)
+}
+
+/// IS JSON of a jsonb: its root alone, its keys unique already.
+pub fn jsonb_is(s: &str, shape: JsonShape) -> bool {
+    root_is(s, shape)
+}
+
+/// Whether a JSON text's root is of the shape asked, by its first token.
+fn root_is(s: &str, shape: JsonShape) -> bool {
+    let first = s.trim_start_matches([' ', '\t', '\n', '\r']).bytes().next();
+    match shape {
+        JsonShape::Value => true,
+        JsonShape::Object => first == Some(b'{'),
+        JsonShape::Array => first == Some(b'['),
+        JsonShape::Scalar => !matches!(first, Some(b'{' | b'[')),
+    }
+}
+
+/// A reading that refuses an object holding a key twice.
+#[derive(Default)]
+struct Unique {
+    keys: Vec<std::collections::HashSet<String>>,
+}
+
+impl Actions for Unique {
+    fn object_start(&mut self, _: &Lexer) -> Result<()> {
+        self.keys.push(Default::default());
+        Ok(())
+    }
+    fn object_end(&mut self, _: &Lexer) -> Result<()> {
+        self.keys.pop();
+        Ok(())
+    }
+    fn field_start(&mut self, _: &Lexer, name: &str, _isnull: bool) -> Result<()> {
+        match self.keys.last_mut().is_some_and(|k| !k.insert(name.to_string())) {
+            true => Err(Error::new("duplicate JSON object key value")),
+            false => Ok(()),
+        }
+    }
+}
+
 /// A jsonb as `JsonbIteratorNext` walks it: a container's start with its count (a raw scalar, a
 /// scalar at the top, as an array of one), each key and scalar, and a container's end.
 #[derive(Clone, Debug)]

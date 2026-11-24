@@ -36,6 +36,11 @@ pub(crate) fn spelled(sql: &str) -> Result<Cow<'_, str>> {
     if let Some(next) = crate::grammar::bound(&out) {
         out = Cow::Owned(next);
     }
+    if lower.contains("json") {
+        if let Some(next) = super::sqljson::spelled(&out)? {
+            out = Cow::Owned(next);
+        }
+    }
     Ok(out)
 }
 
@@ -55,6 +60,10 @@ pub(crate) const ROWS_FROM: &str = "\u{6}rows";
 
 /// What GROUP BY DISTINCT is written as, a name before its first item, which the reader takes off.
 pub(crate) const SETS_DISTINCT: char = '\u{e}';
+
+/// The count FETCH FIRST (…) ROWS WITH TIES is written with, beside a LIMIT of the expression in
+/// parentheses: once read, the FETCH FIRST's count is that expression, and the LIMIT is gone.
+pub(crate) const TIES: &str = "\u{1d}ties";
 
 /// A column definition list's column written SETOF or with a COLLATE, as its name carries them:
 /// the name, `ROWS_MARK`, `s` where SETOF, `ROWS_MARK` again, and the collation as named.
@@ -82,11 +91,257 @@ pub(crate) fn column_marks(written: &str) -> (&str, bool, Option<&str>) {
 /// it names none; ROWS FROM (…) as a call (`ROWS_FROM`), the alias a function's column definition
 /// list stands behind where none is written, and a column of such a list written SETOF or with a
 /// COLLATE by its name (`marked_column`); and what sqlparser takes and PostgreSQL's grammar does not,
-/// refused, a label written without the AS the release's keywords want among them.
+/// refused, a label written without the AS the release's keywords want among them; a recursive
+/// WITH query's SEARCH and CYCLE written out (`searched`).
 pub(crate) fn scanned(sql: &str, release: u8) -> Result<Cow<'_, str>> {
-    let out = scanned_seeding(sql, release, true, true, true)?;
+    let mut out = scanned_seeding(sql, release, true, true, true)?;
+    if let Some(next) = grammar_spelled(&out, release)? {
+        out = Cow::Owned(next);
+    }
     bare_labels(&out, release)?;
-    Ok(out)
+    Ok(match super::searched::written(&out)? {
+        Some(w) => Cow::Owned(w),
+        None => out,
+    })
+}
+
+/// The spellings PostgreSQL's grammar reads that sqlparser does not, written as sqlparser reads
+/// what they mean: ONLY before a relation, and a star after one, the relation itself, as no snail
+/// holds an inherited table; TRIM with no characters named, a blank; a JOIN … USING's alias from
+/// 14 on, each of its columns named through it the join's own; `AT LOCAL` from 17 on, the session's
+/// zone; FETCH FIRST of an expression in parentheses, its LIMIT; and SELECT with nothing after
+/// it, a row of no columns.
+fn grammar_spelled(sql: &str, release: u8) -> Result<Option<String>> {
+    let lower = sql.to_ascii_lowercase();
+    if !["only", "*", "trim", "using", "local", "fetch", "select"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return Ok(None);
+    }
+    let Ok(tokens) = super::statement::spans(sql) else {
+        return Ok(None);
+    };
+    let solid: Vec<&(Token, usize, usize)> = tokens
+        .iter()
+        .filter(|t| !matches!(t.0, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let word = |i: usize| match solid.get(i).map(|t| &t.0) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
+    };
+    let token = |i: usize| solid.get(i).map(|t| &t.0);
+    let named = |i: usize| matches!(token(i), Some(Token::Word(_)));
+    // Past a relation's name from `i`, its schema's before it: where the name ends.
+    let name_end = |i: usize| -> Option<usize> {
+        if !named(i) {
+            return None;
+        }
+        let mut j = i;
+        while token(j + 1) == Some(&Token::Period) && named(j + 2) {
+            j += 2;
+        }
+        Some(j + 1)
+    };
+    // The place after the parenthesis that closes the one opened at `i`.
+    let closed = |i: usize| -> Option<usize> {
+        let mut depth = 0i32;
+        for (j, t) in solid.iter().enumerate().skip(i) {
+            match t.0 {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    // A word as the name it writes.
+    let name_of = |w: &sqlparser::tokenizer::Word| {
+        crate::catalog::ident(&sqlparser::ast::Ident {
+            value: w.value.clone(),
+            quote_style: w.quote_style,
+            span: sqlparser::tokenizer::Span::empty(),
+        })
+    };
+    let mut swaps: Vec<(usize, usize, String)> = Vec::new();
+    let gone = |i: usize| (solid[i].1, solid[i].2, String::new());
+    // Whether each parenthesis open is a call's whose grammar writes FROM inside it.
+    let mut calls: Vec<bool> = Vec::new();
+    for i in 0..solid.len() {
+        match token(i) {
+            Some(Token::LParen) => calls.push(
+                i > 0 && matches!(word(i - 1).as_deref(), Some("SUBSTRING" | "EXTRACT" | "TRIM" | "OVERLAY")),
+            ),
+            Some(Token::RParen) => {
+                calls.pop();
+            }
+            _ => {}
+        }
+        let relation_before = matches!(word(i).as_deref(), Some("FROM" | "JOIN" | "UPDATE"))
+            && calls.last() != Some(&true);
+        match word(i).as_deref() {
+            // ONLY a, or ONLY (a).
+            Some("ONLY")
+                if i > 0 && matches!(word(i - 1).as_deref(), Some("FROM" | "JOIN" | "UPDATE")) =>
+            {
+                if token(i + 1) == Some(&Token::LParen) {
+                    if let Some(end) = name_end(i + 2) {
+                        if token(end) == Some(&Token::RParen) {
+                            swaps.extend([gone(i), gone(i + 1), gone(end)]);
+                        }
+                    }
+                } else if name_end(i + 1).is_some() {
+                    swaps.push(gone(i));
+                }
+            }
+            // TRIM(LEADING FROM e) and TRIM(FROM e): its characters a blank.
+            Some("TRIM") if token(i + 1) == Some(&Token::LParen) => {
+                let from = match word(i + 2).as_deref() {
+                    Some("LEADING" | "TRAILING" | "BOTH")
+                        if word(i + 3).as_deref() == Some("FROM") =>
+                    {
+                        Some(i + 3)
+                    }
+                    Some("FROM") => Some(i + 2),
+                    _ => None,
+                };
+                if let Some(f) = from {
+                    swaps.push((solid[f].1, solid[f].1, "' ' ".to_string()));
+                }
+            }
+            // JOIN … USING (columns) AS alias: the alias left out, each column named through it
+            // named alone. A DELETE's USING of a subquery and its alias is no such list.
+            Some("USING") if release >= 14 && token(i + 1) == Some(&Token::LParen) => {
+                let Some(after) = closed(i + 1) else { continue };
+                let listed = (i + 2..after - 1).count() % 2 == 1
+                    && (i + 2..after - 1).enumerate().all(|(n, k)| match n % 2 {
+                        0 => matches!(token(k), Some(Token::Word(_))),
+                        _ => token(k) == Some(&Token::Comma),
+                    });
+                if !listed {
+                    continue;
+                }
+                let (Some("AS"), Some(Token::Word(alias))) = (word(after).as_deref(), token(after + 1))
+                else {
+                    continue;
+                };
+                let columns: Vec<String> = (i + 2..after - 1)
+                    .filter_map(|k| match token(k) {
+                        Some(Token::Word(w)) => Some(name_of(w)),
+                        _ => None,
+                    })
+                    .collect();
+                let alias = name_of(alias);
+                swaps.push((solid[after].1, solid[after + 1].2, String::new()));
+                for k in 0..solid.len().saturating_sub(2) {
+                    let through = matches!(token(k), Some(Token::Word(w)) if name_of(w) == alias)
+                        && token(k + 1) == Some(&Token::Period)
+                        && matches!(token(k + 2), Some(Token::Word(c)) if columns.contains(&name_of(c)))
+                        && (k == 0 || token(k - 1) != Some(&Token::Period));
+                    if through {
+                        swaps.push((solid[k].1, solid[k + 1].2, String::new()));
+                    }
+                }
+            }
+            // x AT LOCAL: at the session's zone.
+            Some("LOCAL") if release >= 17 && i > 0 && word(i - 1).as_deref() == Some("AT") => {
+                swaps.push((
+                    solid[i].1,
+                    solid[i].2,
+                    "TIME ZONE current_setting('TimeZone')".to_string(),
+                ));
+            }
+            // FETCH FIRST (n) ROWS ONLY: LIMIT (n); WITH TIES, LIMIT (n) and a FETCH FIRST whose
+            // count is that LIMIT's (`TIES`).
+            Some("FETCH")
+                if matches!(word(i + 1).as_deref(), Some("FIRST" | "NEXT"))
+                    && token(i + 2) == Some(&Token::LParen) =>
+            {
+                let Some(after) = closed(i + 2) else { continue };
+                // Its count is the expression in parentheses alone, as PostgreSQL's grammar reads it.
+                if !matches!(word(after).as_deref(), Some("ROW" | "ROWS")) {
+                    return Err(crate::Error::coded(
+                        "42601",
+                        match solid.get(after) {
+                            Some(t) => format!("syntax error at or near \"{}\"", t.0),
+                            None => "syntax error at end of input".to_string(),
+                        },
+                    ));
+                }
+                if matches!(word(after).as_deref(), Some("ROW" | "ROWS"))
+                    && word(after + 1).as_deref() == Some("ONLY")
+                {
+                    swaps.push((solid[i].1, solid[i + 1].2, "LIMIT".to_string()));
+                    swaps.push((solid[after].1, solid[after + 1].2, String::new()));
+                }
+                if matches!(word(after).as_deref(), Some("ROW" | "ROWS"))
+                    && word(after + 1).as_deref() == Some("WITH")
+                    && word(after + 2).as_deref() == Some("TIES")
+                {
+                    swaps.push((solid[i].1, solid[i + 1].2, "LIMIT".to_string()));
+                    swaps.push((
+                        solid[after].1,
+                        solid[after + 2].2,
+                        format!("FETCH FIRST \"{TIES}\" ROWS WITH TIES"),
+                    ));
+                }
+            }
+            // LIMIT (VALUES …), and so an OFFSET's and a FETCH FIRST's: a subquery of the list.
+            Some("LIMIT" | "OFFSET" | "FIRST" | "NEXT")
+                if token(i + 1) == Some(&Token::LParen) && word(i + 2).as_deref() == Some("VALUES") =>
+            {
+                let Some(after) = closed(i + 1) else { continue };
+                swaps.push((solid[i + 1].2, solid[i + 1].2, "SELECT * FROM (".to_string()));
+                swaps.push((
+                    solid[after - 1].1,
+                    solid[after - 1].1,
+                    ") AS \"*VALUES*\"".to_string(),
+                ));
+            }
+            // SELECT and nothing after it: one row of no columns.
+            Some("SELECT")
+                if matches!(token(i + 1), None | Some(Token::RParen | Token::SemiColon))
+                    || matches!(word(i + 1).as_deref(), Some("UNION" | "INTERSECT" | "EXCEPT")) =>
+            {
+                swaps.push((
+                    solid[i].2,
+                    solid[i].2,
+                    " FROM (VALUES (NULL)) AS \"*SELECT*\"".to_string(),
+                ));
+            }
+            _ => {}
+        }
+        // A relation's name, a star written against it: the relation.
+        if relation_before || word(i).as_deref() == Some("ONLY") {
+            if let Some(end) = name_end(i + 1) {
+                if token(end) == Some(&Token::Mul) && solid[end].1 == solid[end - 1].2 {
+                    swaps.push(gone(end));
+                }
+            }
+        }
+    }
+    if swaps.is_empty() {
+        return Ok(None);
+    }
+    swaps.sort_by_key(|s| s.0);
+    swaps.dedup();
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for (from, to, with) in swaps {
+        if from < copied {
+            continue;
+        }
+        out.push_str(&sql[copied..from]);
+        out.push_str(&with);
+        copied = to;
+    }
+    out.push_str(&sql[copied..]);
+    Ok(Some(out))
 }
 
 /// A DDL's text as `scanned` reads a statement's, a TABLESAMPLE that names no seed left to draw one
@@ -349,6 +604,16 @@ fn numbered(sql: &str, release: u8) -> Result<Cow<'_, str>> {
     while i < b.len() {
         let c = b[i];
         match c {
+            // A string's prefix `U&`: its escapes read by the scanner, the string written out plain.
+            b'\'' if i > 1
+                && b[i - 1] == b'&'
+                && matches!(b[i - 2], b'u' | b'U')
+                && !(i > 2 && ident_cont(b[i - 3])) =>
+            {
+                let (end, plain) = unicode_string(sql, i)?;
+                swap(&mut out, i - 2, end, &plain, &mut copied);
+                i = end;
+            }
             b'\'' => {
                 // A string's prefix `E` makes a backslash escape what follows it.
                 let escapes = i > 0
@@ -474,6 +739,150 @@ fn numbered(sql: &str, release: u8) -> Result<Cow<'_, str>> {
         }
     }
     Ok(finish(sql, out, copied))
+}
+
+/// The `U&` string whose quote opens at `at`, with its UESCAPE where one follows: where it ends, and
+/// its text written as a plain string, as PostgreSQL's scanner reads the two as one string of no
+/// type. Refused in PostgreSQL's words where an escape or the escape character is no good.
+fn unicode_string(sql: &str, at: usize) -> Result<(usize, String)> {
+    let b = sql.as_bytes();
+    let syntax = |m: String| Error::coded("42601", m);
+    // Past the string whose quote opens at `i`: where it ends, and its text, each '' one quote.
+    let string = |i: usize| -> Result<(usize, String)> {
+        let mut j = i + 1;
+        let mut text = String::new();
+        loop {
+            match b.get(j) {
+                None => return Err(syntax("unterminated quoted string at end of input".into())),
+                Some(b'\'') if b.get(j + 1) == Some(&b'\'') => {
+                    text.push('\'');
+                    j += 2;
+                }
+                Some(b'\'') => return Ok((j + 1, text)),
+                Some(_) => {
+                    let c = sql[j..].chars().next().expect("a character");
+                    text.push(c);
+                    j += c.len_utf8();
+                }
+            }
+        }
+    };
+    let (end, raw) = string(at)?;
+    // Whitespace and comments after it, then UESCAPE and its string, where they follow.
+    let mut k = end;
+    loop {
+        match b.get(k) {
+            Some(c) if c.is_ascii_whitespace() => k += 1,
+            Some(b'-') if b.get(k + 1) == Some(&b'-') => {
+                while k < b.len() && !matches!(b[k], b'\n' | b'\r') {
+                    k += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    let uescape = sql.get(k..k + 7).is_some_and(|w| w.eq_ignore_ascii_case("uescape"))
+        && !b.get(k + 7).copied().is_some_and(ident_cont);
+    let (end, escape) = match uescape {
+        false => (end, '\\'),
+        true => {
+            let mut q = k + 7;
+            while b.get(q).is_some_and(u8::is_ascii_whitespace) {
+                q += 1;
+            }
+            if b.get(q) != Some(&b'\'') {
+                return Err(syntax(
+                    "UESCAPE must be followed by a simple string literal".into(),
+                ));
+            }
+            let (after, e) = string(q)?;
+            let mut chars = e.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None)
+                    if !c.is_ascii_hexdigit()
+                        && !matches!(c, '+' | '\'' | '"')
+                        && !c.is_whitespace() =>
+                {
+                    (after, c)
+                }
+                _ => {
+                    return Err(syntax(format!(
+                        "invalid Unicode escape character at or near \"{}\"",
+                        &sql[q..after]
+                    )))
+                }
+            }
+        }
+    };
+    let text = udeescape(&raw, escape).map_err(syntax)?;
+    Ok((end, format!("'{}'", text.replace('\'', "''"))))
+}
+
+/// A `U&` string's text, each escape read as PostgreSQL's str_udeescape reads it: the escape
+/// character twice, itself; then four hexadecimal digits, or `+` and six, a code point, a UTF-16
+/// surrogate pair two of them.
+fn udeescape(raw: &str, escape: char) -> std::result::Result<String, String> {
+    let invalid = || {
+        "invalid Unicode escape\nHINT:  Unicode escapes must be \\XXXX or \\+XXXXXX.".to_string()
+    };
+    let pair = || "invalid Unicode surrogate pair".to_string();
+    let chars: Vec<char> = raw.chars().collect();
+    let hex = |from: usize, n: usize| -> Option<u32> {
+        let digits: String = chars.get(from..from + n)?.iter().collect();
+        digits
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+            .then(|| u32::from_str_radix(&digits, 16).ok())
+            .flatten()
+    };
+    let mut out = String::new();
+    let mut first: Option<u32> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != escape {
+            if first.is_some() {
+                return Err(pair());
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let (code, width) = if chars.get(i + 1) == Some(&escape) {
+            if first.is_some() {
+                return Err(pair());
+            }
+            out.push(escape);
+            i += 2;
+            continue;
+        } else if let Some(c) = hex(i + 1, 4) {
+            (c, 5)
+        } else if chars.get(i + 1) == Some(&'+') && hex(i + 2, 6).is_some() {
+            (hex(i + 2, 6).unwrap(), 8)
+        } else {
+            return Err(invalid());
+        };
+        if code == 0 || code > 0x10FFFF {
+            return Err("invalid Unicode escape value".to_string());
+        }
+        let second = (0xDC00..=0xDFFF).contains(&code);
+        let code = match first.take() {
+            Some(high) if second => 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00),
+            Some(_) => return Err(pair()),
+            None if second => return Err(pair()),
+            None if (0xD800..=0xDBFF).contains(&code) => {
+                first = Some(code);
+                i += width;
+                continue;
+            }
+            None => code,
+        };
+        out.push(char::from_u32(code).ok_or_else(invalid)?);
+        i += width;
+    }
+    if first.is_some() {
+        return Err(pair());
+    }
+    Ok(out)
 }
 
 /// A statement's text with what was swapped in it, and the rest after.
@@ -1954,6 +2363,8 @@ fn expr(e: &mut Expr) {
         | Expr::IsNotFalse(x)
         | Expr::IsUnknown(x)
         | Expr::IsNotUnknown(x)
+        | Expr::IsNormalized { expr: x, .. }
+        | Expr::IsJson { expr: x, .. }
         | Expr::Extract { expr: x, .. }
         | Expr::Ceil { expr: x, .. }
         | Expr::Floor { expr: x, .. } => expr(x),

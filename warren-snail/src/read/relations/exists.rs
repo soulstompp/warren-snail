@@ -7,7 +7,6 @@ use super::{read_from, tied_keeps, Accrued, Asked, From, Ons, Outer, Ready};
 use crate::read::pipeline::{self, Value};
 use crate::Result;
 use sqlparser::ast::{BinaryOperator, Expr, SetExpr};
-use std::ops::ControlFlow;
 
 /// How an EXISTS's subquery meets the query around it: each = tying an expression of its own
 /// columns to one of that query's alone, with the place among the values asking of the column that
@@ -76,16 +75,7 @@ impl<'s> Ready<'s> {
         if !self.keepable || !self.p.returns_each_kept() || self.step.query.with.is_some() {
             return None;
         }
-        let volatile = sqlparser::ast::visit_expressions(&self.step.query, |e| match e {
-            Expr::Function(f)
-                if crate::read::own::may_be_volatile(&pipeline::function_name(f), release)
-                    || pipeline::draws(e) =>
-            {
-                ControlFlow::Break(())
-            }
-            _ => ControlFlow::Continue(()),
-        })
-        .is_break();
+        let volatile = crate::read::outputs::reaches_volatile(&self.step.query, release, &[], true);
         if volatile {
             return None;
         }
@@ -157,6 +147,7 @@ impl<'s> Ready<'s> {
 
     fn frame<'f>(&'f self, asked: Asked<'f>) -> pipeline::Frame<'f> {
         pipeline::Frame {
+            found: Default::default(),
             columns: self.from.frame_columns(0, self.from.columns.len()),
             params: asked.params,
             release: asked.release,
@@ -170,8 +161,9 @@ impl<'s> Ready<'s> {
     }
 
     /// Hands `each` the values its ties' own sides give each row its FROM gives that its own
-    /// conjuncts keep, none NULL, and the row where pairs are met by more: its FROM read once, kept
-    /// to the keys `outer.kept` foresaw, `rows_most` told the most it may give.
+    /// conjuncts keep, and `within` besides, none NULL, and the row where pairs are met by more: its
+    /// FROM read once, kept to the keys `outer.kept` foresaw, `rows_most` told the most it may give.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::read) fn joined_rows(
         &self,
         j: &Joined,
@@ -179,6 +171,7 @@ impl<'s> Ready<'s> {
         outer: &Outer,
         accrued: &Accrued,
         rows_most: &std::cell::Cell<Option<u64>>,
+        within: &[Expr],
         each: &mut dyn FnMut(Vec<Value>, Vec<Value>) -> Result<()>,
     ) -> Result<()> {
         if self.shut {
@@ -207,11 +200,14 @@ impl<'s> Ready<'s> {
         let none = pipeline::computed_none();
         let width = from.columns.len();
         let by_pairs = j.by_pairs();
+        let mut wheres = self.wheres.clone();
+        wheres.extend(within);
         read_from(
             asked,
             from,
             &self.named,
-            self.wheres.clone(),
+            &self.outside,
+            wheres,
             casings,
             types,
             self.made,
@@ -221,6 +217,8 @@ impl<'s> Ready<'s> {
             &ons,
             keeps,
             rows_most,
+            None,
+            None,
             None,
             &mut |c, _| {
                 'rows: for r in c {
@@ -246,6 +244,88 @@ impl<'s> Ready<'s> {
                 Ok(())
             },
         )
+    }
+
+    /// The bytes the values its ties' own sides give its rows take held as keys, at the most the
+    /// directory of its FROM's one table gives: every row's key counted, a text's bytes and its
+    /// length. None where its FROM is not one table of the file, where a tie's own side is no
+    /// column of it whose width is known, or where a pair is met by more than its ties.
+    pub(in crate::read) fn keys_most(&self, j: &Joined, asked: Asked) -> Result<Option<u64>> {
+        let [node] = self.from.items.as_slice() else {
+            return Ok(None);
+        };
+        let super::What::Table { table, .. } = &node.what else {
+            return Ok(None);
+        };
+        if j.by_pairs() {
+            return Ok(None);
+        }
+        let Some(summed) = asked.reads.summed(*table)? else {
+            return Ok(None);
+        };
+        let t = &asked.reads.catalog().tables[*table];
+        let own: Vec<usize> = super::stored(t).collect();
+        let mut bytes = summed.rows * crate::read::held::KeySet::BESIDE;
+        for (a, _, _) in &j.ties {
+            let Some((q, n)) = pipeline::column_of(a) else {
+                return Ok(None);
+            };
+            let found = pipeline::naming(
+                self.from.columns[..self.from.outer_at]
+                    .iter()
+                    .map(|c| (c.qualifier.as_deref(), c.name.as_str())),
+                q.as_deref(),
+                &n,
+            );
+            let [i] = found.as_slice() else {
+                return Ok(None);
+            };
+            let Some(&c) = own.get(i - node.at) else {
+                return Ok(None);
+            };
+            bytes += match (summed.bytes[c], self.from.columns[*i].ty) {
+                (Some(b), _) => 2 * summed.rows + b,
+                (None, Some(ty)) if ty.is_integer() => 9 * summed.rows,
+                _ => return Ok(None),
+            };
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Where its FROM is one table of the file and it meets the query around it by one tie alone,
+    /// that tie's own side a column of the table: the table, the column, and that side.
+    pub(in crate::read) fn tied_column(
+        &self,
+        j: &Joined<'s>,
+        asked: Asked,
+    ) -> Option<(usize, usize, &'s Expr)> {
+        let [node] = self.from.items.as_slice() else {
+            return None;
+        };
+        let super::What::Table { table, .. } = &node.what else {
+            return None;
+        };
+        let [(a, _, _)] = j.ties.as_slice() else {
+            return None;
+        };
+        if j.by_pairs() {
+            return None;
+        }
+        let (q, n) = pipeline::column_of(a)?;
+        let found = pipeline::naming(
+            self.from.columns[..self.from.outer_at]
+                .iter()
+                .map(|c| (c.qualifier.as_deref(), c.name.as_str())),
+            q.as_deref(),
+            &n,
+        );
+        let [i] = found.as_slice() else {
+            return None;
+        };
+        let t = &asked.reads.catalog().tables[*table];
+        let own: Vec<usize> = super::stored(t).collect();
+        let c = *own.get(i.checked_sub(node.at)?)?;
+        Some((*table, c, *a))
     }
 
     /// The values its ties' other sides give a set of values asking; none where one is NULL, which

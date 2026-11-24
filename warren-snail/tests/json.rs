@@ -148,3 +148,84 @@ fn like_regex_runs_on_postgresql_s_engine_under_its_flags() {
         some(&["false", "true", "[\"abc\", \"Abd\"]"])
     );
 }
+
+#[test]
+fn is_json_tests_each_kind_of_value_and_a_check_over_it_holds_at_the_write() {
+    let mut s = snail_of(
+        "is-json",
+        "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, t text CHECK (t IS JSON), \
+         u text CHECK (u IS NOT JSON ARRAY WITH UNIQUE KEYS));",
+        &["INSERT INTO s.t VALUES (1, '{}', NULL)"],
+    );
+    // 18.6's answers: a string's text read whole, a json by its root and its keys, a jsonb by its
+    // root, a bytea's bytes as UTF-8; NULL a NULL.
+    assert_eq!(
+        ask(
+            &mut s,
+            "('{}' IS JSON)::text, ('{}' IS NOT JSON)::text, ('a'::name IS JSON)::text, \
+             ('a'::varchar IS JSON)::text, ('1'::char(3) IS JSON)::text, ('{}'::bytea IS JSON)::text, \
+             ('\\x7b7d'::bytea IS JSON OBJECT)::text, ('1 '::char(3) IS JSON SCALAR)::text, \
+             ('{}'::json IS JSON OBJECT)::text, ('[]'::jsonb IS JSON ARRAY)::text, \
+             ('1'::jsonb IS JSON SCALAR)::text, ('1'::jsonb IS JSON ARRAY)::text, \
+             ('[1]'::jsonb IS JSON SCALAR)::text, ('{\"a\":1}'::jsonb IS JSON WITH UNIQUE KEYS)::text"
+        )
+        .unwrap(),
+        some(&[
+            "true", "false", "false", "false", "true", "true", "true", "true", "true", "true",
+            "true", "false", "false", "true"
+        ])
+    );
+    assert_eq!(
+        ask(
+            &mut s,
+            "('{\"a\":1,\"a\":2}'::json IS JSON WITH UNIQUE KEYS)::text, \
+             ('{\"a\":1,\"a\":2}'::json IS JSON)::text, \
+             ('{\"a\":1,\"\\u0061\":2}' IS JSON WITH UNIQUE KEYS)::text, \
+             ('{\"a\":\"\\u0000\"}' IS JSON)::text, ('{\"a\":\"\\u0000\"}' IS JSON WITH UNIQUE KEYS)::text, \
+             ('[{\"a\":1},{\"a\":2}]' IS JSON WITH UNIQUE KEYS)::text, \
+             ('{\"a\":{\"b\":1},\"b\":{\"b\":2}}' IS JSON WITH UNIQUE KEYS)::text, \
+             ('{\"a\":{\"b\":1,\"b\":2}}' IS JSON OBJECT WITH UNIQUE KEYS)::text, \
+             (NULL IS JSON)::text, (NULL::text IS NOT JSON)::text, ('' IS JSON)::text, \
+             ('  [1] ' IS JSON ARRAY)::text, ('true' IS JSON SCALAR)::text, ('nul' IS JSON)::text, \
+             ('1x' IS JSON SCALAR)::text, ('\"x\"' IS JSON VALUE)::text, \
+             ('{}'::text IS JSON WITHOUT UNIQUE KEYS)::text, ('{}' IS JSON WITH UNIQUE)::text, \
+             ('[1,2' IS JSON ARRAY)::text, ('{\"a\" 1}' IS JSON OBJECT)::text, ('[1] x' IS JSON ARRAY)::text"
+        )
+        .unwrap(),
+        some(&[
+            "false", "true", "false", "true", "false", "true", "true", "false", "", "", "false",
+            "true", "true", "false", "false", "true", "true", "true", "false", "false", "false"
+        ])
+    );
+    for (e, why) in [
+        ("1 IS JSON", "cannot use type integer in IS JSON predicate"),
+        ("'a'::\"char\" IS JSON", "cannot use type \"char\" in IS JSON predicate"),
+        ("ARRAY['a'] IS JSON", "cannot use type text[] in IS JSON predicate"),
+        ("'\\xff'::bytea IS JSON", "invalid byte sequence for encoding \"UTF8\": 0xff"),
+    ] {
+        assert_eq!(ask(&mut s, e).unwrap_err().0, why, "{e}");
+    }
+    // Each CHECK named by its column; a row its test keeps out refused, a NULL taken.
+    for (w, why) in [
+        ("INSERT INTO s.t VALUES (2, 'x', NULL)", Some("new row for relation \"t\" violates check constraint \"t_t_check\": Failing row contains (2, x, null).")),
+        ("INSERT INTO s.t VALUES (3, NULL, '[1]')", Some("new row for relation \"t\" violates check constraint \"t_u_check\": Failing row contains (3, null, [1]).")),
+        ("INSERT INTO s.t VALUES (4, '[1,2]', '{\"a\":1,\"a\":2}')", None),
+        ("INSERT INTO s.t VALUES (5, NULL, '[{\"a\":1,\"a\":2}]')", None),
+        ("UPDATE s.t SET t = 'y' WHERE id = 1", Some("new row for relation \"t\" violates check constraint \"t_t_check\": Failing row contains (1, y, null).")),
+        ("UPDATE s.t SET t = '\"s\"' WHERE id = 1", None),
+    ] {
+        match (s.execute(w), why) {
+            (Ok(_), None) => {}
+            (Err(e), Some(why)) => assert_eq!(e.0, why, "{w}"),
+            (r, _) => panic!("{w}: {:?}", r.map(|_| ())),
+        }
+    }
+    let (b, _) = s.ask("SELECT id::text, t, u FROM s.t ORDER BY id", None).unwrap();
+    let col = |c: usize| {
+        let a = b.column(c).as_string::<i32>();
+        (0..a.len()).map(|r| (!a.is_null(r)).then(|| a.value(r).to_string())).collect::<Vec<_>>()
+    };
+    assert_eq!(col(0), some(&["1", "4", "5"]));
+    assert_eq!(col(1), some(&["\"s\"", "[1,2]", ""]));
+    assert_eq!(col(2), some(&["", "{\"a\":1,\"a\":2}", "[{\"a\":1,\"a\":2}]"]));
+}

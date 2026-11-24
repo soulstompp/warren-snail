@@ -144,6 +144,39 @@ fn inside_a_host_the_mark_is_the_transactions_commit_and_its_tagged_root_carries
     assert!(reader.mark_replica(Some(SOURCE)).is_err());
 }
 
+// PostgreSQL 18.6's standby refuses a statement reading an UNLOGGED table during recovery, 0A000
+// (`plancat.c`'s get_relation_info, read 2026-11-20): a snail marked a replica refuses it so, through
+// a view too, and reads a permanent table beside it; the mark cleared, the table is read.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_replica_refuses_a_question_reading_an_unlogged_table_in_postgresqls_words() {
+    let s = sample(200);
+    let path = snail("replica-unlogged", &s);
+    let mut w = Snail::open_writing(&path).unwrap();
+    for st in [
+        "CREATE UNLOGGED TABLE weather.u (id integer PRIMARY KEY)",
+        "INSERT INTO weather.u VALUES (1)",
+        "CREATE VIEW weather.uv AS SELECT id FROM weather.u",
+    ] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    w.mark_replica(Some(SOURCE)).unwrap();
+    let mut r = Snail::open_writing(&path).unwrap();
+    for q in [
+        "SELECT count(*) FROM weather.u",
+        "SELECT count(*) FROM weather.uv",
+        "SELECT count(*) FROM weather.stations s WHERE EXISTS (SELECT 1 FROM weather.u)",
+    ] {
+        let e = r.ask(q, None).unwrap_err();
+        assert_eq!(e.sqlstate(), Some("0A000"), "{q}");
+        assert_eq!(e.0, "cannot access temporary or unlogged relations during recovery", "{q}");
+    }
+    assert!(one(&r.ask("SELECT count(*) FROM weather.stations", None).unwrap().0) > 0);
+    w.mark_replica(None).unwrap();
+    let mut r = Snail::open_writing(&path).unwrap();
+    assert_eq!(one(&r.ask("SELECT count(*) FROM weather.u", None).unwrap().0), 1);
+}
+
 #[test]
 #[cfg(feature = "standalone")]
 fn a_replica_takes_writes_from_its_sources_applier_alone() {
@@ -302,12 +335,14 @@ fn a_sequences_advance_lands_ahead_of_the_transaction_that_marks_the_replica() {
     w.execute("BEGIN").unwrap();
     w.mark_replica(Some(SOURCE)).unwrap();
     w.execute("INSERT INTO s.q (v) VALUES (1)").unwrap();
-    // The advance landed at once, unmarked; rolled back, the mark never lands.
+    // The advance landed at once, unmarked, and no commit; rolled back, the mark never lands.
     let now = Snail::open(&path).unwrap();
-    assert_eq!((now.generation(), now.replica()), (g + 1, None));
+    assert_eq!((now.generation(), now.replica()), (g, None));
+    assert_eq!(now.sequences().unwrap(), [("s.ids".to_string(), 100, true)]);
     w.execute("ROLLBACK").unwrap();
     let now = Snail::open(&path).unwrap();
-    assert_eq!((now.generation(), now.replica()), (g + 1, None));
+    assert_eq!((now.generation(), now.replica()), (g, None));
+    assert_eq!(now.sequences().unwrap(), [("s.ids".to_string(), 100, true)]);
     // Marked, the applier's advances land as its writes do, and another writer's are refused.
     w.mark_replica(Some(SOURCE)).unwrap();
     w.execute("INSERT INTO s.q (v) VALUES (2)").unwrap();

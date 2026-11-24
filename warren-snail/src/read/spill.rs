@@ -1,7 +1,8 @@
 //! A place's rows in the round's room: held while the room has room, and past it written to the
 //! round's spill once, a page at a time, and read back where the place is read. A value's held width
-//! is its bytes as the spill writes it: a byte naming its kind, then the value.
+//! is the bytes it takes as it is held; on the spill it takes a byte naming its kind, then the value.
 
+use super::held::{Columns, Plain, RowsAt};
 use super::pipeline::Value;
 use crate::catalog::ColumnType;
 use crate::cut::PAGE;
@@ -146,8 +147,8 @@ fn encode(v: &Value, named: &mut Named, out: &mut Vec<u8>) {
     }
 }
 
-/// The bytes a value is held at: as the spill writes it.
-pub(super) fn width(v: &Value) -> u64 {
+/// The bytes a value takes on the spill.
+pub(super) fn file_width(v: &Value) -> u64 {
     let var = |n: usize| 1 + 4 + n as u64;
     match v {
         Value::Null => 1,
@@ -170,14 +171,62 @@ pub(super) fn width(v: &Value) -> u64 {
     }
 }
 
-/// The bytes a row is held at.
-pub(super) fn row_width(row: &[Value]) -> u64 {
-    row.iter().map(width).sum()
+/// The bytes a row takes on the spill: as a block's rows are counted.
+pub(super) fn row_file_width(row: &[Value]) -> u64 {
+    row.iter().map(file_width).sum()
+}
+
+/// The bytes a value holds beyond its own: its text's, its bytes', what it keeps whole.
+fn heap(v: &Value) -> u64 {
+    match v {
+        Value::Text(t) => t.len() as u64,
+        Value::Str(_, t) | Value::Typed(_, t) => t.capacity() as u64,
+        Value::Bytes(b) | Value::Bits(_, b) => b.capacity() as u64,
+        Value::Numeric(_) | Value::Composed(..) | Value::Geometric(_) => file_width(v),
+        _ => 0,
+    }
+}
+
+/// The bytes a value is held at: its own and those it holds.
+pub(super) fn width(v: &Value) -> u64 {
+    std::mem::size_of::<Value>() as u64 + heap(v)
+}
+
+/// The bytes a row is held at: its vector, its values and what they hold.
+pub(super) fn row_width(row: &Vec<Value>) -> u64 {
+    (std::mem::size_of::<Vec<Value>>() + row.capacity() * std::mem::size_of::<Value>()) as u64
+        + row.iter().map(heap).sum::<u64>()
 }
 
 /// The bytes rows are held at.
 pub(super) fn rows_width(rows: &[Vec<Value>]) -> u64 {
-    rows.iter().map(|r| row_width(r)).sum()
+    rows.iter().map(row_width).sum()
+}
+
+/// Rows held one string of bytes a row, each as the spill writes it, the types they name kept once.
+#[derive(Default)]
+pub(super) struct Packer(Named);
+
+/// A row as a `Packer` holds it.
+pub(super) type Packed = Box<[u8]>;
+
+impl Packer {
+    pub(super) fn pack(&mut self, row: &[Value]) -> Packed {
+        let mut out = Vec::with_capacity(row_file_width(row) as usize);
+        for v in row {
+            encode(v, &mut self.0, &mut out);
+        }
+        out.into_boxed_slice()
+    }
+
+    pub(super) fn unpack(&self, packed: &[u8]) -> Result<Vec<Value>> {
+        let mut b = Bytes { b: packed, at: 0 };
+        let mut row = Vec::new();
+        while b.at < packed.len() {
+            row.push(decode(&mut b, &self.0)?);
+        }
+        Ok(row)
+    }
 }
 
 struct Bytes<'a> {
@@ -204,6 +253,14 @@ impl Bytes<'_> {
         Ok(self.take(n)?.to_vec())
     }
 
+    /// A text, shared, made once from the spill's bytes.
+    fn shared_text(&mut self) -> Result<std::sync::Arc<str>> {
+        let n = u32::from_le_bytes(self.arr()?) as usize;
+        std::str::from_utf8(self.take(n)?)
+            .map(std::sync::Arc::from)
+            .map_err(|_| Error::new("a text of the round's spill is not UTF-8"))
+    }
+
     fn text(&mut self) -> Result<String> {
         String::from_utf8(self.var()?)
             .map_err(|_| Error::new("a text of the round's spill is not UTF-8"))
@@ -221,7 +278,7 @@ fn decode(b: &mut Bytes, named: &Named) -> Result<Value> {
             let m = i128::from_le_bytes(b.arr()?);
             Value::Num(m, u32::from_le_bytes(b.arr()?))
         }
-        TEXT => Value::Text(b.text()?),
+        TEXT => Value::Text(b.shared_text()?),
         BYTES => Value::Bytes(b.var()?),
         BOOL => Value::Bool(b.take(1)?[0] != 0),
         UUID => Value::Uuid(i128::from_le_bytes(b.arr()?)),
@@ -273,10 +330,10 @@ fn decode_row(b: &mut Bytes, width: usize, named: &Named) -> Result<Vec<Value>> 
 /// The bytes of rows a place hands on at a time, past its first row: as a block's rows are.
 pub(super) const CHUNK: u64 = 4 * PAGE as u64;
 
-/// A place's rows as they lie: those the room holds, then those written.
+/// A place's rows as they lie: those the room holds, column-wise, then those written.
 #[derive(Default)]
 struct Stored {
-    rows: Vec<Vec<Value>>,
+    rows: Columns,
     bytes: u64,
     named: Named,
     /// Each page written, and the bytes of rows it holds.
@@ -298,6 +355,20 @@ pub(super) struct Run {
     /// room, and how many readers are handing on its rows.
     last: Cell<bool>,
     reading: Cell<u32>,
+}
+
+/// Writes one row past the room onto the round's spill, each full page as it fills.
+fn write_row(s: &mut Stored, row: &[Value], room: &Room) -> Result<()> {
+    for v in row {
+        encode(v, &mut s.named, &mut s.tail);
+    }
+    s.spilled += 1;
+    while s.tail.len() >= PAGE {
+        let at = room.spill_page(&s.tail[..PAGE])?;
+        s.pages.push((at, PAGE as u16));
+        s.tail.drain(..PAGE);
+    }
+    Ok(())
 }
 
 impl Run {
@@ -334,8 +405,9 @@ impl Run {
     /// rows keep their order; written otherwise.
     pub(super) fn push(&self, row: Vec<Value>) -> Result<()> {
         self.width.set(row.len());
-        let w = row_width(&row);
         let mut s = self.stored.borrow_mut();
+        let at = s.rows.len() + s.spilled;
+        let w = s.rows.width_at(&row, at);
         s.total += w;
         let room = match &self.room {
             Some(r) => r,
@@ -349,17 +421,35 @@ impl Run {
             s.rows.push(row);
             return Ok(());
         }
-        let s = &mut *s;
-        for v in &row {
-            encode(v, &mut s.named, &mut s.tail);
+        write_row(&mut s, &row, room)
+    }
+
+    /// One row more given as `width` plain values: held, counted and written as `push` holds,
+    /// counts and writes the same values made whole.
+    pub(super) fn push_plain<'v>(
+        &self,
+        width: usize,
+        value: &dyn Fn(usize) -> Plain<'v>,
+    ) -> Result<()> {
+        self.width.set(width);
+        let mut s = self.stored.borrow_mut();
+        let at = s.rows.len() + s.spilled;
+        let w = s.rows.width_at_plain(width, value, at);
+        s.total += w;
+        let room = match &self.room {
+            Some(r) => r,
+            None => {
+                s.rows.push_plain(width, value);
+                return Ok(());
+            }
+        };
+        if !self.past && s.spilled == 0 && room.hold(w) {
+            s.bytes += w;
+            s.rows.push_plain(width, value);
+            return Ok(());
         }
-        s.spilled += 1;
-        while s.tail.len() >= PAGE {
-            let at = room.spill_page(&s.tail[..PAGE])?;
-            s.pages.push((at, PAGE as u16));
-            s.tail.drain(..PAGE);
-        }
-        Ok(())
+        let row: Vec<Value> = (0..width).map(|i| value(i).value()).collect();
+        write_row(&mut s, &row, room)
     }
 
     /// Writes the rows past the room not yet written, the last page filled with nothing.
@@ -392,6 +482,12 @@ impl Run {
         self.stored.borrow().spilled
     }
 
+    /// The bytes the rows written past the room take on the spill.
+    pub(super) fn written(&self) -> u64 {
+        let s = self.stored.borrow();
+        s.pages.iter().map(|p| u64::from(p.1)).sum::<u64>() + s.tail.len() as u64
+    }
+
     /// The bytes of the rows it holds in the room.
     pub(super) fn held_bytes(&self) -> u64 {
         self.stored.borrow().bytes
@@ -400,22 +496,22 @@ impl Run {
     /// Hands `each` the rows it holds in the room, in order, each letting its room go as it is
     /// handed on; those written stay, to be read back.
     pub(super) fn hand_held(&self, each: &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()> {
-        let rows = std::mem::take(&mut self.stored.borrow_mut().rows);
-        for row in rows {
-            let w = row_width(&row);
-            self.stored.borrow_mut().bytes -= w;
-            if let Some(r) = &self.room {
-                r.let_go(w);
-            }
-            each(row)?;
+        let (rows, bytes) = {
+            let mut s = self.stored.borrow_mut();
+            (std::mem::take(&mut s.rows), std::mem::take(&mut s.bytes))
+        };
+        let handed = (0..rows.len()).try_for_each(|i| each(rows.row(i)));
+        drop(rows);
+        if let Some(r) = &self.room {
+            r.let_go(bytes);
         }
-        Ok(())
+        handed
     }
 
-    /// The rows held in the room.
+    /// How many rows it holds in the room.
     #[cfg(test)]
-    pub(super) fn held(&self) -> std::cell::Ref<'_, Vec<Vec<Value>>> {
-        std::cell::Ref::map(self.stored.borrow(), |s| &s.rows)
+    pub(super) fn held(&self) -> usize {
+        self.stored.borrow().rows.len()
     }
 
     /// Reads as the last reader of the rows reads them, so the rows it holds may be written.
@@ -438,8 +534,8 @@ impl Run {
         {
             let mut s = self.stored.borrow_mut();
             let s = &mut *s;
-            for row in &rows {
-                for v in row {
+            for i in 0..rows.len() {
+                for v in &rows.row(i) {
                     encode(v, &mut s.named, &mut s.tail);
                 }
                 s.spilled += 1;
@@ -469,7 +565,7 @@ impl Run {
         let held = self.stored.borrow().rows.len();
         let mut chunk = Chunk::new(each);
         for i in 0..held {
-            let row = self.stored.borrow().rows[i].clone();
+            let row = self.stored.borrow().rows.row(i);
             chunk.push(row)?;
         }
         let mut back = self.back();
@@ -477,6 +573,58 @@ impl Run {
             chunk.push(row)?;
         }
         chunk.finish()
+    }
+
+    /// Its next row past where `c` stands, read as rows go on coming: one it holds as a copy, one
+    /// written read back from the spill, each page of it once for `c`; none where `c` has every row
+    /// it holds so far.
+    pub(super) fn read_on(&self, c: &mut Cursor) -> Result<Option<Vec<Value>>> {
+        let s = self.stored.borrow();
+        let held = s.rows.len();
+        if c.at < held {
+            c.at += 1;
+            return Ok(Some(s.rows.row(c.at - 1)));
+        }
+        if c.at >= held + s.spilled {
+            return Ok(None);
+        }
+        loop {
+            let mut b = Bytes {
+                b: &c.bytes,
+                at: c.from,
+            };
+            match decode_row(&mut b, self.width.get(), &s.named) {
+                Ok(row) => {
+                    c.from = b.at;
+                    c.at += 1;
+                    return Ok(Some(row));
+                }
+                Err(e) => {
+                    // The bytes after those it has: the rest of the page they end in, from the
+                    // spill, or those of the tail not yet written.
+                    c.bytes.drain(..c.from);
+                    c.start += c.from as u64;
+                    c.from = 0;
+                    let end = c.start + c.bytes.len() as u64;
+                    let page = (end / PAGE as u64) as usize;
+                    let written = s.pages.len();
+                    if page < written {
+                        let room = self.room.as_ref().expect("a run that writes has a room");
+                        let mut buf = vec![0u8; PAGE];
+                        room.spilled_page(s.pages[page].0, &mut buf)?;
+                        let valid = s.pages[page].1 as usize;
+                        c.bytes
+                            .extend_from_slice(&buf[(end % PAGE as u64) as usize..valid]);
+                    } else {
+                        let from = (end - (written * PAGE) as u64) as usize;
+                        match s.tail.get(from..).filter(|t| !t.is_empty()) {
+                            Some(t) => c.bytes.extend_from_slice(t),
+                            None => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Its written rows, read back a row at a time, a page in memory.
@@ -565,6 +713,16 @@ impl Drop for Run {
             r.let_go(self.stored.borrow().bytes);
         }
     }
+}
+
+/// Where one reader of a run stands as its rows go on coming: the rows it has had, and the bytes of
+/// the spill it holds past them, where they begin in the spill.
+#[derive(Default)]
+pub(super) struct Cursor {
+    at: usize,
+    start: u64,
+    bytes: Vec<u8>,
+    from: usize,
 }
 
 /// A run's written rows read back a row at a time, a page in memory.
@@ -737,25 +895,34 @@ impl Queue {
     }
 
     /// The next parts to read together: the first, and those after it while together they fit
-    /// `bytes`: their hashes' first and last, the bytes they hold, and each part.
-    pub(in crate::read) fn next(&mut self, bytes: u64) -> Option<(u64, u64, u64, Vec<Run>)> {
+    /// `bytes`, each part's rows taking what `held` says they take where they are read: their
+    /// hashes' first and last, the rows they hold, and each part.
+    pub(in crate::read) fn next(
+        &mut self,
+        bytes: u64,
+        held: &dyn Fn(&Run) -> u64,
+    ) -> Option<(u64, u64, u64, Vec<Run>)> {
         let (lo, mut hi, first) = self.0.pop_front()?;
-        let mut total = first.total();
+        let mut total = held(&first);
+        let mut rows = first.len() as u64;
         let mut runs = vec![first];
-        while self.0.front().is_some_and(|p| total + p.2.total() <= bytes) {
+        while self.0.front().is_some_and(|p| total + held(&p.2) <= bytes) {
             let (_, top, run) = self.0.pop_front().expect("a part is there");
-            total += run.total();
+            total += held(&run);
+            rows += run.len() as u64;
             hi = top;
             runs.push(run);
         }
-        Some((lo, hi, total, runs))
+        Some((lo, hi, rows, runs))
     }
 }
 
 /// Rows gathered into chunks and handed on as each fills, what one holds counted while it is handed.
 pub(super) struct Chunk<'e> {
     rows: Vec<Vec<Value>>,
+    /// The bytes its rows take on the spill, and as they are held.
     bytes: u64,
+    held: u64,
     each: &'e mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
 }
 
@@ -764,12 +931,14 @@ impl<'e> Chunk<'e> {
         Chunk {
             rows: Vec::new(),
             bytes: 0,
+            held: 0,
             each,
         }
     }
 
     pub(super) fn push(&mut self, row: Vec<Value>) -> Result<()> {
-        self.bytes += row_width(&row);
+        self.bytes += row_file_width(&row);
+        self.held += row_width(&row);
         self.rows.push(row);
         if self.bytes >= CHUNK {
             self.hand()?;
@@ -778,9 +947,17 @@ impl<'e> Chunk<'e> {
     }
 
     fn hand(&mut self) -> Result<()> {
-        let _flying = crate::room::flying(self.bytes);
+        let _flying = crate::room::flying(std::mem::take(&mut self.held));
         self.bytes = 0;
         (self.each)(std::mem::take(&mut self.rows))
+    }
+
+    /// Hands on the rows gathered so far, and goes on gathering.
+    pub(super) fn flush(&mut self) -> Result<()> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        self.hand()
     }
 
     /// Hands on the rows gathered.
@@ -812,7 +989,10 @@ impl Handed {
             let Some(run) = self.runs.front() else {
                 break;
             };
-            let held = run.stored.borrow().rows.get(self.at).cloned();
+            let held = {
+                let s = run.stored.borrow();
+                (self.at < s.rows.len()).then(|| s.rows.row(self.at))
+            };
             let row = match held {
                 Some(r) => {
                     self.at += 1;
@@ -822,7 +1002,7 @@ impl Handed {
             };
             match row {
                 Some(r) => {
-                    bytes += row_width(&r);
+                    bytes += row_file_width(&r);
                     out.push(r);
                 }
                 None => {
@@ -918,11 +1098,52 @@ impl Rows {
         Ok(out)
     }
 
+    /// Its rows taken whole, where they are one place's and the room holds them all, their room let
+    /// go: they and the bytes they hold.
+    pub(super) fn into_held(mut self) -> std::result::Result<(Columns, u64), Rows> {
+        if self.0.len() != 1 || !self.held_whole() || Rc::strong_count(&self.0[0]) != 1 {
+            return Err(self);
+        }
+        let run = self.0.pop().expect("one run");
+        let (rows, bytes) = {
+            let mut s = run.stored.borrow_mut();
+            (std::mem::take(&mut s.rows), std::mem::take(&mut s.bytes))
+        };
+        if let Some(r) = &run.room {
+            r.let_go(bytes);
+        }
+        let bytes = rows.bytes();
+        Ok((rows, bytes))
+    }
+
     /// Calls `f` with the rows held, each run's in turn, where every row is held.
-    pub(super) fn with_held<T>(&self, f: impl FnOnce(&[&Vec<Value>]) -> T) -> T {
-        let guards: Vec<_> = self.0.iter().map(|r| r.stored.borrow()).collect();
-        let rows: Vec<&Vec<Value>> = guards.iter().flat_map(|g| g.rows.iter()).collect();
-        f(&rows)
+    pub(super) fn with_held<T>(&self, f: impl FnOnce(&HeldRows) -> T) -> T {
+        let runs: Vec<_> = self.0.iter().map(|r| r.stored.borrow()).collect();
+        let mut starts = Vec::with_capacity(runs.len());
+        let mut len = 0;
+        for r in &runs {
+            starts.push(len);
+            len += r.rows.len();
+        }
+        f(&HeldRows { runs, starts, len })
+    }
+}
+
+/// The rows a place holds in the room, found by their place among them.
+pub(super) struct HeldRows<'a> {
+    runs: Vec<std::cell::Ref<'a, Stored>>,
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl RowsAt for HeldRows<'_> {
+    fn count(&self) -> usize {
+        self.len
+    }
+
+    fn row(&self, at: usize) -> Vec<Value> {
+        let r = self.starts.partition_point(|&s| s <= at) - 1;
+        self.runs[r].rows.row(at - self.starts[r])
     }
 }
 
@@ -931,37 +1152,105 @@ mod tests {
     use super::*;
     use crate::room::{entered, Sizes};
 
-    fn rows(n: i64) -> Vec<Vec<Value>> {
-        (0..n)
-            .map(|i| vec![Value::Int(i), Value::Text(format!("row {i}"))])
-            .collect()
+    /// Row `i`: an integer and the text "row i", its bytes held exactly.
+    fn row(i: i64) -> Vec<Value> {
+        vec![
+            Value::Int(i),
+            Value::Text(["row ", &i.to_string()].concat().into()),
+        ]
     }
 
     #[test]
     fn rows_past_the_room_are_written_once_and_read_back_in_order() {
-        // A row of an integer and the text "row i", i under 10, is 9 + 10 = 19 bytes: of 100 rows,
-        // 1,000 bytes of room hold 52, the other 48 are 912 bytes, one page.
+        // A row of an integer and the text "row i", i under 10, takes 9 + 10 = 19 bytes on the
+        // spill; held column-wise, the integer's 8, the text's 5 and its end's 4, 17, the first row
+        // 16 more for each column's word of NULL bits. Of 100 rows, 1,000 bytes of room hold
+        // 33 + 56 * 17 = 985 bytes, 57 rows; the other 43 are written, 817 bytes, one page.
         let room = Room::new(Sizes::of(1000));
         let _in = entered(&room);
-        let all = rows(10);
-        let w: u64 = all.iter().map(|r| row_width(r)).sum();
-        assert_eq!(w, 190);
-        let mut many = Vec::new();
-        for i in 0..100 {
-            many.push(vec![
-                Value::Int(i % 10),
-                Value::Text(format!("row {}", i % 10)),
-            ]);
-        }
+        let all: Vec<Vec<Value>> = (0..10).map(row).collect();
+        assert_eq!(all.iter().map(|r| row_file_width(r)).sum::<u64>(), 190);
+        let many: Vec<Vec<Value>> = (0..100).map(|i| row(i % 10)).collect();
         let run = Run::of(many.clone()).unwrap();
-        assert_eq!((run.held().len(), run.spilled()), (52, 48));
+        assert_eq!((run.held(), run.spilled()), (57, 43));
         assert_eq!(room.spill_pages(), (1, 0));
-        assert_eq!(room.most(), 52 * 19);
+        assert_eq!(room.most(), 985);
         let shown = |r: &[Vec<Value>]| format!("{r:?}");
         assert_eq!(shown(&run.rows().unwrap()), shown(&many));
         assert_eq!(room.spill_pages(), (1, 1));
         drop(run);
         assert!(room.hold(1000), "the room is let go with the place");
+    }
+
+    #[test]
+    fn rows_given_as_plain_values_are_held_and_written_as_the_same_rows_made_whole() {
+        // The rows of the test above, with a NULL beside them, a row in seven of text NULL too:
+        // held, written past the room and read back as the same rows pushed whole are.
+        let made = |i: i64| -> Vec<Value> {
+            let text = match i % 7 {
+                0 => Value::Null,
+                _ => Value::Text(["row ", &(i % 10).to_string()].concat().into()),
+            };
+            vec![Value::Int(i % 10), Value::Null, text]
+        };
+        let texts: Vec<String> = (0..10).map(|i| ["row ", &i.to_string()].concat()).collect();
+        let run_of = |plain: bool| {
+            let room = Room::new(Sizes::of(1000));
+            let _in = entered(&room);
+            let run = Run::new();
+            for i in 0..100 {
+                match plain {
+                    false => run.push(made(i)).unwrap(),
+                    true => {
+                        let value = |c: usize| match c {
+                            0 => Plain::Int(i % 10),
+                            2 if i % 7 != 0 => Plain::Text(&texts[(i % 10) as usize]),
+                            _ => Plain::Null,
+                        };
+                        run.push_plain(3, &value).unwrap()
+                    }
+                }
+            }
+            run.seal().unwrap();
+            let shape = (run.held(), run.spilled(), run.written(), run.total(), room.most());
+            (shape, format!("{:?}", run.rows().unwrap()))
+        };
+        let (whole, plain) = (run_of(false), run_of(true));
+        assert!(whole.0 .1 > 0, "some rows are written past the room");
+        assert_eq!(plain, whole);
+    }
+
+    #[test]
+    fn a_row_after_one_written_is_written_too_so_the_rows_keep_their_order() {
+        // Fifty rows held, 33 + 49 * 17 = 866 bytes of 1,000; a row whose text is 200 bytes passes
+        // the room and is written; the narrow row after it, which the room could hold, is written too.
+        let mut source: Vec<(i64, String)> = (0..50).map(|i| (i % 10, format!("row {}", i % 10))).collect();
+        source.push((7, "w".repeat(200)));
+        source.push((1, "row 1".to_string()));
+        let whole: Vec<Vec<Value>> = source
+            .iter()
+            .map(|(i, t)| vec![Value::Int(*i), Value::Text(t.clone().into())])
+            .collect();
+        for plain in [false, true] {
+            let room = Room::new(Sizes::of(1000));
+            let _in = entered(&room);
+            let run = Run::new();
+            for (i, t) in &source {
+                match plain {
+                    false => run.push(vec![Value::Int(*i), Value::Text(t.clone().into())]).unwrap(),
+                    true => {
+                        let value = |c: usize| match c {
+                            0 => Plain::Int(*i),
+                            _ => Plain::Text(t),
+                        };
+                        run.push_plain(2, &value).unwrap()
+                    }
+                }
+            }
+            run.seal().unwrap();
+            assert_eq!((run.held(), run.spilled()), (50, 2), "plain {plain}");
+            assert_eq!(format!("{:?}", run.rows().unwrap()), format!("{whole:?}"), "plain {plain}");
+        }
     }
 
     #[test]

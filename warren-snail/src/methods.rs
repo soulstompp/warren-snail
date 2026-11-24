@@ -366,6 +366,7 @@ enum Param {
     Real(f64, f64),
     Bool,
     Buffering,
+    Cleanup,
 }
 
 /// A value as written in a parameter list: unquoted, its doubled quotes made one, a sign against its
@@ -386,37 +387,48 @@ fn param(name: &str, kind: Param, v: &str) -> Result<()> {
     match kind {
         Param::Int(lo, hi) => {
             let n: i64 = v.parse().map_err(|_| {
-                Error::new(format!("invalid value for integer option \"{name}\": {v}"))
+                Error::coded("22023", format!("invalid value for integer option \"{name}\": {v}"))
             })?;
             if !(lo..=hi).contains(&n) {
-                return Err(Error::new(format!(
-                    "value {v} out of bounds for option \"{name}\""
+                return Err(Error::coded("22023", format!(
+                    "value {v} out of bounds for option \"{name}\"\nDETAIL:  Valid values are \
+                     between \"{lo}\" and \"{hi}\"."
                 )));
             }
         }
         Param::Real(lo, hi) => {
             let x: f64 = v.parse().map_err(|_| {
-                Error::new(format!(
+                Error::coded("22023", format!(
                     "invalid value for floating point option \"{name}\": {v}"
                 ))
             })?;
             if !(lo..=hi).contains(&x) {
-                return Err(Error::new(format!(
-                    "value {v} out of bounds for option \"{name}\""
+                return Err(Error::coded("22023", format!(
+                    "value {v} out of bounds for option \"{name}\"\nDETAIL:  Valid values are \
+                     between \"{lo:.6}\" and \"{hi:.6}\"."
                 )));
             }
         }
         Param::Bool => {
             if crate::read::truth(v).is_none() || v.trim() != v {
-                return Err(Error::new(format!(
+                return Err(Error::coded("22023", format!(
                     "invalid value for boolean option \"{name}\": {v}"
                 )));
             }
         }
         Param::Buffering => {
             if !["on", "off", "auto"].contains(&v.to_lowercase().as_str()) {
-                return Err(Error::new(format!(
+                return Err(Error::coded("22023", format!(
                     "invalid value for enum option \"{name}\": {v}"
+                )));
+            }
+        }
+        Param::Cleanup => {
+            let values = ["auto", "on", "off", "true", "false", "yes", "no", "1", "0"];
+            if !values.contains(&v.to_lowercase().as_str()) {
+                return Err(Error::coded("22023", format!(
+                    "invalid value for enum option \"{name}\": {v}\nDETAIL:  Valid values are \
+                     \"on\", \"off\", and \"auto\"."
                 )));
             }
         }
@@ -449,7 +461,52 @@ pub fn storage_param(method: Method, name: &str, value: &str) -> Result<String> 
     let (_, kind) = storage_params(method)
         .iter()
         .find(|(n, _)| *n == name)
-        .ok_or_else(|| Error::new(format!("unrecognized parameter \"{name}\"")))?;
+        .ok_or_else(|| Error::coded("22023", format!("unrecognized parameter \"{name}\"")))?;
+    param(name, *kind, &v)?;
+    Ok(v)
+}
+
+/// The storage parameters a table takes, as 18.6's heap holds them, and whether its TOAST table
+/// takes each too.
+const TABLE_PARAMS: &[(&str, Param, bool)] = &[
+    ("autovacuum_enabled", Param::Bool, true),
+    ("user_catalog_table", Param::Bool, false),
+    ("vacuum_truncate", Param::Bool, true),
+    ("fillfactor", Param::Int(10, 100), false),
+    ("autovacuum_vacuum_threshold", Param::Int(0, i32::MAX as i64), true),
+    ("autovacuum_vacuum_max_threshold", Param::Int(-1, i32::MAX as i64), true),
+    ("autovacuum_vacuum_insert_threshold", Param::Int(-1, i32::MAX as i64), true),
+    ("autovacuum_analyze_threshold", Param::Int(0, i32::MAX as i64), false),
+    ("autovacuum_vacuum_cost_limit", Param::Int(1, 10000), true),
+    ("autovacuum_freeze_min_age", Param::Int(0, 1_000_000_000), true),
+    ("autovacuum_multixact_freeze_min_age", Param::Int(0, 1_000_000_000), true),
+    ("autovacuum_freeze_max_age", Param::Int(100_000, 2_000_000_000), true),
+    ("autovacuum_multixact_freeze_max_age", Param::Int(10_000, 2_000_000_000), true),
+    ("autovacuum_freeze_table_age", Param::Int(0, 2_000_000_000), true),
+    ("autovacuum_multixact_freeze_table_age", Param::Int(0, 2_000_000_000), true),
+    ("log_autovacuum_min_duration", Param::Int(-1, i32::MAX as i64), true),
+    ("toast_tuple_target", Param::Int(128, 8160), false),
+    ("parallel_workers", Param::Int(0, 1024), false),
+    ("autovacuum_vacuum_cost_delay", Param::Real(0.0, 100.0), true),
+    ("autovacuum_vacuum_scale_factor", Param::Real(0.0, 100.0), true),
+    ("autovacuum_vacuum_insert_scale_factor", Param::Real(0.0, 100.0), true),
+    ("autovacuum_analyze_scale_factor", Param::Real(0.0, 100.0), false),
+    ("vacuum_max_eager_freeze_failure_rate", Param::Real(0.0, 1.0), true),
+    ("vacuum_index_cleanup", Param::Cleanup, true),
+];
+
+/// A storage parameter of a table, `name = value` as written: its value as PostgreSQL keeps it,
+/// or why it refuses it. A `toast.` name is its TOAST table's, which takes only some.
+pub fn table_param(name: &str, value: &str) -> Result<String> {
+    let v = unquoted(value);
+    let (own, toast) = match name.strip_prefix("toast.") {
+        Some(n) => (n, true),
+        None => (name, false),
+    };
+    let (_, kind, _) = TABLE_PARAMS
+        .iter()
+        .find(|(n, _, t)| *n == own && (*t || !toast))
+        .ok_or_else(|| Error::coded("22023", format!("unrecognized parameter \"{name}\"")))?;
     param(name, *kind, &v)?;
     Ok(v)
 }
@@ -481,9 +538,9 @@ pub fn opclass_params(method: Method, opclass: &str, written: &str) -> Result<()
         let (_, kind) = params
             .iter()
             .find(|(n, _)| *n == name)
-            .ok_or_else(|| Error::new(format!("unrecognized parameter \"{name}\"")))?;
+            .ok_or_else(|| Error::coded("22023", format!("unrecognized parameter \"{name}\"")))?;
         if seen.contains(&name) {
-            return Err(Error::new(format!(
+            return Err(Error::coded("22023", format!(
                 "parameter \"{name}\" specified more than once"
             )));
         }

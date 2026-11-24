@@ -31,10 +31,11 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
                           [--written <written.parquet>] [--room <bytes>]
        warren-snail exec <file> <statements.sql> --out <done.parquet> [--with <file>]...
                          [--host <command> --host-server <name>] [--applier <source>]
-                         [--param <value>]... [--answers <dir>] [--go-on]
+                         [--param <value> | --param-null]... [--answers <dir>] [--go-on]
        warren-snail replica <file> [--of <source> | --clear]
        warren-snail read <file> <question.sql> --out <answer.parquet> [--order <name>]
-                         [--param <value>]... [--rounds <n>] [--hold <MiB>] [--room <bytes>]
+                         [--param <value> | --param-null]... [--rounds <n>] [--hold <MiB>]
+                         [--room <bytes>]
                          [--handed] [--round <round.parquet>] [--text] [--with <file>]...
        warren-snail out <file> --dir <directory>
        warren-snail blocks <file> --out <blocks.parquet>
@@ -79,9 +80,10 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
           ROLLBACK AND CHAIN; LOCK TABLE; SET, RESET and SHOW; PREPARE, EXECUTE and DEALLOCATE;
           cursors; COPY, the rows of COPY … FROM STDIN after it up to a line \\., as psql reads
           them from a file; and EXPLAIN. Each --param gives the next of $1, $2 and on, as text,
-          to every statement. --answers writes each statement's answer to <dir>/<n>.parquet and
-          the bytes of COPY … TO STDOUT to <dir>/<n>.copy. --go-on records a statement's refusal
-          in --out's error column and goes on to the next, as psql does without ON_ERROR_STOP.
+          and each --param-null the next as NULL, to every statement. --answers writes each
+          statement's answer to <dir>/<n>.parquet and the bytes of COPY … TO STDOUT to
+          <dir>/<n>.copy. --go-on records a statement's refusal in --out's error column and goes on
+          to the next, as psql does without ON_ERROR_STOP.
           A snail PostgreSQL writes through its WAL is written only through PostgreSQL, its host:
           --host names the command that carries each commit to it, psql for one, read a
           statement at a time; the statements run as one transaction of the host's, under the
@@ -98,8 +100,9 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
           PostgreSQL, by warren_snail_mark_replica and warren_snail_clear_replica.
   read    the question's answer, as Parquet. Prints each round: the order it read along, and the
           pages it predicted and read. --order names the order to read along; each --param gives
-          the next of $1, $2 and on, as text. --rounds asks it again on the one open snail, which
-          holds the pages its rounds read, --hold MiB of them (128 unless given). --room gives each
+          the next of $1, $2 and on, as text, and each --param-null the next as NULL. --rounds asks
+          it again on the one open snail, which holds the pages its rounds read, --hold MiB of them
+          (128 unless given). --room gives each
           round that many bytes for its rows and the pages it keeps (128 MB unless given), the rows
           past them written once and read back once. --handed reads it as a host hands it: what it
           holds of its answer counted in that room, the round read whole before its answer comes,
@@ -186,9 +189,11 @@ fn as_text(batch: &RecordBatch) -> Result<RecordBatch> {
         fields.push(Field::new(f.name(), A::Utf8, f.is_nullable()));
         columns.push(Arc::new(text));
     }
-    Ok(RecordBatch::try_new(
+    // An answer of no columns keeps its rows.
+    Ok(RecordBatch::try_new_with_options(
         Arc::new(arrow::datatypes::Schema::new(fields)),
         columns,
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
     )?)
 }
 
@@ -521,11 +526,7 @@ fn cmd_exec(args: &[String]) -> Result<()> {
     // Each statement as written: the snail reads itself what sqlparser does not. The rows of a
     // COPY … FROM STDIN follow it, up to a line `\.`, as psql reads them from a file.
     let (statements, copied) = with_copy_rows(&text)?;
-    let params: Vec<String> = args
-        .windows(2)
-        .filter(|w| w[0] == "--param")
-        .map(|w| w[1].clone())
-        .collect();
+    let params = params_of(args);
     let answers = flag(args, "--answers");
     let go_on = args.iter().any(|a| a == "--go-on");
     if let Some(dir) = answers {
@@ -615,7 +616,9 @@ fn cmd_exec(args: &[String]) -> Result<()> {
     };
     let system_agrees: Vec<bool> = done
         .iter()
-        .map(|(d, bytes)| d.statement == "COPY" || d.pages_written * PAGE as u64 == *bytes)
+        .map(|(d, bytes)| {
+            d.statement == "COPY" || (d.pages_written + d.local_pages_written) * PAGE as u64 == *bytes
+        })
         .collect();
     let batch = table(vec![
         ("statement_no", counts((1..=done.len() as u64).collect())),
@@ -931,12 +934,7 @@ fn cmd_read(args: &[String]) -> Result<()> {
         std::fs::read_to_string(question).map_err(|e| Error::new(format!("{question}: {e}")))?;
     let (mut before, mut probe) = rchar();
     let mut began = std::time::Instant::now();
-    // Each `--param` in turn gives $1, $2 and on, as text.
-    let params: Vec<String> = args
-        .windows(2)
-        .filter(|w| w[0] == "--param")
-        .map(|w| w[1].clone())
-        .collect();
+    let params = params_of(args);
     let others = withs(args);
     let (mut snail, held_bytes) = open(file, &others, flag(args, "--hold"))?;
     if !others.is_empty() && flag(args, "--order").is_some() {
@@ -1002,10 +1000,7 @@ fn cmd_read(args: &[String]) -> Result<()> {
                     // A reg* value of the file's own objects is written as its name.
                     let _named = match &snail {
                         Opened::One(s) => warren_snail::oids::named(s.catalog.oids.clone()),
-                        Opened::Several(s) => match s.snails() {
-                            [one] => warren_snail::oids::named(one.catalog.oids.clone()),
-                            _ => warren_snail::oids::named_several(),
-                        },
+                        Opened::Several(s) => warren_snail::oids::named(s.catalog().oids.clone()),
                     };
                     save(out, &as_text(&answer)?)?;
                 } else {
@@ -1160,6 +1155,24 @@ fn ask_handed(opened: &Opened, sql: &str, sizes: Sizes) -> Result<(RecordBatch, 
 }
 
 /// The snails each `--with` names.
+/// Each `--param` in turn gives $1, $2 and on, as text, and each `--param-null` the next as NULL.
+fn params_of(args: &[String]) -> Vec<Option<String>> {
+    let mut params = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--param" => {
+                params.extend(args.get(i + 1).cloned().map(Some));
+                i += 1;
+            }
+            "--param-null" => params.push(None),
+            _ => {}
+        }
+        i += 1;
+    }
+    params
+}
+
 fn withs(args: &[String]) -> Vec<&str> {
     args.windows(2)
         .filter(|w| w[0] == "--with")
@@ -1512,16 +1525,52 @@ const COMMANDS: [&str; 14] = [
     "hold",
 ];
 
-/// Whether a command's arguments ask for its help: `--help` or `-h`, other than as the value a
-/// flag takes. Every flag but `--text` and `--clear` takes the argument after it.
-fn asks_help(args: &[String]) -> bool {
-    args.iter().enumerate().any(|(i, a)| {
-        (a == "--help" || a == "-h")
-            && (i == 0 || {
-                let before = args[i - 1].as_str();
-                !before.starts_with("--") || before == "--text" || before == "--clear"
+/// A command's flags as its usage lines spell them, each with whether it takes the argument after
+/// it: a flag followed there by a `<…>` does.
+fn flags_of(command: &str) -> Vec<(String, bool)> {
+    let usage = usage_of(command);
+    let synopsis = usage.split("\n\n").next().unwrap_or_default();
+    let words: Vec<&str> = synopsis.split_whitespace().collect();
+    words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| {
+            let w = w
+                .trim_start_matches(['[', '('])
+                .trim_end_matches([']', ')', '.']);
+            w.starts_with("--").then(|| {
+                let takes = words.get(i + 1).is_some_and(|next| next.starts_with('<'));
+                (w.to_string(), takes)
             })
-    })
+        })
+        .collect()
+}
+
+/// A command's arguments read in turn, as PostgreSQL's programs read theirs: whether they ask for
+/// its help (`--help` or `-h`, other than as the value a flag takes), or an argument spelled as a
+/// flag its usage does not list, refused by name.
+fn asks_help(command: &str, args: &[String]) -> Result<bool> {
+    let flags = flags_of(command);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--help" || a == "-h" {
+            return Ok(true);
+        }
+        if a.len() > 1 && a.starts_with('-') {
+            match flags.iter().find(|(f, _)| f == a) {
+                Some((_, takes)) => i += usize::from(*takes),
+                None => {
+                    return Err(Error::new(format!(
+                        "{a} is no flag of {command}\n\n{}",
+                        usage_of(command)
+                    )))
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(false)
 }
 
 /// One command's part of `USAGE`: its usage lines, then what it does.
@@ -1636,9 +1685,16 @@ fn main() -> ExitCode {
         warren_snail::zones::set_directory(dir.into());
     }
     if let Some(command) = args.first().filter(|c| COMMANDS.contains(&c.as_str())) {
-        if asks_help(&args[1..]) {
-            println!("{}", usage_of(command));
-            return ExitCode::SUCCESS;
+        match asks_help(command, &args[1..]) {
+            Ok(true) => {
+                println!("{}", usage_of(command));
+                return ExitCode::SUCCESS;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
         }
     }
     let result = match args.first().map(String::as_str) {

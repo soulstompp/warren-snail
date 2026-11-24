@@ -242,7 +242,7 @@ pub(super) fn numbers(
             } else {
                 u64::from(v as i32 as u32)
             };
-            Value::Text(match name {
+            Value::from_text(match name {
                 "to_hex" => format!("{u:x}"),
                 "to_oct" => format!("{u:o}"),
                 _ => format!("{u:b}"),
@@ -1020,7 +1020,9 @@ pub(super) fn time(
         }
         ("clock_timestamp", []) => return Ok(Some(timestamptz(crate::scalars::wall_clock()))),
         ("timeofday", []) => {
-            return Ok(Some(Value::Text(timeofday(crate::scalars::wall_clock())?)))
+            return Ok(Some(Value::Text(
+                timeofday(crate::scalars::wall_clock())?.into(),
+            )))
         }
         // The transaction's clock on the statement zone's.
         ("current_date", []) => {
@@ -1400,6 +1402,8 @@ pub(super) fn is_string_function(name: &str) -> bool {
             | "format"
             | "unistr"
             | "casefold"
+            | "normalize"
+            | "is_normalized"
             | "like"
             | "notlike"
             | "starts_with"
@@ -1431,7 +1435,7 @@ pub(super) fn is_string_function(name: &str) -> bool {
 /// text; a quoted literal's.
 fn text_arg(v: &Value) -> Result<String> {
     match v {
-        Value::Text(t) => Ok(t.clone()),
+        Value::Text(t) => Ok(t.to_string()),
         Value::Str(ty, s) => Ok(crate::strings::text_of(*ty, s).to_string()),
         v => Err(Error::new(format!(
             "{} is not text",
@@ -1743,7 +1747,7 @@ pub(super) fn strings(
     if !is_string_function(name) {
         return Ok(None);
     }
-    let text = |s: String| Value::Text(s);
+    let text = |s: String| Value::Text(s.into());
     // The functions not strict: concat, concat_ws and format pass over NULL, quote_nullable writes
     // it.
     substring_search(name, casing)?;
@@ -1944,6 +1948,22 @@ pub(super) fn strings(
         }
         ("initcap", [v]) => text(crate::strings::title(&text_arg(v)?, casing)?),
         ("casefold", [v]) => text(crate::strings::fold(&text_arg(v)?, casing)?),
+        // The form read before the text, NFC where none is given.
+        ("normalize" | "is_normalized", [v, rest @ ..]) if rest.len() <= 1 => {
+            use crate::normalize::Form;
+            let read = |x: &Value| {
+                super::pipeline::normalizing_text(x.clone()).map(Option::unwrap_or_default)
+            };
+            let form = match rest {
+                [f] => Form::named(&read(f)?)?,
+                _ => Form::Nfc,
+            };
+            let s = read(v)?;
+            match name {
+                "normalize" => text(crate::normalize::normalize(&s, form)),
+                _ => Value::Bool(crate::normalize::is_normalized(&s, form)),
+            }
+        }
         ("left" | "right", [v, n]) => {
             let c: Vec<char> = text_arg(v)?.chars().collect();
             let n = int(n)?;
@@ -2153,7 +2173,7 @@ pub(super) fn overlay(s: Value, t: Value, from: Value, count: Option<Value>) -> 
             let mut out = substring(&a, 1, Some(sp - 1))?;
             out.extend_from_slice(&b);
             out.extend(substring(&a, end, None)?);
-            Value::Text(out.into_iter().collect())
+            Value::Text(out.into_iter().collect::<String>().into())
         }
     })
 }
@@ -2181,7 +2201,7 @@ pub(super) fn formatting(
         return Ok(Some(Value::Null));
     }
     let fmt = text_arg(fmt)?;
-    let text = |s: String| Value::Text(s);
+    let text = |s: String| Value::Text(s.into());
     Ok(Some(match (name, x) {
         ("to_number", s) => match f::to_number(&text_arg(s)?, &fmt, conv)? {
             Some(n) => Value::of_numeric(n),
@@ -2355,14 +2375,15 @@ pub(super) fn regexps(
         let pat = (!pat.is_null()).then(|| text_arg(pat)).transpose()?;
         let esc = (!esc.is_null()).then(|| text_arg(esc)).transpose()?;
         return Ok(Some(
-            r::similar_escape(pat.as_deref(), esc.as_deref())?.map_or(Value::Null, Value::Text),
+            r::similar_escape(pat.as_deref(), esc.as_deref())?
+                .map_or(Value::Null, Value::from_text),
         ));
     }
     if args.iter().any(Value::is_null) {
         return Ok(Some(Value::Null));
     }
     if name == "similar_to_escape" {
-        return Ok(Some(Value::Text(match args {
+        return Ok(Some(Value::from_text(match args {
             [pat] => r::similar_to_escape(&text_arg(pat)?, None)?,
             [pat, esc] => r::similar_to_escape(&text_arg(pat)?, Some(&text_arg(esc)?))?,
             _ => return Err(no_form()),
@@ -2376,7 +2397,7 @@ pub(super) fn regexps(
     let rest = &args[2..];
     let int = |i: usize| -> Result<Option<i32>> { rest.get(i).map(int32).transpose() };
     let txt = |i: usize| -> Result<Option<String>> { rest.get(i).map(text_arg).transpose() };
-    let text = |x: Option<String>| x.map_or(Value::Null, Value::Text);
+    let text = |x: Option<String>| x.map_or(Value::Null, Value::from_text);
     Ok(Some(match (name, rest.len()) {
         ("regexp_count", 0..=2) => Value::Int(i64::from(r::regexp_count(
             &s,
@@ -2415,40 +2436,39 @@ pub(super) fn regexps(
             int(3)?,
             ctype,
         )?),
-        ("regexp_replace", 1) => Value::Text(r::textregexreplace_noopt(
-            &s,
-            &p,
-            &text_arg(&rest[0])?,
-            ctype,
-        )?),
+        ("regexp_replace", 1) => {
+            Value::Text(r::textregexreplace_noopt(&s, &p, &text_arg(&rest[0])?, ctype)?.into())
+        }
         // The fourth argument an integer is the start; text, the flags.
         ("regexp_replace", 2) => match &rest[1] {
-            Value::Int(_) => Value::Text(r::textregexreplace_extended(
+            Value::Int(_) => Value::Text(
+                r::textregexreplace_extended(
+                    &s,
+                    &p,
+                    &text_arg(&rest[0])?,
+                    int32(&rest[1])?,
+                    None,
+                    None,
+                    ctype,
+                )?
+                .into(),
+            ),
+            opt => Value::Text(
+                r::textregexreplace(&s, &p, &text_arg(&rest[0])?, &text_arg(opt)?, ctype)?.into(),
+            ),
+        },
+        ("regexp_replace", 3..=4) => Value::Text(
+            r::textregexreplace_extended(
                 &s,
                 &p,
                 &text_arg(&rest[0])?,
                 int32(&rest[1])?,
-                None,
-                None,
+                Some(int32(&rest[2])?),
+                rest.get(3).map(text_arg).transpose()?.as_deref(),
                 ctype,
-            )?),
-            opt => Value::Text(r::textregexreplace(
-                &s,
-                &p,
-                &text_arg(&rest[0])?,
-                &text_arg(opt)?,
-                ctype,
-            )?),
-        },
-        ("regexp_replace", 3..=4) => Value::Text(r::textregexreplace_extended(
-            &s,
-            &p,
-            &text_arg(&rest[0])?,
-            int32(&rest[1])?,
-            Some(int32(&rest[2])?),
-            rest.get(3).map(text_arg).transpose()?.as_deref(),
-            ctype,
-        )?),
+            )?
+            .into(),
+        ),
         _ => return Err(no_form()),
     }))
 }
@@ -2493,5 +2513,6 @@ pub(super) fn substring_by_pattern(
         },
     };
     let ctype = ctype_of(casing)?;
-    Ok(crate::regexp::textregexsubstr(&text_arg(s)?, &p, ctype)?.map_or(Value::Null, Value::Text))
+    Ok(crate::regexp::textregexsubstr(&text_arg(s)?, &p, ctype)?
+        .map_or(Value::Null, Value::from_text))
 }

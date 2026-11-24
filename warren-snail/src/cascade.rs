@@ -43,6 +43,11 @@ impl Taken {
     pub(crate) fn part_of_whole(&self) -> bool {
         self.flags & SUBOBJECT != 0
     }
+
+    /// Whether PostgreSQL names it in a DROP's words: an object reached by a normal dependency.
+    pub(crate) fn reported(&self) -> bool {
+        self.flags & (ORIGINAL | SUBOBJECT | AUTO | INTERNAL | PARTITION | EXTENSION) == 0
+    }
 }
 
 /// What a DROP takes, in the order it drops them, and what PostgreSQL says of it: a NOTICE for a
@@ -52,13 +57,40 @@ pub(crate) struct Dropped {
     pub(crate) notice: Option<String>,
 }
 
+impl Dropped {
+    /// What a DROP walked over a round across snails takes, as the file of the snail given `range`
+    /// keeps their OIDs: every object it takes that snail's own.
+    pub(crate) fn kept_in(self, range: u32) -> Dropped {
+        let kept = |a: Addr| Addr {
+            oid: crate::oids::kept_number(a.oid, range).unwrap_or(a.oid),
+            ..a
+        };
+        Dropped {
+            taken: self
+                .taken
+                .into_iter()
+                .map(|t| Taken {
+                    addr: kept(t.addr),
+                    dependee: t.dependee.map(kept),
+                    ..t
+                })
+                .collect(),
+            notice: self.notice,
+        }
+    }
+}
+
 fn same(a: Addr, b: Addr) -> bool {
     a.class == b.class && a.oid == b.oid
 }
 
-/// pg_depend's rows of the file, each read back from its text.
-fn deps(catalog: &Catalog) -> Result<Vec<Dep>> {
-    let rows = crate::pgcatalog::file_rows_read(catalog, "pg_depend")?;
+/// pg_depend's rows of the file, each read back from its text: refused where deparse does not read
+/// an object's, or, `leniently`, without that object's.
+fn deps(catalog: &Catalog, leniently: bool) -> Result<Vec<Dep>> {
+    let rows = match leniently {
+        true => crate::pgcatalog::file_rows(catalog, "pg_depend"),
+        false => crate::pgcatalog::file_rows_read(catalog, "pg_depend")?,
+    };
     let num = |r: &HashMap<&'static str, Option<String>>, k: &str| -> i64 {
         r.get(k)
             .cloned()
@@ -90,12 +122,12 @@ fn deps(catalog: &Catalog) -> Result<Vec<Dep>> {
 }
 
 /// The types and functions the rows of pg_depend `after` holds and `before` does not depend on,
-/// each OID once: those a dependency a declaration records names. None where either catalog's
-/// pg_depend is not read, a view among it not printed.
+/// each OID once: those a dependency a declaration records names, an object's whose rows deparse
+/// does not read left out.
 pub(crate) fn newly_depended_on(before: &Catalog, after: &Catalog) -> Vec<u32> {
     let rows = |c: &Catalog| -> Result<Vec<Dep>> {
         let _named = crate::oids::named(c.oids.clone());
-        deps(c)
+        deps(c, true)
     };
     let key = |x: &Dep| {
         let (o, n) = (x.obj, x.on);
@@ -115,10 +147,18 @@ pub(crate) fn newly_depended_on(before: &Catalog, after: &Catalog) -> Vec<u32> {
     out
 }
 
-/// As `object_address_comparator`: OID falling, then the catalog, then the column.
-fn visiting_order(a: &Addr, b: &Addr) -> std::cmp::Ordering {
-    b.oid
-        .cmp(&a.oid)
+/// As `object_address_comparator`: OID falling, then the catalog, then the column. Across
+/// snails, where `own` gives the range of the snail a DROP runs on, every other snail's object is
+/// taken as newer than its own, as one made on another snail's naming them was made after them.
+fn visiting_order(a: &Addr, b: &Addr, own: Option<u32>) -> std::cmp::Ordering {
+    let elsewhere = |x: &Addr| {
+        own.is_some_and(|r| {
+            x.oid >= crate::oids::FIRST && crate::oids::range_of(x.oid, &[r]).is_none()
+        })
+    };
+    elsewhere(b)
+        .cmp(&elsewhere(a))
+        .then(b.oid.cmp(&a.oid))
         .then(a.class.cmp(&b.class))
         .then((a.sub as u32).cmp(&(b.sub as u32)))
 }
@@ -130,6 +170,8 @@ struct Walk<'a> {
     targets: Vec<Taken>,
     /// Every object the DROP names.
     named: &'a [Addr],
+    /// Across snails, the range of the one the DROP runs on.
+    own: Option<u32>,
     words: &'a Words<'a>,
 }
 
@@ -233,7 +275,7 @@ impl Walk<'_> {
                 (x.obj, how)
             })
             .collect();
-        dependents.sort_by(|a, b| visiting_order(&a.0, &b.0));
+        dependents.sort_by(|a, b| visiting_order(&a.0, &b.0, self.own));
         stack.push((object, flags));
         for (other, how) in dependents {
             self.find(other, how, stack)?;
@@ -273,6 +315,17 @@ fn stack_add(object: Addr, flags: u32, stack: &mut [(Addr, u32)]) -> bool {
 /// under RESTRICT where any object is reached by a normal dependency, in PostgreSQL's words with
 /// its DETAIL after a colon and its HINT; a CASCADE's NOTICE with its DETAIL on a line of its own.
 pub(crate) fn dropped(catalog: &Catalog, named: &[Addr], cascade: bool) -> Result<Dropped> {
+    dropped_on(catalog, named, cascade, None)
+}
+
+/// What a DROP takes over the catalog of a round across snails, as `dropped`, run on the snail
+/// whose OIDs the session shows in `own`'s range.
+pub(crate) fn dropped_on(
+    catalog: &Catalog,
+    named: &[Addr],
+    cascade: bool,
+    own: Option<u32>,
+) -> Result<Dropped> {
     let _named = crate::oids::named(catalog.oids.clone());
     let words = Words::of_file(catalog);
     let mut walk = Walk {
@@ -280,9 +333,10 @@ pub(crate) fn dropped(catalog: &Catalog, named: &[Addr], cascade: bool) -> Resul
         of: HashMap::new(),
         targets: Vec::new(),
         named,
+        own,
         words: &words,
     };
-    for x in deps(catalog)? {
+    for x in deps(catalog, false)? {
         walk.on.entry((x.obj.class, x.obj.oid)).or_default().push(x);
         walk.of.entry((x.on.class, x.on.oid)).or_default().push(x);
     }
@@ -344,6 +398,49 @@ pub(crate) fn dropped(catalog: &Catalog, named: &[Addr], cascade: bool) -> Resul
         taken: walk.targets,
         notice,
     })
+}
+
+/// Refused in 18.6's words where an object whose text the column's type fixes depends on the
+/// column `column` names: a view's rule, a body made BEGIN ATOMIC, another column's generation, as
+/// ATExecAlterColumnType walks pg_depend's rows on it. Its constraints and indexes are made again.
+pub(crate) fn retype_refused(catalog: &Catalog, column: Addr, name: &str) -> Result<()> {
+    let _named = crate::oids::named(catalog.oids.clone());
+    let words = Words::of_file(catalog);
+    let on_it = |x: &Dep| same(x.on, column) && x.on.sub == column.sub;
+    for x in deps(catalog, false)?.iter().filter(|x| on_it(x)) {
+        let (what, detail) = match x.obj.class {
+            d::REWRITE => (
+                "a view or rule",
+                format!("{} depends on column \"{name}\"", words.of(x.obj)),
+            ),
+            d::PROC => (
+                "a function or procedure",
+                format!("{} depends on column \"{name}\"", words.of(x.obj)),
+            ),
+            d::ATTRDEF => match words.defaults.get(&x.obj.oid) {
+                Some(&(rel, n)) if (rel, n) != (column.oid, column.sub) => (
+                    "a generated column",
+                    format!(
+                        "Column \"{name}\" is used by generated column \"{}\".",
+                        words.columns.get(&(rel, n)).map_or("", String::as_str)
+                    ),
+                ),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        return Err(Error::coded(
+            "0A000",
+            format!("cannot alter type of a column used by {what}\nDETAIL:  {detail}"),
+        ));
+    }
+    Ok(())
+}
+
+/// An object of the catalog as PostgreSQL's getObjectDescription names it.
+pub(crate) fn described(catalog: &Catalog, a: Addr) -> String {
+    let _named = crate::oids::named(catalog.oids.clone());
+    Words::of_file(catalog).of(a)
 }
 
 /// The words PostgreSQL's getObjectDescription names an object by, read from the file's own rows.

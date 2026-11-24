@@ -515,13 +515,17 @@ pub(super) fn zone_sets(name: &str, now: i64) -> Result<Option<Vec<Value>>> {
         })
     };
     let row = |abbrev: &str, east: i32, dst: bool| {
-        vec![Value::Text(abbrev.to_string()), interval(east), Value::Bool(dst)]
+        vec![
+            Value::Text(abbrev.to_string().into()),
+            interval(east),
+            Value::Bool(dst),
+        ]
     };
     let rows: Vec<Vec<Value>> = match name {
         "pg_timezone_names" => crate::zones::every_zone_at(utc)?
             .into_iter()
             .map(|(zone, abbrev, east, dst)| {
-                let mut r = vec![Value::Text(zone)];
+                let mut r = vec![Value::Text(zone.into())];
                 r.extend(row(&abbrev, east, dst));
                 r
             })

@@ -79,13 +79,45 @@ impl Snail {
     /// The rows on each place of the level `column` leads an order of `table` with, on the root the
     /// snail last read, reading at most `pages` pages below the order's top: directory pages, and a
     /// block's last column page where its greatest key is read there. None where no order of the
-    /// table leads with the column itself.
+    /// table holding every row leads with the column itself: a partial strand holds only the rows
+    /// its predicate admits.
     pub fn level_counts(
         &self,
         table: &str,
         column: &str,
         pages: u64,
     ) -> Result<Option<LevelCounts>> {
+        let (t, c) = self.table_column(table, column)?;
+        self.counts_on(t, Leading::Column(c), pages)
+    }
+
+    /// The rows on each month of `column`'s instant on UTC's clock, where an order of `table`
+    /// holding every row leads with that month, as `level_counts` counts a column's places.
+    pub fn month_counts(
+        &self,
+        table: &str,
+        column: &str,
+        pages: u64,
+    ) -> Result<Option<LevelCounts>> {
+        let (t, c) = self.table_column(table, column)?;
+        self.counts_on(t, Leading::MonthUtc(c), pages)
+    }
+
+    /// The rows on each place of `floor(column * 10^k)`, where an order of `table` holding every
+    /// row leads with it, as `level_counts` counts a column's places.
+    pub fn scaled_counts(
+        &self,
+        table: &str,
+        column: &str,
+        k: u32,
+        pages: u64,
+    ) -> Result<Option<LevelCounts>> {
+        let (t, c) = self.table_column(table, column)?;
+        self.counts_on(t, Leading::Scaled(c, k), pages)
+    }
+
+    /// A table the snail holds, and the place of its column.
+    fn table_column(&self, table: &str, column: &str) -> Result<(&Table, usize)> {
         let t = self
             .catalog
             .tables
@@ -97,9 +129,16 @@ impl Snail {
             .iter()
             .position(|x| x.name == column)
             .ok_or_else(|| Error::new(format!("column \"{column}\" does not exist")))?;
+        Ok((t, c))
+    }
+
+    /// The rows on each place of `level`, where an order of `t` holding every row leads with it.
+    fn counts_on(&self, t: &Table, level: Leading, pages: u64) -> Result<Option<LevelCounts>> {
+        let c = level.column();
         let leading: Vec<usize> = (0..t.orders.len())
             .filter(|&o| {
-                t.orders[o].levels.first() == Some(&Leading::Column(c))
+                t.orders[o].levels.first() == Some(&level)
+                    && t.orders[o].predicate.is_none()
                     && !crate::plane::on_plane(t.columns[c].ty)
             })
             .collect();
@@ -406,5 +445,162 @@ pub fn held_of_key(column: &Column, key: &KeyValue) -> Option<Datum> {
         KeyValue::Text(s) => crate::composed::scalar_of_key_bytes(ty, s.as_bytes()),
         KeyValue::Bytes(b) => crate::composed::scalar_of_key_bytes(ty, b),
         KeyValue::Null { .. } => None,
+    }
+}
+
+/// Each element a column's element strand holds, with the live rows holding it, counted from every
+/// page of the strand's element column; and the live rows of the table, and those of them whose
+/// column is NULL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ElementCounts {
+    pub rows: u64,
+    pub nulls: u64,
+    /// Each element, in the element type's own form, and the live rows holding it, in the order of
+    /// the elements' forms.
+    pub elements: Vec<(Datum, u64)>,
+    /// The live rows on the strand's NULL place: those holding a NULL element, and those holding an
+    /// empty value an operator can ask for, which the extraction holds there alike.
+    pub null_elements: u64,
+    /// The pages read: the table's top, the strand's directory and page maps, and its element
+    /// column's pages.
+    pub pages: u64,
+}
+
+impl Snail {
+    /// Each element the element strand of `column` of `table` holds and the live rows holding it,
+    /// exactly, on the root the snail last read, reading at most `pages` pages. None where no
+    /// strand of the column holds every row's elements, a partial index's holding only those of the
+    /// rows its predicate admits, or where counting them would pass the pages given.
+    pub fn element_counts(
+        &self,
+        table: &str,
+        column: &str,
+        pages: u64,
+    ) -> Result<Option<ElementCounts>> {
+        let t = self
+            .catalog
+            .tables
+            .iter()
+            .find(|t| t.name == table)
+            .ok_or_else(|| Error::new(format!("the snail holds no table {table}")))?;
+        let c = t
+            .columns
+            .iter()
+            .position(|x| x.name == column)
+            .ok_or_else(|| Error::new(format!("column \"{column}\" does not exist")))?;
+        let Some(strand) = t
+            .element_keys
+            .iter()
+            .filter(|k| k.column == c && k.predicate.is_none())
+            .find_map(|k| self.catalog.tables.iter().find(|s| s.name == k.strand))
+        else {
+            return Ok(None);
+        };
+        let before = self.touched();
+        let until = before.saturating_add(pages);
+        let (_, entries, _) = self.top(t, 0)?;
+        let rows = entries.iter().map(|e| e.rows as u64).sum();
+        let nulls = match t.orders[0].leaf_slot(t, c) {
+            Some(slot) => entries.iter().map(|e| e.columns[slot].nulls as u64).sum(),
+            None => 0,
+        };
+        let (head, entries, _) = self.top(strand, 0)?;
+        let mut counted = std::collections::BTreeMap::new();
+        let mut null_elements = 0;
+        let within = self.count_elements(
+            strand,
+            &head,
+            &entries,
+            head.height,
+            (&mut counted, &mut null_elements),
+            until,
+        )?;
+        Ok(within.then(|| ElementCounts {
+            rows,
+            nulls,
+            elements: counted.into_iter().collect(),
+            null_elements,
+            pages: self.touched() - before,
+        }))
+    }
+
+    /// Counts the elements of `entries` of a strand, a level `height` above its blocks counting
+    /// from 1, each block's element column read whole, its dead rows left out; false where reading
+    /// them would pass `until` pages touched.
+    fn count_elements(
+        &self,
+        strand: &Table,
+        head: &Head,
+        entries: &[Entry],
+        height: u32,
+        counted: (&mut std::collections::BTreeMap<Datum, u64>, &mut u64),
+        until: u64,
+    ) -> Result<bool> {
+        let (elements, nulls) = counted;
+        let order = &strand.orders[0];
+        let ty = strand.columns[0].ty;
+        let Some(slots) = order.slots(strand, 0) else {
+            return Ok(false);
+        };
+        for e in entries {
+            if self.touched() >= until {
+                return Ok(false);
+            }
+            if height > 1 {
+                let below = decode_page(&self.reader.read_extent(e.child)?, head, e.bound())?;
+                if !self.count_elements(
+                    strand,
+                    head,
+                    &below,
+                    height - 1,
+                    (&mut *elements, &mut *nulls),
+                    until,
+                )? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let map = read_map(&self.reader, e, &head.level_text)?;
+            let descs = crate::write::leaf_descriptors(strand, order)?;
+            let leaves = order.leaves(strand);
+            let mut parts = Vec::with_capacity(slots.len());
+            for s in slots.clone() {
+                let cp = &map.columns[s];
+                let dictionary = cp
+                    .dictionary
+                    .map(|d| self.reader.read_extent(d))
+                    .transpose()?;
+                let read = cp
+                    .pages
+                    .iter()
+                    .map(|p| self.reader.read_extent(p.at))
+                    .collect::<Result<Vec<_>>>()?;
+                let pages: Vec<&[u8]> = read.iter().map(|p| p.as_ref()).collect();
+                let rows = cp.pages.iter().map(|p| p.rows as usize).sum();
+                parts.push(decode_leaf_with(
+                    &descs[s],
+                    &leaves[s].1,
+                    dictionary.as_deref(),
+                    &pages,
+                    rows,
+                    &mut None,
+                )?);
+            }
+            let values = match parts.len() {
+                1 => parts.pop().unwrap(),
+                _ => Values::from_leaves(ty, parts),
+            };
+            for i in 0..values.len() {
+                if map.dead.binary_search(&(i as u32)).is_ok() {
+                    continue;
+                }
+                match crate::values::datum_of(&values, i, ty) {
+                    Datum::Null => *nulls += 1,
+                    d => *elements.entry(d).or_insert(0) += 1,
+                }
+            }
+        }
+        Ok(true)
     }
 }

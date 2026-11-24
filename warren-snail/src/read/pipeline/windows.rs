@@ -116,7 +116,7 @@ fn select(s: &mut Select) -> Result<HashMap<String, WindowSpec>> {
             return Err(Error::new(format!("window \"{name}\" is already defined")));
         }
         let spec = match &d.1 {
-            NamedWindowExpr::WindowSpec(w) => merged(w, &defined)?,
+            NamedWindowExpr::WindowSpec(w) => merged(w, &defined, false)?,
             NamedWindowExpr::NamedWindow(r) => {
                 return Err(Error::new(format!("syntax error at or near \"{r}\"")))
             }
@@ -143,8 +143,9 @@ fn select(s: &mut Select) -> Result<HashMap<String, WindowSpec>> {
     Ok(defined)
 }
 
-/// A spec with the window it names merged in, as PostgreSQL merges them.
-fn merged(w: &WindowSpec, defined: &HashMap<String, WindowSpec>) -> Result<WindowSpec> {
+/// A spec with the window it names merged in, as PostgreSQL merges them; `over` where it is an
+/// OVER clause's, not a WINDOW clause's.
+fn merged(w: &WindowSpec, defined: &HashMap<String, WindowSpec>, over: bool) -> Result<WindowSpec> {
     let (name, exclusion) = named(w);
     let Some(name) = name else {
         return Ok(w.clone());
@@ -164,7 +165,11 @@ fn merged(w: &WindowSpec, defined: &HashMap<String, WindowSpec>) -> Result<Windo
     }
     if r.window_frame.is_some() {
         return Err(Error::new(format!(
-            "cannot copy window \"{name}\" because it has a frame clause"
+            "cannot copy window \"{name}\" because it has a frame clause{}",
+            match over {
+                true => "\nHINT:  Omit the parentheses in this OVER clause.",
+                false => "",
+            }
         )));
     }
     Ok(WindowSpec {
@@ -193,7 +198,7 @@ fn expr(e: &mut Expr, defined: &HashMap<String, WindowSpec>) -> Result<()> {
                     f.over = Some(WindowType::WindowSpec(spec));
                 }
                 Some(WindowType::WindowSpec(w)) => {
-                    f.over = Some(WindowType::WindowSpec(merged(w, defined)?));
+                    f.over = Some(WindowType::WindowSpec(merged(w, defined, true)?));
                 }
                 None => {}
             }
@@ -228,6 +233,8 @@ fn expr(e: &mut Expr, defined: &HashMap<String, WindowSpec>) -> Result<()> {
         | Expr::IsNotFalse(x)
         | Expr::IsUnknown(x)
         | Expr::IsNotUnknown(x)
+        | Expr::IsNormalized { expr: x, .. }
+        | Expr::IsJson { expr: x, .. }
         | Expr::Extract { expr: x, .. } => each(x)?,
         Expr::InList { expr: x, list, .. } => {
             each(x)?;
@@ -403,20 +410,50 @@ pub(super) fn checked(
                 )));
             }
         }
-        if fr.units != WindowFrameUnits::Range || offsets.is_empty() {
+        if fr.units != WindowFrameUnits::Range {
+            for x in offsets.iter().filter(|x| untyped(x).is_none()) {
+                if let Some(t) = typing.type_of(x)? {
+                    if !crate::catalog::assignable(t, ColumnType::Int8) {
+                        return Err(Error::new(format!(
+                            "argument of {units} must be type bigint, not type {}",
+                            t.pg_name()
+                        )));
+                    }
+                }
+            }
+            continue;
+        }
+        if offsets.is_empty() {
             continue;
         }
         let Some(column) = typing.type_of(&spec.order_by[0].expr)? else {
             continue;
         };
         for x in offsets {
-            let offset = typing.type_of(x)?;
+            let offset = match untyped(x) {
+                Some(_) => None,
+                None => typing.type_of(x)?,
+            };
             if let Err(e) = stepped_by(column, offset) {
                 return Err(e);
             }
         }
     }
     Ok(())
+}
+
+/// A frame offset written as a string of no type, in parentheses or not: its text.
+fn untyped(x: &Expr) -> Option<&str> {
+    use sqlparser::ast::Value as V;
+    match x {
+        Expr::Nested(x) => untyped(x),
+        Expr::Value(v) => match &v.value {
+            V::SingleQuotedString(s) | V::EscapedStringLiteral(s) => Some(s),
+            V::DollarQuotedString(d) => Some(&d.value),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Whether a RANGE offset of type `offset` steps an ORDER BY column of type `column`, as
@@ -532,6 +569,90 @@ pub(super) fn shared_partition<'q>(calls: &[&'q Expr]) -> &'q [Expr] {
     }
 }
 
+/// The PARTITION BY and ORDER BY every window a step calls shares, or has neither of, where all
+/// share one: the last window's sort, which 18.6's rows come in from beneath every WindowAgg.
+pub(super) fn leading_spec<'q>(calls: &[&'q Expr]) -> Option<&'q WindowSpec> {
+    let spec = |call: &'q Expr| -> Option<&'q WindowSpec> {
+        let Expr::Function(f) = call else {
+            return None;
+        };
+        match &f.over {
+            Some(WindowType::WindowSpec(s)) if s.window_name.is_none() => Some(s),
+            _ => None,
+        }
+    };
+    let specs = calls.iter().map(|c| spec(c)).collect::<Option<Vec<_>>>()?;
+    let bare = |s: &WindowSpec| s.partition_by.is_empty() && s.order_by.is_empty();
+    let text = |s: &WindowSpec| {
+        (
+            s.partition_by.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+            s.order_by.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    let first = *specs.iter().find(|s| !bare(s)).or(specs.first())?;
+    specs
+        .iter()
+        .all(|s| bare(s) || text(s) == text(first))
+        .then_some(first)
+}
+
+/// Whether every window call reads no row past the current one, as PostgreSQL's WindowAgg makes it
+/// as the row comes: row_number, rank and dense_rank, lag of one argument, first_value over the
+/// frame it is given when none is written.
+pub(super) fn reads_no_row_ahead(calls: &[&Expr]) -> bool {
+    calls.iter().all(|c| match c {
+        Expr::Function(f) if f.filter.is_none() => {
+            let n = args(f).map_or(usize::MAX, |a| a.len());
+            let framed = matches!(&f.over, Some(WindowType::WindowSpec(s)) if s.window_frame.is_some());
+            match function_name(f).as_str() {
+                "row_number" | "rank" | "dense_rank" => n == 0,
+                "lag" => n == 1,
+                "first_value" => n == 1 && !framed,
+                _ => false,
+            }
+        }
+        _ => false,
+    })
+}
+
+/// Rows sorted on `items` as a window's ORDER BY sorts them, ties in the order they came.
+pub(super) fn sorted_on(
+    rows: Vec<Vec<Value>>,
+    items: &[OrderByExpr],
+    frame: &Frame,
+) -> Result<Vec<Vec<Value>>> {
+    if items.is_empty() {
+        return Ok(rows);
+    }
+    let none = computed_none();
+    let under = items
+        .iter()
+        .map(|o| frame.casings.keyed(&o.expr))
+        .collect::<Result<Vec<_>>>()?;
+    let mut keyed = rows
+        .into_iter()
+        .map(|r| {
+            let k = items
+                .iter()
+                .zip(&under)
+                .map(|(o, &u)| sort_key(eval(&o.expr, &r, frame, &none)?, u))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((k, r))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut failed = None;
+    keyed.sort_by(|a, b| {
+        ordered(&a.0, &b.0, items).unwrap_or_else(|e| {
+            failed.get_or_insert(e);
+            Ordering::Equal
+        })
+    });
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    Ok(keyed.into_iter().map(|(_, r)| r).collect())
+}
+
 /// Whether the windows fold along the order a relation's rows come in.
 pub(super) fn along(calls: &[&Expr], rel: &Relation, frame: &Frame) -> bool {
     along_by(calls, rel.order, |q, n| frame.find(q, n).ok())
@@ -588,6 +709,10 @@ impl Shape {
                 exclusion,
             });
         };
+        let column = spec
+            .order_by
+            .first()
+            .and_then(|o| frame.types.get(&(&o.expr as *const Expr)).copied());
         let bound = |b: &WindowFrameBound, what: &str| -> Result<Bound> {
             Ok(match b {
                 WindowFrameBound::CurrentRow => Bound::Current,
@@ -595,10 +720,10 @@ impl Shape {
                     Bound::Unbounded
                 }
                 WindowFrameBound::Preceding(Some(x)) => {
-                    Bound::Preceding(offset(x, fr.units, what, frame)?)
+                    Bound::Preceding(offset(x, fr.units, what, frame, column)?)
                 }
                 WindowFrameBound::Following(Some(x)) => {
-                    Bound::Following(offset(x, fr.units, what, frame)?)
+                    Bound::Following(offset(x, fr.units, what, frame, column)?)
                 }
             })
         };
@@ -616,8 +741,27 @@ impl Shape {
     }
 }
 
-/// A frame's offset: a RANGE's as it is, a count of rows or peer groups as a bigint not below zero.
-fn offset(x: &Expr, units: WindowFrameUnits, what: &str, frame: &Frame) -> Result<Value> {
+/// A frame's offset: a RANGE's as it is, a string of no type read as the type the in_range function
+/// of its ORDER BY `column` steps by; a count of rows or peer groups as a bigint not below zero.
+fn offset(
+    x: &Expr,
+    units: WindowFrameUnits,
+    what: &str,
+    frame: &Frame,
+    column: Option<ColumnType>,
+) -> Result<Value> {
+    if let (WindowFrameUnits::Range, Some(s), Some(c)) = (units, untyped(x), column) {
+        let ty = match c {
+            ColumnType::Int2 | ColumnType::Int4 | ColumnType::Int8 => c,
+            ColumnType::Numeric { .. } | ColumnType::NumericText(_) => ColumnType::NumericText(None),
+            ColumnType::Float4 | ColumnType::Float8 => ColumnType::Float8,
+            _ => ColumnType::Interval {
+                range: crate::times::INTERVAL_FULL_RANGE,
+                precision: None,
+            },
+        };
+        return Ok(crate::read::fill::value_of(&crate::composed::scalar_in(ty, s)?, ty));
+    }
     let v = eval(x, &[], frame, &computed_none())?;
     if v.is_null() {
         return Err(Error::new(format!("frame {what} offset must not be null")));
@@ -888,7 +1032,7 @@ pub(super) fn values(
             .map(|p| frame.casings.keyed(p))
             .collect::<Result<Vec<_>>>()?;
         let mut parts: Vec<Vec<usize>> = Vec::new();
-        let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
+        let mut index: crate::read::hash::WordMap<Vec<Key>, usize> = Default::default();
         for r in 0..rel.rows.len() {
             let mut k = Vec::with_capacity(spec.partition_by.len());
             for (p, &u) in spec.partition_by.iter().zip(&parted_under) {
@@ -1461,7 +1605,9 @@ fn bare(e: &Expr, call: &Expr) -> bool {
         | Expr::IsNotTrue(expr)
         | Expr::IsNotFalse(expr)
         | Expr::IsUnknown(expr)
-        | Expr::IsNotUnknown(expr) => bare(expr, call),
+        | Expr::IsNotUnknown(expr)
+        | Expr::IsNormalized { expr, .. }
+        | Expr::IsJson { expr, .. } => bare(expr, call),
         Expr::Between {
             expr, low, high, ..
         } => bare(expr, call) || bare(low, call) || bare(high, call),

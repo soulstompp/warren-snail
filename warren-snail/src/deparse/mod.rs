@@ -159,7 +159,7 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         _ => None,
     };
-    Ok(Some(text.map_or(Value::Null, Value::Text)))
+    Ok(Some(text.map_or(Value::Null, Value::from_text)))
 }
 
 /// The name a catalog column carries in place of a parse tree: the object, and which of its trees.
@@ -308,7 +308,16 @@ pub(crate) fn constant_text(cat: &Cat, lit: &str, ty: u32, typmod: i32) -> Resul
         }
         _ => (ty, typmod),
     };
-    let name = print::format_type(cat, ty, typmod);
+    // A file's type but a domain written by its schema, so that the pipeline reading it finds it
+    // whatever the search path holds.
+    let domain = cat.ty(ty).is_some_and(|t| t.typtype == 'd');
+    let name = match crate::oids::held_object(ty).ok().flatten() {
+        Some(crate::oids::Object::Type(n)) if typmod < 0 && !domain => crate::path::spelled(&n),
+        Some(crate::oids::Object::Array(n)) if typmod < 0 => {
+            format!("{}[]", crate::path::spelled(&n))
+        }
+        _ => print::format_type(cat, ty, typmod),
+    };
     let sql = format!(
         "CAST(CAST({} AS {name}) AS text)",
         print::literal(lit)
@@ -348,7 +357,7 @@ fn tree_of(cat: &Cat, handle: &str) -> Result<(Node, u32)> {
         // A column's DEFAULT or generation, coerced to the column's type as cookDefault does.
         "attrdef" => {
             let t = table_of(catalog, oid).ok_or_else(bad)?;
-            let c = t.columns.get((part - 1) as usize).ok_or_else(bad)?;
+            let c = i16::try_from(part).ok().and_then(|n| t.numbered(n)).map(|c| &t.columns[c]).ok_or_else(bad)?;
             let raw = c
                 .default
                 .as_ref()
@@ -433,10 +442,13 @@ fn tree_of(cat: &Cat, handle: &str) -> Result<(Node, u32)> {
     }
 }
 
-/// A function of the file by its OID.
+/// A function of the file by its OID: by its name and its arguments' types.
 pub(crate) fn function_of(catalog: &Catalog, oid: u32) -> Option<&crate::catalog::Function> {
     match catalog.oids.object(oid)? {
-        Object::Proc(n, _) => catalog.functions.iter().find(|f| full(&f.name) == *n),
+        Object::Proc(n, args) => catalog.functions.iter().find(|f| {
+            full(&f.name) == *n
+                && f.args.iter().map(|t| t.pg_name()).collect::<Vec<_>>().join(",") == *args
+        }),
         _ => None,
     }
 }

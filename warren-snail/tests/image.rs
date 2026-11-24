@@ -577,7 +577,7 @@ mod written {
     fn two_snails_read_the_operator_across() {
         let (a, b) = (
             made("across-a", "CREATE SCHEMA s; CREATE TYPE s.c AS (n numeric);\nCREATE TABLE s.a (id integer PRIMARY KEY, v s.c);"),
-            made("across-b", "CREATE SCHEMA s; CREATE TYPE s.c AS (n numeric);\nCREATE TABLE s.b (id integer PRIMARY KEY, v s.c);"),
+            made("across-b", "CREATE SCHEMA r; CREATE TYPE r.c AS (n numeric);\nCREATE TABLE r.b (id integer PRIMARY KEY, v r.c);"),
         );
         Snail::open_writing(&a)
             .unwrap()
@@ -585,17 +585,17 @@ mod written {
             .unwrap();
         Snail::open_writing(&b)
             .unwrap()
-            .execute("INSERT INTO s.b VALUES (1, ROW(1.00)::s.c), (2, ROW(2.0)::s.c)")
+            .execute("INSERT INTO r.b VALUES (1, ROW(1.00)::r.c), (2, ROW(2.0)::r.c)")
             .unwrap();
         let mut s = warren_snail::read::Snails::open(&[a.as_path(), b.as_path()]).unwrap();
         let (r, _) = s
-            .ask("SELECT x.id FROM s.a x JOIN s.b y ON x.id = y.id WHERE x.v *= y.v")
+            .ask("SELECT x.id FROM s.a x JOIN r.b y ON x.id = y.id WHERE x.v *= y.v")
             .unwrap();
         assert_eq!(r.num_rows(), 1);
         let (r, _) = s.ask("SELECT x.id FROM s.a x WHERE x.v *<> ROW(1.0)").unwrap();
         assert_eq!(r.num_rows(), 1);
         let (r, _) = s
-            .ask("WITH q AS (SELECT id, v FROM s.b) SELECT id FROM q WHERE v *= ROW(2.0)")
+            .ask("WITH q AS (SELECT id, v FROM r.b) SELECT id FROM q WHERE v *= ROW(2.0)")
             .unwrap();
         assert_eq!(r.num_rows(), 1);
     }

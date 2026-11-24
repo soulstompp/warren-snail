@@ -92,7 +92,7 @@ pub(crate) fn through(
         _ => None,
     };
     let Some((base, alias)) = single.filter(|(b, _)| {
-        catalog.tables.iter().any(|t| t.name == *b) || catalog.views.iter().any(|v| v.name == *b)
+        catalog.table_named(b).is_some() || catalog.view(b).is_some()
     }) else {
         return Ok(Err(
             "Views that do not select from a single table or view are not automatically updatable.",
@@ -129,7 +129,7 @@ pub(crate) fn through(
             }
             // A star, the relation's columns, each by its name.
             _ => {
-                let of = relation_columns(catalog, &base);
+                let of = relation_columns(catalog, &catalog.relation_key(&base).unwrap_or_default());
                 exprs.extend(of.into_iter().map(|c| Expr::Identifier(Ident::with_quote('"', c))));
             }
         }
@@ -148,15 +148,13 @@ pub(crate) fn through(
     }))
 }
 
-/// The columns of a table or a view, by name, in order.
+/// The columns of a table or a view, by its key, in order.
 pub(crate) fn relation_columns(catalog: &Catalog, name: &str) -> Vec<String> {
-    if let Some(t) = catalog.tables.iter().find(|t| t.name == name) {
+    if let Some(t) = catalog.table(name) {
         return t.columns.iter().map(|c| c.name.clone()).collect();
     }
     catalog
-        .views
-        .iter()
-        .find(|v| v.name == name)
+        .view_keyed(name)
         .and_then(|v| {
             let q = match super::image::parse_sql(&v.query).ok()?.pop()? {
                 Sql::Query(q) => q,
@@ -171,18 +169,19 @@ pub(crate) fn relation_columns(catalog: &Catalog, name: &str) -> Vec<String> {
 /// What a write to a relation can do, as `pg_relation_is_updatable` counts it (INSERT 8, UPDATE 4,
 /// DELETE 16), and the columns an INSERT or UPDATE can set, by name. A table takes every write
 /// and every column; a view none where it cannot be written through or what it reads cannot, its
-/// columns those that are a settable column of its relation, DELETE alone where none is.
+/// columns those that are a settable column of its relation, DELETE alone where none is. The
+/// relation by its key.
 pub(crate) fn writable(catalog: &Catalog, name: &str) -> Result<(u32, Vec<String>)> {
-    if catalog.tables.iter().any(|t| t.name == name) {
+    if catalog.table(name).is_some() {
         return Ok((28, relation_columns(catalog, name)));
     }
-    let Some(view) = catalog.views.iter().find(|v| v.name == name) else {
+    let Some(view) = catalog.view_keyed(name) else {
         return Ok((0, Vec::new()));
     };
     let Ok(t) = through(catalog, view)? else {
         return Ok((0, Vec::new()));
     };
-    let (under, settable) = writable(catalog, &t.base)?;
+    let (under, settable) = writable(catalog, &catalog.relation_key(&t.base).unwrap_or_default())?;
     if under == 0 {
         return Ok((0, Vec::new()));
     }
@@ -217,8 +216,14 @@ pub(crate) fn writable_views(catalog: &Catalog) -> Result<Vec<(u32, u32, Vec<usi
 
 /// A view's name, as a write names it.
 fn view_named<'c>(catalog: &'c Catalog, name: &ObjectName) -> Option<&'c View> {
-    let n = object_name(name);
-    catalog.views.iter().find(|v| v.name == n)
+    catalog.view(&object_name(name))
+}
+
+/// The materialized view a write names as the relation it writes, by its own name; none where it
+/// names a table or a view.
+pub(crate) fn materialized_written(catalog: &Catalog, st: &Sql) -> Option<String> {
+    let key = catalog.relation_key(&object_name(target(st)?))?;
+    catalog.materialized(&key).map(|_| crate::path::parts(&key).1.to_string())
 }
 
 /// Whether a write names a view as the relation it writes.

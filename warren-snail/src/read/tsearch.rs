@@ -63,7 +63,7 @@ pub(super) fn named_setting(
     if !names_none(name, &types) {
         return Ok(given);
     }
-    let config = Value::Text(casings.text_search()?.config().to_string());
+    let config = Value::Text(casings.text_search()?.config().to_string().into());
     Ok(std::iter::once((config, true)).chain(given).collect())
 }
 
@@ -80,14 +80,16 @@ pub(super) fn setting(
     };
     Ok(Some(match name {
         "get_current_ts_config" if given.is_empty() => {
-            Value::Text(casings.text_search()?.config().to_string())
+            Value::Text(casings.text_search()?.config().to_string().into())
         }
-        "current_setting" if of_setting() => Value::Text(casings.text_search()?.name().to_string()),
+        "current_setting" if of_setting() => {
+            Value::Text(casings.text_search()?.name().to_string().into())
+        }
         "set_config" if of_setting() => {
             let file = casings.text_search()?;
             match named(1) {
                 Some(value) if ts::TextSearch::open(&value).is_ok_and(|t| t == file) => {
-                    Value::Text(file.name().to_string())
+                    Value::Text(file.name().to_string().into())
                 }
                 Some(value) => {
                     return Err(Error::new(format!(
@@ -331,7 +333,7 @@ pub(super) fn call(name: &str, args: &[(Value, bool)]) -> Result<Option<Value>> 
         ),
         ("array_to_tsvector", 1) => vector(ts::array_to_tsvector(&elements(&args[0].0, TEXT)?)?),
         ("numnode", 1) => Value::Int(i64::from(ts::numnode(&query_at(0)?))),
-        ("querytree", 1) => Value::Text(ts::querytree(&query_at(0)?)),
+        ("querytree", 1) => Value::Text(ts::querytree(&query_at(0)?).into()),
         ("ts_rewrite", 3) => query(ts::ts_rewrite(&query_at(0)?, &query_at(1)?, &query_at(2)?)?),
         ("tsquery_phrase", 2) => query(ts::tsquery_phrase(&query_at(0)?, &query_at(1)?)?),
         ("tsquery_phrase", 3) => query(ts::tsquery_phrase_distance(
@@ -352,14 +354,17 @@ pub(super) fn call(name: &str, args: &[(Value, bool)]) -> Result<Option<Value>> 
             Some(xs) => composed(super::typed::array_of(TEXT), text_array(xs)),
             None => Value::Null,
         },
-        ("ts_headline", 3 | 4) => Value::Text(ts::ts_headline(
-            &named(&args[0].0),
-            &text_at(1),
-            &query_at(2)?,
-            args.get(3)
-                .map(|(v, _)| v.text().unwrap_or_default())
-                .as_deref(),
-        )?),
+        ("ts_headline", 3 | 4) => Value::Text(
+            ts::ts_headline(
+                &named(&args[0].0),
+                &text_at(1),
+                &query_at(2)?,
+                args.get(3)
+                    .map(|(v, _)| v.text().unwrap_or_default())
+                    .as_deref(),
+            )?
+            .into(),
+        ),
         _ => {
             return Err(Error::new(format!(
                 "function {name}({}) does not exist",

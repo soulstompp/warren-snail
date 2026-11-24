@@ -165,7 +165,7 @@ fn base_of(v: &Value) -> Option<Vec<Item>> {
 fn document(v: &(Value, bool), json: bool) -> Result<String> {
     match v {
         (Value::Typed(ColumnType::Textual(Textual::Json | Textual::Jsonb), s), _) => Ok(s.clone()),
-        (Value::Text(s), _) if json => crate::jsonb::json_check(s).map(|_| s.clone()),
+        (Value::Text(s), _) if json => crate::jsonb::json_check(s).map(|_| s.to_string()),
         (Value::Text(s), _) => crate::jsonb::jsonb_in(s),
         (other, _) => Err(Error::new(format!(
             "{} is no {}",
@@ -339,6 +339,13 @@ fn composite(ty: ColumnType, v: &Jv, base: Option<&[Item]>) -> Result<Item> {
     Ok(Item::Record(items))
 }
 
+/// A value of type `ty` made from a jsonb document's text, as json_populate_type makes it: an
+/// array into an array, an object into a composite, a scalar by its type's input.
+pub(super) fn of_document(ty: ColumnType, doc: &str) -> Result<Value> {
+    let item = field(ty, &Jv::of(doc.to_string(), false))?;
+    Ok(super::pipeline::part_value(ty, &item))
+}
+
 /// A field of type `ty` from a JSON value.
 fn field(ty: ColumnType, v: &Jv) -> Result<Item> {
     let kind = v.kind();
@@ -384,8 +391,8 @@ fn field(ty: ColumnType, v: &Jv) -> Result<Item> {
                 }
                 _ => v.raw.trim().to_string(),
             };
-            super::pipeline::part_of(ty, Value::Text(text), true)
+            super::pipeline::part_of(ty, Value::Text(text.into()), true)
         }
-        _ => super::pipeline::part_of(ty, Value::Text(v.text()?), true),
+        _ => super::pipeline::part_of(ty, Value::Text(v.text()?.into()), true),
     }
 }

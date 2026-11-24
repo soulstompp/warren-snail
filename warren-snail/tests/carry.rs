@@ -1,5 +1,6 @@
 //! Commits carried to followers: a follower given each commit is the leader byte for byte and answers
-//! as the leader at every generation; one stopped before a commit's root, or halfway through it,
+//! as the leader at every generation, takes between the commits among them, and so is a copy of the
+//! leader's base given every commit again; one stopped before a commit's root, or halfway through it,
 //! stands at the commit's parent; a follower's round keeps the pages its generation names, the apply
 //! waiting for it to end; a new follower is a byte copy of the leader; and with no host, a commit
 //! writes its root as it always has.
@@ -587,6 +588,93 @@ fn a_new_follower_is_a_byte_copy_of_the_leader_under_a_generation_it_holds() {
     assert!(same_bytes(&follower, &leader));
     let e = carry::copy(&leader, &follower).unwrap_err().to_string();
     assert!(e.contains("where no file lies"), "{e}");
+}
+
+/// Where the snail at `path` holds its sequences, and the rows of `s.drawn`, opened afresh.
+#[cfg(feature = "standalone")]
+fn drawn(path: &Path) -> (Vec<(String, i64, bool)>, i64) {
+    let mut s = Snail::open(path).unwrap();
+    let (b, _) = s.ask("SELECT count(*) FROM s.drawn", None).unwrap();
+    (s.sequences().unwrap(), one(&b))
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_follower_stopped_before_a_commit_carrying_takes_stands_at_its_parent() {
+    // A setval frees the pages the sequence lay in at the last commit, and the draw after it writes
+    // the sequence afresh: those pages wait for a commit, so the commit carrying both writes none
+    // its parent names.
+    let leader = removed(&tmp("carry-takes-leader.snail"));
+    let follower = removed(&tmp("carry-takes-follower.snail"));
+    let ddl = "CREATE SCHEMA s; CREATE SEQUENCE s.ids;
+         CREATE TABLE s.drawn (id bigint NOT NULL DEFAULT nextval('s.ids'), name text NOT NULL,
+             PRIMARY KEY (id));";
+    write(&leader, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    carry::copy(&leader, &follower).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut w = Snail::open_writing(&leader).unwrap();
+    w.carried_by(Box::new(Sent(tx))).unwrap();
+    w.execute("INSERT INTO s.drawn (name) VALUES ('first')").unwrap();
+    w.execute("SELECT setval('s.ids', 100)").unwrap();
+    w.execute("INSERT INTO s.drawn (name) VALUES ('second')").unwrap();
+    drop(w);
+    let commits: Vec<Commit> = rx.try_iter().collect();
+    assert_eq!(commits.len(), 2);
+    carry::apply(&follower, &commits[0]).unwrap();
+    let first = (vec![("s.ids".to_string(), 1, true)], 1);
+    assert_eq!(drawn(&follower), first);
+    for stop in [Stop::BeforeRoot, Stop::HalfRoot] {
+        assert!(carry::apply_stopping(&follower, &commits[1], Some(stop)).is_err());
+        assert_eq!(drawn(&follower), first, "{stop:?}");
+        assert_eq!(generation(&follower), commits[0].generation, "{stop:?}");
+    }
+    carry::apply(&follower, &commits[1]).unwrap();
+    assert_eq!(drawn(&follower), (vec![("s.ids".to_string(), 101, true)], 2));
+    assert_eq!(drawn(&leader), drawn(&follower));
+    Snail::open(&follower).unwrap().census().unwrap();
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_follower_given_commits_with_takes_between_them_is_the_leader_byte_for_byte() {
+    // Each draw outside a transaction is a take: its root written, no commit. The commit after one
+    // take, two, three or none carries the last one's root, and a follower given each commit, or a
+    // copy of the leader's base given them all again, is the leader byte for byte.
+    let leader = removed(&tmp("carry-take-roots-leader.snail"));
+    let follower = removed(&tmp("carry-take-roots-follower.snail"));
+    let ddl = "CREATE SCHEMA s; CREATE SEQUENCE s.ids;
+         CREATE TABLE s.drawn (id bigint NOT NULL DEFAULT nextval('s.ids'), name text NOT NULL,
+             PRIMARY KEY (id));";
+    write(&leader, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    carry::copy(&leader, &follower).unwrap();
+    let base = copied(&leader, &tmp("carry-take-roots-base.snail"));
+    let mut w = Snail::open_writing(&leader).unwrap();
+    let (host, log) = followed(&[&follower]);
+    w.carried_by(host).unwrap();
+    for (k, takes) in [0, 1, 2, 3, 1, 0].into_iter().enumerate() {
+        for _ in 0..takes {
+            w.execute("SELECT nextval('s.ids')").unwrap();
+        }
+        w.execute(&format!("INSERT INTO s.drawn VALUES ({}, 'k')", 1000 + k))
+            .unwrap();
+        assert!(same_bytes(&leader, &follower), "commit {k}, after {takes} takes");
+    }
+    drop(w);
+    let commits = log.lock().unwrap().clone();
+    let carrying: Vec<bool> = commits.iter().map(|c| c.take.is_some()).collect();
+    assert_eq!(carrying, [false, true, true, true, true, false]);
+    for c in &commits {
+        assert_eq!(&Commit::decode(&c.encode()).unwrap(), c);
+    }
+    let replayed = copied(&base, &tmp("carry-take-roots-replayed.snail"));
+    for c in &commits {
+        carry::apply(&replayed, c).unwrap();
+    }
+    assert!(same_bytes(&leader, &replayed));
+    // Given again, a commit changes nothing.
+    carry::apply(&replayed, commits.last().unwrap()).unwrap();
+    assert!(same_bytes(&leader, &replayed));
+    assert_eq!(drawn(&replayed), drawn(&leader));
 }
 
 #[test]

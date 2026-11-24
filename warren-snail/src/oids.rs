@@ -312,18 +312,18 @@ impl Oids {
         self.described = rows;
     }
 
-    /// The release's `public` given up: the DDL dropped it.
+    /// The release's `public` given up: the snail is another schema.
     pub(crate) fn drop_public(&mut self) {
         self.public_dropped = true;
     }
 
-    /// Whether the DDL dropped the release's `public`, OID 2200.
+    /// Whether the snail gave up the release's `public`, OID 2200.
     pub fn public_dropped(&self) -> bool {
         self.public_dropped
     }
 
-    /// The OID of the schema `public` as the file has it: the release's until the DDL drops it,
-    /// then the one CREATE SCHEMA public handed out, none while it stands nowhere.
+    /// The OID of the schema `public` as the file has it: the release's until the snail gives it
+    /// up, then the file's own where it holds one.
     pub fn public(&self) -> Option<u32> {
         match self.public_dropped {
             false => Some(PUBLIC),
@@ -343,83 +343,146 @@ impl Oids {
         }
         kept
     }
+
+    /// The objects of several snails as a session holding them together shows them: each snail's
+    /// with the numbers `shown` makes of its own in the range given it. `public` stands where one of
+    /// them is `public`.
+    pub fn session(snails: &[(&Oids, u32)]) -> Oids {
+        let mut out = Oids {
+            public_dropped: snails.iter().all(|(o, _)| o.public_dropped),
+            ..Oids::default()
+        };
+        for (o, range) in snails {
+            for (oid, x) in &o.by_oid {
+                let s = shown(*oid, *range);
+                out.by_object.insert(x.clone(), s);
+                out.by_oid.insert(s, x.clone());
+            }
+            out.described.extend(o.described.iter().map(|d| Described {
+                objoid: shown(d.objoid, *range),
+                ..d.clone()
+            }));
+            if *range != TOP {
+                out.next = out.next.max(shown(o.next, *range));
+            }
+        }
+        out
+    }
+}
+
+/// How many OIDs each snail of a session holding several takes, from `FIRST` on: the range given
+/// it among them.
+pub const RANGE: u32 = 1 << 20;
+
+/// The range of a session's TEMP snail, whose objects it shows from the top of the OIDs down: its
+/// file's first, `FIRST`, as 4294967295.
+pub const TOP: u32 = u32::MAX;
+
+/// The number a session shows for an OID a snail's file holds, in the range given that snail: one
+/// of PostgreSQL's own as it is, any other moved past the ranges before it, or from the top down
+/// for the session's TEMP snail.
+pub fn shown(oid: u32, range: u32) -> u32 {
+    match (oid < FIRST, range) {
+        (true, _) => oid,
+        (false, TOP) => u32::MAX - (oid - FIRST),
+        (false, _) => oid.saturating_add(range.saturating_mul(RANGE)),
+    }
+}
+
+/// The number a snail's file keeps for one its session shows, in the range given that snail; none
+/// for a number among the ranges before it, which no value of the file shows.
+pub fn kept_number(oid: u32, range: u32) -> Option<u32> {
+    match (oid < FIRST, range) {
+        (true, _) => Some(oid),
+        (false, TOP) => (u32::MAX - oid).checked_add(FIRST),
+        (false, _) => oid.checked_sub(range.saturating_mul(RANGE)).filter(|k| *k >= FIRST),
+    }
+}
+
+/// The place among `ranges` of the range holding a number a session shows, where one does: a
+/// number past every other range's the TEMP snail's, where the session holds one.
+pub fn range_of(oid: u32, ranges: &[u32]) -> Option<usize> {
+    let r = oid.checked_sub(FIRST)? / RANGE;
+    ranges.iter().position(|&x| x == r).or_else(|| {
+        let past = ranges.iter().filter(|&&x| x != TOP).max().map_or(0, |m| m + 1);
+        ranges.iter().position(|&x| x == TOP).filter(|_| r >= past)
+    })
 }
 
 thread_local! {
-    /// The objects of the file a round reads, whose OIDs its reg* values name; none where no round
-    /// is under way, or where the round reads several snails, whose OIDs each count from 16384.
-    static NAMING: std::cell::RefCell<Naming> = const { std::cell::RefCell::new(Naming::None) };
-}
-
-#[derive(Clone)]
-enum Naming {
-    None,
-    One(std::sync::Arc<Oids>),
-    Several,
+    /// The objects of the file a round reads, whose OIDs its reg* values name, or of the snails a
+    /// session holds together as it numbers them; none where no round is under way.
+    static NAMING: std::cell::RefCell<Option<std::sync::Arc<Oids>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The file's objects named while it is held: what a round installs, and what a caller holds while
 /// it writes an answer's reg* values as text.
-pub struct Named(Naming);
+pub struct Named(Option<std::sync::Arc<Oids>>);
 
-/// Holds a file's objects for its reg* values to name, until what it gives back is dropped. Inside
-/// a round across several snails, one snail's round names none of them still.
+/// Holds a file's objects for its reg* values to name, until what it gives back is dropped: one
+/// snail's, or those of several a session holds together, numbered as `Oids::session` numbers them.
 pub fn named(oids: std::sync::Arc<Oids>) -> Named {
-    Named(NAMING.with(|n| {
-        let mut held = n.borrow_mut();
-        match &*held {
-            Naming::Several => Naming::Several,
-            _ => std::mem::replace(&mut *held, Naming::One(oids)),
-        }
-    }))
-}
-
-/// Holds that the round reads several snails: an OID of their objects names none, and a name of
-/// one is refused, since each file counts its OIDs from 16384.
-pub fn named_several() -> Named {
-    Named(NAMING.with(|n| n.replace(Naming::Several)))
+    Named(NAMING.with(|n| n.replace(Some(oids))))
 }
 
 impl Drop for Named {
     fn drop(&mut self) {
-        let before = std::mem::replace(&mut self.0, Naming::None);
+        let before = self.0.take();
         NAMING.with(|n| *n.borrow_mut() = before);
     }
 }
 
-/// What the held file says of an OID: its object, none where it gave no such OID; refused where
-/// the round reads several snails.
+/// What the held file says of an OID: its object, none where it gave no such OID.
 pub(crate) fn held_object(oid: u32) -> crate::Result<Option<Object>> {
-    NAMING.with(|n| match &*n.borrow() {
-        Naming::None => Ok(None),
-        Naming::One(o) => Ok(o.object(oid).cloned()),
-        Naming::Several if oid >= FIRST => Err(several()),
-        Naming::Several => Ok(None),
-    })
+    Ok(NAMING.with(|n| n.borrow().as_ref().and_then(|o| o.object(oid).cloned())))
 }
 
-/// The OID the held file gave an object; refused where the round reads several snails.
+/// The OID the held file gave an object.
 pub(crate) fn held_oid(o: &Object) -> crate::Result<Option<u32>> {
-    NAMING.with(|n| match &*n.borrow() {
-        Naming::None => Ok(None),
-        Naming::One(x) => Ok(x.of(o)),
-        Naming::Several => Err(several()),
-    })
+    Ok(NAMING.with(|n| n.borrow().as_ref().and_then(|x| x.of(o))))
 }
 
 /// The objects the held file gave OIDs, each with its OID; none where no file is held.
 pub(crate) fn held_each<T>(f: impl FnOnce(&Oids) -> T) -> Option<T> {
-    NAMING.with(|n| match &*n.borrow() {
-        Naming::One(o) => Some(f(o)),
-        _ => None,
-    })
+    NAMING.with(|n| n.borrow().as_ref().map(|o| f(o)))
 }
 
-fn several() -> crate::Error {
-    crate::Error::new(
-        "an OID of a file's own object names nothing in a round across several snails: each file \
-         hands out its OIDs from 16384",
-    )
+thread_local! {
+    /// The objects of the snails a session holds together, while a statement runs on one of them
+    /// alone.
+    static BESIDE: std::cell::RefCell<Option<std::sync::Arc<Oids>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The objects of the snails beside the one a statement runs on, held until what it gives back is
+/// dropped.
+pub(crate) struct Beside(Option<std::sync::Arc<Oids>>);
+
+/// Holds the objects of a session's snails while a statement runs on one of them alone.
+pub(crate) fn beside(session: std::sync::Arc<Oids>) -> Beside {
+    Beside(BESIDE.with(|b| b.replace(Some(session))))
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        BESIDE.with(|b| *b.borrow_mut() = before);
+    }
+}
+
+/// A reg* value of an object of another snail than the one a statement runs on, refused by name:
+/// its file keeps its own OIDs, and no other snail's.
+pub(crate) fn of_another_snail(o: &Object) -> crate::Result<()> {
+    let held = BESIDE.with(|b| b.borrow().as_ref().is_some_and(|x| x.of(o).is_some()));
+    match held {
+        false => Ok(()),
+        true => Err(crate::Error::new(format!(
+            "{} is an object of the snail of schema \"{}\": a statement on one snail reads a reg* \
+             value of its own objects alone, since its file keeps its own OIDs and no other \
+             snail's",
+            o.name(),
+            parts(o.name()).0
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -472,18 +535,23 @@ mod tests {
     }
 
     #[test]
-    fn several_snails_name_no_object_of_theirs_by_oid() {
-        let mut o = Oids::default();
-        o.settle(&[Object::Class("public.t".into())], &[]);
+    fn several_snails_show_each_ones_objects_in_the_range_given_it() {
+        let mut a = Oids::default();
+        a.settle(&[Object::Class("public.t".into())], &[]);
+        let mut b = Oids::default();
+        b.drop_public();
+        b.settle(&[Object::Namespace("s".into()), Object::Class("s.u".into())], &[]);
+        let both = Oids::session(&[(&a, 0), (&b, 1)]);
+        assert_eq!(both.of(&Object::Class("public.t".into())), Some(16384));
+        assert_eq!(both.of(&Object::Class("s.u".into())), Some(16385 + RANGE));
+        assert_eq!(both.object(16384 + RANGE), Some(&Object::Namespace("s".into())));
+        assert!(!both.public_dropped());
+        assert_eq!((shown(1259, 3), shown(16384, 2)), (1259, 16384 + 2 * RANGE));
+        assert_eq!((kept_number(16384 + RANGE, 1), kept_number(16390, 1)), (Some(16384), None));
+        assert_eq!(range_of(16390 + RANGE, &[0, 1]), Some(1));
         {
-            let _n = named(std::sync::Arc::new(o));
-            assert!(held_object(16384).unwrap().is_some());
-            {
-                let _s = named_several();
-                assert!(held_object(16384).is_err());
-                assert!(held_object(1259).unwrap().is_none());
-            }
-            assert!(held_object(16384).unwrap().is_some());
+            let _n = named(std::sync::Arc::new(both));
+            assert!(held_object(16385 + RANGE).unwrap().is_some());
         }
         assert!(held_object(16384).unwrap().is_none());
     }

@@ -64,6 +64,10 @@ pub enum Fill {
     /// The column's DEFAULT, drawn from its sequence by the question's column at that place, in
     /// the order 18.6 draws it among the row's calls.
     Drawn(usize),
+    /// A field of a row the question's answer holds at a place: an UPDATE's list of columns set
+    /// from one sub-SELECT, read once a row for all of them, each column its field in turn, of the
+    /// type its item was read as before any row, where it was.
+    Field(usize, usize, Option<ColumnType>),
 }
 
 #[derive(Clone, Debug)]
@@ -98,9 +102,12 @@ pub enum Statement {
     Begin,
     Commit,
     Rollback,
+    /// An INSERT into a table, its rows from `source`; `overriding` where OVERRIDING SYSTEM VALUE
+    /// gives a GENERATED ALWAYS identity column its value.
     Insert {
         table: usize,
         source: Source,
+        overriding: bool,
     },
     /// The question that finds the rows, every column of the table in its order, and the values set.
     Update {
@@ -111,6 +118,14 @@ pub enum Statement {
     Delete {
         table: usize,
         find: String,
+    },
+    /// A TRUNCATE: the tables it empties in the order it takes them, the first `named` those it
+    /// names and the rest those CASCADE takes with them, and whether it restarts the sequences they
+    /// own.
+    Truncate {
+        tables: Vec<usize>,
+        named: usize,
+        restart: bool,
     },
     /// An INSERT, UPDATE or DELETE that returns rows of what it changed: the write, the name its
     /// table is read by, and its RETURNING list, read over the rows changed, each with its values
@@ -399,6 +414,7 @@ impl Statement {
             Statement::Insert { .. } => "INSERT",
             Statement::Update { .. } => "UPDATE",
             Statement::Delete { .. } => "DELETE",
+            Statement::Truncate { .. } => "TRUNCATE TABLE",
             Statement::Declare { kind, .. } => kind,
             Statement::Set { .. } => "UPDATE",
             Statement::Constraints { .. } => "SET CONSTRAINTS",
@@ -416,6 +432,17 @@ impl Statement {
     pub fn written(&self) -> &Statement {
         match self {
             Statement::Returning { write, .. } | Statement::Checked { write, .. } => write.written(),
+            Statement::OnConflict { insert, .. } => insert,
+            st => st,
+        }
+    }
+
+    /// `written`, to be changed.
+    fn written_mut(&mut self) -> &mut Statement {
+        match self {
+            Statement::Returning { write, .. } | Statement::Checked { write, .. } => {
+                write.written_mut()
+            }
             Statement::OnConflict { insert, .. } => insert,
             st => st,
         }
@@ -606,9 +633,7 @@ fn read_mode<'a>(
 fn table_index(catalog: &Catalog, name: &ObjectName) -> Result<usize> {
     let name = object_name(name);
     catalog
-        .tables
-        .iter()
-        .position(|t| t.name == name)
+        .table_place(&name)
         .ok_or_else(|| Error::new(format!("relation \"{name}\" does not exist")))
 }
 
@@ -777,9 +802,14 @@ fn uncast(e: &Expr) -> &Expr {
     }
 }
 
-/// Whether an expression is the keyword DEFAULT, which takes the column's DEFAULT.
+/// Whether an expression is the keyword DEFAULT, in parentheses or not, which takes the column's
+/// DEFAULT.
 fn is_default(e: &Expr) -> bool {
-    matches!(e, Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"))
+    match e {
+        Expr::Nested(x) => is_default(x),
+        Expr::Identifier(i) => i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"),
+        _ => false,
+    }
 }
 
 /// Whether an expression is a literal, a value written out.
@@ -1034,20 +1064,245 @@ pub fn datum(e: &Expr, table: &Table, c: usize) -> Result<Datum> {
     })
 }
 
-/// The question that finds a table's rows, every column it stores in the table's order.
-fn finder(table: &Table, relation: &TableWithJoins, selection: Option<&Expr>) -> String {
+/// The question that finds a table's rows, every column it stores in the table's order; where
+/// blocks of that order may share a key, the row's ctid after them, which names the one block of
+/// the run that holds it.
+fn finder(table: &Table, relation: &dyn std::fmt::Display, selection: Option<&Expr>) -> String {
     // Its stored columns: a virtual one is computed again from them.
     let columns = table
         .columns
         .iter()
         .filter(|c| !c.is_virtual())
         .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
+        .chain(super::change::shares_blocks(table).then(|| "ctid".to_string()))
         .collect::<Vec<_>>()
         .join(", ");
     match selection {
         Some(w) => format!("SELECT {columns} FROM {relation} WHERE {w}"),
         None => format!("SELECT {columns} FROM {relation}"),
     }
+}
+
+/// The question that finds every row of a table, as `finder` writes it, the table named by its
+/// schema.
+pub(super) fn every_row(table: &Table) -> String {
+    finder(table, &crate::path::spelled(&table.name), None)
+}
+
+/// An UPDATE or a DELETE under a WITH of questions alone, written with that WITH on each part of
+/// it that reads the WITH's queries: each outermost subquery of its WHERE, its values set and its
+/// RETURNING given the WITH as its own, and each relation of its FROM or USING that names one of
+/// the WITH's queries read as that query under the WITH, by the name it went by, as 18.6 reads each
+/// in the scope it stands in. None where the WITH writes, or where its body is no UPDATE or DELETE.
+fn with_on_a_write(q: &Query) -> Option<String> {
+    use sqlparser::ast::{visit_relations, TableFactor, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+    let with = q.with.as_ref()?;
+    if with.cte_tables.iter().any(|c| writes_query(&c.query)) {
+        return None;
+    }
+    let names: Vec<String> = with.cte_tables.iter().map(|c| ident(&c.alias.name)).collect();
+    let named = |r: &sqlparser::ast::ObjectName| match r.0.as_slice() {
+        [n] => n.as_ident().map(ident).filter(|n| names.contains(n)),
+        _ => None,
+    };
+    // Each outermost subquery that reads a query of the WITH, given the WITH as its own.
+    struct Given<'w> {
+        with: &'w sqlparser::ast::With,
+        reads: &'w dyn Fn(&Query) -> bool,
+        depth: usize,
+    }
+    impl VisitorMut for Given<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            if self.depth == 0 && (self.reads)(q) {
+                let mut w = self.with.clone();
+                if let Some(own) = q.with.take() {
+                    w.recursive |= own.recursive;
+                    w.cte_tables.extend(own.cte_tables);
+                }
+                q.with = Some(w);
+            }
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+    let reads = |q: &Query| {
+        visit_relations(q, |r| match named(r).is_some() {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        })
+        .is_break()
+    };
+    // A relation of FROM or USING naming a query of the WITH: that query under the WITH.
+    let derived = |t: &mut TableFactor| -> Option<()> {
+        let TableFactor::Table {
+            name, alias, args: None, ..
+        } = t
+        else {
+            return None;
+        };
+        let n = named(name)?;
+        let by = match alias {
+            Some(a) => a.to_string().trim_start_matches("AS ").to_string(),
+            None => super::relations::quote(&n),
+        };
+        let text = format!(
+            "SELECT * FROM ({with} SELECT * FROM {}) AS {by}",
+            super::relations::quote(&n)
+        );
+        let parsed = super::image::parse_sql(&text).ok()?;
+        let [Sql::Query(read)] = parsed.as_slice() else {
+            return None;
+        };
+        let SetExpr::Select(s) = read.body.as_ref() else {
+            return None;
+        };
+        *t = s.from.first()?.relation.clone();
+        Some(())
+    };
+    let mut body = (*q.body).clone();
+    let mut given = Given {
+        with,
+        reads: &reads,
+        depth: 0,
+    };
+    let mut froms: Vec<&mut sqlparser::ast::TableWithJoins> = Vec::new();
+    match &mut body {
+        SetExpr::Update(Sql::Update(u)) => {
+            let _ = u.selection.visit(&mut given);
+            for a in &mut u.assignments {
+                let _ = a.value.visit(&mut given);
+            }
+            let _ = u.returning.visit(&mut given);
+            if let Some(
+                sqlparser::ast::UpdateTableFromKind::BeforeSet(f)
+                | sqlparser::ast::UpdateTableFromKind::AfterSet(f),
+            ) = u.from.as_mut()
+            {
+                froms.extend(f.iter_mut());
+            }
+        }
+        SetExpr::Delete(Sql::Delete(d)) => {
+            let _ = d.selection.visit(&mut given);
+            let _ = d.returning.visit(&mut given);
+            froms.extend(d.using.iter_mut().flatten());
+        }
+        _ => return None,
+    }
+    for t in froms {
+        if derived(&mut t.relation).is_none() {
+            let _ = t.relation.visit(&mut given);
+        }
+        for j in &mut t.joins {
+            if derived(&mut j.relation).is_none() {
+                let _ = j.relation.visit(&mut given);
+            }
+            let _ = j.join_operator.visit(&mut given);
+        }
+    }
+    Some(body.to_string())
+}
+
+/// An INSERT under a WITH of questions alone, written with that WITH on each part of it that reads
+/// the WITH's queries: its own question, a WITH its question has of its own following; where that
+/// WITH shares a name or either is RECURSIVE, the question read as a derived table under it, as
+/// 18.6 reads each in its own scope; and each subquery of its RETURNING, its ON CONFLICT, and a
+/// VALUES list holding DEFAULT (which a question under a WITH may not hold) that reads one, the
+/// INSERT then holding none: a query of the WITH that draws is then the one step the statement
+/// holds, which each part reads. None where the WITH writes, or where the INSERT has no question.
+fn with_on_its_question(q: &Query) -> Option<String> {
+    use sqlparser::ast::{visit_relations, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+    let with = q.with.as_ref()?;
+    let SetExpr::Insert(Sql::Insert(insert)) = q.body.as_ref() else {
+        return None;
+    };
+    if with.cte_tables.iter().any(|c| writes_query(&c.query)) {
+        return None;
+    }
+    let mut insert = insert.clone();
+    let names: Vec<String> = with.cte_tables.iter().map(|c| ident(&c.alias.name)).collect();
+    let reads_one = |r: &sqlparser::ast::ObjectName| match r.0.as_slice() {
+        [n] => n.as_ident().is_some_and(|i| names.contains(&ident(i))),
+        _ => false,
+    };
+    // Each outermost subquery that reads a query of the WITH, given the WITH as its own.
+    struct Given<'w> {
+        with: &'w sqlparser::ast::With,
+        reads: &'w dyn Fn(&Query) -> bool,
+        depth: usize,
+        given: usize,
+    }
+    impl VisitorMut for Given<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            if self.depth == 0 && (self.reads)(q) {
+                let mut w = self.with.clone();
+                if let Some(own) = q.with.take() {
+                    w.recursive |= own.recursive;
+                    w.cte_tables.extend(own.cte_tables);
+                }
+                q.with = Some(w);
+                self.given += 1;
+            }
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+    let reads = |q: &Query| {
+        visit_relations(q, |r| match reads_one(r) {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        })
+        .is_break()
+    };
+    let mut given = Given {
+        with,
+        reads: &reads,
+        depth: 0,
+        given: 0,
+    };
+    let _ = insert.returning.visit(&mut given);
+    let _ = insert.on.visit(&mut given);
+    let source = insert.source.as_mut()?;
+    let defaults = match source.body.as_ref() {
+        SetExpr::Values(v) => v.rows.iter().any(|r| r.content.iter().any(is_default)),
+        _ => false,
+    };
+    if defaults {
+        if let SetExpr::Values(v) = source.body.as_mut() {
+            for r in &mut v.rows {
+                let _ = r.content.visit(&mut given);
+            }
+        }
+    }
+    if defaults {
+        return Some(Sql::Insert(insert).to_string());
+    }
+    let mut merged = with.clone();
+    if let Some(own) = &source.with {
+        let shared = own.cte_tables.iter().any(|c| names.contains(&ident(&c.alias.name)));
+        if shared || own.recursive || with.recursive {
+            let wrapped = super::image::parse_sql(&format!("SELECT * FROM ({source}) AS \"*SELECT*\"")).ok()?;
+            let [sqlparser::ast::Statement::Query(q)] = wrapped.as_slice() else {
+                return None;
+            };
+            *source = q.clone();
+        } else {
+            merged.cte_tables.extend(own.cte_tables.iter().cloned());
+        }
+    }
+    source.with = Some(merged);
+    Some(Sql::Insert(insert).to_string())
 }
 
 /// Whether a WITH query writes.
@@ -1070,73 +1325,6 @@ fn sets_refused_in(selection: Option<&Expr>, items: &Option<Vec<SelectItem>>) ->
         }
     }
     Ok(())
-}
-
-/// The sequence calls a RETURNING list makes for each row, in the order it makes them: each a call
-/// of constant arguments. None where one stands under a condition or a subquery, or reads a column,
-/// as the list then makes its calls over the rows written.
-pub(super) fn returned_calls(items: &[SelectItem]) -> Vec<Expr> {
-    use sqlparser::ast::{visit_expressions, BinaryOperator};
-    use std::ops::ControlFlow;
-    let named = |e: &Expr, names: &[&str]| match e {
-        Expr::Function(f) => f
-            .name
-            .0
-            .last()
-            .and_then(|p| p.as_ident())
-            .is_some_and(|n| names.contains(&ident(n).as_str())),
-        _ => false,
-    };
-    let sequence_call = |e: &Expr| named(e, &["nextval", "currval", "setval", "lastval"]);
-    // A call's arguments reading a column or a subquery, or calling a sequence function again.
-    let reads = |e: &Expr| {
-        let mut calls = 0;
-        visit_expressions(e, |x| match x {
-            Expr::Identifier(_)
-            | Expr::CompoundIdentifier(_)
-            | Expr::Subquery(_)
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. } => ControlFlow::Break(()),
-            _ if sequence_call(x) && calls > 0 => ControlFlow::Break(()),
-            _ => {
-                calls += usize::from(sequence_call(x));
-                ControlFlow::Continue(())
-            }
-        })
-        .is_break()
-    };
-    let mut calls = Vec::new();
-    for i in items {
-        let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = i else {
-            continue;
-        };
-        let mut found = Vec::new();
-        let mut plain = true;
-        let _ = visit_expressions(e, |x| {
-            match x {
-                _ if sequence_call(x) => {
-                    plain &= !reads(x);
-                    found.push(x.clone());
-                }
-                Expr::Case { .. }
-                | Expr::Subquery(_)
-                | Expr::Exists { .. }
-                | Expr::InSubquery { .. }
-                | Expr::BinaryOp {
-                    op: BinaryOperator::And | BinaryOperator::Or,
-                    ..
-                } => plain = false,
-                _ if named(x, &["coalesce", "nullif", "greatest", "least"]) => plain = false,
-                _ => {}
-            }
-            ControlFlow::<()>::Continue(())
-        });
-        if !found.is_empty() && !plain {
-            return Vec::new();
-        }
-        calls.extend(found);
-    }
-    calls
 }
 
 /// A write that returns rows where it has a RETURNING list, its table read by `alias`.
@@ -1195,6 +1383,79 @@ fn joined_finder(
     }
 }
 
+/// What a finder joined with a FROM or USING asks after its own answers, so that the write's
+/// RETURNING reads each relation of them it names: for each, a column named for it (`FROM_READ`
+/// and the name the relation goes by), then every column of the relation.
+fn returned_from(from: &[TableWithJoins], returning: &Option<Vec<SelectItem>>) -> Vec<String> {
+    use std::ops::ControlFlow;
+    let Some(items) = returning else {
+        return Vec::new();
+    };
+    let named = |f: &TableFactor| match f {
+        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => {
+            Some(ident(&a.name))
+        }
+        TableFactor::Table { name, .. } => object_name(name).rsplit('.').next().map(str::to_string),
+        _ => None,
+    };
+    let names: Vec<String> = from
+        .iter()
+        .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)))
+        .filter_map(named)
+        .collect();
+    let reads = |n: &str| {
+        items.iter().any(|item| match item {
+            SelectItem::Wildcard(_) => true,
+            SelectItem::QualifiedWildcard(
+                sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(o),
+                _,
+            ) => object_name(o).rsplit('.').next() == Some(n),
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                sqlparser::ast::visit_expressions(e, |x| match x {
+                    Expr::CompoundIdentifier(p) if p.len() >= 2 && ident(&p[p.len() - 2]) == n => {
+                        ControlFlow::Break(())
+                    }
+                    Expr::Identifier(i) if ident(i) == n => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                })
+                .is_break()
+            }
+            _ => false,
+        })
+    };
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    names
+        .iter()
+        .filter(|n| reads(n))
+        .flat_map(|n| {
+            let mark = format!("{}{n}", super::change::FROM_READ);
+            [format!("NULL AS {}", quoted(&mark)), format!("{}.*", quoted(n))]
+        })
+        .collect()
+}
+
+/// An INSERT's question that asks, after the items of its row, the relations its RETURNING reads
+/// (a MERGE's source, from a column named for it, `FROM_READ`): the question without them, and
+/// them; none where it asks none.
+fn asked_after(q: &Query) -> (Option<Query>, Vec<SelectItem>) {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return (None, Vec::new());
+    };
+    let marked = s.projection.iter().position(|p| {
+        matches!(p, SelectItem::ExprWithAlias { alias, .. }
+            if alias.value.starts_with(super::change::FROM_READ))
+    });
+    let Some(at) = marked else {
+        return (None, Vec::new());
+    };
+    let mut own = q.clone();
+    let SetExpr::Select(s) = own.body.as_mut() else {
+        unreachable!("a SELECT")
+    };
+    let asked = s.projection.split_off(at);
+    (Some(own), asked)
+}
+
 /// The one table a statement names, read alone.
 fn one_table(catalog: &Catalog, t: &TableWithJoins) -> Result<usize> {
     if !t.joins.is_empty() {
@@ -1203,6 +1464,235 @@ fn one_table(catalog: &Catalog, t: &TableWithJoins) -> Result<usize> {
     match &t.relation {
         TableFactor::Table { name, .. } => table_index(catalog, name),
         _ => Err(Error::new("a write names a table")),
+    }
+}
+
+/// A TRUNCATE as 18.6's ExecuteTruncate reads it: each relation it names found along the search
+/// path, a table named twice taken once, and one of another kind refused in 18.6's words; under
+/// CASCADE each table whose foreign key references one taken taken with it, turn by turn, each
+/// turn's in the order of their OIDs; else refused where a table not taken references one, the
+/// pair named as heap_truncate_check_FKs names it. A table holding a foreign key that is checked,
+/// or referenced by one, is the one whose references are looked at, as PostgreSQL looks only at
+/// a table holding triggers.
+/// A relation a maintenance statement or TRUNCATE names, found as the search path finds a
+/// relation of any kind.
+pub(super) enum Named {
+    /// A table of the file, by its place.
+    Table(usize),
+    /// One of pg_catalog's tables.
+    Catalog,
+    /// A relation of another kind, the file's or the release's, by its name, and its kind as
+    /// pg_class's relkind gives it.
+    Other(String, char),
+}
+
+/// The relation a name finds along the search path: the file's tables, views, sequences and
+/// indexes, information_schema's views, pg_catalog's tables and views; none where it finds none.
+pub(super) fn named_relation(catalog: &Catalog, name: &str) -> Option<Named> {
+    let index = |k: &str| {
+        let (schema, own) = crate::path::parts(k);
+        catalog.tables.iter().any(|t| {
+            t.declared()
+                && crate::path::parts(&t.name).0 == schema
+                && (t.orders.iter().any(|o| !o.given() && o.name == own)
+                    || t.brins.iter().any(|b| b.name == own)
+                    || t.element_keys.iter().any(|e| e.index == own))
+        })
+    };
+    let found = crate::path::found(
+        name,
+        |s| catalog.schema_stands(s),
+        |k| {
+            catalog.tables.iter().any(|t| t.name == k && t.declared())
+                || catalog.views.iter().any(|v| v.name == k)
+                || catalog.sequences.iter().any(|s| s.name == k)
+                || index(k)
+                || k.starts_with("information_schema.") && super::sysviews::view_named(k).is_some()
+        },
+        |n| {
+            crate::pgcatalog::table_named(n).is_some()
+                || super::sysviews::view_named(&format!("pg_catalog.{n}")).is_some()
+        },
+    )?;
+    Some(match found {
+        crate::path::Found::Own(k) => match catalog.tables.iter().position(|t| t.name == k) {
+            Some(place) => Named::Table(place),
+            None => {
+                let kind = match () {
+                    _ if catalog.sequences.iter().any(|s| s.name == k) => 'S',
+                    _ if index(&k) => 'i',
+                    _ => 'v',
+                };
+                Named::Other(crate::path::parts(&k).1.to_string(), kind)
+            }
+        },
+        crate::path::Found::Release(n) => {
+            let table = crate::pgcatalog::built_in("pg_class", catalog.release)
+                .iter()
+                .any(|r| {
+                    r.get("relnamespace").cloned().flatten().as_deref() == Some("11")
+                        && r.get("relname").cloned().flatten().as_deref() == Some(n.as_str())
+                        && r.get("relkind").cloned().flatten().as_deref() == Some("r")
+                });
+            match table {
+                true => Named::Catalog,
+                false => Named::Other(n, 'v'),
+            }
+        }
+    })
+}
+
+fn truncated(catalog: &Catalog, read: crate::ddl::Truncated) -> Result<Statement> {
+    use crate::oids::{full, Object};
+    let bare = |n: &str| crate::path::parts(n).1.to_string();
+    let mut tables: Vec<usize> = Vec::new();
+    for name in &read.names {
+        let place = match named_relation(catalog, name) {
+            Some(Named::Table(place))
+                if catalog.materialized(&catalog.tables[place].name).is_some() =>
+            {
+                let own = bare(&catalog.tables[place].name);
+                return Err(Error::coded("42809", format!("\"{own}\" is not a table")));
+            }
+            Some(Named::Table(place)) => place,
+            Some(Named::Catalog) => {
+                return Err(Error::coded(
+                    "42501",
+                    format!("permission denied: \"{}\" is a system catalog", bare(name)),
+                ))
+            }
+            Some(Named::Other(n, _)) => {
+                return Err(Error::coded("42809", format!("\"{n}\" is not a table")))
+            }
+            None => {
+                return Err(Error::coded(
+                    "42P01",
+                    format!("relation \"{name}\" does not exist"),
+                ))
+            }
+        };
+        if !tables.contains(&place) {
+            tables.push(place);
+        }
+    }
+    let named = tables.len();
+    let oid = |i: usize| {
+        catalog
+            .oids
+            .of(&Object::Class(full(&catalog.tables[i].name)))
+            .unwrap_or(0)
+    };
+    // The tables whose foreign keys reference one of `of`, none of `of` among them, by their OIDs.
+    let referencing = |of: &[usize]| -> Vec<usize> {
+        let mut out: Vec<usize> = (0..catalog.tables.len())
+            .filter(|&c| !of.contains(&c))
+            .filter(|&c| {
+                catalog.tables[c].foreign_keys.iter().any(|k| {
+                    of.iter().any(|&p| catalog.tables[p].name == k.parent)
+                })
+            })
+            .collect();
+        out.sort_by_key(|&c| oid(c));
+        out
+    };
+    if read.cascade {
+        loop {
+            let more = referencing(&tables);
+            if more.is_empty() {
+                break;
+            }
+            tables.extend(more);
+        }
+    } else {
+        let checked = |i: usize| {
+            let t = &catalog.tables[i];
+            t.foreign_keys.iter().any(|k| k.enforced)
+                || catalog.tables.iter().any(|c| {
+                    c.foreign_keys
+                        .iter()
+                        .any(|k| k.enforced && k.parent == t.name)
+                })
+        };
+        let looked: Vec<usize> = tables.iter().copied().filter(|&i| checked(i)).collect();
+        for &p in &looked {
+            if let Some(&c) = referencing(&[p]).iter().find(|c| !looked.contains(c)) {
+                let (parent, child) = (bare(&catalog.tables[p].name), bare(&catalog.tables[c].name));
+                return Err(Error::coded(
+                    "0A000",
+                    format!(
+                        "cannot truncate a table referenced in a foreign key constraint\n\
+                         DETAIL:  Table \"{child}\" references \"{parent}\".\n\
+                         HINT:  Truncate table \"{child}\" at the same time, or use TRUNCATE ... \
+                         CASCADE."
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(Statement::Truncate {
+        tables,
+        named,
+        restart: read.restart,
+    })
+}
+
+/// An INSERT's OVERRIDING clause read as PostgreSQL reads it: the statement written without it,
+/// and whether it is SYSTEM VALUE; none where the statement holds none. Under USER VALUE the
+/// statement is read with each identity column it lists given its DEFAULT at the fill
+/// (`USER_VALUE`).
+pub(super) fn overriding(tokens: &[sqlparser::tokenizer::Token]) -> Result<Option<(String, bool)>> {
+    use sqlparser::tokenizer::Token;
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let words: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i], Token::Whitespace(_)))
+        .collect();
+    let Some(k) = words.iter().position(|&i| word(&tokens[i], "overriding")) else {
+        return Ok(None);
+    };
+    let system = match (words.get(k + 1), words.get(k + 2)) {
+        (Some(&s), Some(&v)) if word(&tokens[v], "value") && word(&tokens[s], "system") => true,
+        (Some(&s), Some(&v)) if word(&tokens[v], "value") && word(&tokens[s], "user") => false,
+        _ => return Err(refused("OVERRIDING but as SYSTEM VALUE or USER VALUE")),
+    };
+    let text: String = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !(words[k]..=words[k + 2]).contains(i))
+        .map(|(_, t)| t.to_string())
+        .collect();
+    Ok(Some((text, system)))
+}
+
+thread_local! {
+    /// Whether the INSERT being read says OVERRIDING USER VALUE.
+    static USER_VALUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts back what USER_VALUE was before a reading set it.
+struct UserValue(bool);
+
+impl UserValue {
+    fn set(on: bool) -> UserValue {
+        UserValue(USER_VALUE.with(|u| u.replace(on)))
+    }
+}
+
+impl Drop for UserValue {
+    fn drop(&mut self) {
+        USER_VALUE.with(|u| u.set(self.0));
+    }
+}
+
+/// The identity columns among those an INSERT lists that OVERRIDING USER VALUE gives their
+/// DEFAULT, as PostgreSQL's rewriter gives them it: none without the clause.
+fn user_valued(table: &Table, columns: &[usize]) -> Vec<usize> {
+    match USER_VALUE.with(|u| u.get()) {
+        true => columns
+            .iter()
+            .copied()
+            .filter(|&c| table.columns[c].identity.is_some())
+            .collect(),
+        false => Vec::new(),
     }
 }
 
@@ -1246,34 +1736,40 @@ fn draw_item(catalog: &Catalog, col: &crate::catalog::Column) -> Option<String> 
 /// Each VALUES row's question: its expressions and, where the statement calls the sequence
 /// functions or its one row holds a set, its DEFAULTs a sequence hands out, in the order 18.6
 /// computes a row's. A VALUES list of several rows is read row by row, each row's list in its
-/// order, a DEFAULT in its place, then the columns the list leaves out in the table's; one row
-/// alone is computed in the table's order.
+/// order, a DEFAULT in its place, then the columns the list leaves out in the table's, and those
+/// OVERRIDING USER VALUE gives their DEFAULT (`user`) among them, each one's value computed in its
+/// place in the list; one row alone is computed in the table's order.
 fn computed_rows(
     catalog: &Catalog,
     table: &Table,
     rows: Vec<Vec<Fill>>,
     listed: &[usize],
     draws: bool,
+    user: &[usize],
 ) -> Vec<(Vec<Fill>, Option<String>)> {
     let n = table.columns.len();
-    let order: Vec<usize> = match rows.len() {
-        1 => (0..n).collect(),
-        _ => listed
-            .iter()
-            .copied()
-            .chain((0..n).filter(|c| !listed.contains(c)))
-            .collect(),
+    let (list, rest): (Vec<usize>, Vec<usize>) = match rows.len() {
+        1 => ((0..n).collect(), Vec::new()),
+        _ => (
+            listed.to_vec(),
+            (0..n).filter(|c| !listed.contains(c) || user.contains(c)).collect(),
+        ),
     };
+    let several = rows.len() > 1;
     rows.into_iter()
         .map(|mut row| {
             let mut items: Vec<String> = Vec::new();
-            for &c in &order {
+            for (k, &c) in list.iter().chain(&rest).enumerate() {
+                let given = several && k < list.len() && user.contains(&c);
                 match &row[c] {
                     Fill::Expression(text) => {
                         items.push(format!("({text})"));
-                        row[c] = Fill::Answer(items.len() - 1);
+                        row[c] = match given {
+                            true => Fill::Default,
+                            false => Fill::Answer(items.len() - 1),
+                        };
                     }
-                    Fill::Default if draws => {
+                    Fill::Default if draws && !given => {
                         if let Some(item) = draw_item(catalog, &table.columns[c]) {
                             items.push(item);
                             row[c] = Fill::Drawn(items.len() - 1);
@@ -1348,17 +1844,483 @@ fn read_whole(q: &Query) -> bool {
         || !q.locks.is_empty()
 }
 
+/// An INSERT's question with each row's expansion, `(x).*`, its SELECTs' lists and its VALUES lists
+/// hold written out as PostgreSQL's parser writes it: x's fields, `(x).f` named f, x typed over the
+/// file's tables a SELECT's FROM names; of a table's name no column bears, its star. A SELECT whose
+/// FROM names anything else keeps its expansion; none where nothing is written out.
+fn rows_named(catalog: &Catalog, q: &Query) -> Result<Option<Query>> {
+    use sqlparser::ast::{FunctionArgExpr, SelectItemQualifiedWildcardKind as Kind};
+    fn body(
+        catalog: &Catalog,
+        with: &[sqlparser::ast::Cte],
+        b: &mut SetExpr,
+        changed: &mut bool,
+    ) -> Result<()> {
+        let s = match b {
+            SetExpr::SetOperation { left, right, .. } => {
+                body(catalog, with, left, changed)?;
+                return body(catalog, with, right, changed);
+            }
+            SetExpr::Query(q) => {
+                let with = with_seen(q, with);
+                return body(catalog, &with, &mut q.body, changed);
+            }
+            SetExpr::Values(v) => {
+                if let Some(rows) = super::image::values_written(&v.rows, catalog.release)? {
+                    for (r, written) in v.rows.iter_mut().zip(rows) {
+                        r.content = written;
+                    }
+                    *changed = true;
+                }
+                return Ok(());
+            }
+            SetExpr::Select(s) => s,
+            _ => return Ok(()),
+        };
+        let expansion = |i: &SelectItem| match i {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                super::image::expanded(e).cloned()
+            }
+            _ => None,
+        };
+        if !s.projection.iter().any(|i| expansion(i).is_some()) {
+            return Ok(());
+        }
+        // Each relation of its FROM, by the name it goes by, and its columns, typed.
+        let Some(relations) = from_relations(catalog, with, &s.from)? else {
+            return Ok(());
+        };
+        let tables: Vec<String> = relations
+            .iter()
+            .map(|(by, _)| by.clone())
+            .filter(|by| !by.is_empty())
+            .collect();
+        let columns: Vec<(Option<String>, String, Option<ColumnType>)> = relations
+            .iter()
+            .flat_map(|(by, cs)| {
+                cs.iter()
+                    .map(move |(n, ty)| ((!by.is_empty()).then(|| by.clone()), n.clone(), *ty))
+            })
+            .collect();
+        let naming = |q: Option<&str>, n: &str| {
+            super::pipeline::naming(
+                columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str())),
+                q,
+                n,
+            )
+            .len()
+        };
+        let mut out = Vec::with_capacity(s.projection.len());
+        for item in std::mem::take(&mut s.projection) {
+            let x = match expansion(&item) {
+                None => {
+                    out.push(item);
+                    continue;
+                }
+                Some(FunctionArgExpr::QualifiedWildcard(n)) => {
+                    out.push(SelectItem::QualifiedWildcard(Kind::ObjectName(n), Default::default()));
+                    continue;
+                }
+                Some(FunctionArgExpr::Expr(x)) => x,
+                Some(other) => return Err(Error::new(format!("({other}).* is not read"))),
+            };
+            let mut x = &x;
+            while let Expr::Nested(inner) = x {
+                x = inner;
+            }
+            if let Expr::Identifier(i) = x {
+                let n = ident(i);
+                if naming(None, &n) == 0 && tables.contains(&n) {
+                    let star = ObjectName::from(vec![i.clone()]);
+                    out.push(SelectItem::QualifiedWildcard(Kind::ObjectName(star), Default::default()));
+                    continue;
+                }
+            }
+            let types = super::pipeline::typed_on(x, &columns, catalog.release)?;
+            if let Some(fields) =
+                super::image::fields_written(x, types.get(&(x as *const Expr)).copied())?
+            {
+                out.extend(fields.into_iter().map(|(expr, name)| SelectItem::ExprWithAlias {
+                    expr,
+                    alias: Ident::with_quote('"', name),
+                }));
+                continue;
+            }
+            if let Some((q, n)) = super::pipeline::column_of(x) {
+                match (naming(q.as_deref(), &n), q) {
+                    (1, _) => {}
+                    (0, Some(q)) if !tables.contains(&q) => {
+                        return Err(Error::new(format!(
+                            "missing FROM-clause entry for table \"{q}\""
+                        )))
+                    }
+                    (0, Some(q)) => {
+                        return Err(Error::new(format!("column {q}.{n} does not exist")))
+                    }
+                    (0, None) => {
+                        return Err(Error::new(format!("column \"{n}\" does not exist")))
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "column reference \"{n}\" is ambiguous"
+                        )))
+                    }
+                }
+            }
+            return Err(super::image::fields_unknown(x));
+        }
+        s.projection = out;
+        *changed = true;
+        Ok(())
+    }
+    let mut q = q.clone();
+    let mut changed = false;
+    let with = with_seen(&q, &[]);
+    body(catalog, &with, &mut q.body, &mut changed)?;
+    Ok(changed.then_some(q))
+}
+
+/// An INSERT's question whose targets subscript a column, each such column's values written as the
+/// value their assignments make of NULL, in turn (`image::ASSIGNED`), each column once where it is
+/// first named, as PostgreSQL's parser writes them: a VALUES list's rows and a SELECT's list in
+/// place, any other question read as a table of its columns. How many values it gives is checked
+/// against the targets first; DEFAULT for a subscripted column refused.
+fn subscripts_written(table: &Table, targets: &[(usize, Option<String>)], q: &Query) -> Result<Query> {
+    use super::image::{parse_expr, ASSIGNED};
+    let width = width_of(&q.body)?;
+    if width > targets.len() {
+        return Err(Error::new("INSERT has more expressions than target columns"));
+    }
+    if width < targets.len() {
+        return Err(Error::new("INSERT has more target columns than expressions"));
+    }
+    let merged = |values: &[Expr]| -> Result<Vec<Expr>> {
+        if values.len() != width {
+            return Err(Error::new("VALUES lists must all be the same length"));
+        }
+        let mut out = Vec::with_capacity(width);
+        let mut done: Vec<usize> = Vec::new();
+        for (k, &(c, ref subs)) in targets.iter().enumerate() {
+            if done.contains(&c) {
+                continue;
+            }
+            done.push(c);
+            if subs.is_none() {
+                out.push(values[k].clone());
+                continue;
+            }
+            let mut made = format!(
+                "CAST(NULL AS {})",
+                super::typed::type_name(table.columns[c].ty)
+            );
+            for (p, (_, s)) in targets.iter().enumerate().filter(|(_, (d, _))| *d == c) {
+                if is_default(&values[p]) {
+                    return Err(super::image::default_refused());
+                }
+                let s = s.as_deref().unwrap_or_default();
+                made = format!("\"{ASSIGNED}\"({made}, {}, {s})", values[p]);
+            }
+            out.push(parse_expr(&made)?);
+        }
+        Ok(out)
+    };
+    let mut q = q.clone();
+    let whole = read_whole(&q);
+    match q.body.as_mut() {
+        SetExpr::Values(v) if !whole => {
+            for r in &mut v.rows {
+                r.content = merged(&r.content)?;
+            }
+            Ok(q)
+        }
+        SetExpr::Select(s) => {
+            let values: Vec<Expr> = s
+                .projection
+                .iter()
+                .map(|i| match i {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        e.clone()
+                    }
+                    _ => unreachable!("an item width_of takes"),
+                })
+                .collect();
+            s.projection = merged(&values)?
+                .into_iter()
+                .map(SelectItem::UnnamedExpr)
+                .collect();
+            Ok(q)
+        }
+        _ => {
+            let read: Vec<Expr> = (1..=width)
+                .map(|k| parse_expr(&format!("\"*SELECT*\".\"{k}\"")))
+                .collect::<std::result::Result<_, _>>()?;
+            let items: Vec<String> = merged(&read)?.iter().map(ToString::to_string).collect();
+            let names: Vec<String> = (1..=width).map(|k| format!("\"{k}\"")).collect();
+            let text = format!(
+                "SELECT {} FROM ({q}) AS \"*SELECT*\" ({})",
+                items.join(", "),
+                names.join(", ")
+            );
+            match super::image::parse_sql(&text)?.pop() {
+                Some(Sql::Query(q)) => Ok(*q),
+                _ => unreachable!("a question"),
+            }
+        }
+    }
+}
+
+/// A relation a SELECT's FROM names: the name it goes by (empty for a derived table given none) and
+/// its columns, each named and typed as PostgreSQL's parser reads them before any row.
+type Relation = (String, Vec<(String, Option<ColumnType>)>);
+
+/// The WITH queries a question sees: its own, then those of the questions around it.
+fn with_seen(q: &Query, around: &[sqlparser::ast::Cte]) -> Vec<sqlparser::ast::Cte> {
+    q.with
+        .iter()
+        .flat_map(|w| w.cte_tables.iter().cloned())
+        .chain(around.iter().cloned())
+        .collect()
+}
+
+/// Each relation a SELECT's FROM names, in turn, its columns read as PostgreSQL's analyser reads
+/// them before any row: a table of the file's, a derived table or a WITH query, each of whose
+/// select lists is named and typed in its turn; none where anything else stands there.
+fn from_relations(
+    catalog: &Catalog,
+    with: &[sqlparser::ast::Cte],
+    from: &[TableWithJoins],
+) -> Result<Option<Vec<Relation>>> {
+    let mut out = Vec::new();
+    for t in from {
+        for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            let (by, columns, alias) = match f {
+                TableFactor::Table {
+                    name, alias, args: None, ..
+                } => {
+                    let n = object_name(name);
+                    let short = n.rsplit('.').next().unwrap_or(&n).to_string();
+                    let cte = (name.0.len() == 1)
+                        .then(|| with.iter().position(|c| ident(&c.alias.name) == n))
+                        .flatten();
+                    let columns = match cte {
+                        // A WITH query sees those named before it, never itself.
+                        Some(k) => {
+                            let c = &with[k];
+                            let Some(mut columns) =
+                                query_columns(catalog, &with[k + 1..], &c.query)?
+                            else {
+                                return Ok(None);
+                            };
+                            if !renamed(&mut columns, &c.alias.columns) {
+                                return Ok(None);
+                            }
+                            columns
+                        }
+                        None => {
+                            let Ok(ti) = table_index(catalog, name) else {
+                                return Ok(None);
+                            };
+                            if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+                                return Ok(None);
+                            }
+                            catalog.tables[ti]
+                                .own_columns()
+                                .iter()
+                                .map(|c| (c.name.clone(), Some(c.ty)))
+                                .collect()
+                        }
+                    };
+                    let by = alias.as_ref().map_or(short, |a| ident(&a.name));
+                    (by, columns, alias.as_ref().filter(|_| cte.is_some()))
+                }
+                TableFactor::Derived {
+                    lateral: false,
+                    subquery,
+                    alias,
+                    ..
+                } => {
+                    let Some(columns) = query_columns(catalog, with, subquery)? else {
+                        return Ok(None);
+                    };
+                    let by = alias.as_ref().map_or_else(String::new, |a| ident(&a.name));
+                    (by, columns, alias.as_ref())
+                }
+                _ => return Ok(None),
+            };
+            let mut columns = columns;
+            if let Some(a) = alias {
+                if !renamed(&mut columns, &a.columns) {
+                    return Ok(None);
+                }
+            }
+            out.push((by, columns));
+        }
+    }
+    Ok(Some(out))
+}
+
+/// A relation's columns renamed by the names its alias lists, in order: false where it lists more
+/// than the relation has.
+fn renamed(
+    columns: &mut [(String, Option<ColumnType>)],
+    names: &[sqlparser::ast::TableAliasColumnDef],
+) -> bool {
+    if names.len() > columns.len() {
+        return false;
+    }
+    for (c, n) in columns.iter_mut().zip(names) {
+        c.0 = ident(&n.name);
+    }
+    true
+}
+
+/// The columns a question returns, named and typed as PostgreSQL's analyser reads its select list
+/// before any row: its stars and row expansions written out over the relations its FROM names, each
+/// item named as PostgreSQL names it and typed over their columns (a type not read is none); a set
+/// operation's names its first arm's, a column's type where both arms give it alike; none where
+/// the question is anything else, or a star stands over what these do not read.
+fn query_columns(
+    catalog: &Catalog,
+    around: &[sqlparser::ast::Cte],
+    q: &Query,
+) -> Result<Option<Vec<(String, Option<ColumnType>)>>> {
+    query_columns_seeing(catalog, around, &[], q)
+}
+
+/// A question's columns as `query_columns` reads them, its items seeing too the columns `outer`
+/// of the query around it, as a sub-SELECT's correlated names do.
+fn query_columns_seeing(
+    catalog: &Catalog,
+    around: &[sqlparser::ast::Cte],
+    outer: &[(Option<String>, String, Option<ColumnType>)],
+    q: &Query,
+) -> Result<Option<Vec<(String, Option<ColumnType>)>>> {
+    type Outer<'a> = &'a [(Option<String>, String, Option<ColumnType>)];
+    fn body(
+        catalog: &Catalog,
+        with: &[sqlparser::ast::Cte],
+        outer: Outer<'_>,
+        b: &SetExpr,
+    ) -> Result<Option<Vec<(String, Option<ColumnType>)>>> {
+        let s = match b {
+            SetExpr::Query(q) => return query_columns_seeing(catalog, with, outer, q),
+            SetExpr::SetOperation { left, right, .. } => {
+                let (Some(mut l), Some(r)) = (
+                    body(catalog, with, outer, left)?,
+                    body(catalog, with, outer, right)?,
+                ) else {
+                    return Ok(None);
+                };
+                if l.len() != r.len() {
+                    return Ok(None);
+                }
+                for (a, b) in l.iter_mut().zip(r) {
+                    if a.1 != b.1 {
+                        a.1 = None;
+                    }
+                }
+                return Ok(Some(l));
+            }
+            SetExpr::Select(s) => s,
+            _ => return Ok(None),
+        };
+        let Some(relations) = from_relations(catalog, with, &s.from)? else {
+            return Ok(None);
+        };
+        let columns: Vec<(Option<String>, String, Option<ColumnType>)> = relations
+            .iter()
+            .flat_map(|(by, cs)| {
+                cs.iter()
+                    .map(move |(n, ty)| ((!by.is_empty()).then(|| by.clone()), n.clone(), *ty))
+            })
+            .collect();
+        let seen: Vec<(Option<String>, String, Option<ColumnType>)> =
+            columns.iter().chain(outer).cloned().collect();
+        let typed = |e: &Expr| -> Option<ColumnType> {
+            super::pipeline::typed_on(e, &seen, catalog.release)
+                .ok()
+                .and_then(|t| t.get(&(e as *const Expr)).copied())
+        };
+        let mut out = Vec::new();
+        for item in &s.projection {
+            match item {
+                SelectItem::Wildcard(o) if *o == Default::default() => {
+                    out.extend(relations.iter().flat_map(|(_, cs)| cs.iter().cloned()));
+                }
+                SelectItem::QualifiedWildcard(
+                    sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n),
+                    o,
+                ) if *o == Default::default() => {
+                    let named = object_name(n);
+                    let Some((_, cs)) = relations.iter().find(|(by, _)| goes_by(by, &named)) else {
+                        return Ok(None);
+                    };
+                    out.extend(cs.iter().cloned());
+                }
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                    match super::image::expanded(e) {
+                        None => {
+                            let name = match item {
+                                SelectItem::ExprWithAlias { alias, .. } => ident(alias),
+                                _ => super::pipeline::default_name(e),
+                            };
+                            out.push((name, typed(e)));
+                        }
+                        Some(sqlparser::ast::FunctionArgExpr::Expr(x)) => {
+                            let mut x = x;
+                            while let Expr::Nested(inner) = x {
+                                x = inner;
+                            }
+                            let whole = match x {
+                                Expr::Identifier(i) => relations.iter().find(|(by, _)| {
+                                    *by == ident(i) && !columns.iter().any(|c| c.1 == ident(i))
+                                }),
+                                _ => None,
+                            };
+                            if let Some((_, cs)) = whole {
+                                out.extend(cs.iter().cloned());
+                                continue;
+                            }
+                            let Some(ColumnType::Composed(r)) = typed(x) else {
+                                return Ok(None);
+                            };
+                            let crate::composed::Composed::Record { fields, .. } = r.def() else {
+                                return Ok(None);
+                            };
+                            out.extend(fields.iter().map(|f| (f.name.clone(), Some(f.ty))));
+                        }
+                        Some(_) => return Ok(None),
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+    let with = with_seen(q, around);
+    body(catalog, &with, outer, &q.body)
+}
+
 /// An INSERT's question with each star of its SELECTs written as the columns it stands for, as
-/// PostgreSQL's parser writes it out: `*` every column of each table its FROM names, in turn,
-/// `t.*` those of the one table; none where a star stands over anything but the file's tables.
+/// PostgreSQL's parser writes it out: `*` every column of each relation its FROM names, in turn,
+/// `t.*` those of the one relation, a derived table's and a WITH query's read from its select list;
+/// none where a star stands over anything else.
 fn stars_named(catalog: &Catalog, q: &Query) -> Option<Query> {
-    fn body(catalog: &Catalog, b: &mut SetExpr, changed: &mut bool) -> Option<()> {
+    fn body(
+        catalog: &Catalog,
+        with: &[sqlparser::ast::Cte],
+        b: &mut SetExpr,
+        changed: &mut bool,
+    ) -> Option<()> {
         match b {
             SetExpr::SetOperation { left, right, .. } => {
-                body(catalog, left, changed)?;
-                body(catalog, right, changed)
+                body(catalog, with, left, changed)?;
+                body(catalog, with, right, changed)
             }
-            SetExpr::Query(q) => body(catalog, &mut q.body, changed),
+            SetExpr::Query(q) => {
+                let with = with_seen(q, with);
+                body(catalog, &with, &mut q.body, changed)
+            }
             SetExpr::Select(s) => {
                 let starred = |i: &SelectItem| {
                     matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))
@@ -1366,38 +2328,19 @@ fn stars_named(catalog: &Catalog, q: &Query) -> Option<Query> {
                 if !s.projection.iter().any(starred) {
                     return Some(());
                 }
-                // Each table of its FROM, by the name it goes by, and its columns.
-                let mut tables: Vec<(String, Vec<String>)> = Vec::new();
-                for t in &s.from {
-                    for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
-                        let TableFactor::Table {
-                            name, alias, args: None, ..
-                        } = f
-                        else {
-                            return None;
-                        };
-                        let ti = table_index(catalog, name).ok()?;
-                        let columns: Vec<String> = catalog.tables[ti]
-                            .own_columns()
-                            .iter()
-                            .map(|c| c.name.clone())
-                            .collect();
-                        if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
-                            return None;
-                        }
-                        let by = match alias {
-                            Some(a) => crate::catalog::ident(&a.name),
-                            None => crate::catalog::object_name(name),
-                        };
-                        tables.push((by, columns));
-                    }
-                }
+                // Each relation of its FROM, by the name it goes by, and its columns.
+                derived_named(catalog, with, s).ok()?;
+                let tables: Vec<(String, Vec<String>)> = from_relations(catalog, with, &s.from)
+                    .ok()??
+                    .into_iter()
+                    .map(|(by, cs)| (by, cs.into_iter().map(|(n, _)| n).collect()))
+                    .collect();
                 let item = |by: &str, c: &str| {
-                    let by = by.rsplit('.').next().unwrap_or(by);
-                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
-                        Ident::with_quote('"', by),
-                        Ident::with_quote('"', c),
-                    ]))
+                    let column = Ident::with_quote('"', c);
+                    SelectItem::UnnamedExpr(match by {
+                        "" => Expr::Identifier(column),
+                        by => Expr::CompoundIdentifier(vec![Ident::with_quote('"', by), column]),
+                    })
                 };
                 let mut out = Vec::new();
                 for i in std::mem::take(&mut s.projection) {
@@ -1412,9 +2355,8 @@ fn stars_named(catalog: &Catalog, q: &Query) -> Option<Query> {
                             o,
                         ) if o == Default::default() => {
                             let named = crate::catalog::object_name(&n);
-                            let (by, columns) = tables.iter().find(|(by, _)| {
-                                *by == named || by.rsplit('.').next() == Some(named.as_str())
-                            })?;
+                            let (by, columns) =
+                                tables.iter().find(|(by, _)| goes_by(by, &named))?;
                             out.extend(columns.iter().map(|c| item(by, c)));
                         }
                         SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => return None,
@@ -1430,8 +2372,81 @@ fn stars_named(catalog: &Catalog, q: &Query) -> Option<Query> {
     }
     let mut q = q.clone();
     let mut changed = false;
-    body(catalog, &mut q.body, &mut changed)?;
+    let with = with_seen(&q, &[]);
+    body(catalog, &with, &mut q.body, &mut changed)?;
     changed.then_some(q)
+}
+
+/// Each derived table of a SELECT's FROM that a star writes out given a name where it has none,
+/// and where its columns repeat a name, one of its own for each column past the first bearing it,
+/// in names no statement can write: the star takes its columns by place, its written list by name.
+fn derived_named(
+    catalog: &Catalog,
+    with: &[sqlparser::ast::Cte],
+    s: &mut sqlparser::ast::Select,
+) -> Result<()> {
+    use sqlparser::ast::{TableAlias, TableAliasColumnDef};
+    const UNWRITTEN: char = '\u{5}';
+    let listed = |names: Vec<String>| -> Vec<TableAliasColumnDef> {
+        names
+            .into_iter()
+            .map(|n| TableAliasColumnDef {
+                name: Ident::with_quote('"', n),
+                data_type: None,
+            })
+            .collect()
+    };
+    let mut k = 0;
+    for t in &mut s.from {
+        for f in std::iter::once(&mut t.relation).chain(t.joins.iter_mut().map(|j| &mut j.relation)) {
+            let TableFactor::Derived {
+                subquery, alias, ..
+            } = f
+            else {
+                continue;
+            };
+            let Some(columns) = query_columns(catalog, with, subquery)? else {
+                continue;
+            };
+            let mut names: Vec<String> = columns.into_iter().map(|c| c.0).collect();
+            if let Some(a) = alias.as_ref() {
+                for (n, c) in names.iter_mut().zip(&a.columns) {
+                    *n = ident(&c.name);
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut repeated = false;
+            for (i, n) in names.iter_mut().enumerate() {
+                if !seen.insert(n.clone()) {
+                    *n = format!("{n}{UNWRITTEN}{i}");
+                    repeated = true;
+                }
+            }
+            match alias {
+                Some(a) if repeated => a.columns = listed(names),
+                Some(_) => {}
+                None => {
+                    k += 1;
+                    *alias = Some(TableAlias {
+                        explicit: true,
+                        at: None,
+                        name: Ident::with_quote('"', format!("{UNWRITTEN}derived{k}")),
+                        columns: match repeated {
+                            true => listed(names),
+                            false => Vec::new(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a relation going by `by` is the one a star's qualifier names: by that name, or a table
+/// by its name with its schema.
+fn goes_by(by: &str, named: &str) -> bool {
+    !by.is_empty() && (by == named || named.rsplit('.').next() == Some(by))
 }
 
 /// A question in parentheses with nothing outside them, or nothing inside them but its body, as
@@ -1451,16 +2466,27 @@ fn bare(q: &Query) -> Option<Query> {
     Some(bare(&b).unwrap_or(b))
 }
 
+/// An INSERT's SELECT whose list still holds a star or a row's expansion, its FROM naming more than
+/// the file's tables, refused: how many columns it gives is not known before its rows are read.
+fn each_named(s: &sqlparser::ast::Select) -> Result<()> {
+    let named = |p: &SelectItem| match p {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            super::image::expanded(e).is_none()
+        }
+        _ => false,
+    };
+    match s.projection.iter().all(named) {
+        true => Ok(()),
+        false => Err(Error::new("name each column the INSERT's question returns")),
+    }
+}
+
 /// How many columns a question's rows hold: its first arm's, an arm of a set operation holding
 /// another number refused as PostgreSQL's parser refuses it.
 fn width_of(body: &SetExpr) -> Result<usize> {
     match body {
         SetExpr::Select(s) => {
-            if s.projection.iter().any(|p| {
-                !matches!(p, SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. })
-            }) {
-                return Err(Error::new("name each column the INSERT's question returns"));
-            }
+            each_named(s)?;
             Ok(s.projection.len())
         }
         SetExpr::Values(v) => Ok(v.rows.first().map_or(0, |r| r.content.len())),
@@ -1479,6 +2505,17 @@ fn width_of(body: &SetExpr) -> Result<usize> {
         }
         other => Err(refused(&format!("an INSERT's rows of {other}"))),
     }
+}
+
+/// How many columns a question's rows hold as PostgreSQL's parse analysis reads it, each star
+/// expanded over what its FROM gives, a WITH query's named columns among them; none where that
+/// reading does not read it.
+fn analyzed_width(catalog: &Catalog, q: &Query) -> Option<usize> {
+    let _release = super::handed::releasing(catalog);
+    let _named = crate::oids::named(catalog.oids.clone());
+    let cat = crate::deparse::cat::Cat::of(catalog);
+    let analyzed = crate::deparse::query::statement(&cat, &Sql::Query(Box::new(q.clone()))).ok()?;
+    Some(analyzed.output().count())
 }
 
 /// A DEFAULT in a VALUES list of a question, refused as PostgreSQL refuses one outside an INSERT's
@@ -1500,17 +2537,19 @@ fn defaults_refused(body: &SetExpr) -> Result<()> {
 /// An INSERT's rows as any other question gives them (a set operation, VALUES with a WITH or sorted
 /// or cut), each of its columns given in turn to the columns named, typed as the question types it.
 /// Where the statement calls the sequence functions, the DEFAULTs a sequence hands out are drawn by
-/// the question after each row's own columns, and RETURNING's calls after them.
+/// the question after each row's own columns.
 fn any_question(
     catalog: &Catalog,
     table: &Table,
     q: &Query,
     columns: &[usize],
     listed: bool,
-    calls: Vec<SelectItem>,
     statement: &str,
 ) -> Result<Source> {
-    let width = width_of(&q.body)?;
+    let width = match width_of(&q.body) {
+        Ok(width) => width,
+        Err(e) => analyzed_width(catalog, q).ok_or(e)?,
+    };
     let columns = filled(columns, width, listed)?;
     defaults_refused(&q.body)?;
     let mut fill = vec![Fill::Default; table.columns.len()];
@@ -1529,11 +2568,8 @@ fn any_question(
             }
         }
     }
-    items.extend(calls);
-    let question = match items.is_empty() {
-        true => q.to_string(),
-        false => made_after(catalog, q, width, &items)?,
-    };
+    // Read as a SELECT over it, so that its rows come one at a time where they can.
+    let question = made_after(catalog, q, width, &items)?;
     Ok(Source::Query { question, fill })
 }
 
@@ -1620,21 +2656,35 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
         _ => return Err(Error::new("an INSERT names a table")),
     };
     let table = &catalog.tables[ti];
-    // The columns named, each in its turn: refused where it is not the table's, or named again.
-    let mut columns: Vec<usize> = Vec::with_capacity(i.columns.len());
+    // The columns named, each in its turn, with a subscripted one's subscripts: refused where it is
+    // not the table's, or named again but where every naming subscripts it.
+    let mut targets: Vec<(usize, Option<String>)> = Vec::with_capacity(i.columns.len());
     for n in &i.columns {
-        let c = column_index(table, n)?;
-        if columns.contains(&c) {
+        let (c, subs) = match super::image::subscripted_target(n) {
+            Some((name, subs)) => (column_index(table, &ObjectName::from(vec![name]))?, Some(subs)),
+            None => (column_index(table, n)?, None),
+        };
+        if targets
+            .iter()
+            .any(|(p, s)| *p == c && (s.is_none() || subs.is_none()))
+        {
             return Err(Error::new(format!(
                 "column \"{}\" specified more than once",
                 table.columns[c].name
             )));
         }
-        columns.push(c);
+        targets.push((c, subs));
+    }
+    let mut columns: Vec<usize> = Vec::with_capacity(targets.len());
+    for &(c, _) in &targets {
+        if !columns.contains(&c) {
+            columns.push(c);
+        }
     }
     if columns.is_empty() {
         columns = (0..table.own_columns().len()).collect();
     }
+    let user = user_valued(table, &columns);
     // DEFAULT VALUES: one row, each column given its DEFAULT, as a VALUES row of none.
     let defaults;
     let q: &Query = match i.source.as_deref() {
@@ -1651,11 +2701,23 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
             &defaults
         }
     };
+    // A MERGE's source its RETURNING reads, asked after the row's own items: kept out of the
+    // columns the row fills, asked after every item it takes.
+    let (own, asked) = asked_after(q);
+    let q = own.as_ref().unwrap_or(q);
     let unwrapped;
     let q = match bare(q) {
         Some(b) => {
             unwrapped = b;
             &unwrapped
+        }
+        None => q,
+    };
+    let named;
+    let q = match rows_named(catalog, q)? {
+        Some(n) => {
+            named = n;
+            &named
         }
         None => q,
     };
@@ -1667,6 +2729,14 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
         }
         None => q,
     };
+    let assigned;
+    let q = match targets.iter().any(|(_, s)| s.is_some()) {
+        true => {
+            assigned = subscripts_written(table, &targets, q)?;
+            &assigned
+        }
+        false => q,
+    };
     if q
         .with
         .as_ref()
@@ -1677,23 +2747,6 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
             "WITH clause containing a data-modifying statement must be at the top level",
         ));
     }
-    // The sequence calls its RETURNING makes, made for each row by the row's question after the
-    // row's own, as 18.6 makes them once the row is written and before the next is made.
-    let calls: Vec<SelectItem> = match &i.on {
-        None => returned_calls(i.returning.as_deref().unwrap_or_default())
-            .into_iter()
-            .map(|expr| SelectItem::ExprWithAlias {
-                expr,
-                alias: Ident::with_quote('"', super::change::RETURNED_CALL),
-            })
-            .collect(),
-        Some(_) => Vec::new(),
-    };
-    let listed = calls
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
     let source = match q.body.as_ref() {
         SetExpr::Values(v) if !read_whole(q) => {
             let width = v.rows.first().map_or(0, |r| r.content.len());
@@ -1726,10 +2779,17 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                             }
                         }
                     };
+                    // Under OVERRIDING USER VALUE its DEFAULT: one row's value is taken out once
+                    // read for its type, a value of several rows computed in its place first.
+                    if user.contains(&c)
+                        && (v.rows.len() == 1 || !matches!(row[c], Fill::Expression(_)))
+                    {
+                        row[c] = Fill::Default;
+                    }
                 }
                 rows.push(row);
             }
-            match computed || !calls.is_empty() {
+            match computed {
                 false => Source::Filled(rows),
                 true => {
                     // One row holding a set is a select list, as 18.6 reads it: its DEFAULTs a
@@ -1737,29 +2797,20 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                     let set = v.rows.len() == 1
                         && v.rows[0].content.iter().any(super::pipeline::holds_set);
                     let draws = set || calls_sequences(catalog, &i.to_string());
-                    let rows = computed_rows(catalog, table, rows, &columns, draws);
-                    Source::Computed(match calls.is_empty() {
-                        true => rows,
-                        false => rows
-                            .into_iter()
-                            .map(|(row, q)| match q {
-                                Some(q) => (row, Some(format!("{q}, {listed}"))),
-                                None => (row, Some(format!("SELECT {listed}"))),
-                            })
-                            .collect(),
-                    })
+                    Source::Computed(computed_rows(catalog, table, rows, &columns, draws, &user))
                 }
             }
         }
-        SetExpr::Select(s) => {
+        SetExpr::Select(s) if each_named(s).is_ok() || q.with.is_none() => {
+            each_named(s)?;
             let columns = filled(&columns, s.projection.len(), !i.columns.is_empty())?;
             let mut fill = vec![Fill::Default; table.columns.len()];
             let mut kept = Vec::new();
             let texts = made_text(q, s);
             for (k, (&c, item)) in columns.iter().zip(&s.projection).enumerate() {
-                let e = match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-                    _ => return Err(Error::new("name each column the INSERT's question returns")),
+                let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item
+                else {
+                    unreachable!("an item each_named takes")
                 };
                 let col = &table.columns[c];
                 if texts.contains(&k)
@@ -1772,7 +2823,19 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                         "text",
                     ));
                 }
-                match literal_or_computed(e, table, c)? {
+                let given = literal_or_computed(e, table, c)?;
+                // Under OVERRIDING USER VALUE its DEFAULT, its value made only where it makes a
+                // set or may draw, as 18.6 leaves an output nothing reads unmade.
+                if user.contains(&c) {
+                    if given.is_none()
+                        && (super::pipeline::holds_set(e)
+                            || super::outputs::calls_volatile(e, catalog.release))
+                    {
+                        kept.push(item.clone());
+                    }
+                    continue;
+                }
+                match given {
                     Some(d) => fill[c] = Fill::Literal(d),
                     None => {
                         fill[c] = Fill::Answer(kept.len());
@@ -1801,11 +2864,7 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
             if kept.is_empty() {
                 kept.push(SelectItem::UnnamedExpr(super::image::parse_expr("NULL")?));
             }
-            // RETURNING's sequence calls after them, but for a DISTINCT question's rows, made whole
-            // before any is written.
-            if !super::pipeline::says_distinct(s) {
-                kept.extend(calls);
-            }
+            kept.extend(asked.iter().cloned());
             let mut reduced = q.clone();
             if let SetExpr::Select(s) = reduced.body.as_mut() {
                 s.projection = kept;
@@ -1815,17 +2874,28 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                 fill,
             }
         }
-        _ => any_question(
-            catalog,
-            table,
-            q,
-            &columns,
-            !i.columns.is_empty(),
-            calls,
-            &i.to_string(),
-        )?,
+        _ => {
+            let mut source = any_question(
+                catalog,
+                table,
+                q,
+                &columns,
+                !i.columns.is_empty(),
+                &i.to_string(),
+            )?;
+            if let Source::Query { fill, .. } = &mut source {
+                for &c in &user {
+                    fill[c] = Fill::Default;
+                }
+            }
+            source
+        }
     };
-    let st = Statement::Insert { table: ti, source };
+    let st = Statement::Insert {
+        table: ti,
+        source,
+        overriding: false,
+    };
     let Some(on) = &i.on else {
         return Ok(st);
     };
@@ -1835,10 +2905,14 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
     use sqlparser::ast::{ConflictTarget, OnConflictAction};
     let update = match &c.action {
         OnConflictAction::DoNothing => None,
-        OnConflictAction::DoUpdate(d) => Some((
-            sets_of(table, &d.assignments)?,
-            d.selection.as_ref().map(|e| e.to_string()),
-        )),
+        OnConflictAction::DoUpdate(d) => {
+            // ON CONFLICT reads each value on the proposed and existing rows, no question asked.
+            let (sets, rows) = sets_of(catalog, table, &table.name, &d.assignments)?;
+            if !rows.is_empty() {
+                return Err(one_select_refused());
+            }
+            Some((sets, d.selection.as_ref().map(|e| e.to_string())))
+        }
     };
     let bare = table.name.rsplit('.').next().unwrap_or(&table.name);
     // The order a proposed row is looked up on, as PostgreSQL's parser infers it: the unique one,
@@ -1897,23 +2971,134 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
     })
 }
 
-/// An UPDATE's SET, each column to its DEFAULT, a literal, or an expression read on the row.
+/// The refusal of a list of columns assigned from one sub-SELECT where it is not read.
+fn one_select_refused() -> Error {
+    refused("a list of columns assigned from one sub-SELECT, read once a row for all of them,")
+}
+
+/// A sub-SELECT a list of `n` columns is assigned from, as the one value a row of its items makes,
+/// `(SELECT ROW(x, y) …)`: read once a row, a scalar sub-SELECT's rules its own (no row NULL, more
+/// than one refused); its width held to the list's first, as PostgreSQL's parser holds it. Each
+/// item typed before any row, over its FROM's columns and the `outer` ones of the row it sets (a
+/// type not read none).
+fn one_select_row(
+    catalog: &Catalog,
+    outer: &[(Option<String>, String, Option<ColumnType>)],
+    q: &Query,
+    n: usize,
+) -> Result<(String, Vec<Option<ColumnType>>)> {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return Err(one_select_refused());
+    };
+    let mut items = Vec::with_capacity(s.projection.len());
+    for i in &s.projection {
+        match i {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }
+                if super::image::expanded(e).is_none() =>
+            {
+                items.push(e.to_string());
+            }
+            _ => return Err(one_select_refused()),
+        }
+    }
+    if items.len() != n {
+        return Err(Error::coded(
+            "42601",
+            "number of columns does not match number of values",
+        ));
+    }
+    let types = match query_columns_seeing(catalog, &[], outer, q)? {
+        Some(columns) => columns.into_iter().map(|c| c.1).collect(),
+        None => vec![None; n],
+    };
+    let mut row = q.clone();
+    if let SetExpr::Select(s) = row.body.as_mut() {
+        s.projection = vec![SelectItem::UnnamedExpr(super::image::parse_expr(&format!(
+            "ROW({})",
+            items.join(", ")
+        ))?)];
+    }
+    Ok((format!("({row})"), types))
+}
+
+/// An UPDATE's SET, each column to its DEFAULT, a literal, or an expression read on the row; a
+/// list of columns from one sub-SELECT each `Fill::Field` of a row among the sub-SELECTs it gives
+/// after them, in turn, read once a row.
 fn sets_of(
+    catalog: &Catalog,
     table: &Table,
+    by: &str,
     assignments: &[sqlparser::ast::Assignment],
-) -> Result<Vec<(usize, Fill)>> {
+) -> Result<(Vec<(usize, Fill)>, Vec<String>)> {
+    // The row it sets, by the name the statement reads the table by, as a sub-SELECT names it.
+    let outer: Vec<(Option<String>, String, Option<ColumnType>)> = table
+        .own_columns()
+        .iter()
+        .map(|c| (Some(by.to_string()), c.name.clone(), Some(c.ty)))
+        .collect();
     let mut sets: Vec<(usize, Fill)> = Vec::new();
-    for a in assignments {
-        let c = match &a.target {
-            AssignmentTarget::ColumnName(n) => column_index(table, n)?,
-            AssignmentTarget::Tuple(_) => return Err(refused("an UPDATE of a tuple")),
-        };
-        if sets.iter().any(|(s, _)| *s == c) {
-            return Err(Error::new(format!(
+    let mut rows: Vec<String> = Vec::new();
+    let once = |sets: &[(usize, Fill)], c: usize| -> Result<()> {
+        match sets.iter().any(|(s, _)| *s == c) {
+            true => Err(Error::new(format!(
                 "multiple assignments to same column \"{}\"",
                 table.columns[c].name
-            )));
+            ))),
+            false => Ok(()),
         }
+    };
+    // Each composite column some of whose fields are set, the fields with their values.
+    let mut fields: Vec<(usize, Vec<(usize, &Expr)>)> = Vec::new();
+    for a in assignments {
+        let c = match &a.target {
+            // A name of two parts is a composite column's field, as PostgreSQL reads it.
+            AssignmentTarget::ColumnName(n) if n.0.len() > 1 => {
+                let (c, f) = field_index(table, n)?;
+                let at = match fields.iter().position(|(k, _)| *k == c) {
+                    Some(at) => at,
+                    None => {
+                        fields.push((c, Vec::new()));
+                        fields.len() - 1
+                    }
+                };
+                // A field set twice takes the later value, as PostgreSQL's rewriter merges them.
+                fields[at].1.retain(|(g, _)| *g != f);
+                fields[at].1.push((f, &a.value));
+                continue;
+            }
+            AssignmentTarget::ColumnName(n) => column_index(table, n)?,
+            // A list a row of as many values assigns is read as its columns' own assignments
+            // (`image::tuples_assigned`): what is left is refused as PostgreSQL refuses it, but a
+            // sub-SELECT, which 18.6 reads once a row for all its columns.
+            AssignmentTarget::Tuple(names) => {
+                match &a.value {
+                    Expr::Subquery(q) => {
+                        let (row, types) = one_select_row(catalog, &outer, q, names.len())?;
+                        rows.push(row);
+                        for (j, n) in names.iter().enumerate() {
+                            let c = column_index(table, n)?;
+                            once(&sets, c)?;
+                            sets.push((c, Fill::Field(rows.len() - 1, j, types[j])));
+                        }
+                        continue;
+                    }
+                    v if super::pipeline::row_parts(v).is_some() => {
+                        return Err(Error::coded(
+                            "42601",
+                            "number of columns does not match number of values",
+                        ))
+                    }
+                    _ => {
+                        return Err(Error::coded(
+                            "0A000",
+                            "source for a multiple-column UPDATE item must be a sub-SELECT or \
+                             ROW() expression",
+                        ))
+                    }
+                }
+            }
+        };
+        once(&sets, c)?;
         if is_default(&a.value) {
             sets.push((c, Fill::Default));
         } else {
@@ -1924,7 +3109,79 @@ fn sets_of(
             }
         }
     }
-    Ok(sets)
+    // A composite column whose fields are set: the row of its type, each field set its value and
+    // every other the one the row holds.
+    for (c, set) in fields {
+        once(&sets, c)?;
+        let ColumnType::Composed(r) = table.columns[c].ty else {
+            unreachable!("a composite's column")
+        };
+        let crate::composed::Composed::Record { name, fields } = r.def() else {
+            unreachable!("a composite's type")
+        };
+        let column = super::relations::quote(&table.columns[c].name);
+        let values: Vec<String> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| match set.iter().find(|(g, _)| *g == i) {
+                Some((_, v)) => v.to_string(),
+                None => format!("({column}).{}", super::relations::quote(&f.name)),
+            })
+            .collect();
+        let ty = name.split('.').map(super::relations::quote).collect::<Vec<_>>().join(".");
+        sets.push((c, Fill::Expression(format!("ROW({})::{ty}", values.join(", ")))));
+    }
+    Ok((sets, rows))
+}
+
+/// A SET's column and its field, by a name of two parts: the column the first names, of a composite
+/// type, and the field the second names in it; refused in PostgreSQL's words where the column is
+/// no composite's or its type holds no such field, and where the name goes past a field.
+fn field_index(table: &Table, name: &ObjectName) -> Result<(usize, usize)> {
+    let parts: Vec<String> = name
+        .0
+        .iter()
+        .map(|p| match p {
+            ObjectNamePart::Identifier(i) => Ok(ident(i)),
+            _ => Err(Error::new(format!("{name} is not a column"))),
+        })
+        .collect::<Result<_>>()?;
+    let c = column_index(table, &ObjectName(vec![name.0[0].clone()]))?;
+    let column = &table.columns[c];
+    let field = &parts[1];
+    let fields = match column.ty {
+        ColumnType::Composed(r) => match r.def() {
+            crate::composed::Composed::Record { fields, .. } => Some(fields),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(fields) = fields else {
+        return Err(Error::coded(
+            "42804",
+            format!(
+                "cannot assign to field \"{field}\" of column \"{}\" because its type {} is not a \
+                 composite type",
+                column.name,
+                super::typed::type_name(column.ty)
+            ),
+        ));
+    };
+    let Some(f) = fields.iter().position(|f| f.name == *field) else {
+        return Err(Error::coded(
+            "42703",
+            format!(
+                "cannot assign to field \"{field}\" of column \"{}\" because there is no such \
+                 column in data type {}",
+                column.name,
+                super::typed::type_name(column.ty)
+            ),
+        ));
+    };
+    if parts.len() > 2 {
+        return Err(Error::new(format!("{name}: a field of a composite's field is not read")));
+    }
+    Ok((c, f))
 }
 
 /// The tokens of a statement, each with where it begins and ends in the text, in bytes.
@@ -1934,15 +3191,31 @@ pub(crate) fn spans(sql: &str) -> Result<Vec<(sqlparser::tokenizer::Token, usize
     let starts: Vec<usize> = std::iter::once(0)
         .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
-    let at = |l: sqlparser::tokenizer::Location| -> usize {
-        let line = starts
-            .get(l.line.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or(sql.len());
-        sql[line..]
-            .char_indices()
-            .nth(l.column.saturating_sub(1) as usize)
-            .map_or(sql.len(), |(i, _)| line + i)
+    // Each place walked on from the one before it, the tokens coming in order, so the text is walked
+    // once; a place before the last found from its line's start.
+    let mut last = (0u64, 0u64, 0usize);
+    let mut at = |l: sqlparser::tokenizer::Location| -> usize {
+        let (line, column) = (l.line.saturating_sub(1), l.column.saturating_sub(1));
+        if (line, column) < (last.0, last.1) || line != last.0 {
+            let start = starts.get(line as usize).copied().unwrap_or(sql.len());
+            last = (line, 0, start);
+        }
+        let (mut column_at, mut byte) = (last.1, last.2);
+        let mut chars = sql[byte..].chars();
+        while column_at < column {
+            match chars.next() {
+                Some(c) => {
+                    byte += c.len_utf8();
+                    column_at += 1;
+                }
+                None => break,
+            }
+        }
+        last = (line, column_at, byte);
+        match column_at == column && byte < sql.len() {
+            true => byte,
+            false => sql.len(),
+        }
     };
     Ok(tokens
         .into_iter()
@@ -1954,9 +3227,9 @@ pub(crate) fn spans(sql: &str) -> Result<Vec<(sqlparser::tokenizer::Token, usize
 }
 
 /// A statement with each parameter, `$1` and on, written where it stands as a quoted literal of
-/// its text: unknown-typed, as PostgreSQL types a parameter a driver sends with no type, and read
-/// by its context.
-pub(crate) fn with_params(sql: &str, params: &[String]) -> Result<String> {
+/// its text, or NULL for one given as NULL: unknown-typed, as PostgreSQL types a parameter a driver
+/// sends with no type, and read by its context.
+pub(crate) fn with_params(sql: &str, params: &[Option<String>]) -> Result<String> {
     let mut out = String::with_capacity(sql.len());
     let mut from = 0;
     for (t, a, b) in spans(sql)? {
@@ -1970,9 +3243,14 @@ pub(crate) fn with_params(sql: &str, params: &[String]) -> Result<String> {
             .get(n.wrapping_sub(1))
             .ok_or_else(|| Error::new(format!("there is no parameter ${n}")))?;
         out.push_str(&sql[from..a]);
-        out.push('\'');
-        out.push_str(&given.replace('\'', "''"));
-        out.push('\'');
+        match given {
+            Some(given) => {
+                out.push('\'');
+                out.push_str(&given.replace('\'', "''"));
+                out.push('\'');
+            }
+            None => out.push_str("NULL"),
+        }
         from = b;
     }
     out.push_str(&sql[from..]);
@@ -1997,6 +3275,16 @@ pub fn split(text: &str) -> Result<Vec<String>> {
 
 pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
     let sql = &*super::spelled::scanned(sql, catalog.release)?;
+    if let Some(e) = crate::ddl::schema_statement(sql) {
+        return Err(e);
+    }
+    if let Some(e) = sqlparser::tokenizer::Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize()
+        .ok()
+        .and_then(|t| crate::ddl::do_refused(&t, catalog.release))
+    {
+        return Err(e);
+    }
     // A declaration goes to the catalog as written, where the snail reads what sqlparser does not.
     if let Some(kind) = crate::ddl::declares(sql) {
         let ddl = sql.trim().trim_end_matches(';').trim_end().to_string();
@@ -2015,11 +3303,19 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
         let (names, deferred) = read?;
         return Ok(Statement::Constraints { names, deferred });
     }
+    if let Some(read) = crate::ddl::truncate(&tokens) {
+        return truncated(catalog, read?);
+    }
     if let Some(said) = super::session::said(catalog, sql, &tokens)? {
         return Ok(Statement::Session(said));
     }
-    if tokens.iter().any(|t| matches!(t, sqlparser::tokenizer::Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("overriding"))) {
-        return Err(refused("OVERRIDING SYSTEM VALUE or USER VALUE"));
+    if let Some((text, system)) = overriding(&tokens)? {
+        let _user = UserValue::set(!system);
+        let mut st = parse(catalog, &text)?;
+        if let Statement::Insert { overriding, .. } = st.written_mut() {
+            *overriding = system;
+        }
+        return Ok(st);
     }
     // A question with locking clauses is asked as it stands: sqlparser reads only two of them.
     let first = tokens
@@ -2039,6 +3335,15 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
         [s] => s,
         _ => return Err(Error::new("one statement at a time")),
     };
+    // A materialized view's rows are written only by its own making.
+    if let Some(m) = super::updatable::materialized_written(catalog, s) {
+        if !super::made::making() {
+            return Err(Error::coded(
+                "42809",
+                format!("cannot change materialized view \"{m}\""),
+            ));
+        }
+    }
     // A write to a view is the write to the table under it, its views' CHECK OPTIONs held to.
     if super::updatable::writes_a_view(catalog, s) {
         let (st, checks) = super::updatable::rewritten(catalog, s)?;
@@ -2115,7 +3420,47 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
                 super::pipeline::sets_refused(&a.value, "UPDATE")?;
             }
             let table = &catalog.tables[ti];
-            let mut sets = sets_of(table, &u.assignments)?;
+            let (mut sets, rows) = sets_of(catalog, table, &read_as(&u.table), &u.assignments)?;
+            // A value that calls the file's VOLATILE functions reading relations beside a subquery,
+            // or beside a call of another of its functions reading relations: those read on the
+            // statement's snapshot as the finder's answers, the value read on each row as the write
+            // comes to it, from them and the rows changed before it.
+            if u.from.is_none() && rows.is_empty() {
+                let mut asked: Vec<String> = Vec::new();
+                let mut mixed = true;
+                for (_, f) in sets.iter_mut() {
+                    let Fill::Expression(text) = f else {
+                        continue;
+                    };
+                    let mut e = super::image::parse_expr(text)?;
+                    let base = asked.len();
+                    let named = |i: usize| format!("{}{}", super::change::ASKED, base + i);
+                    let parts = super::own::snapshot_parts(catalog, &mut e, &named);
+                    if parts.is_empty() {
+                        let mut found = Vec::new();
+                        super::pipeline::subqueries_in(&e, &mut found);
+                        mixed &= found.is_empty() && !super::own::reads_relations(catalog, &e)
+                            || super::own::sees_its_write(catalog, &e);
+                        continue;
+                    }
+                    asked.extend(parts.iter().map(|p| format!("({p})")));
+                    *f = Fill::Expression(e.to_string());
+                }
+                if !asked.is_empty() && mixed {
+                    let find = joined_finder(table, &u.table, &[], &asked, u.selection.as_ref());
+                    let set = Statement::Set {
+                        table: ti,
+                        find,
+                        sets,
+                    };
+                    return Ok(returning(set, read_as(&u.table), &u.returning));
+                }
+                if !asked.is_empty() {
+                    let (again, _) =
+                        sets_of(catalog, table, &read_as(&u.table), &u.assignments)?;
+                    sets = again;
+                }
+            }
             // A value set by a subquery, or by a function of the file whose body reads relations,
             // is read on the row it changes, as a FROM's are, over a FROM listing nothing more;
             // but where its values read relations through the file's volatile functions alone,
@@ -2131,9 +3476,10 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
                 (from, _) => from.as_ref(),
             };
             let find = match from {
+                None if !rows.is_empty() => return Err(one_select_refused()),
                 None => finder(table, &u.table, u.selection.as_ref()),
                 // Joined with its FROM: each expression set read on the joined row, an answer of
-                // the question that finds the rows.
+                // the question that finds the rows; each list's sub-SELECT one answer after them.
                 Some(from) => {
                     let (sqlparser::ast::UpdateTableFromKind::BeforeSet(from)
                     | sqlparser::ast::UpdateTableFromKind::AfterSet(from)) = from;
@@ -2144,6 +3490,14 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
                             *f = Fill::Answer(asked.len() - 1);
                         }
                     }
+                    let base = asked.len();
+                    asked.extend(rows);
+                    for (_, f) in sets.iter_mut() {
+                        if let Fill::Field(r, _, _) = f {
+                            *r += base;
+                        }
+                    }
+                    asked.extend(returned_from(from, &u.returning));
                     joined_finder(table, &u.table, from, &asked, u.selection.as_ref())
                 }
             };
@@ -2172,11 +3526,21 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
             let find = match &d.using {
                 None => finder(&catalog.tables[ti], t, d.selection.as_ref()),
                 Some(using) => {
-                    joined_finder(&catalog.tables[ti], t, using, &[], d.selection.as_ref())
+                    let asked = returned_from(using, &d.returning);
+                    joined_finder(&catalog.tables[ti], t, using, &asked, d.selection.as_ref())
                 }
             };
             let delete = Statement::Delete { table: ti, find };
             Ok(returning(delete, read_as(t), &d.returning))
+        }
+        // A WITH of questions around an UPDATE or a DELETE: the write, that WITH on each part
+        // reading it.
+        Sql::Query(q) if with_on_a_write(q).is_some() => {
+            parse(catalog, &with_on_a_write(q).expect("read in the guard"))
+        }
+        // A WITH of questions around an INSERT: the INSERT, that WITH on its own question.
+        Sql::Query(q) if with_on_its_question(q).is_some() => {
+            parse(catalog, &with_on_its_question(q).expect("read in the guard"))
         }
         // A WITH holding writes: each read as a statement of its own.
         Sql::Query(q)
@@ -2209,7 +3573,6 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
         Sql::Query(_) => Ok(Statement::Question {
             question: sql.trim().trim_end_matches(';').trim_end().to_string(),
         }),
-        Sql::Truncate { .. } => Err(refused("TRUNCATE")),
         Sql::Set(sqlparser::ast::Set::SingleAssignment {
             variable, values, ..
         }) => setting(&object_name(variable), values, catalog),
@@ -2360,6 +3723,7 @@ mod tests {
             Statement::Insert {
                 table: 0,
                 source: Source::Filled(rows),
+                ..
             } => {
                 // A column the INSERT leaves out, or gives DEFAULT, takes its DEFAULT.
                 let shown: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
@@ -2393,7 +3757,7 @@ mod tests {
         match parse(&c, "UPDATE s.t SET b = 'z' WHERE a = 1").unwrap() {
             Statement::Set { table, find, sets } => {
                 assert_eq!(table, 0);
-                assert_eq!(find, "SELECT \"a\", \"b\", \"at\" FROM s.t WHERE a = 1");
+                assert_eq!(find, "SELECT \"a\", \"b\", \"at\", ctid FROM s.t WHERE a = 1");
                 assert!(matches!(&sets[..], [(1, Fill::Literal(Datum::Text(z)))] if z == "z"));
             }
             other => panic!("{other:?}"),
@@ -2401,7 +3765,7 @@ mod tests {
         // A value an expression sets is read on the row's old values the finder finds.
         match parse(&c, "UPDATE s.t SET b = b || 'z', a = a + $1 WHERE a = 1").unwrap() {
             Statement::Set { find, sets, .. } => {
-                assert_eq!(find, "SELECT \"a\", \"b\", \"at\" FROM s.t WHERE a = 1");
+                assert_eq!(find, "SELECT \"a\", \"b\", \"at\", ctid FROM s.t WHERE a = 1");
                 assert!(matches!(
                     &sets[..],
                     [(1, Fill::Expression(b)), (0, Fill::Expression(a))] if b == "b || 'z'" && a == "a + $1"
@@ -2417,6 +3781,7 @@ mod tests {
             ("BEGIN", "BEGIN"),
             ("COMMIT", "COMMIT"),
             ("ROLLBACK", "ROLLBACK"),
+            ("TRUNCATE s.t", "TRUNCATE TABLE"),
         ] {
             assert_eq!(parse(&c, sql).unwrap().kind(), kind);
         }
@@ -2427,7 +3792,7 @@ mod tests {
         let c = catalog();
         for (sql, why) in [
             (
-                "INSERT INTO s.t (a) OVERRIDING SYSTEM VALUE VALUES (1)",
+                "INSERT INTO s.t (a) OVERRIDING VALUES (1)",
                 "OVERRIDING",
             ),
             (
@@ -2435,11 +3800,45 @@ mod tests {
                 "multiple assignments",
             ),
             ("INSERT INTO s.u (n, a) VALUES (70000, 1)", "out of range"),
-            ("TRUNCATE s.t", "TRUNCATE"),
             ("BEGIN; COMMIT", "one statement at a time"),
         ] {
             let e = parse(&c, sql).unwrap_err().to_string();
             assert!(e.contains(why), "{sql}: {e}");
+        }
+    }
+
+    #[test]
+    fn each_token_s_span_is_its_own_text_on_any_line_however_long() {
+        // Over lines, characters of several bytes, and one line of 4,000 rows as warren-sling sends
+        // its INSERTs: each token's span the place its line and column name, counted from its line's
+        // start, and a token other than whitespace its text.
+        use sqlparser::tokenizer::{Token, Tokenizer};
+        let rows: Vec<String> = (0..4_000).map(|i| format!("({i}, 'ñ{i}')")).collect();
+        for sql in [
+            "SELECT 'é' AS a,\n  \"ü\" + 1\n\nFROM t -- ö\nWHERE x = 'ß'".to_string(),
+            format!("INSERT INTO s.t (a, b) VALUES {}", rows.join(", ")),
+        ] {
+            let starts: Vec<usize> = std::iter::once(0)
+                .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
+                .collect();
+            let place = |l: sqlparser::tokenizer::Location| {
+                let line = starts.get(l.line.saturating_sub(1) as usize).copied().unwrap_or(sql.len());
+                sql[line..]
+                    .char_indices()
+                    .nth(l.column.saturating_sub(1) as usize)
+                    .map_or(sql.len(), |(i, _)| line + i)
+            };
+            let located = Tokenizer::new(&PostgreSqlDialect {}, &sql)
+                .tokenize_with_location()
+                .unwrap();
+            let found = spans(&sql).unwrap();
+            assert_eq!(found.len(), located.len());
+            for ((t, a, b), l) in found.iter().zip(&located) {
+                assert_eq!((*a, *b), (place(l.span.start), place(l.span.end)), "{t:?}");
+                if !matches!(t, Token::Whitespace(_) | Token::EOF) {
+                    assert_eq!(&sql[*a..*b], t.to_string(), "{t:?} at {a}..{b}");
+                }
+            }
         }
     }
 }

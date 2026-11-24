@@ -21,7 +21,7 @@ use crate::places::KeyValue;
 use crate::write::Rows;
 use crate::{Error, Result};
 use arrow::array::{Array, Int64Array};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a round changed that its foreign keys read, by key: its child table and its place among
 /// the child's foreign keys.
@@ -33,6 +33,10 @@ pub(super) struct Touched {
     taken: BTreeMap<(usize, usize), Vec<(Row, Option<Row>)>>,
     /// The rows written into an EXCLUDE's strand, by its table and order, each as the round leaves it.
     excluded: BTreeMap<(usize, usize), Vec<Row>>,
+    /// The keys a statement deferred a check of to the commit, by the side it was deferred on: the
+    /// child a row was written into, or the parent a key was taken from (true). Kept though the rows
+    /// it was deferred for are forgotten since, as 18.6 keeps a trigger event queued until it fires.
+    queued: BTreeSet<((usize, usize), bool)>,
 }
 
 impl Touched {
@@ -54,6 +58,11 @@ impl Touched {
                 .excluded
                 .into_iter()
                 .filter_map(|(o, v)| Some((order(o)?, v)))
+                .collect(),
+            queued: self
+                .queued
+                .into_iter()
+                .filter_map(|(k, parent)| Some((key(k)?, parent)))
                 .collect(),
         }
     }
@@ -114,12 +123,10 @@ fn forget(t: &mut Touched, at: (usize, usize), row: &Row) -> bool {
     }
 }
 
-/// A table's name as the question reads it, each part quoted.
+/// A table's name as the question reads it, by its schema whatever the search path, each part
+/// quoted.
 fn quoted(name: &str) -> String {
-    name.split('.')
-        .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(".")
+    crate::path::spelled(name)
 }
 
 /// A value written as a literal the question reads as a value of a column of type `ty`.
@@ -158,10 +165,6 @@ fn bare(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
-/// The schema a name no schema qualifies is looked for in: PostgreSQL's default search path holds
-/// one the file can hold, public, where the file's objects that name no schema lie.
-const SEARCH_PATH: &str = "public";
-
 /// The schema an object of the file lies in: the one its name gives, else public.
 fn schema_of(name: &str) -> &str {
     name.rsplit_once('.').map_or("public", |(s, _)| s)
@@ -197,11 +200,25 @@ pub(super) fn named<'c, 'n>(catalog: &'c Catalog, n: &'n str) -> Result<(&'n str
             )))
         }
     };
-    let s = match schema {
-        Some(s) if catalog.holds_schema(s) => s,
+    let schemas = match schema {
+        Some(s) if catalog.holds_schema(s) => vec![s.to_string()],
         Some(s) => return Err(Error::new(format!("schema \"{s}\" does not exist"))),
-        None => SEARCH_PATH,
+        None => crate::path::searched(|s| catalog.schema_stands(s)),
     };
+    // The first schema holding a constraint of the name, as AfterTriggerSetState stops at it.
+    let found = schemas
+        .iter()
+        .map(|s| named_in(catalog, s, bare))
+        .find(|f| !f.is_empty())
+        .unwrap_or_default();
+    if found.is_empty() {
+        return Err(Error::new(format!("constraint \"{bare}\" does not exist")));
+    }
+    Ok((bare, found))
+}
+
+/// Every constraint SET CONSTRAINTS may name of that name in the schema.
+fn named_in<'c>(catalog: &'c Catalog, s: &str, bare: &str) -> Vec<Named<'c>> {
     let mut found = Vec::new();
     for (ci, t) in catalog.tables.iter().enumerate() {
         if schema_of(&t.name) != s {
@@ -228,10 +245,7 @@ pub(super) fn named<'c, 'n>(catalog: &'c Catalog, n: &'n str) -> Result<(&'n str
             found.push(Named::Check);
         }
     }
-    if found.is_empty() {
-        return Err(Error::new(format!("constraint \"{bare}\" does not exist")));
-    }
-    Ok((bare, found))
+    found
 }
 
 impl Snail {
@@ -300,6 +314,19 @@ impl Snail {
         }
     }
 
+    /// Whether the table of that OID holds a foreign key's check a statement deferred to the commit,
+    /// queued still: a child a row was written into, a parent a key was taken from, as 18.6's
+    /// pending trigger events.
+    pub(super) fn pending_on(&self, oid: u32) -> bool {
+        use crate::oids::{full, Object};
+        let is = |name: &str| self.catalog.oids.of(&Object::Class(full(name))) == Some(oid);
+        let tables = &self.catalog.tables;
+        self.pending.queued.iter().any(|&((c, k), parent)| match parent {
+            true => is(&tables[c].foreign_keys[k].parent),
+            false => is(&tables[c].name),
+        })
+    }
+
     /// Whether the session's `session_replication_role` is replica, under which no foreign key
     /// checks or acts; origin and local fire them alike.
     fn replica_role(&self) -> bool {
@@ -328,6 +355,9 @@ impl Snail {
         let mut now = Touched::default();
         for (at, rows) in touched.written {
             let to = if self.deferred_now(at) {
+                if !rows.is_empty() {
+                    self.pending.queued.insert((at, false));
+                }
                 &mut self.pending
             } else {
                 &mut now
@@ -344,7 +374,10 @@ impl Snail {
                 };
                 let to = match action {
                     Action::Cascade | Action::SetNull(_) => continue,
-                    Action::NoAction if self.deferred_now(at) => &mut self.pending,
+                    Action::NoAction if self.deferred_now(at) => {
+                        self.pending.queued.insert((at, true));
+                        &mut self.pending
+                    }
                     _ => &mut now,
                 };
                 to.taken.entry(at).or_default().push((o, n));
@@ -370,6 +403,7 @@ impl Snail {
     /// checks: at the commit, or where SET CONSTRAINTS makes them immediate.
     fn keys_now(&mut self, keys: &[(usize, usize)]) -> Result<()> {
         let mut due = Touched::default();
+        self.pending.queued.retain(|(at, _)| !keys.contains(at));
         for at in keys {
             if let Some(w) = self.pending.written.remove(at) {
                 due.written.insert(*at, w);
@@ -382,7 +416,7 @@ impl Snail {
             return Ok(());
         }
         loop {
-            let generation = self.root.generation;
+            let turn = self.root.turn;
             if self.keys_checked(&due)? {
                 return Ok(());
             }
@@ -391,7 +425,7 @@ impl Snail {
                 return Err(super::beside::concurrent_update());
             }
             self.renew_in_transaction()?;
-            if self.root.generation == generation {
+            if self.root.turn == turn {
                 return Err(Error::new(
                     "a block a foreign key reads was written by another writer, and the newest \
                      root does not hold it",
@@ -799,7 +833,7 @@ impl Snail {
                 (oi, Some(blocks))
             }
             None => {
-                if self.reader.peek_root()?.generation != self.root.generation {
+                if self.reader.peek_root()?.turn != self.root.turn {
                     self.stale = true;
                     return Ok(None);
                 }
@@ -1148,7 +1182,7 @@ impl Snail {
                 self.lock_byte(b, Waiting::Wait)?;
                 self.locks.insert(b);
                 // Another writer of the strand committed while it waited: run again on the newest root.
-                if !self.held && self.root.generation != self.reader.peek_root()?.generation {
+                if !self.held && self.root.turn != self.reader.peek_root()?.turn {
                     self.stale = true;
                     return Ok(false);
                 }

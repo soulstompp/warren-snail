@@ -11,15 +11,16 @@ use warren_snail::catalog::Catalog;
 use warren_snail::read::{Round, Snails};
 use weather::*;
 
-/// The stations alone, and the readings alone, each as the weather's DDL declares it.
-const STATIONS: &str = "CREATE SCHEMA weather; 
-CREATE TABLE weather.stations (
+/// The stations alone, and the readings alone, each as the weather's DDL declares it: a snail is
+/// one schema, so the stations lie in `sites`.
+const STATIONS: &str = "CREATE SCHEMA sites; 
+CREATE TABLE sites.stations (
     network_id integer NOT NULL,
     station_no integer NOT NULL,
     name character varying(80) NOT NULL,
     PRIMARY KEY (network_id, station_no)
 );
-CREATE INDEX s_name ON weather.stations (name, network_id, station_no);
+CREATE INDEX s_name ON sites.stations (name, network_id, station_no);
 ";
 
 const READINGS: &str = "CREATE SCHEMA weather; 
@@ -59,7 +60,7 @@ fn split(name: &str, s: &Sample) -> Split {
         path
     };
     Split {
-        stations: one("stations", STATIONS, "weather.stations", stations(s)),
+        stations: one("stations", STATIONS, "sites.stations", stations(s)),
         readings: one("readings", READINGS, "weather.readings", readings(s)),
         both: snail(&format!("{name}-both"), s),
     }
@@ -92,10 +93,15 @@ fn each_exact(q: &str, round: &Round) {
     exact(q, round);
 }
 
+/// A question across the two as the snail holding both reads it: its stations in `weather`.
+fn in_one(q: &str) -> String {
+    q.replace("sites.stations", "weather.stations")
+}
+
 /// A station's readings, joined across the two.
 fn joined(network: i64, station: i64) -> String {
     format!(
-        "SELECT count(*) FROM weather.stations s JOIN weather.readings r \
+        "SELECT count(*) FROM sites.stations s JOIN weather.readings r \
          ON r.network_id = s.network_id AND r.station_no = s.station_no \
          WHERE s.network_id = {network} AND s.station_no = {station}"
     )
@@ -112,26 +118,26 @@ fn a_join_across_two_snails_answers_as_one_snail_holding_both_and_each_reads_its
     let questions = [
         joined(network, station),
         format!(
-            "SELECT s.name, count(*) FROM weather.stations s JOIN weather.readings r \
+            "SELECT s.name, count(*) FROM sites.stations s JOIN weather.readings r \
              ON r.network_id = s.network_id AND r.station_no = s.station_no \
              WHERE s.network_id = {network} GROUP BY s.name"
         ),
-        "SELECT r.reading_id, s.name FROM weather.readings r JOIN weather.stations s \
+        "SELECT r.reading_id, s.name FROM weather.readings r JOIN sites.stations s \
          ON s.network_id = r.network_id AND s.station_no = r.station_no \
          WHERE r.observed_at >= '2022-03-01 00:00:00+00' AND r.observed_at < '2022-03-02 00:00:00+00'"
             .to_string(),
         format!(
-            "SELECT r.feed, count(*) FROM weather.stations s JOIN weather.readings r \
+            "SELECT r.feed, count(*) FROM sites.stations s JOIN weather.readings r \
              ON r.network_id = s.network_id AND r.station_no = s.station_no \
              WHERE s.name = '{name}' GROUP BY r.feed ORDER BY r.feed"
         ),
-        "SELECT s.network_id, s.station_no, r.reading_id FROM weather.stations s \
+        "SELECT s.network_id, s.station_no, r.reading_id FROM sites.stations s \
          LEFT JOIN weather.readings r ON r.network_id = s.network_id AND r.station_no = s.station_no \
          AND r.feed = 'AWS Backup' WHERE s.network_id < 40"
             .to_string(),
     ];
     for q in &questions {
-        let (want, alone) = both.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let (want, alone) = both.ask(&in_one(q), None).unwrap_or_else(|e| panic!("{q}: {e}"));
         let (got, round) = across.ask(q).unwrap_or_else(|e| panic!("{q}: {e}"));
         assert_eq!(bag(&got), bag(&want), "{q}");
         assert!(want.num_rows() > 0, "{q}");
@@ -200,20 +206,20 @@ fn snails_read_together_answer_as_snails_opened_together_and_their_join_is_price
     let questions = [
         joined(network, station),
         format!(
-            "SELECT s.name, count(*) FROM weather.stations s JOIN weather.readings r \
+            "SELECT s.name, count(*) FROM sites.stations s JOIN weather.readings r \
              ON r.network_id = s.network_id AND r.station_no = s.station_no \
              WHERE s.network_id = {network} GROUP BY s.name"
         ),
         format!(
-            "SELECT r.feed, count(*) FROM weather.stations s JOIN weather.readings r \
+            "SELECT r.feed, count(*) FROM sites.stations s JOIN weather.readings r \
              ON r.network_id = s.network_id AND r.station_no = s.station_no \
              WHERE s.name = '{name}' GROUP BY r.feed"
         ),
-        "SELECT s.name, r.reading_id FROM weather.readings r JOIN weather.stations s \
+        "SELECT s.name, r.reading_id FROM weather.readings r JOIN sites.stations s \
          ON s.network_id = r.network_id AND s.station_no = r.station_no \
          WHERE r.observed_at >= '2022-03-01 00:00:00+00' AND r.observed_at < '2022-03-02 00:00:00+00'"
             .to_string(),
-        "SELECT s.network_id, s.station_no, r.reading_id FROM weather.stations s \
+        "SELECT s.network_id, s.station_no, r.reading_id FROM sites.stations s \
          LEFT JOIN weather.readings r ON r.network_id = s.network_id AND r.station_no = s.station_no \
          AND r.feed = 'AWS Backup' WHERE s.network_id < 40"
             .to_string(),
@@ -313,10 +319,12 @@ fn a_table_named_anywhere_in_a_question_is_read_from_the_snail_holding_it() {
         &[("b.u".into(), u())],
     )
     .unwrap();
+    // A snail is one schema: the one holding both holds `u` in `a`.
     write(
         &both,
-        &Catalog::parse(&format!("{t_ddl}\n{u_ddl}")).unwrap(),
-        &[("a.t".into(), t()), ("b.u".into(), u())],
+        &Catalog::parse(&format!("{t_ddl}\n{}", u_ddl.replace("CREATE SCHEMA b; ", "").replace("b.u", "a.u")))
+            .unwrap(),
+        &[("a.t".into(), t()), ("a.u".into(), u())],
     )
     .unwrap();
     let shown = |b: &arrow::array::RecordBatch| {
@@ -408,48 +416,40 @@ fn a_table_named_anywhere_in_a_question_is_read_from_the_snail_holding_it() {
                 "{q}: {round:?}"
             );
         }
-        let (one, _) = fresh(&both).ask(q, None).unwrap();
+        let (one, _) = fresh(&both).ask(&q.replace("b.u", "a.u"), None).unwrap();
         assert_eq!(shown(&one), want, "{q}: one snail holding both");
     }
 }
 
 #[test]
-fn two_snails_holding_one_name_are_refused_when_opened_together() {
+fn two_snails_of_one_schema_are_refused_when_opened_together() {
+    // A snail is one schema, so two holding one name, a table's, an index's or a function's, are
+    // two of one schema, refused by it.
     let s = sample(500);
     let split = split("across-names", &s);
-    let e = Snails::open(&[&split.both, &split.readings])
-        .err()
-        .expect("both hold the readings")
-        .to_string();
-    assert!(
-        e.starts_with("relation \"weather.r_month\" is held by")
-            || e.starts_with("relation \"weather.readings\" is held by"),
-        "{e}"
-    );
-    // An index's name is a relation's in its table's schema, as PostgreSQL holds it.
+    let refused = |paths: &[&Path], schema: &str| {
+        let e = Snails::open(paths).err().expect("one schema twice").to_string();
+        assert!(
+            e.starts_with(&format!("schema \"{schema}\" is ")) && e.contains("a snail is one schema"),
+            "{e}"
+        );
+    };
+    refused(&[&split.both, &split.readings], "weather");
     let other = tmp("across-names-other.snail");
-    let ddl = "CREATE SCHEMA weather; CREATE TABLE weather.other (a integer NOT NULL, PRIMARY KEY (a)); \
-               CREATE INDEX s_name ON weather.other (a);";
+    let ddl = "CREATE SCHEMA sites; CREATE TABLE sites.other (a integer NOT NULL, PRIMARY KEY (a)); \
+               CREATE INDEX s_name ON sites.other (a);";
     write(
         &other,
         &Catalog::parse(ddl).unwrap(),
         &[(
-            "weather.other".into(),
+            "sites.other".into(),
             Rows {
                 columns: vec![ints(&[1, 2])],
             },
         )],
     )
     .unwrap();
-    let e = Snails::open(&[&split.stations, &other])
-        .err()
-        .expect("both hold s_name")
-        .to_string();
-    assert!(
-        e.starts_with("relation \"weather.s_name\" is held by"),
-        "{e}"
-    );
-    // A function two snails declare alike is one; declared otherwise, refused.
+    refused(&[&split.stations, &other], "sites");
     let clock = tmp("across-names-clock.snail");
     let ddl = format!(
         "{} CREATE TABLE weather.more (a integer NOT NULL, PRIMARY KEY (a));",
@@ -466,29 +466,7 @@ fn two_snails_holding_one_name_are_refused_when_opened_together() {
         )],
     )
     .unwrap();
-    assert!(Snails::open(&[&split.readings, &clock]).is_ok());
-    let odd = tmp("across-names-odd.snail");
-    let ddl = "CREATE SCHEMA weather; CREATE FUNCTION weather.clock(timestamptz) RETURNS timestamp \
-               LANGUAGE sql IMMUTABLE AS $$ SELECT $1 AT TIME ZONE 'Europe/Lisbon' $$; \
-               CREATE TABLE weather.odd (a integer NOT NULL, PRIMARY KEY (a));";
-    if let Ok(catalog) = Catalog::parse(ddl) {
-        write(
-            &odd,
-            &catalog,
-            &[(
-                "weather.odd".into(),
-                Rows {
-                    columns: vec![ints(&[1])],
-                },
-            )],
-        )
-        .unwrap();
-        let e = Snails::open(&[&split.readings, &odd])
-            .err()
-            .expect("the clocks differ")
-            .to_string();
-        assert!(e.contains("is declared otherwise by"), "{e}");
-    }
+    refused(&[&split.readings, &clock], "weather");
 }
 
 #[cfg(feature = "standalone")]
@@ -502,7 +480,7 @@ mod written {
 
     fn station(network: i64, no: i64) -> String {
         format!(
-            "INSERT INTO weather.stations (network_id, station_no, name) VALUES ({network}, {no}, 'Sagres {no}')"
+            "INSERT INTO sites.stations (network_id, station_no, name) VALUES ({network}, {no}, 'Sagres {no}')"
         )
     }
 
@@ -518,7 +496,402 @@ mod written {
     }
 
     const ALL_READINGS: &str = "SELECT count(*) FROM weather.readings r";
-    const ALL_STATIONS: &str = "SELECT count(*) FROM weather.stations s";
+    const ALL_STATIONS: &str = "SELECT count(*) FROM sites.stations s";
+
+    /// A call of a name two snails' functions share finds its function by its arguments' types
+    /// among both, as one database holding both chooses: each answer PostgreSQL 18.6's over the
+    /// same objects in one database (2026-11-19).
+    #[test]
+    fn a_call_across_snails_finds_its_function_by_its_arguments_types_among_every_snails() {
+        let first = tmp("across-shared-a.snail");
+        let second = tmp("across-shared-b.snail");
+        write(
+            &first,
+            &Catalog::parse(
+                "CREATE SCHEMA s; CREATE TABLE s.ta (id integer PRIMARY KEY, n integer);
+                 CREATE FUNCTION s.g(t text) RETURNS text LANGUAGE sql IMMUTABLE RETURN 's:' || t;
+                 CREATE FUNCTION s.k(t text) RETURNS text LANGUAGE sql IMMUTABLE RETURN 'sk:' || t;",
+            )
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        write(
+            &second,
+            &Catalog::parse(
+                "CREATE TABLE tb (id integer PRIMARY KEY, n integer);
+                 CREATE FUNCTION g(i integer) RETURNS text LANGUAGE sql IMMUTABLE RETURN 'p:' || i;
+                 CREATE FUNCTION k(i integer) RETURNS text LANGUAGE sql IMMUTABLE RETURN 'pk:' || i;",
+            )
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        let mut w = Snails::open_writing(&[first.as_path(), second.as_path()]).unwrap();
+        for st in [
+            "INSERT INTO s.ta VALUES (1, 10)",
+            "INSERT INTO tb VALUES (1, 20)",
+            "SET search_path = s, public",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        let q = "SELECT g(1) || g('x') || g(a.n) || g(b.n::text) || k(2) || k('y') FROM s.ta a \
+                 JOIN tb b ON b.id = a.id";
+        let (b, _) = w.ask(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let shown = arrow::util::display::array_value_to_string(b.column(0), 0).unwrap();
+        assert_eq!(shown, "p:1s:xp:10s:20pk:2sk:y", "{q}");
+    }
+
+    /// A TRUNCATE of tables two snails hold empties each, in one transaction across them, and
+    /// restarts each one's identity: each answer PostgreSQL 18.6's over the same tables in one
+    /// database (2026-11-20).
+    #[test]
+    fn a_truncate_across_snails_empties_each_snails_tables() {
+        let first = tmp("across-truncate-a.snail");
+        let second = tmp("across-truncate-b.snail");
+        for (path, ddl) in [
+            (&first, "CREATE TABLE ta (id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, n integer)"),
+            // A snail is one schema: `tb` lies in `b`.
+            (&second, "CREATE SCHEMA b; CREATE TABLE b.tb (id integer PRIMARY KEY, n integer)"),
+        ] {
+            write(path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+        }
+        let mut w = Snails::open_writing(&[first.as_path(), second.as_path()]).unwrap();
+        for st in [
+            "INSERT INTO ta (n) VALUES (10), (11)",
+            "INSERT INTO b.tb VALUES (1, 20)",
+            "TRUNCATE ta, b.tb RESTART IDENTITY",
+            "INSERT INTO ta (n) VALUES (12)",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        let q = "SELECT (SELECT max(id) FROM ta)::text || '|' || (SELECT count(*) FROM b.tb)::text";
+        let (b, _) = w.ask(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let shown = arrow::util::display::array_value_to_string(b.column(0), 0).unwrap();
+        assert_eq!(shown, "1|0", "{q}");
+    }
+
+    /// The snails of schemas `x` and `s` of the tests of one snail's objects naming another's: `x.t`
+    /// holding two rows, `x.dbl`, and `s.a` holding three; written at 18, opened together to write.
+    fn schemas_x_and_s(name: &str) -> (Vec<PathBuf>, Snails) {
+        let paths = weather::released_apart(
+            name,
+            &[
+                "CREATE SCHEMA x; CREATE TABLE x.t (id int PRIMARY KEY, n int);
+                 CREATE FUNCTION x.dbl(i int) RETURNS int LANGUAGE sql IMMUTABLE RETURN i * 2;",
+                "CREATE SCHEMA s; CREATE TABLE s.a (id int PRIMARY KEY, t_id int);",
+            ],
+            18,
+        );
+        let mut w = Snails::open_writing(&[paths[0].as_path(), paths[1].as_path()]).unwrap();
+        for st in [
+            "INSERT INTO x.t VALUES (1, 10), (2, 20)",
+            "INSERT INTO s.a VALUES (1, 1), (2, 2), (3, 2)",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        (paths, w)
+    }
+
+    /// An answer's rows, each value as PostgreSQL's output function writes it, NULL empty, `|`
+    /// between them.
+    fn asked_rows(w: &mut impl weather::Session, q: &str) -> Vec<String> {
+        let (b, _) = w.asked(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        w.text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect()
+    }
+
+    /// A foreign key on another snail's table, made in a round holding both, is answered by the
+    /// catalog across them as one database holding both schemas answers it: its row, its
+    /// dependencies, its triggers and information_schema's views; its parent's TRUNCATE refused,
+    /// or taking it with CASCADE; a DROP it depends on refused, and by name with CASCADE; on its
+    /// own snail alone, its row refused by name. Each answer PostgreSQL 18.6's over the same
+    /// schemas (2026-11-21).
+    #[test]
+    fn a_foreign_key_across_snails_is_answered_by_the_catalog_across_them() {
+        let (paths, mut w) = schemas_x_and_s("across-crossing-key");
+        for st in [
+            "CREATE TABLE s.c (id int PRIMARY KEY, p int REFERENCES x.t (id))",
+            "INSERT INTO s.c VALUES (1, 1)",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        let key = "(SELECT oid FROM pg_constraint WHERE conname = 'c_p_fkey')";
+        for (q, want) in [
+            (
+                "SELECT conname::text, contype::text, conrelid::regclass::text, \
+                 confrelid::regclass::text, conkey::text, confkey::text, conindid::regclass::text, \
+                 confupdtype::text, confdeltype::text, confmatchtype::text, condeferrable::text, \
+                 convalidated::text, connamespace::regnamespace::text FROM pg_constraint \
+                 WHERE contype = 'f' AND conrelid = 's.c'::regclass"
+                    .to_string(),
+                vec!["c_p_fkey|f|s.c|x.t|{2}|{1}|x.t_pkey|a|a|s|false|true|s"],
+            ),
+            (
+                format!("SELECT pg_get_constraintdef({key}), pg_get_constraintdef({key}, true)"),
+                vec!["FOREIGN KEY (p) REFERENCES x.t(id)|FOREIGN KEY (p) REFERENCES x.t(id)"],
+            ),
+            (
+                format!(
+                    "SELECT classid::regclass::text, refclassid::regclass::text, \
+                     refobjid::regclass::text, refobjsubid::text, deptype::text FROM pg_depend \
+                     WHERE objid = {key} ORDER BY 1, 2, 3, 4"
+                ),
+                vec![
+                    "pg_constraint|pg_class|s.c|2|a",
+                    "pg_constraint|pg_class|x.t|1|n",
+                    "pg_constraint|pg_class|x.t_pkey|0|n",
+                ],
+            ),
+            (
+                format!(
+                    "SELECT tgrelid::regclass::text, tgconstrrelid::regclass::text, \
+                     tgfoid::regproc::text, tgtype::text FROM pg_trigger WHERE tgconstraint = {key} \
+                     ORDER BY oid"
+                ),
+                vec![
+                    "x.t|s.c|\"RI_FKey_noaction_del\"|9",
+                    "x.t|s.c|\"RI_FKey_noaction_upd\"|17",
+                    "s.c|x.t|\"RI_FKey_check_ins\"|5",
+                    "s.c|x.t|\"RI_FKey_check_upd\"|17",
+                ],
+            ),
+            (
+                "SELECT relname::text, relhastriggers::text FROM pg_class \
+                 WHERE oid IN ('x.t'::regclass, 's.c'::regclass) ORDER BY 1"
+                    .to_string(),
+                vec!["c|true", "t|true"],
+            ),
+            (
+                "SELECT constraint_schema::text, constraint_name::text, \
+                 unique_constraint_schema::text, unique_constraint_name::text, match_option::text, \
+                 update_rule::text, delete_rule::text FROM information_schema.referential_constraints"
+                    .to_string(),
+                vec!["s|c_p_fkey|x|t_pkey|NONE|NO ACTION|NO ACTION"],
+            ),
+            (
+                "SELECT constraint_name::text, table_name::text, column_name::text, \
+                 position_in_unique_constraint::text FROM information_schema.key_column_usage \
+                 WHERE table_schema IN ('s', 'x') ORDER BY 1"
+                    .to_string(),
+                vec!["a_pkey|a|id|", "c_p_fkey|c|p|1", "c_pkey|c|id|", "t_pkey|t|id|"],
+            ),
+            (
+                "SELECT table_schema::text, table_name::text, constraint_name::text \
+                 FROM information_schema.constraint_table_usage \
+                 WHERE constraint_schema IN ('s', 'x') ORDER BY 3"
+                    .to_string(),
+                vec!["s|a|a_pkey", "x|t|c_p_fkey", "s|c|c_pkey", "x|t|t_pkey"],
+            ),
+        ] {
+            assert_eq!(asked_rows(&mut w, &q), want, "{q}");
+        }
+        w.execute("SET search_path = s, x").unwrap();
+        assert_eq!(
+            asked_rows(&mut w, &format!("SELECT pg_get_constraintdef({key})")),
+            ["FOREIGN KEY (p) REFERENCES t(id)"]
+        );
+        w.execute("RESET search_path").unwrap();
+        // Checked across them, in 18.6's words.
+        let refused = |w: &mut Snails, st: &str| w.execute(st).err().unwrap_or_else(|| panic!("{st}")).to_string();
+        assert_eq!(
+            refused(&mut w, "INSERT INTO s.c VALUES (2, 9)"),
+            "insert or update on table \"c\" violates foreign key constraint \"c_p_fkey\": Key \
+             (p)=(9) is not present in table \"t\"."
+        );
+        // TRUNCATE of the parent alone refused; with CASCADE, or beside its child, both emptied.
+        assert_eq!(
+            refused(&mut w, "TRUNCATE x.t"),
+            "cannot truncate a table referenced in a foreign key constraint\nDETAIL:  Table \"c\" \
+             references \"t\".\nHINT:  Truncate table \"c\" at the same time, or use TRUNCATE ... \
+             CASCADE."
+        );
+        assert_eq!(
+            w.execute("TRUNCATE x.t CASCADE").unwrap().notices,
+            ["NOTICE:  truncate cascades to table \"c\""]
+        );
+        assert_eq!(
+            asked_rows(&mut w, "SELECT (SELECT count(*) FROM x.t) AS t, (SELECT count(*) FROM s.c) AS c"),
+            ["0|0"]
+        );
+        for st in [
+            "INSERT INTO x.t VALUES (1, 10), (2, 20)",
+            "INSERT INTO s.c VALUES (1, 1)",
+            "TRUNCATE s.c, x.t",
+            "INSERT INTO x.t VALUES (1, 10), (2, 20)",
+            "INSERT INTO s.c VALUES (1, 1)",
+            "TRUNCATE s.c",
+            "INSERT INTO s.c VALUES (1, 1)",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        // A DROP the key depends on refused as 18.6 refuses it; with CASCADE, by name.
+        let hint = "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.";
+        assert_eq!(
+            refused(&mut w, "DROP TABLE x.t"),
+            format!(
+                "cannot drop table x.t because other objects depend on it: constraint c_p_fkey on \
+                 table s.c depends on table x.t{hint}"
+            )
+        );
+        assert_eq!(
+            refused(&mut w, "ALTER TABLE x.t DROP COLUMN id"),
+            format!(
+                "cannot drop column id of table x.t because other objects depend on it: constraint \
+                 c_p_fkey on table s.c depends on column id of table x.t{hint}"
+            )
+        );
+        assert!(refused(&mut w, "DROP TABLE x.t CASCADE")
+            .starts_with("DROP … CASCADE is refused: it would drop constraint c_p_fkey on table s.c"));
+        assert_eq!(asked_rows(&mut w, "SELECT count(*) FROM x.t"), ["2"]);
+        // A DROP on the snail of the later range takes what it names, by its file's OIDs.
+        w.execute("CREATE TABLE x.spare (id int PRIMARY KEY)").unwrap();
+        w.execute("DROP TABLE x.spare").unwrap();
+        assert_eq!(
+            asked_rows(&mut w, "SELECT count(*) FROM pg_class WHERE relname LIKE 'spare%'"),
+            ["0"]
+        );
+        drop(w);
+        // The key's snail alone: its row refused by name, a write to its table refused by name.
+        let mut alone = Snail::open_writing(&paths[1]).unwrap();
+        let e = alone
+            .ask("SELECT conname FROM pg_constraint WHERE conrelid = 's.c'::regclass", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("the foreign key c_p_fkey on table s.c is not read: it references x.t"),
+            "{e}"
+        );
+        assert_eq!(asked_rows(&mut alone, "SELECT id, p FROM s.c"), ["1|1"]);
+        let e = alone.execute("INSERT INTO s.c VALUES (3, 2)").unwrap_err().to_string();
+        assert!(e.starts_with("a write to s.c is refused: its foreign key c_p_fkey"), "{e}");
+    }
+
+    /// A search path set in a session across snails holds on every snail: a question one snail
+    /// reads, a write and a CREATE find each name along it, as kept and put back as PostgreSQL's.
+    /// Each answer PostgreSQL 18.6's over the same schemas (2026-11-21).
+    #[test]
+    fn a_search_path_set_holds_on_every_snail_of_the_session() {
+        let (_, mut w) = schemas_x_and_s("across-path");
+        for (st, want) in [
+            ("SET search_path = x, s", vec![]),
+            ("SHOW search_path", vec!["x, s"]),
+            ("SELECT count(*) FROM t", vec!["2"]),
+            ("SELECT count(*) FROM a", vec!["3"]),
+            ("SELECT a.id, t.n FROM a JOIN t ON t.id = a.t_id ORDER BY a.id", vec!["1|10", "2|20", "3|20"]),
+            ("CREATE TABLE made (id int)", vec![]),
+            ("SELECT relnamespace::regnamespace::text FROM pg_class WHERE relname = 'made'", vec!["x"]),
+            ("INSERT INTO t VALUES (3, 30)", vec![]),
+            ("UPDATE a SET t_id = 3 WHERE id = 3", vec![]),
+            ("SELECT a.id, t.n FROM a JOIN t ON t.id = a.t_id ORDER BY a.id", vec!["1|10", "2|20", "3|30"]),
+            ("SET search_path = nosuch, s, x", vec![]),
+            ("SELECT count(*) FROM t", vec!["3"]),
+            ("CREATE TABLE made2 (id int)", vec![]),
+            ("SELECT relnamespace::regnamespace::text FROM pg_class WHERE relname = 'made2'", vec!["s"]),
+            ("SELECT current_schemas(false)::text", vec!["{s,x}"]),
+            ("RESET search_path", vec![]),
+            ("BEGIN", vec![]),
+            ("SET LOCAL search_path = x", vec![]),
+            ("SELECT count(*) FROM t", vec!["3"]),
+            ("ROLLBACK", vec![]),
+            ("SHOW search_path", vec!["\"$user\", public"]),
+            ("SELECT set_config('search_path', 's', false)", vec!["s"]),
+            ("SELECT count(*) FROM a", vec!["3"]),
+            ("SHOW search_path", vec!["s"]),
+        ] {
+            let done = w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+            let got: Vec<String> = match done.answer {
+                Some(b) => w
+                    .text_of(&b)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+                    .collect(),
+                None => Vec::new(),
+            };
+            assert_eq!(got, want, "{st}");
+        }
+        w.execute("SET search_path = nosuch").unwrap();
+        for (st, words) in [
+            ("CREATE TABLE made3 (id int)", "no schema has been selected to create in"),
+            ("SELECT count(*) FROM t", "relation \"t\" does not exist"),
+        ] {
+            assert_eq!(w.execute(st).unwrap_err().to_string(), words, "{st}");
+        }
+    }
+
+    /// A view and a function's body reading another snail's relations or calling its function,
+    /// made in a round holding both, are answered across them; a body reading them refused by name
+    /// where its snail is read alone; a DROP of what they depend on refused as 18.6 refuses it,
+    /// and by name with CASCADE. Each answer PostgreSQL 18.6's over the same schemas (2026-11-21).
+    #[test]
+    fn a_view_or_a_body_naming_another_snails_objects_is_answered_across_and_holds_off_its_drop() {
+        let (paths, mut w) = schemas_x_and_s("across-bodies");
+        for st in [
+            "CREATE VIEW s.v AS SELECT a.id, t.n, x.dbl(t.n) AS d FROM s.a a JOIN x.t t ON t.id = a.t_id",
+            "CREATE FUNCTION s.cq() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM x.t'",
+            "CREATE FUNCTION s.cr() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM x.t)",
+            "CREATE FUNCTION s.cb() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT sum(n) FROM x.t; END",
+            "CREATE FUNCTION s.cd(i int) RETURNS int LANGUAGE sql RETURN x.dbl(i) + 1",
+            "CREATE TABLE s.c (id int PRIMARY KEY, p int REFERENCES x.t (id))",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        for (q, want) in [
+            ("SELECT s.cq(), s.cr(), s.cb(), s.cd(5)", vec!["2|2|30|11"]),
+            ("SELECT a.id, s.cr() FROM s.a a ORDER BY a.id", vec!["1|2", "2|2", "3|2"]),
+            ("SELECT * FROM s.v ORDER BY id", vec!["1|10|20", "2|20|40", "3|20|40"]),
+        ] {
+            assert_eq!(asked_rows(&mut w, q), want, "{q}");
+        }
+        let hint = "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.";
+        for (st, why) in [
+            (
+                "DROP TABLE x.t",
+                format!(
+                    "cannot drop table x.t because other objects depend on it: view s.v depends on \
+                     table x.t\nfunction s.cr() depends on table x.t\nfunction s.cb() depends on \
+                     table x.t\nconstraint c_p_fkey on table s.c depends on table x.t{hint}"
+                ),
+            ),
+            (
+                "DROP FUNCTION x.dbl(int)",
+                format!(
+                    "cannot drop function x.dbl(integer) because other objects depend on it: view \
+                     s.v depends on function x.dbl(integer)\nfunction s.cd(integer) depends on \
+                     function x.dbl(integer){hint}"
+                ),
+            ),
+        ] {
+            assert_eq!(w.execute(st).unwrap_err().to_string(), why, "{st}");
+        }
+        let e = w.execute("DROP FUNCTION x.dbl(int) CASCADE").unwrap_err().to_string();
+        assert!(e.starts_with("DROP … CASCADE is refused: it would drop"), "{e}");
+        assert_eq!(asked_rows(&mut w, "SELECT s.cd(1)"), ["3"]);
+        drop(w);
+        // The snail of `s` alone: the view, and the bodies reading `x`'s, refused by name.
+        let mut alone = Snail::open(&paths[1]).unwrap();
+        for (q, object) in [
+            ("SELECT * FROM s.v", "s.v"),
+            ("SELECT s.cr()", "s.cr"),
+            ("SELECT s.cb()", "s.cb"),
+            ("SELECT s.cd(1)", "s.cd"),
+        ] {
+            let e = alone.ask(q, None).unwrap_err().to_string();
+            assert!(
+                e.starts_with(&format!("{object}: it names what another snail holds")),
+                "{q}: {e}"
+            );
+        }
+        // A quoted body is read under its caller's path where it is called, as 18.6 reads it.
+        assert_eq!(
+            alone.ask("SELECT s.cq()", None).unwrap_err().to_string(),
+            "relation \"x.t\" does not exist"
+        );
+    }
 
     /// A transaction across the snails reads one clock, its start: a literal's `now` written into
     /// the second snail is now() as a round across them reads it, and each statement's own clock
@@ -547,7 +920,7 @@ mod written {
         assert_eq!(
             count_of(
                 &mut w,
-                "SELECT count(*) FROM weather.stations s WHERE now() < statement_timestamp()"
+                "SELECT count(*) FROM sites.stations s WHERE now() < statement_timestamp()"
             ),
             count_of(&mut w, ALL_STATIONS)
         );
@@ -569,7 +942,7 @@ mod written {
         Snail::open_writing(&split.stations)
             .unwrap()
             .execute(&format!(
-                "DELETE FROM weather.stations WHERE network_id = {network} AND station_no = {station}"
+                "DELETE FROM sites.stations WHERE network_id = {network} AND station_no = {station}"
             ))
             .unwrap();
         Snail::open_writing(&split.readings)
@@ -629,7 +1002,7 @@ mod written {
             Snail::open_writing(&a)
                 .unwrap()
                 .execute(&format!(
-                    "DELETE FROM weather.stations WHERE network_id = {network} AND station_no = {station}"
+                    "DELETE FROM sites.stations WHERE network_id = {network} AND station_no = {station}"
                 ))
                 .unwrap();
             Snail::open_writing(&b)
@@ -674,7 +1047,7 @@ mod written {
             decided[0]
                 .roots
                 .iter()
-                .map(|r| (r.holds.as_str(), r.generation))
+                .map(|r| (r.holds.as_str(), r.turn))
                 .collect::<Vec<_>>(),
             [("weather.readings", g0[1] + 1)]
         );
@@ -742,7 +1115,7 @@ mod written {
             .execute(
                 "INSERT INTO weather.readings (reading_id, network_id, station_no, feed, observed_at, checked_at) \
                  SELECT 9000007, s.network_id, s.station_no, 'AWS Main', '2022-06-15 10:00:00+00', NULL \
-                 FROM weather.stations s WHERE s.network_id = 9500 AND s.station_no = 6",
+                 FROM sites.stations s WHERE s.network_id = 9500 AND s.station_no = 6",
             )
             .unwrap_err()
             .to_string();
@@ -784,7 +1157,7 @@ mod written {
         assert_eq!(
             decided
                 .iter()
-                .flat_map(|d| d.roots.iter().map(|r| r.generation))
+                .flat_map(|d| d.roots.iter().map(|r| r.turn))
                 .collect::<Vec<_>>(),
             [readings_at + 1]
         );
@@ -919,7 +1292,7 @@ mod written {
         let b = in_order(&s)[4_000].2;
         let set_station = |name: &str| {
             format!(
-                "UPDATE weather.stations SET name = '{name}' WHERE network_id = {network} AND station_no = {station}"
+                "UPDATE sites.stations SET name = '{name}' WHERE network_id = {network} AND station_no = {station}"
             )
         };
         let set_reading = |feed: &str| {
@@ -977,7 +1350,7 @@ mod written {
             .unwrap()
             .ask(
                 &format!(
-                    "SELECT s.name FROM weather.stations s WHERE s.network_id = {network} AND s.station_no = {station}"
+                    "SELECT s.name FROM sites.stations s WHERE s.network_id = {network} AND s.station_no = {station}"
                 ),
                 None,
             )
@@ -1044,19 +1417,19 @@ mod written {
         w.execute("ROLLBACK").unwrap();
     }
 
-    /// A snail holding `ring.t<i>`, keys enough for its order to be cut into several blocks; and the
-    /// first key of its first block and of its last.
+    /// A snail holding `ring<i>.t<i>`, a snail being one schema, keys enough for its order to be cut
+    /// into several blocks; and the first key of its first block and of its last.
     fn ring_table(name: &str, i: usize) -> (PathBuf, i64, i64) {
         let path = tmp(&format!("{name}-{i}.snail"));
         let ddl = format!(
-            "CREATE SCHEMA ring; CREATE TABLE ring.t{i} (k integer NOT NULL, v integer NOT NULL, PRIMARY KEY (k));"
+            "CREATE SCHEMA ring{i}; CREATE TABLE ring{i}.t{i} (k integer NOT NULL, v integer NOT NULL, PRIMARY KEY (k));"
         );
         let keys: Vec<i64> = (0..4096).collect();
         write(
             &path,
             &Catalog::parse(&ddl).unwrap(),
             &[(
-                format!("ring.t{i}"),
+                format!("ring{i}.t{i}"),
                 Rows {
                     columns: vec![ints(&keys), ints(&[0; 4096])],
                 },
@@ -1072,7 +1445,7 @@ mod written {
 
     /// The value of a ring table's row.
     fn ring_value(path: &Path, i: usize, k: i64) -> i64 {
-        let q = format!("SELECT r.v FROM ring.t{i} r WHERE r.k = {k}");
+        let q = format!("SELECT r.v FROM ring{i}.t{i} r WHERE r.k = {k}");
         one(&Snail::open(path).unwrap().ask(&q, None).unwrap().0)
     }
 
@@ -1176,7 +1549,7 @@ mod written {
         let writers = (1..=n)
             .map(|i| {
                 let j = i % n + 1;
-                let set = |t: usize| format!("UPDATE ring.t{t} SET v = {i} WHERE k = {k}");
+                let set = |t: usize| format!("UPDATE ring{t}.t{t} SET v = {i} WHERE k = {k}");
                 (
                     vec![tables[i - 1].0.clone(), tables[j - 1].0.clone()],
                     set(i),
@@ -1218,7 +1591,7 @@ mod written {
     {
         let (a, a0, a1) = ring_table("ring-alone", 1);
         let (b, b0, b1) = ring_table("ring-alone", 2);
-        let set = |t: usize, k: i64, v: i64| format!("UPDATE ring.t{t} SET v = {v} WHERE k = {k}");
+        let set = |t: usize, k: i64, v: i64| format!("UPDATE ring{t}.t{t} SET v = {v} WHERE k = {k}");
         let ended = in_a_ring(vec![
             (
                 vec![a.clone(), b.clone()],

@@ -313,6 +313,14 @@ thread_local! {
     /// The domain each column of each step the round has made is of, by the step's name.
     static STEPS: RefCell<std::collections::HashMap<String, Vec<Option<String>>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// The enums of the snail the round under way reads, each by its key with its labels as they
+    /// now stand.
+    static ENUMS: RefCell<Rc<Vec<(String, Vec<String>)>>> = RefCell::new(Rc::new(Vec::new()));
+}
+
+/// The labels an enum of the snail the round under way reads now holds, by its key.
+pub(crate) fn enum_labels(key: &str) -> Option<Vec<String>> {
+    ENUMS.with(|e| e.borrow().iter().find(|(k, _)| k == key).map(|(_, l)| l.clone()))
 }
 
 /// Records the domain each column of a step is of, for the steps that read it.
@@ -363,13 +371,14 @@ impl Drop for Holding {
     }
 }
 
-/// The row types a pipeline reads its tables' names as, and the domains it casts to, held while it
-/// runs.
+/// The row types a pipeline reads its tables' names as, and the domains and enums it casts to,
+/// held while it runs.
 pub(crate) struct Rows(
     Tables,
     u8,
     Rc<Vec<crate::catalog::Domain>>,
     std::collections::HashMap<String, Vec<Option<String>>>,
+    Rc<Vec<(String, Vec<String>)>>,
 );
 
 /// Holds the row types of a catalog's tables.
@@ -391,11 +400,20 @@ pub(crate) fn rows_of(catalog: &crate::catalog::Catalog) -> Rows {
             (t.name.clone(), fields)
         })
         .collect();
+    let enums = catalog
+        .types
+        .iter()
+        .filter_map(|t| match &t.kind {
+            crate::catalog::TypeKind::Enum { labels } => Some((t.name.clone(), labels.clone())),
+            _ => None,
+        })
+        .collect();
     Rows(
         ROWS.with(|r| r.replace(Rc::new(rows))),
         RELEASE.with(|r| r.replace(catalog.release)),
         DOMAINS.with(|d| d.replace(Rc::new(catalog.domains.clone()))),
         STEPS.with(|s| std::mem::take(&mut *s.borrow_mut())),
+        ENUMS.with(|e| e.replace(Rc::new(enums))),
     )
 }
 
@@ -408,6 +426,8 @@ impl Drop for Rows {
         DOMAINS.with(|d| *d.borrow_mut() = domains);
         let steps = std::mem::take(&mut self.3);
         STEPS.with(|s| *s.borrow_mut() = steps);
+        let enums = std::mem::take(&mut self.4);
+        ENUMS.with(|e| *e.borrow_mut() = enums);
     }
 }
 

@@ -113,9 +113,10 @@ pub(super) struct Tab {
     names: Names,
     /// Where each sequence this run moved stands after its last call, as PostgreSQL's session
     /// moves it, with the values its session then holds of it: a value the session held moves
-    /// nothing, any other begins a run the sequence stands at the end of (`run_from`), and a set
-    /// stands where it set it.
-    moved: HashMap<String, (i64, bool)>,
+    /// nothing, any other begins a run the sequence stands at the end of (`run_from`), its
+    /// `log_cnt` moved as the fetch moves it (`logged`), and a set stands where it set it, its
+    /// `log_cnt` 0.
+    moved: HashMap<String, (i64, bool, i64)>,
     cached: HashMap<String, VecDeque<i64>>,
     /// Whether nothing may be written: a READ ONLY transaction, or a snail opened to read.
     read_only: bool,
@@ -223,10 +224,16 @@ impl Tab {
                 if cached.front() == Some(&v) {
                     cached.pop_front();
                 } else {
-                    let run = run_from(self.names.sequence(s), v);
+                    let seq = self.names.sequence(s);
+                    let (_, called, log) = match self.moved.get(s) {
+                        Some(m) => *m,
+                        None => stood(seq),
+                    };
+                    let log = logged(seq, called, log, v);
+                    let run = run_from(seq, v);
                     let last = *run.last().expect("a run holds the value it begins with");
                     *cached = run.into_iter().skip(1).collect();
-                    self.moved.insert(s.clone(), (last, true));
+                    self.moved.insert(s.clone(), (last, true, log));
                 }
             }
             Op::Set(s, _, called) => {
@@ -235,7 +242,7 @@ impl Tab {
                     self.drawn.current.insert(s.clone(), (o, v));
                 }
                 self.cached.remove(s);
-                self.moved.insert(s.clone(), (v, *called));
+                self.moved.insert(s.clone(), (v, *called, 0));
             }
         }
     }
@@ -286,7 +293,8 @@ impl Names {
     fn named(&self, v: &Value) -> Result<Option<String>> {
         let oid = match v {
             Value::Null => return Ok(None),
-            Value::Text(s) | Value::Str(_, s) => self.by_text(s)?,
+            Value::Text(s) => self.by_text(s)?,
+            Value::Str(_, s) => self.by_text(s)?,
             v @ Value::Scalar(ColumnType::Oid | ColumnType::Reg(..), _) => {
                 crate::deparse::oid_of(v).unwrap_or(0)
             }
@@ -401,6 +409,39 @@ pub(super) fn run_from(s: &Sequence, v: i64) -> Vec<i64> {
     run
 }
 
+/// The values past those it takes that PostgreSQL's nextval logs a sequence's row ahead by.
+const SEQ_LOG_VALS: i64 = 32;
+
+/// Where a sequence's `log_cnt` stands after a fetch whose first value is `first`, from where it
+/// stood (whether it had handed that out, and its `log_cnt`), as sequence.c's nextval_internal
+/// moves it on a server that never checkpoints: where it had not, or fewer than CACHE values were
+/// left logged, the fetch logs SEQ_LOG_VALS values more than CACHE, none past the sequence's end,
+/// and those past CACHE are left; else CACHE of those left are taken.
+pub(super) fn logged(s: &Sequence, called: bool, log: i64, first: i64) -> i64 {
+    let cache = i128::from(s.cache.max(1));
+    if called && i128::from(log) >= cache {
+        return (i128::from(log) - cache) as i64;
+    }
+    // The values the sequence holds after `first`, before its end.
+    let after = match s.increment > 0 {
+        true => (i128::from(s.max) - i128::from(first)) / i128::from(s.increment),
+        false => (i128::from(first) - i128::from(s.min)) / -i128::from(s.increment),
+    };
+    let fetched = (1 + after).min(cache + i128::from(SEQ_LOG_VALS));
+    (fetched - cache).max(0) as i64
+}
+
+/// Where a sequence stood when the statement under way began, its `log_cnt` among it: as the
+/// file holds it where the statement may read it as a relation, else where its DDL leaves it.
+fn stood(s: &Sequence) -> (i64, bool, i64) {
+    STANDING.with(|st| {
+        st.borrow()
+            .as_ref()
+            .and_then(|st| st.stands.get(&s.name).copied())
+            .unwrap_or((s.last_value, s.is_called, 0))
+    })
+}
+
 /// setval's refusal of a value past a sequence's bounds, in PostgreSQL's words.
 pub(super) fn out_of_bounds(s: &Sequence, v: i64) -> Option<String> {
     (v < s.min || v > s.max).then(|| {
@@ -443,22 +484,33 @@ impl Drop for Probing {
     }
 }
 
-/// Where the file's sequences stand, each by its name: its last value and whether it was handed
-/// out.
+/// Where the file's sequences stand, each by its name: its last value, whether it was handed out,
+/// and its `log_cnt`.
 struct Standing {
     names: Names,
-    stands: HashMap<String, (i64, bool)>,
+    stands: HashMap<String, (i64, bool, i64)>,
 }
 
 /// Where the file's sequences stand held for pg_sequence_last_value until dropped.
 pub(super) struct Standings(Option<Option<Standing>>);
 
-/// Whether a statement may call pg_sequence_last_value: its text names it or pg_sequences, or a
-/// view or function of the file whose text does.
+/// Whether a statement may call pg_sequence_last_value or read a sequence as a relation: its text
+/// names the function, pg_sequences or one of the file's sequences, or a view or function of the
+/// file whose text does.
 pub(super) fn reads_standing(catalog: &Catalog, sql: &str) -> bool {
+    let sequences: Vec<String> = catalog
+        .sequences
+        .iter()
+        .map(|s| s.name.rsplit('.').next().unwrap_or(&s.name).to_lowercase())
+        .collect();
     let names = |t: &str| {
-        let lower = t.to_ascii_lowercase();
-        lower.contains("pg_sequence_last_value") || lower.contains("pg_sequences")
+        let lower = t.to_lowercase();
+        lower.contains("pg_sequence_last_value")
+            || lower.contains("pg_sequences")
+            || !sequences.is_empty()
+                && lower
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .any(|w| sequences.iter().any(|s| s == w))
     };
     names(sql)
         || catalog.views.iter().any(|v| names(&v.query))
@@ -471,7 +523,7 @@ pub(super) fn reads_standing(catalog: &Catalog, sql: &str) -> bool {
 pub(super) fn standing(
     catalog: &Catalog,
     sql: &str,
-    stands: impl FnOnce() -> Result<HashMap<String, (i64, bool)>>,
+    stands: impl FnOnce() -> Result<HashMap<String, (i64, bool, i64)>>,
 ) -> Result<Standings> {
     if !reads_standing(catalog, sql) {
         return Ok(Standings(None));
@@ -501,7 +553,7 @@ fn last_value(arg: &Value) -> Result<Value> {
             return Ok(None);
         };
         let s = tab.names.named(arg)?.expect("an argument not NULL");
-        Ok(tab.moved.get(&s).copied())
+        Ok(tab.moved.get(&s).map(|m| (m.0, m.1)))
     })?;
     let (v, called) = match moved {
         Some(m) => m,
@@ -518,14 +570,59 @@ fn last_value(arg: &Value) -> Result<Value> {
             Ok(st
                 .stands
                 .get(&s)
-                .copied()
-                .unwrap_or((seq.last_value, seq.is_called)))
+                .map_or((seq.last_value, seq.is_called), |x| (x.0, x.1)))
         })?,
     };
     Ok(match called {
         true => Value::Int(v),
         false => Value::Null,
     })
+}
+
+/// A sequence of the file read as a relation, by the name a FROM reads it by: its one row as
+/// PostgreSQL's sequence holds it, where it stands for the statement (as pg_sequence_last_value
+/// reads it, a CACHE's reserved values' end among them), its `log_cnt` as the file keeps it. None
+/// where the name is no sequence's.
+pub(super) fn relation(
+    catalog: &Catalog,
+    name: &str,
+) -> Result<Option<crate::pgcatalog::Relation>> {
+    let Some(seq) = catalog.sequence_named(name) else {
+        return Ok(None);
+    };
+    let moved = TAB.with(|t| {
+        t.borrow()
+            .as_ref()
+            .and_then(|tab| tab.moved.get(&seq.name).copied())
+    });
+    let (v, called, log) = match moved {
+        Some(m) => m,
+        None => STANDING.with(|st| -> Result<(i64, bool, i64)> {
+            let st = st.borrow();
+            let st = st.as_ref().ok_or_else(|| {
+                Error::new(format!(
+                    "{name} read as a relation reads where the file's sequences stand, which only \
+                     a statement run on one snail holds"
+                ))
+            })?;
+            Ok(st
+                .stands
+                .get(&seq.name)
+                .copied()
+                .unwrap_or((seq.last_value, seq.is_called, 0)))
+        })?,
+    };
+    Ok(Some(crate::pgcatalog::Relation {
+        names: vec!["last_value".into(), "log_cnt".into(), "is_called".into()],
+        types: vec![ColumnType::Int8, ColumnType::Int8, ColumnType::Boolean],
+        refused: vec![None, None, None],
+        unread: Vec::new(),
+        rows: vec![vec![
+            Some(v.to_string()),
+            Some(log.to_string()),
+            Some(if called { "t" } else { "f" }.to_string()),
+        ]],
+    }))
 }
 
 /// A statement's tab lent until it ends or is dropped.
@@ -558,6 +655,11 @@ pub(super) fn names(sql: &str) -> bool {
     ["nextval", "setval", "currval", "lastval"]
         .iter()
         .any(|n| lower.contains(n))
+}
+
+/// Whether the statement runs on a tab.
+pub(super) fn on_tab() -> bool {
+    TAB.with(|t| t.borrow().is_some())
 }
 
 /// Draws `n` values of a sequence for a column's DEFAULT on the statement's tab, where it has one.
@@ -730,11 +832,14 @@ fn serial(args: &[Value]) -> Result<Value> {
         Some(s) => {
             let named = full(&s.name);
             let (schema, name) = crate::oids::parts(&named);
-            Value::Text(format!(
-                "{}.{}",
-                super::calls::quote_ident(schema),
-                super::calls::quote_ident(name)
-            ))
+            Value::Text(
+                format!(
+                    "{}.{}",
+                    super::calls::quote_ident(schema),
+                    super::calls::quote_ident(name)
+                )
+                .into(),
+            )
         }
         None => Value::Null,
     })

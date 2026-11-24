@@ -154,7 +154,8 @@ fn regexps(
             v if v.is_null() => None,
             // A bpchar as it casts to text, its trailing blanks gone.
             Value::Str(ColumnType::Bpchar(_), s) => Some(s.trim_end_matches(' ').to_string()),
-            Value::Text(s) | Value::Str(_, s) => Some(s.clone()),
+            Value::Text(s) => Some(s.to_string()),
+            Value::Str(_, s) => Some(s.clone()),
             other => {
                 return Err(Error::new(format!(
                     "function {name}({}) does not exist",
@@ -204,7 +205,7 @@ fn regexps(
     } else {
         crate::regexp::regexp_split_to_table(&s, &p, flags.as_deref(), ctype)?
             .into_iter()
-            .map(Value::Text)
+            .map(Value::from_text)
             .collect()
     }))
 }

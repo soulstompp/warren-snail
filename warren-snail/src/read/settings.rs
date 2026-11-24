@@ -84,7 +84,8 @@ pub(crate) enum Kind {
     Own(&'static str, &'static str),
     /// The transaction's modes, and the session's for the transactions after.
     Mode,
-    /// The schemas a bare name means: refused, a snail naming each table by its schema.
+    /// The schemas a name no schema qualifies is looked for in: taken at any list of names, as
+    /// PostgreSQL's check_search_path takes it, and read by every name a statement reads.
     Path,
     /// A fact of the snail PostgreSQL shows: its value.
     Preset(&'static str),
@@ -324,7 +325,11 @@ pub(crate) fn taken(
                 false => format!("SET TRANSACTION {words}"),
             })
         }
-        Kind::Path => return Err(no_path(&format!("SET {name}"))),
+        // A SET writes its list as PostgreSQL flattens it; set_config gives it as written.
+        Kind::Path => Taken::Stored(match value {
+            Some(v) => Some(crate::path::checked(v)?.to_string()),
+            None => None,
+        }),
         Kind::Preset(_) => {
             return Err(Error::new(format!(
                 "parameter \"{name}\" cannot be changed"
@@ -332,12 +337,6 @@ pub(crate) fn taken(
         }
         Kind::Server => return Err(server_own(&format!("SET {name}"), name)),
     })
-}
-
-fn no_path(what: &str) -> Error {
-    Error::new(format!(
-        "{what} is refused: a snail names each table by its schema, and has no search path"
-    ))
 }
 
 fn server_own(what: &str, name: &str) -> Error {
@@ -379,7 +378,7 @@ pub(crate) fn shown(view: &View, name: &str) -> Result<(String, String)> {
                 .expect("a fixed setting"),
         },
         Kind::Custom => view.values.get(name).cloned().ok_or_else(unknown)?,
-        Kind::Taken | Kind::Read | Kind::Own(..) => match view.values.get(name) {
+        Kind::Taken | Kind::Read | Kind::Own(..) | Kind::Path => match view.values.get(name) {
             Some(v) => v.clone(),
             None => match k {
                 Kind::Own(own, why) if !why.is_empty() => own.to_string(),
@@ -395,7 +394,6 @@ pub(crate) fn shown(view: &View, name: &str) -> Result<(String, String)> {
         },
         Kind::Mode => view.modes.get(name).expect("a mode's setting").to_string(),
         Kind::Preset(v) => v.to_string(),
-        Kind::Path => return Err(no_path(&format!("SHOW {name}"))),
         Kind::Server => return Err(server_own(&format!("SHOW {name}"), name)),
     };
     Ok((column, value))
@@ -488,8 +486,8 @@ pub(crate) fn record() -> ColumnType {
 /// pg_settings' rows: every setting the release shows, in its order, each its values in
 /// `columns()`' order. A session's own stands at its value, `session` where the session set it,
 /// `override` for the transaction's modes and `default` otherwise, and its value as the session
-/// began; a server's own and the search path hold NULL where their values stand, refused where
-/// they are read (`value_read`).
+/// began; a server's own holds NULL where its values stand, refused where they are read
+/// (`value_read`).
 pub(crate) fn rows(release: u8) -> Result<Vec<Vec<Value>>> {
     VIEW.with(|v| {
         let held = v.borrow();
@@ -510,12 +508,12 @@ pub(crate) fn rows(release: u8) -> Result<Vec<Vec<Value>>> {
 }
 
 fn row(view: &View, start: &View, g: &Guc) -> Result<Vec<Value>> {
-    let text = |s: &str| Value::Text(s.to_string());
+    let text = |s: &str| Value::Text(s.to_string().into());
     let or_null = |s: &str| if s.is_empty() { Value::Null } else { text(s) };
     let lower = g.name.to_ascii_lowercase();
     let k = kind(view.release, &lower).expect("a setting of the release");
     let (setting, source, reset, pending) = match k {
-        Kind::Server | Kind::Path => (Value::Null, Value::Null, Value::Null, Value::Null),
+        Kind::Server => (Value::Null, Value::Null, Value::Null, Value::Null),
         _ => {
             let now = shown(view, &lower)?.1;
             let source = match k {
@@ -570,7 +568,7 @@ fn raw(g: &Guc, shown: &str) -> String {
 }
 
 /// A value of the column `column` of pg_settings' row of the setting `name`, read: refused where
-/// the setting is the server's own, as SHOW refuses it, and the search path for its own reason.
+/// the setting is the server's own, as SHOW refuses it.
 pub(crate) fn value_read(name: &str, column: &str) -> Result<()> {
     let release = VIEW
         .with(|v| v.borrow().as_ref().map(|v| v.release))
@@ -578,7 +576,6 @@ pub(crate) fn value_read(name: &str, column: &str) -> Result<()> {
     let what = format!("pg_settings.{column} of {name}");
     match kind(release, &name.to_ascii_lowercase()) {
         Some(Kind::Server) => Err(server_own(&what, name)),
-        Some(Kind::Path) => Err(no_path(&what)),
         _ => Ok(()),
     }
 }
@@ -594,6 +591,37 @@ pub(crate) struct Viewing;
 pub(crate) fn viewing(view: View) -> Viewing {
     VIEW.with(|v| *v.borrow_mut() = Some(view));
     Viewing
+}
+
+/// The settings a function's SET clauses hold through its call, as current_setting and set_config
+/// read them; the statement's as they stood put back as it ends, what set_config set inside among
+/// them.
+pub(crate) struct Lent(Option<(std::collections::BTreeMap<String, String>, usize)>);
+
+pub(crate) fn lent(config: &[(String, String)]) -> Lent {
+    VIEW.with(|v| {
+        let mut v = v.borrow_mut();
+        Lent(v.as_mut().map(|view| {
+            let before = (view.values.clone(), view.changed.len());
+            for (name, value) in config {
+                view.values.insert(name.to_lowercase(), value.clone());
+            }
+            before
+        }))
+    })
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if let Some((values, changed)) = self.0.take() {
+            VIEW.with(|v| {
+                if let Some(view) = v.borrow_mut().as_mut() {
+                    view.values = values;
+                    view.changed.truncate(changed);
+                }
+            });
+        }
+    }
 }
 
 impl Viewing {

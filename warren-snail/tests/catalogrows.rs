@@ -525,7 +525,7 @@ mod written {
 
     #[test]
     fn a_table_named_as_a_row_type_leaves_the_type_the_catalog_s() {
-        let ddl = "CREATE SCHEMA s; CREATE TABLE pg_am (x integer PRIMARY KEY);
+        let ddl = "CREATE SCHEMA s; CREATE TABLE s.pg_am (x integer PRIMARY KEY);
              CREATE TABLE s.t (id integer PRIMARY KEY, c pg_am);";
         let catalog = Catalog::parse(ddl).unwrap();
         let t = catalog.table("s.t").unwrap();

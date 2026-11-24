@@ -18,12 +18,198 @@ pub(crate) fn checked(sql: &str, statements: &mut [Statement]) -> Result<()> {
     let walk = Walk { sql };
     for s in statements {
         walk.statement(s)?;
+        defaults_placed(s)?;
     }
     Ok(())
 }
 
+/// DEFAULT, which PostgreSQL's grammar reads anywhere an expression stands, taken by its parse
+/// analysis only as an INSERT's VALUES item or an assigned value, each whole; refused anywhere
+/// else, where its parse analysis reaches it: after the relations the statement names, a missing
+/// one refused first.
+fn defaults_placed(s: &Statement) -> Result<()> {
+    fn bare(e: &Expr) -> &Expr {
+        match e {
+            Expr::Nested(x) => bare(x),
+            e => e,
+        }
+    }
+    let is_default = |e: &Expr| {
+        matches!(e, Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"))
+    };
+    fn assigned<'a>(placed: &mut Vec<*const Expr>, values: impl Iterator<Item = &'a Expr>) {
+        for v in values {
+            match bare(v) {
+                Expr::Tuple(xs) => placed.extend(xs.iter().map(|x| bare(x) as *const Expr)),
+                v => placed.push(v),
+            }
+        }
+    }
+    if !matches!(
+        s,
+        Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+    ) {
+        return Ok(());
+    }
+    // Each write's own places, a WITH's among them.
+    let mut placed: Vec<*const Expr> = Vec::new();
+    let _ = sqlparser::ast::visit_statements(s, |w| {
+        match w {
+            Statement::Insert(i) => {
+                if let Some(q) = &i.source {
+                    if let (SetExpr::Values(v), None, None, None) =
+                        (q.body.as_ref(), &q.with, &q.order_by, &q.limit_clause)
+                    {
+                        for row in &v.rows {
+                            placed.extend(row.iter().map(|x| bare(x) as *const Expr));
+                        }
+                    }
+                }
+                if let Some(sqlparser::ast::OnInsert::OnConflict(c)) = &i.on {
+                    if let sqlparser::ast::OnConflictAction::DoUpdate(u) = &c.action {
+                        assigned(&mut placed, u.assignments.iter().map(|a| &a.value));
+                    }
+                }
+            }
+            Statement::Update(u) => assigned(&mut placed, u.assignments.iter().map(|a| &a.value)),
+            _ => {}
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let mut stray = false;
+    let _ = sqlparser::ast::visit_expressions(s, |e| {
+        stray |= is_default(e) && !placed.contains(&(e as *const Expr));
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    if !stray {
+        return Ok(());
+    }
+    let mut with: Vec<String> = Vec::new();
+    let _ = sqlparser::ast::visit_statements(s, |w| {
+        if let Statement::Query(q) = w {
+            with.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| crate::catalog::ident(&c.alias.name)));
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let mut missing = None;
+    let _ = sqlparser::ast::visit_relations(s, |name| {
+        let n = crate::catalog::object_name(name);
+        let stands = |f: &str| {
+            crate::oids::held_oid(&crate::oids::Object::Class(f.to_string()))
+                .map_or(true, |o| o.is_some())
+        };
+        let found = with.contains(&n)
+            || crate::pgcatalog::table_named(&n).is_some()
+            || crate::oids::held_each(|_| ()).is_none()
+            || crate::path::full_found(&n, stands).is_some();
+        match found {
+            true => std::ops::ControlFlow::Continue(()),
+            false => {
+                missing = Some(n);
+                std::ops::ControlFlow::Break(())
+            }
+        }
+    });
+    Err(match missing {
+        Some(n) => Error::new(format!("relation \"{n}\" does not exist")),
+        None => Error::new("DEFAULT is not allowed in this context"),
+    })
+}
+
 fn near(what: impl std::fmt::Display) -> Error {
     Error::new(format!("syntax error at or near \"{what}\""))
+}
+
+/// The syntax error PostgreSQL's grammar gives a NORMALIZE call whose argument begins with a query
+/// in no parentheses, which sqlparser refuses in its own words: at the query's first word, as
+/// written. None where the text holds no such call.
+pub(crate) fn query_in_normalize(sql: &str) -> Option<Error> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql)
+        .tokenize()
+        .ok()?;
+    let w: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+    let word = |t: &Token, v: &str| {
+        matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(v))
+    };
+    w.windows(3).find_map(|t| match (t[0], t[1], t[2]) {
+        (n, Token::LParen, Token::Word(q))
+            if word(n, "normalize")
+                && q.quote_style.is_none()
+                && ["select", "with", "table"]
+                    .iter()
+                    .any(|k| q.value.eq_ignore_ascii_case(k)) =>
+        {
+            Some(near(&q.value))
+        }
+        _ => None,
+    })
+}
+
+/// NORMALIZE(…) as PostgreSQL's grammar takes it: a text, then at most a form's keyword, and no
+/// clause an aggregate's or a window's call takes.
+fn normalize_written(f: &sqlparser::ast::Function) -> Result<()> {
+    if f.over.is_some() {
+        return Err(near("OVER"));
+    }
+    if f.filter.is_some() {
+        return Err(near("FILTER"));
+    }
+    if !f.within_group.is_empty() {
+        return Err(near("WITHIN"));
+    }
+    if f.null_treatment.is_some() {
+        return Err(near("NULLS"));
+    }
+    let l = match &f.args {
+        FunctionArguments::List(l) => l,
+        FunctionArguments::Subquery(_) => return Err(near("SELECT")),
+        FunctionArguments::None => return Ok(()),
+    };
+    match l.duplicate_treatment {
+        Some(sqlparser::ast::DuplicateTreatment::Distinct) => return Err(near("DISTINCT")),
+        Some(sqlparser::ast::DuplicateTreatment::All) => return Err(near("ALL")),
+        None => {}
+    }
+    if let Some(c) = l.clauses.first() {
+        let text = c.to_string();
+        return Err(near(text.split_whitespace().next().unwrap_or(")")));
+    }
+    fn plain(a: &FunctionArg) -> Result<&Expr> {
+        match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Ok(x),
+            _ => Err(near("=>")),
+        }
+    }
+    match l.args.as_slice() {
+        [] => Err(near(")")),
+        [a] => plain(a).map(|_| ()),
+        [a, k, rest @ ..] => {
+            plain(a)?;
+            let k = plain(k)?;
+            if crate::normalize::keyword(k).is_some() {
+                return match rest.is_empty() {
+                    true => Ok(()),
+                    false => Err(near(",")),
+                };
+            }
+            // The first word past the keyword where the argument begins with one, else its first.
+            let tokens: Vec<String> = super::image::tokens(&k.to_string())
+                .map(|t| {
+                    t.into_iter()
+                        .filter(|t| !matches!(t.token, sqlparser::tokenizer::Token::Whitespace(_)))
+                        .map(|t| t.token.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let keyword = tokens
+                .first()
+                .is_some_and(|w| crate::normalize::Form::named(w).is_ok());
+            Err(near(
+                tokens.get(usize::from(keyword)).map_or(")", String::as_str),
+            ))
+        }
+    }
 }
 
 fn quoted(s: &str) -> String {
@@ -34,21 +220,80 @@ struct Walk<'s> {
     sql: &'s str,
 }
 
+/// Where a place of a text lies in its bytes.
+fn offset_of(text: &str, at: Location) -> Option<usize> {
+    let mut offset = 0;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        if n + 1 == at.line as usize {
+            let at = line
+                .char_indices()
+                .nth((at.column as usize).saturating_sub(1))
+                .map_or(line.len(), |(i, _)| i);
+            return Some(offset + at);
+        }
+        offset += line.len();
+    }
+    None
+}
+
 impl Walk<'_> {
     /// The statement's text from a place of it on.
     fn after(&self, from: Location) -> &str {
-        let mut offset = 0;
-        for (n, line) in self.sql.split_inclusive('\n').enumerate() {
-            if n + 1 == from.line as usize {
-                let at = line
-                    .char_indices()
-                    .nth((from.column as usize).saturating_sub(1))
-                    .map_or(line.len(), |(i, _)| i);
-                return &self.sql[offset + at..];
-            }
-            offset += line.len();
+        offset_of(self.sql, from).map_or("", |at| &self.sql[at..])
+    }
+
+    /// The token, as the statement writes it, at which PostgreSQL's grammar stops reading a
+    /// NORMALIZE(…) call: `NORMALIZE ( a_expr [, form] )`, then nothing a call's clauses begin with.
+    /// None where its text does not show where.
+    fn normalize_stop(&self, f: &sqlparser::ast::Function) -> Option<String> {
+        use sqlparser::tokenizer::Token;
+        let name = match f.name.0.as_slice() {
+            [sqlparser::ast::ObjectNamePart::Identifier(i)] => i,
+            _ => return None,
+        };
+        let text = self.after(name.span.start);
+        let tokens: Vec<_> = super::image::tokens(text)
+            .ok()?
+            .into_iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        let written = |i: usize| -> Option<String> {
+            let t = tokens.get(i)?;
+            let from = offset_of(text, t.span.start)?;
+            let to = offset_of(text, t.span.end).unwrap_or(text.len());
+            Some(text.get(from..to)?.to_string())
+        };
+        if tokens.get(1).map(|t| &t.token) != Some(&Token::LParen) {
+            return None;
         }
-        ""
+        let l = match &f.args {
+            FunctionArguments::List(l) if l.duplicate_treatment.is_none() && !l.args.is_empty() => l,
+            _ => return written(2),
+        };
+        if !matches!(l.args[0], FunctionArg::Unnamed(_)) {
+            return written(3);
+        }
+        // The first argument read as an expression, from its first token on.
+        let mut p = sqlparser::parser::Parser::new(&crate::grammar::POSTGRES)
+            .with_tokens_with_locations(tokens[2..].to_vec());
+        p.parse_expr().ok()?;
+        let mut at = 2 + p.index();
+        if tokens.get(at).map(|t| &t.token) == Some(&Token::Comma) {
+            let form = matches!(&tokens.get(at + 1)?.token,
+                Token::Word(w) if w.quote_style.is_none() && crate::normalize::Form::named(&w.value).is_ok());
+            if !form {
+                return written(at + 1);
+            }
+            at += 2;
+        }
+        if tokens.get(at).map(|t| &t.token) != Some(&Token::RParen) {
+            return written(at);
+        }
+        match (f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty(), f.null_treatment.is_some()) {
+            (true, _) => written(at + 1),
+            (false, true) => written(at + 2),
+            (false, false) => None,
+        }
     }
 
     fn statement(&self, s: &mut Statement) -> Result<()> {
@@ -569,6 +814,24 @@ impl Walk<'_> {
                 self.query(subquery)
             }
             Expr::Function(f) => {
+                if crate::normalize::spelled(f) {
+                    normalize_written(f).map_err(|e| self.normalize_stop(f).map_or(e, near))?;
+                }
+                // WITHIN GROUP's ORDER BY and an aggregate's own share one place in PostgreSQL's
+                // grammar, which refuses the two together, and DISTINCT beside WITHIN GROUP.
+                if let (FunctionArguments::List(l), false) = (&f.args, f.within_group.is_empty()) {
+                    if l.clauses
+                        .iter()
+                        .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
+                    {
+                        return Err(Error::new(
+                            "cannot use multiple ORDER BY clauses with WITHIN GROUP",
+                        ));
+                    }
+                    if l.duplicate_treatment == Some(sqlparser::ast::DuplicateTreatment::Distinct) {
+                        return Err(Error::new("cannot use DISTINCT with WITHIN GROUP"));
+                    }
+                }
                 match &mut f.args {
                     FunctionArguments::Subquery(q) => self.query(q)?,
                     FunctionArguments::List(l) => {
@@ -632,6 +895,7 @@ impl Walk<'_> {
             | Expr::IsNotFalse(expr)
             | Expr::IsUnknown(expr)
             | Expr::IsNotUnknown(expr)
+            | Expr::IsNormalized { expr, .. }
             | Expr::Extract { expr, .. }
             | Expr::Ceil { expr, .. }
             | Expr::Floor { expr, .. } => self.expr(expr),

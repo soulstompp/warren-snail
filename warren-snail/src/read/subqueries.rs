@@ -9,16 +9,18 @@
 use super::pipeline::{self, Casings, Computed, Frame, Key, Value};
 use super::question::Question;
 use super::relations::{self, Accrued, Asked, Col, Made, Outer, Reads, Steps};
+use super::held::{Columns, KeyRows, KeySet};
 use super::spill::{Rows, Run};
 use super::typed::Types;
 use super::Round;
 use crate::catalog::{Catalog, ColumnType};
+use crate::places::KeyValue;
 use crate::{Error, Result};
 use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, OrderByKind, Query, SelectItem, SetExpr, TableFactor,
 };
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// What a subquery's reads keep between the rows it is answered for: each question the question
@@ -28,7 +30,7 @@ pub(super) struct Kept {
     pub(super) rows: RefCell<HashMap<String, Rc<relations::Parted>>>,
     /// Each set of values the rows that may ask for it give what it names, where they are known
     /// before the first asks: its tables are kept to their keys.
-    pub(super) around: RefCell<Option<Vec<Vec<Value>>>>,
+    pub(super) around: RefCell<Option<super::held::Columns>>,
     around_held: RefCell<Option<crate::room::Holding>>,
     /// Each question's rows, kept in the round's room as they are read.
     places: RefCell<HashMap<String, Rows>>,
@@ -89,10 +91,11 @@ impl Reads for Cached<'_> {
         order: Option<&str>,
         kept: Option<&super::walk::KeySet>,
         most: &std::cell::Cell<Option<u64>>,
+        stop: Option<&std::cell::Cell<bool>>,
         each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
     ) -> Result<Round> {
         if kept.is_some() || order.is_some() {
-            return self.reads.read_each(q, order, kept, most, each);
+            return self.reads.read_each(q, order, kept, most, stop, each);
         }
         let key = format!("{q:?}");
         let found = self.kept.places.borrow().get(&key).cloned();
@@ -101,8 +104,9 @@ impl Reads for Cached<'_> {
             rows.each_chunk(each)?;
             return Ok(Round::default());
         }
+        // Kept for every set of values that asks, it is read whole whatever one of them stops.
         let run = Run::new();
-        let round = self.reads.read_each(q, None, None, most, &mut |rows| {
+        let round = self.reads.read_each(q, None, None, most, None, &mut |rows| {
             let mut copy = Vec::with_capacity(rows.len());
             for r in &rows {
                 copy.push(r.clone());
@@ -119,8 +123,30 @@ impl Reads for Cached<'_> {
         self.reads.snails()
     }
 
+    fn snail(&self) -> Option<&super::Snail> {
+        self.reads.snail()
+    }
+
     fn holds_rows(&self) -> bool {
         self.reads.holds_rows()
+    }
+
+    fn summed(&self, table: usize) -> Result<Option<relations::Summed>> {
+        self.reads.summed(table)
+    }
+
+    fn runs_of(
+        &self,
+        table: usize,
+        order: usize,
+        width: u64,
+        most: u64,
+    ) -> Result<Option<Vec<Vec<KeyValue>>>> {
+        self.reads.runs_of(table, order, width, most)
+    }
+
+    fn rows_left(&self, q: &Question) -> Result<Option<u64>> {
+        self.reads.rows_left(q)
     }
 }
 
@@ -128,6 +154,8 @@ impl Reads for Cached<'_> {
 enum Asks<'q> {
     /// A scalar subquery: its one row's one value, NULL where it returns none.
     Scalar,
+    /// ARRAY of a subquery: its rows' one value each, an array of them, empty where it returns none.
+    Array,
     Exists {
         negated: bool,
     },
@@ -146,7 +174,7 @@ enum Asks<'q> {
 struct Returned {
     rows: Vec<Vec<Value>>,
     past: Option<Rows>,
-    keys: OnceCell<Option<(HashSet<Key>, bool, crate::room::Holding)>>,
+    keys: OnceCell<Option<(KeySet, bool, crate::room::Holding)>>,
     /// What they hold in the round's room.
     _held: crate::room::Holding,
 }
@@ -157,6 +185,7 @@ impl Returned {
         let most = match asks {
             Asks::Exists { .. } => Some(1),
             Asks::Scalar => Some(2),
+            Asks::Array => None,
             Asks::Compared { .. } => None,
         };
         let (held, past) = match most {
@@ -187,20 +216,23 @@ impl Returned {
 
     /// The keys of its one column, and whether a NULL lies among them; none where they do not fit
     /// the room.
-    fn keys(&self) -> Option<(&HashSet<Key>, bool)> {
+    fn keys(&self) -> Option<(&KeySet, bool)> {
         let built = self.keys.get_or_init(|| {
             let mut held = crate::room::holding(0);
-            let mut keys = HashSet::new();
+            let mut keys = KeySet::default();
             let mut nulls = false;
             let mut add = |c: &[Vec<Value>]| -> bool {
                 for r in c {
                     match r[0].is_null() {
                         true => nulls = true,
                         false => {
-                            if !held.fits(super::spill::width(&r[0])) {
+                            if keys.ask(&[pipeline::key(&r[0])]).is_some() {
+                                continue;
+                            }
+                            if !held.fits(keys.width()) {
                                 return false;
                             }
-                            keys.insert(pipeline::key(&r[0]));
+                            keys.hold();
                         }
                     }
                 }
@@ -279,13 +311,14 @@ struct Readied<'a> {
 /// by their keys.
 #[derive(Default)]
 struct Met {
-    keys: HashSet<Vec<Key>>,
-    rows: HashMap<Vec<Key>, Vec<Vec<Value>>>,
+    keys: KeySet,
+    rows: KeyRows,
+    pairs: Columns,
     held: Option<crate::room::Holding>,
     /// Whether they passed the room: a row whose truth is not held is answered as a subquery's.
     past: bool,
     ahead: Option<(Vec<u64>, crate::room::Holding)>,
-    reading: HashMap<Vec<Key>, bool>,
+    reading: super::hash::WordMap<Vec<Key>, bool>,
 }
 
 /// An EXISTS whose rows passed the room before any row asked: the rows it held, its parts, the
@@ -300,6 +333,13 @@ struct Ahead<'a> {
     bits_held: crate::room::Holding,
 }
 
+/// An EXISTS read as the join it is whose subquery's keys, read before any row asks, passed the
+/// room: its plan, and its subquery read off its text, the keys the room had room for held.
+pub(super) struct Past<'a, 'q> {
+    plan: &'a Plan<'q>,
+    readied: Rc<Readied<'a>>,
+}
+
 /// How many times a part of an EXISTS's rows past the room is cut again before it is held whole, as
 /// a join's batch is.
 const CUTS: u32 = 8;
@@ -309,12 +349,23 @@ const CUTS: u32 = 8;
 const PARTS_UNKNOWN: u64 = 16;
 
 impl Met {
+    /// The bytes a row of the subquery's more adds held.
+    fn width(&self, key: &[Key], row: &[Value], by_pairs: bool) -> u64 {
+        match by_pairs {
+            true => self.rows.width_of(key) + self.pairs.width_of(row),
+            false => self.keys.width_of(key),
+        }
+    }
+
     /// A row of the subquery's more, by the values it gives its ties.
     fn hold(&mut self, key: Vec<Key>, row: Vec<Value>, by_pairs: bool) {
         match by_pairs {
-            true => self.rows.entry(key).or_default().push(row),
+            true => {
+                self.rows.push(&key, self.pairs.len() as u32);
+                self.pairs.push(row);
+            }
             false => {
-                self.keys.insert(key);
+                self.keys.insert(&key);
             }
         }
     }
@@ -330,8 +381,8 @@ impl Met {
         if !by_pairs {
             return Ok(self.keys.contains(key));
         }
-        for r in self.rows.get(key).into_iter().flatten() {
-            if pair(r)? {
+        for i in self.rows.rows(key) {
+            if pair(&self.pairs.row(i as usize))? {
                 return Ok(true);
             }
         }
@@ -344,12 +395,17 @@ fn keys_of(values: &[Value]) -> Vec<Key> {
     values.iter().map(pipeline::key).collect()
 }
 
+/// The keys of values as they are held.
+fn held_of(values: &[Value]) -> Vec<Key> {
+    values.iter().map(pipeline::held_key).collect()
+}
+
 /// What a row asking an EXISTS read as a join is told its truth by while it is read: the keys of
-/// its ties' values, and of every value it gives where a pair is met by more.
+/// its ties' values, and of every value it gives as it is held where a pair is met by more.
 fn reading_key(tie: &[Key], values: &[Value], by_pairs: bool) -> Vec<Key> {
     let mut k = tie.to_vec();
     if by_pairs {
-        k.extend(values.iter().map(pipeline::key));
+        k.extend(values.iter().map(pipeline::held_key));
     }
     k
 }
@@ -392,9 +448,26 @@ struct Plan<'q> {
     /// query around it; and the columns of that query as it reads them.
     read: OnceCell<Option<relations::Once>>,
     around_columns: OnceCell<Vec<Col>>,
+    /// Whether, as a LIMIT's or an OFFSET's, it reads a column of the step's own FROM.
+    reads_own: bool,
     /// Whether it may be read as the join it is: an EXISTS reading the query around it, one SELECT
     /// handed no aggregate of that query.
     joinable: bool,
+    /// Whether it is made for each row that asks it, as its place reads it: it reads the query
+    /// around it and calls what may be volatile, or, a scalar one, reads a sequence as a relation.
+    each_row: bool,
+    /// Whether its query is one SELECT reading no relation, 18.6's Result alone.
+    bare: bool,
+    /// Where an IN or an EXISTS's query restricts its one table by an `=` with a value reading no
+    /// column, the places of the step's columns it meets by `=`.
+    meets: Option<Vec<usize>>,
+    /// Whether an IN's rows, as the directories bound those its one table's conditions leave, fit
+    /// the hash memory.
+    hash_fits: bool,
+    /// Whether it stands as a conjunct of the step's WHERE, or of the ON it is read in, which each
+    /// row the step reads that far asks; any other, under an OR, a CASE or in a select list, is
+    /// read at the first row that asks it.
+    conjoined: bool,
 }
 
 /// A step's subqueries, by their places in its query.
@@ -402,6 +475,8 @@ struct Plan<'q> {
 pub(super) struct Plans<'q> {
     plans: HashMap<*const Expr, Plan<'q>>,
     around: Vec<usize>,
+    /// Those read first as the joins they are: each meets a unique key of the step's one table.
+    led: std::collections::HashSet<*const Expr>,
 }
 
 impl<'q> Plans<'q> {
@@ -453,15 +528,28 @@ impl<'q> Plans<'q> {
             }
         }
         clauses.resize(before.len(), None);
+        // Those of its LIMIT and OFFSET, made once before its first row is handed on.
+        for (e, clause) in counts(q) {
+            pipeline::subqueries_in(e, &mut before);
+            clauses.resize(before.len(), Some(clause));
+        }
         let mut plans = Plans::default();
-        let mut seeded = Types::new();
+        let mut seeded = Types::default();
+        // The conjuncts of its WHERE, which every row it reads that far asks.
+        let mut conjoined = Vec::new();
+        if let SetExpr::Select(s) = q.body.as_ref() {
+            if let Some(w) = &s.selection {
+                relations::conjuncts(w, &mut conjoined);
+            }
+        }
         let found = after
             .into_iter()
             .map(|e| (e, true, None))
             .chain(before.into_iter().zip(clauses).map(|(e, c)| (e, false, c)));
         for (e, grouped, clause) in found {
-            let plan = Plan::of(asked, e, columns, made, casings, grouped, clause, None)?;
-            if let (Asks::Scalar, Some(t)) = (&plan.asks, plan.first) {
+            let mut plan = Plan::of(asked, e, columns, made, casings, grouped, clause, None)?;
+            plan.conjoined = conjoined.iter().any(|c| std::ptr::eq(*c, e));
+            if let Some(t) = plan.typed() {
                 seeded.insert(e as *const Expr, t);
             }
             plans.around.extend(plan.reads_around.iter().copied());
@@ -486,9 +574,11 @@ impl<'q> Plans<'q> {
         let mut found = Vec::new();
         pipeline::subqueries_in(on, &mut found);
         let mut plans = Plans::default();
-        let mut seeded = Types::new();
+        let mut seeded = Types::default();
+        let mut conjoined = Vec::new();
+        relations::conjuncts(on, &mut conjoined);
         for e in found {
-            let plan = Plan::of(
+            let mut plan = Plan::of(
                 asked,
                 e,
                 columns,
@@ -498,7 +588,8 @@ impl<'q> Plans<'q> {
                 Some("JOIN conditions"),
                 Some(unseen),
             )?;
-            if let (Asks::Scalar, Some(t)) = (&plan.asks, plan.first) {
+            plan.conjoined = conjoined.iter().any(|c| std::ptr::eq(*c, e));
+            if let Some(t) = plan.typed() {
                 seeded.insert(e as *const Expr, t);
             }
             plans.plans.insert(e as *const Expr, plan);
@@ -518,10 +609,10 @@ impl<'q> Plans<'q> {
             pipeline::subqueries_in(e, &mut found);
         }
         let mut plans = Plans::default();
-        let mut seeded = Types::new();
+        let mut seeded = Types::default();
         for e in found {
             let plan = Plan::of(asked, e, &[], made, casings, false, None, None)?;
-            if let (Asks::Scalar, Some(t)) = (&plan.asks, plan.first) {
+            if let Some(t) = plan.typed() {
                 seeded.insert(e as *const Expr, t);
             }
             plans.plans.insert(e as *const Expr, plan);
@@ -529,9 +620,105 @@ impl<'q> Plans<'q> {
         Ok((plans, seeded))
     }
 
+    /// Whether every one reading the query around it, one at least, is made for each row that
+    /// asks it, none holding what the rows asking give.
+    pub(super) fn each_row(&self) -> bool {
+        let mut around = self
+            .plans
+            .values()
+            .filter(|p| p.around.is_some())
+            .peekable();
+        around.peek().is_some() && around.all(|p| p.each_row)
+    }
+
     /// The columns of the step its subqueries read on each group, where it groups.
     pub(super) fn around(&self) -> &[usize] {
         &self.around
+    }
+
+    /// Whether a subquery is read once, reading nothing of the query around it.
+    pub(super) fn read_once(&self, e: &Expr) -> bool {
+        self.plans
+            .get(&(e as *const Expr))
+            .is_some_and(|p| p.around.is_none())
+    }
+
+    /// Whether a condition is an EXISTS read as the join it is.
+    pub(super) fn semi_join(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Exists { negated: false, .. })
+            && self
+                .plans
+                .get(&(e as *const Expr))
+                .is_some_and(|p| p.joinable)
+    }
+
+    /// Whether a condition is an IN or an `= ANY` read once, standing alone: 18.6's semi-join.
+    pub(super) fn in_join(&self, e: &Expr) -> bool {
+        let compared = match e {
+            Expr::InSubquery { negated: false, .. } => true,
+            Expr::AnyOp {
+                compare_op: BinaryOperator::Eq,
+                right,
+                ..
+            } => matches!(right.as_ref(), Expr::Subquery(_)),
+            _ => false,
+        };
+        compared && self.read_once(e)
+    }
+
+    /// Whether a condition is a NOT EXISTS read as the join it is.
+    pub(super) fn anti_join(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Exists { negated: true, .. })
+            && self
+                .plans
+                .get(&(e as *const Expr))
+                .is_some_and(|p| p.joinable)
+    }
+
+    /// Whether a condition holds a subquery 18.6 runs for each row as more than a Result alone:
+    /// one made for each row, or a scalar subquery reading the query around it, whose query is not
+    /// one SELECT reading no relation.
+    pub(super) fn run_each_row(&self, e: &Expr) -> bool {
+        let mut found = Vec::new();
+        pipeline::subqueries_in(e, &mut found);
+        found.iter().any(|s| {
+            self.plans.get(&(*s as *const Expr)).is_some_and(|p| {
+                p.around.is_some() && (p.each_row || matches!(p.asks, Asks::Scalar)) && !p.bare
+            })
+        })
+    }
+
+    /// Marks the joins read first: each IN or EXISTS whose query restricts its one table and that
+    /// meets the step's one table on a unique key of it (`unique`), as 18.6's plan reads such a
+    /// semi-join first, the step's table by that key.
+    pub(super) fn lead(&mut self, unique: &dyn Fn(&[usize]) -> bool) {
+        self.led = self
+            .plans
+            .iter()
+            .filter(|(_, p)| p.meets.as_deref().is_some_and(unique))
+            .map(|(e, _)| *e)
+            .collect();
+    }
+
+    /// Whether a condition is a join read first (`lead`).
+    pub(super) fn led(&self, e: &Expr) -> bool {
+        self.led.contains(&(e as *const Expr))
+    }
+
+    /// Whether an IN's rows fit the hash memory, as 18.6 hashes it only then.
+    pub(super) fn hash_fits(&self, e: &Expr) -> bool {
+        self.plans
+            .get(&(e as *const Expr))
+            .is_none_or(|p| p.hash_fits)
+    }
+
+    /// Whether an expression holds a subquery made for each row that asks it.
+    pub(super) fn made_each_row(&self, e: &Expr) -> bool {
+        let mut found = Vec::new();
+        pipeline::subqueries_in(e, &mut found);
+        found
+            .iter()
+            .any(|s| self.plans.get(&(*s as *const Expr)).is_some_and(|p| p.each_row))
     }
 
     /// The places of the columns a subquery cannot be read without, where it was read so.
@@ -543,6 +730,23 @@ impl<'q> Plans<'q> {
 }
 
 impl<'q> Plan<'q> {
+    /// The type its value takes, where it is a value: a scalar subquery's its column's; ARRAY of
+    /// one an array of it, or the column's own where that is an array.
+    fn typed(&self) -> Option<ColumnType> {
+        let t = self.first?;
+        match self.asks {
+            Asks::Scalar => Some(t),
+            Asks::Array if super::typed::element_of(t).is_some() && !crate::composed::is_vector(t) => {
+                Some(t)
+            }
+            Asks::Array => Some(crate::composed::type_of(crate::composed::Composed::Array {
+                element: t,
+                domain: None,
+            })),
+            _ => None,
+        }
+    }
+
     /// `clause` the clause of the step it stands in, where an aggregate of the step's may not; where
     /// `on` holds the relations it cannot reference, it stands in a join's ON.
     #[allow(clippy::too_many_arguments)]
@@ -562,6 +766,10 @@ impl<'q> Plan<'q> {
         };
         let (query, asks, wants): (&Query, Asks, Option<usize>) = match e {
             Expr::Subquery(q) => (q, Asks::Scalar, None),
+            Expr::Function(sqlparser::ast::Function {
+                args: sqlparser::ast::FunctionArguments::Subquery(q),
+                ..
+            }) => (q, Asks::Array, None),
             Expr::Exists { subquery, negated } => {
                 (subquery, Asks::Exists { negated: *negated }, None)
             }
@@ -654,17 +862,10 @@ impl<'q> Plan<'q> {
             reads: &empty,
             ..asked
         };
-        // Read with the step's columns as the query around it, all of them, or all but one.
-        let asked_around = |query_read: &Query, hidden: Option<usize>| {
+        // Read with `columns` as the query around it.
+        let asked_over = |query_read: &Query, columns: Vec<Col>| {
             let kept = Kept::default();
-            let mut columns: Vec<Col> = columns
-                .iter()
-                .chain(&lifted_columns)
-                .map(relations::marked)
-                .collect();
-            if let Some(i) = hidden {
-                columns[i].name.insert(0, '\u{3}');
-            }
+            let columns: Vec<Col> = columns.iter().map(relations::marked).collect();
             let outer = Outer {
                 values: vec![Value::Null; columns.len()],
                 columns: columns.into(),
@@ -680,6 +881,14 @@ impl<'q> Plan<'q> {
                 Some(&outer),
                 &Accrued::default(),
             )
+        };
+        // Read with the step's columns as the query around it, all of them, or all but one.
+        let asked_around = |query_read: &Query, hidden: Option<usize>| {
+            let mut columns: Vec<Col> = columns.iter().chain(&lifted_columns).cloned().collect();
+            if let Some(i) = hidden {
+                columns[i].name.insert(0, '\u{3}');
+            }
+            asked_over(query_read, columns)
         };
         // An EXISTS reads whether its query makes a row, its select list never made where nothing
         // in the query counts its rows; read first as written, as PostgreSQL's parser reads it.
@@ -722,9 +931,43 @@ impl<'q> Plan<'q> {
                 (m, Some(named), reads)
             }
         };
+        // A LIMIT's or an OFFSET's reads a column of the step's own FROM where it cannot be read
+        // with those columns hidden and each column of the query around it of one of their names
+        // given a twin, so that a bare name that found the step's column is ambiguous there.
+        let own = |c: &Col| pipeline::outer_level(c.qualifier.as_deref()) == 0;
+        let reads_own = match (clause, &around) {
+            (Some("LIMIT" | "OFFSET"), Some(named)) if named.iter().any(|&i| own(&columns[i])) => {
+                let twins: Vec<Col> = columns
+                    .iter()
+                    .filter(|c| !own(c) && columns.iter().any(|o| own(o) && o.name == c.name))
+                    .map(|c| {
+                        let level = pipeline::outer_level(c.qualifier.as_deref());
+                        let mut q: String = std::iter::repeat_n(pipeline::OUTER, level).collect();
+                        q.push('\u{3}');
+                        let mut twin = c.clone();
+                        twin.qualifier = Some(q);
+                        twin
+                    })
+                    .collect();
+                let hidden: Vec<Col> = columns
+                    .iter()
+                    .map(|c| {
+                        let mut c = c.clone();
+                        if own(&c) {
+                            c.name.insert(0, '\u{3}');
+                        }
+                        c
+                    })
+                    .chain(lifted_columns.iter().cloned())
+                    .chain(twins)
+                    .collect();
+                asked_over(query_read, hidden).is_err()
+            }
+            _ => false,
+        };
         let width = m.rel.names.len();
         match (&asks, wants) {
-            (Asks::Scalar, _) if width != 1 => {
+            (Asks::Scalar | Asks::Array, _) if width != 1 => {
                 return Err(Error::new("subquery must return only one column"))
             }
             (_, Some(n)) if width > n => return Err(Error::new("subquery has too many columns")),
@@ -732,13 +975,51 @@ impl<'q> Plan<'q> {
             _ => {}
         }
         let first = m.types.first().copied().flatten();
-        let in_order =
-            query_read.with.is_none() && matches!(query_read.body.as_ref(), SetExpr::Select(_));
+        // One reading the query around it that draws, or a scalar one that reads a sequence as a
+        // relation, is made for each row asking it, as PostgreSQL runs its subplan for each, its rows
+        // taken only as its place reads them: the sequence read as that row's draws left it.
+        let each_row = around.is_some()
+            && (relations::may_draw(query_read, asked.release)
+                || matches!(asks, Asks::Scalar)
+                    && relations::names_a_sequence(asked.reads.catalog_rows(), query_read));
+        let in_order = !each_row
+            && query_read.with.is_none()
+            && matches!(query_read.body.as_ref(), SetExpr::Select(_));
         let joinable = in_order
             && matches!(asks, Asks::Exists { .. })
             && around.is_some()
             && lifted.is_empty();
+        let bare = bare(query_read);
+        let catalog = asked.reads.catalog();
+        let table = one_table(query_read, made, catalog);
+        let meets = table
+            .as_ref()
+            .filter(|t| restricts(query_read, t, catalog))
+            .and_then(|t| meets_on(&asks, query_read, t, catalog, columns));
+        // Its rows as the directories bound them: the table's whole, else those its own conditions
+        // leave along its orders.
+        let hash_fits = match (&asks, &table) {
+            (Asks::Compared { .. }, Some(t)) => {
+                let fits = |rows: u64| rows.saturating_mul(hashed_width(&m.types)) <= HASH_MEMORY;
+                match asked.reads.summed(t.0)? {
+                    Some(s) if fits(s.rows) => true,
+                    Some(_) => match super::question::parse(catalog, &query_read.to_string()) {
+                        Ok(q) if q.sides.len() == 1 => asked.reads.rows_left(&q)?.is_some_and(fits),
+                        _ => false,
+                    },
+                    None => true,
+                }
+            }
+            _ => true,
+        };
         drop(m);
+        // An EXISTS no row asking it reads into reads its query's rows only until the first, as
+        // PostgreSQL's subplan stops at its first row.
+        let query = match (&asks, &around) {
+            (Asks::Exists { .. }, None) => first_row(query),
+            _ if each_row => one_select(query)?,
+            _ => query,
+        };
         Ok(Plan {
             query,
             lifted,
@@ -757,8 +1038,165 @@ impl<'q> Plan<'q> {
             },
             read: OnceCell::new(),
             around_columns: OnceCell::new(),
+            reads_own,
             joinable,
+            each_row,
+            bare,
+            meets,
+            hash_fits,
+            conjoined: false,
         })
+    }
+}
+
+/// The memory a hashed IN's rows are held in: `work_mem` × `hash_mem_multiplier`, 4 MiB × 2.
+const HASH_MEMORY: u64 = 8 << 20;
+
+/// The bytes 18.6 prices a hashed IN's row at: its columns' widths aligned to 8, and a tuple's
+/// header, 24 aligned (`subplan_is_hashable`); a value of no fixed width 32, as `get_typavgwidth`
+/// gives one with no length declared.
+fn hashed_width(types: &[Option<ColumnType>]) -> u64 {
+    let width: u64 = types
+        .iter()
+        .map(|t| match t {
+            Some(ColumnType::Boolean) => 1,
+            Some(ColumnType::Int2) => 2,
+            Some(t) => t.width().map_or(32, |w| w as u64),
+            None => 32,
+        })
+        .sum();
+    width.div_ceil(8) * 8 + 24
+}
+
+/// A query's one table, where it is one SELECT whose FROM is one table of the file and nothing
+/// else: its place in the catalog and the qualifier its columns go by.
+fn one_table(q: &Query, made: &Steps, catalog: &Catalog) -> Option<(usize, String)> {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return None;
+    };
+    let [only] = s.from.as_slice() else {
+        return None;
+    };
+    let TableFactor::Table {
+        name, alias, args: None, ..
+    } = &only.relation
+    else {
+        return None;
+    };
+    let n = crate::catalog::object_name(name);
+    if !only.joins.is_empty() || q.with.is_some() || made.contains_key(&n) {
+        return None;
+    }
+    let at = relations::table_of(catalog, &n).ok()?;
+    let qualifier = match alias {
+        Some(a) => crate::catalog::ident(&a.name),
+        None => n.rsplit('.').next().unwrap_or(&n).to_string(),
+    };
+    Some((at, qualifier))
+}
+
+/// Whether a name is of the one table's columns, as the nearest query finds it.
+fn of_table(q: Option<&str>, n: &str, (at, qualifier): &(usize, String), catalog: &Catalog) -> bool {
+    let t = &catalog.tables[*at];
+    q.is_none_or(|q| q == qualifier || (q.contains('.') && crate::path::names_key(q, &t.name)))
+        && t.columns.iter().any(|c| c.name == n)
+}
+
+/// Whether an expression is a column of the one table.
+fn column_of_table(e: &Expr, t: &(usize, String), catalog: &Catalog) -> bool {
+    pipeline::column_of(e).is_some_and(|(q, n)| of_table(q.as_deref(), &n, t, catalog))
+}
+
+/// Whether a query's WHERE restricts its one table: an `=` between an expression of its columns
+/// alone and a value reading no column, neither holding a subquery.
+fn restricts(q: &Query, t: &(usize, String), catalog: &Catalog) -> bool {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return false;
+    };
+    let mut conds = Vec::new();
+    if let Some(w) = &s.selection {
+        relations::conjuncts(w, &mut conds);
+    }
+    let reads = |e: &Expr| {
+        let mut read = Vec::new();
+        pipeline::columns_read(e, &mut read);
+        let mut held = Vec::new();
+        pipeline::subqueries_in(e, &mut held);
+        held.is_empty().then_some(read)
+    };
+    let own = |e: &Expr| {
+        reads(e).is_some_and(|r| {
+            !r.is_empty() && r.iter().all(|(q, n)| of_table(q.as_deref(), n, t, catalog))
+        })
+    };
+    let none = |e: &Expr| reads(e).is_some_and(|r| r.is_empty());
+    conds.iter().any(|c| match c {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => own(left) && none(right) || none(left) && own(right),
+        _ => false,
+    })
+}
+
+/// The places of the step's columns an IN's left side names, or an EXISTS's `=`s tie its one
+/// table's columns to; none where one is no plain column of the step.
+fn meets_on(
+    asks: &Asks,
+    q: &Query,
+    t: &(usize, String),
+    catalog: &Catalog,
+    columns: &[Col],
+) -> Option<Vec<usize>> {
+    let place = |e: &Expr| -> Option<usize> {
+        let (q, n) = pipeline::column_of(e)?;
+        let found = pipeline::naming(
+            columns.iter().map(|c| (c.qualifier.as_deref(), c.name.as_str())),
+            q.as_deref(),
+            &n,
+        );
+        match found.as_slice() {
+            [i] if pipeline::outer_level(columns[*i].qualifier.as_deref()) == 0 => Some(*i),
+            _ => None,
+        }
+    };
+    match asks {
+        Asks::Compared {
+            left,
+            op: BinaryOperator::Eq,
+            any: true,
+            negated: false,
+        } => match left {
+            Expr::Tuple(xs) => xs.iter().map(place).collect(),
+            x => place(x).map(|i| vec![i]),
+        },
+        Asks::Exists { negated: false } => {
+            let SetExpr::Select(s) = q.body.as_ref() else {
+                return None;
+            };
+            let mut conds = Vec::new();
+            if let Some(w) = &s.selection {
+                relations::conjuncts(w, &mut conds);
+            }
+            let tied: Vec<usize> = conds
+                .iter()
+                .filter_map(|c| match c {
+                    Expr::BinaryOp {
+                        left,
+                        op: BinaryOperator::Eq,
+                        right,
+                    } => match (column_of_table(left, t, catalog), column_of_table(right, t, catalog)) {
+                        (true, false) => place(right),
+                        (false, true) => place(left),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            (!tied.is_empty()).then_some(tied)
+        }
+        _ => None,
     }
 }
 
@@ -773,12 +1211,84 @@ pub(super) struct Subs<'a, 'q> {
     accrued: &'a Accrued,
     /// Each subquery's last step read off its text, once a round, by its plan.
     ready: RefCell<HashMap<*const Plan<'q>, Option<Rc<Readied<'a>>>>>,
+    /// The sets of values the step's rows give its subqueries, seen as those rows are placed.
+    foreseeing: RefCell<Option<Vec<Seeing<'a>>>>,
+    /// The step's rows placed before any row asks, and the values of the query around them: an
+    /// EXISTS no row may ask finds each one's truth ahead at the first that asks it.
+    placed: RefCell<Option<(Rows, Vec<Value>)>>,
+    /// The chunk of the placed rows being read, by the place of its first, while such an EXISTS
+    /// is unread.
+    chunk: RefCell<Option<(usize, Vec<Vec<Value>>)>>,
+    /// Whether its subqueries' keys are held first and its rows pass them.
+    keys_first: std::cell::Cell<bool>,
+    /// An EXISTS whose keys, held first, passed the room.
+    cut: RefCell<Option<Cut<'a, 'q>>>,
+    /// Whether the rows passing may still be cut beside such an EXISTS: not once they have passed.
+    cuttable: std::cell::Cell<bool>,
 }
+
+/// An EXISTS read as the join it is whose keys pass the room: how they are cut, and the step's rows
+/// those held did not answer, written beside their parts.
+pub(super) struct Cut<'a, 'q> {
+    past: Past<'a, 'q>,
+    cutting: Cutting,
+    asking: super::spill::Parts,
+}
+
+/// How an EXISTS's keys past the room are cut.
+pub(super) enum Cutting {
+    /// The rest of its keys, past those held, on their hash and written; the rows asking beside
+    /// them by the hash of their keys.
+    Hashed(super::spill::Parts),
+    /// Along the order of its table its one tie leads, its first run held; the rows asking beside
+    /// the run of their keys, each run after the first read from the file in turn.
+    Along(Along),
+}
+
+/// An EXISTS's keys cut along the order of its table its one tie's column leads: the table and the
+/// column, where each run of the order's blocks after the first begins, as the column keys it and
+/// as a literal of it, the tie's own side, and whether the first run's keys are held already.
+pub(super) struct Along {
+    table: usize,
+    column: usize,
+    at: Vec<KeyValue>,
+    bounds: Vec<Expr>,
+    tie: Expr,
+    first_held: bool,
+}
+
+impl Along {
+    /// The conditions keeping the tie's own side to its `run`th run.
+    fn within(&self, run: usize) -> Vec<Expr> {
+        let side = |op, bound: &Expr| Expr::BinaryOp {
+            left: Box::new(self.tie.clone()),
+            op,
+            right: Box::new(bound.clone()),
+        };
+        let mut out = Vec::new();
+        if let Some(lower) = run.checked_sub(1).and_then(|i| self.bounds.get(i)) {
+            out.push(side(BinaryOperator::GtEq, lower));
+        }
+        if let Some(upper) = self.bounds.get(run) {
+            out.push(side(BinaryOperator::Lt, upper));
+        }
+        out
+    }
+
+    /// The rows asking, written beside their runs.
+    fn asking(&self) -> super::spill::Parts {
+        let n = self.at.len() as u64 + 1;
+        super::spill::Parts::of_count(0, n, n)
+    }
+}
+
+/// A subquery's kept table, the places of the values a row asks it by, and the sets seen so far.
+type Seeing<'a> = (&'a Kept, &'a [usize], Foreseen);
 
 /// Each set of values rows give, gathered while they fit the room.
 struct Foreseen {
-    seen: HashSet<Vec<Key>>,
-    sets: Vec<Vec<Value>>,
+    seen: KeySet,
+    sets: super::held::Columns,
     held: crate::room::Holding,
     over: bool,
 }
@@ -786,8 +1296,8 @@ struct Foreseen {
 impl Foreseen {
     fn new() -> Foreseen {
         Foreseen {
-            seen: HashSet::new(),
-            sets: Vec::new(),
+            seen: KeySet::default(),
+            sets: Default::default(),
             held: crate::room::holding(0),
             over: false,
         }
@@ -795,10 +1305,15 @@ impl Foreseen {
 
     /// The set of values a row more gives.
     fn see(&mut self, set: Vec<Value>) {
-        if self.over || !self.seen.insert(keys_of(&set)) {
+        if self.over {
             return;
         }
-        match self.held.fits(2 * super::spill::row_width(&set)) {
+        if self.seen.ask(&held_of(&set)).is_some() {
+            return;
+        }
+        let w = self.sets.width_of(&set) + self.seen.width();
+        self.seen.hold();
+        match self.held.fits(w) {
             true => self.sets.push(set),
             false => self.over = true,
         }
@@ -858,41 +1373,157 @@ impl<'a, 'q> Subs<'a, 'q> {
             columns,
             accrued,
             ready: RefCell::default(),
+            foreseeing: RefCell::default(),
+            placed: RefCell::default(),
+            chunk: RefCell::default(),
+            keys_first: std::cell::Cell::new(false),
+            cut: RefCell::default(),
+            cuttable: std::cell::Cell::new(false),
         }
     }
 
-    /// Before any row asks: each set of values `rows` give what each subquery reading the query
-    /// around it names, `around` the values of that query after each row's; then each EXISTS read
-    /// as the join it is made, and where its rows pass the room, the truth of each of `rows` found.
-    pub(super) fn foresee(&self, rows: &Rows, around: &[Value]) -> Result<()> {
+    /// Whether an EXISTS read as the join it is that no row may ask (`conjoined`) is not read yet:
+    /// none whose subquery is read off its text otherwise than as a join.
+    pub(super) fn unasked(&self) -> bool {
+        let ready = self.ready.borrow();
+        self.plans
+            .plans
+            .values()
+            .filter(|p| p.joinable && p.around.is_some() && !p.conjoined)
+            .any(|p| match ready.get(&(p as *const Plan)) {
+                None => true,
+                Some(None) => false,
+                Some(Some(r)) => r.joined.is_some() && r.met.borrow().is_none(),
+            })
+    }
+
+    /// The step's rows placed before any row asks, read as they are, and the values of the query
+    /// around them.
+    pub(super) fn placing(&self, rows: &Rows, around: &[Value]) {
+        *self.placed.borrow_mut() = Some((rows.clone(), around.to_vec()));
+    }
+
+    /// Before any row: each EXISTS that each row asks holds its keys, as `hold_keys`; one whose keys
+    /// pass the room has them cut along its order or on their hash, and the rows passing are cut
+    /// beside them.
+    pub(super) fn keys_held_first(&self) -> Result<()> {
+        self.keys_first.set(true);
+        self.cuttable.set(true);
+        if let Some((past, cutting)) = self.hold_keys()? {
+            let asking = match &cutting {
+                Cutting::Hashed(theirs) => theirs.like(),
+                Cutting::Along(along) => along.asking(),
+            };
+            *self.cut.borrow_mut() = Some(Cut {
+                past,
+                cutting,
+                asking,
+            });
+        }
+        Ok(())
+    }
+
+    /// A row of the step passing the keys held first: whether it goes on now, those held answering
+    /// it; otherwise it is written beside the part of its key's hash, or of its key's run.
+    pub(super) fn passes(&self, r: Vec<Value>, around: &[Value]) -> Result<Option<Vec<Value>>> {
+        let cut = self.cut.borrow();
+        let Some(cut) = cut.as_ref() else {
+            return Ok(Some(r));
+        };
+        match &cut.cutting {
+            Cutting::Hashed(_) => {
+                if self.held_answers(&cut.past, &r, around)? {
+                    return Ok(Some(r));
+                }
+                cut.asking.push(self.hash_of(&cut.past, &r, around)?, r)?;
+            }
+            Cutting::Along(along) => match self.run_of(&cut.past, along, &r, around)? {
+                0 if along.first_held => return Ok(Some(r)),
+                run => cut.asking.push(run as u64, r)?,
+            },
+        }
+        Ok(None)
+    }
+
+    /// Whether an EXISTS's keys held first passed the room.
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut.borrow().is_some()
+    }
+
+    /// Once the step's rows have passed: those written beside the parts of an EXISTS's keys past
+    /// the room met with them, part by part (`meet_past`), or run by run (`meet_along`).
+    pub(super) fn met_cut(
+        &self,
+        around: &[Value],
+        each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+    ) -> Result<()> {
+        self.cuttable.set(false);
+        let Some(cut) = self.cut.borrow_mut().take() else {
+            return Ok(());
+        };
+        match cut.cutting {
+            Cutting::Hashed(theirs) => self.meet_past(&cut.past, theirs, cut.asking, around, each),
+            Cutting::Along(along) => self.meet_along(&cut.past, along, cut.asking, around, each),
+        }
+    }
+
+    /// Each subquery reading the query around it, whose sets of values the step's rows give are
+    /// seen: one handed an aggregate of the step's reads values no row gives before it groups.
+    fn seeing(&self) -> Vec<Seeing<'a>> {
         let plans: &'a Plans<'q> = self.plans;
-        // One handed an aggregate of the step's reads values no row gives before it groups.
-        let mut foreseen: Vec<(&Kept, &[usize], Foreseen)> = plans
+        plans
             .plans
             .values()
             .filter(|p| p.lifted.is_empty())
             .filter_map(|p| Some((&p.kept, p.around.as_deref()?, Foreseen::new())))
-            .collect();
-        if !foreseen.is_empty() {
-            rows.each_chunk(&mut |c| {
-                for r in &c {
-                    for (_, places, f) in foreseen.iter_mut().filter(|f| !f.2.over) {
-                        f.see(places.iter().map(|&i| value_at(r, i, around)).collect());
-                    }
+            .collect()
+    }
+
+    /// A row of the step's FROM as it is placed: the set of values it gives each subquery reading
+    /// the query around it seen then, before the rows placed take the room.
+    pub(super) fn see(&self, r: &[Value], around: &[Value]) {
+        let mut seeing = self.foreseeing.borrow_mut();
+        let seeing = seeing.get_or_insert_with(|| self.seeing());
+        for (_, places, f) in seeing.iter_mut().filter(|f| !f.2.over) {
+            f.see(places.iter().map(|&i| value_at(r, i, around)).collect());
+        }
+    }
+
+    /// Before any row asks: each set of values `rows` give what each subquery reading the query
+    /// around it names (seen as they were placed, else now), `around` the values of that query
+    /// after each row's; then each EXISTS read as the join it is made, and where its rows pass the
+    /// room, the truth of each of `rows` found.
+    pub(super) fn foresee(&self, rows: &Rows, around: &[Value]) -> Result<()> {
+        let plans: &'a Plans<'q> = self.plans;
+        let seen = self.foreseeing.borrow_mut().take();
+        let foreseen = match seen {
+            Some(seen) => seen,
+            None => {
+                let mut foreseen = self.seeing();
+                if !foreseen.is_empty() {
+                    rows.each_chunk(&mut |c| {
+                        for r in &c {
+                            for (_, places, f) in foreseen.iter_mut().filter(|f| !f.2.over) {
+                                f.see(places.iter().map(|&i| value_at(r, i, around)).collect());
+                            }
+                        }
+                        Ok(())
+                    })?;
                 }
-                Ok(())
-            })?;
-            for (kept, _, f) in foreseen {
-                f.kept_in(kept);
+                foreseen
             }
+        };
+        for (kept, _, f) in foreseen {
+            f.kept_in(kept);
         }
         if rows.len() == 0 {
             return Ok(());
         }
-        // Each EXISTS read as the join it is: its rows read; those past the room cut on their
-        // keys' hash, and the step's rows no row held meets cut beside them, in one pass of all.
+        // Each EXISTS read as the join it is that each row asks: its rows read; those past the room
+        // cut on their keys' hash, and the step's rows no row held meets cut beside them, in one
+        // pass of all. Any other is read at the first row that asks it (`exists`).
         let mut ahead = Vec::new();
-        for plan in plans.plans.values() {
+        for plan in plans.plans.values().filter(|p| p.conjoined) {
             let Some(readied) = self.joining(plan)? else {
                 continue;
             };
@@ -927,8 +1558,9 @@ impl<'a, 'q> Subs<'a, 'q> {
         })?;
         // Every row held let go before any part is met.
         for a in ahead.iter_mut() {
-            a.met.keys = HashSet::new();
-            a.met.rows = HashMap::new();
+            a.met.keys = KeySet::default();
+            a.met.rows = KeyRows::default();
+            a.met.pairs = Columns::default();
             a.met.held = None;
         }
         for mut a in ahead {
@@ -941,6 +1573,393 @@ impl<'a, 'q> Subs<'a, 'q> {
             *a.readied.met.borrow_mut() = Some(a.met);
         }
         Ok(())
+    }
+
+    /// An EXISTS no row may ask, first asked while the step reads the rows it placed (`placed`):
+    /// its rows read; where they pass the room, the truth of each placed row found ahead as
+    /// `foresee` finds it, and that of the chunk being read made ready.
+    fn foresee_one(&self, plan: &'a Plan<'q>, readied: &Rc<Readied<'a>>) -> Result<()> {
+        let placed = self.placed.borrow();
+        let Some((rows, around)) = placed.as_ref() else {
+            let (met, _) = self.theirs(plan, readied, false)?;
+            *readied.met.borrow_mut() = Some(met);
+            return Ok(());
+        };
+        let (met, parts) = self.theirs(plan, readied, true)?;
+        let Some(parts) = parts else {
+            *readied.met.borrow_mut() = Some(met);
+            return Ok(());
+        };
+        let mut a = Ahead {
+            places: plan.around.as_deref().expect("a subquery reading around it"),
+            asking: parts.like(),
+            theirs: parts,
+            bits: vec![0u64; rows.len().div_ceil(64)],
+            bits_held: crate::room::holding(rows.len().div_ceil(64) as u64 * 8),
+            readied: readied.clone(),
+            met,
+        };
+        let mut seq = 0usize;
+        rows.each_chunk(&mut |c| {
+            for r in c {
+                self.asks(&mut a, seq, &r, around)?;
+                seq += 1;
+            }
+            Ok(())
+        })?;
+        a.met.keys = KeySet::default();
+        a.met.rows = KeyRows::default();
+        a.met.pairs = Columns::default();
+        a.met.held = None;
+        let theirs = a.theirs.into_parts(u64::MAX)?;
+        let ours = a.asking.into_parts(u64::MAX)?;
+        for ((lo, hi, t), (_, _, o)) in theirs.into_iter().zip(ours) {
+            self.meet_part(&a.readied, t, o, (lo, hi), 0, &mut a.bits)?;
+        }
+        a.met.ahead = Some((a.bits, a.bits_held));
+        if let Some((at, chunk)) = self.chunk.borrow().as_ref() {
+            self.reading_of(plan, readied, &mut a.met, chunk, *at, around)?;
+        }
+        *readied.met.borrow_mut() = Some(a.met);
+        Ok(())
+    }
+
+    /// What the step's subqueries hold where each reads its subquery's keys first, at the most the
+    /// directories give: every one's keys summed, and the most one takes alone. None where one
+    /// reading the query around it is not an EXISTS read as the join it is, or where its keys are
+    /// not priced so.
+    pub(super) fn keys_most(&self) -> Result<Option<(u64, u64)>> {
+        let plans: &'a Plans<'q> = self.plans;
+        let (mut sum, mut most, mut any) = (0u64, 0u64, false);
+        for plan in plans.plans.values().filter(|p| p.around.is_some()) {
+            let Some(readied) = self.joining(plan)? else {
+                return Ok(None);
+            };
+            let joined = readied.joined.as_ref().expect("read as a join");
+            let Some(b) = readied.ready.keys_most(joined, self.asked)? else {
+                return Ok(None);
+            };
+            sum = sum.saturating_add(b);
+            most = most.max(b);
+            any = true;
+        }
+        Ok(any.then_some((sum, most)))
+    }
+
+    /// Before any row: each EXISTS read as the join it is that each row asks reads its subquery's
+    /// rows whole and holds their keys, the fewest first. The first whose keys may pass the room is
+    /// cut along the order of its table its one tie leads, where one does, its first run held;
+    /// otherwise the first whose keys pass it has the rest cut on their hash and written. One after
+    /// it holds what the room has left.
+    pub(super) fn hold_keys(&self) -> Result<Option<(Past<'a, 'q>, Cutting)>> {
+        let plans: &'a Plans<'q> = self.plans;
+        let mut held = Vec::new();
+        for plan in plans.plans.values().filter(|p| p.conjoined) {
+            if let Some(readied) = self.joining(plan)? {
+                let joined = readied.joined.as_ref().expect("read as a join");
+                let most = readied.ready.keys_most(joined, self.asked)?;
+                held.push((most.unwrap_or(u64::MAX), plan, readied));
+            }
+        }
+        held.sort_by_key(|h| h.0);
+        let mut past = None;
+        for (most, plan, readied) in held {
+            if readied.met.borrow().is_some() {
+                continue;
+            }
+            if past.is_none() {
+                if let Some((met, along)) = self.along(plan, &readied, most)? {
+                    *readied.met.borrow_mut() = Some(met);
+                    past = Some((Past { plan, readied }, Cutting::Along(along)));
+                    continue;
+                }
+            }
+            let (met, parts) = self.theirs(plan, &readied, past.is_none())?;
+            *readied.met.borrow_mut() = Some(met);
+            if let Some(theirs) = parts {
+                past = Some((Past { plan, readied }, Cutting::Hashed(theirs)));
+            }
+        }
+        Ok(past)
+    }
+
+    /// An EXISTS whose keys, `most` held at the most, may pass the room left, where an order of
+    /// its one table leads with its one tie's column: that order's runs of blocks, each run's keys
+    /// within half the room by its directory, the run of each place a literal of the column keys as
+    /// it is; its first run's keys read and held where they fit. None where it is not cut so.
+    fn along(
+        &self,
+        plan: &'a Plan<'q>,
+        readied: &Readied<'a>,
+        most: u64,
+    ) -> Result<Option<(Met, Along)>> {
+        let joined = readied.joined.as_ref().expect("read as a join");
+        let Some((table, column, tie)) = readied.ready.tied_column(joined, self.asked) else {
+            return Ok(None);
+        };
+        let catalog = self.asked.reads.catalog();
+        let t = &catalog.tables[table];
+        let leads = crate::catalog::Level::Column(column);
+        let Some(order) = t.orders.iter().position(|o| o.levels.first() == Some(&leads)) else {
+            return Ok(None);
+        };
+        let room = crate::room::current();
+        let free = room.as_ref().map_or(u64::MAX, |r| r.free_bytes());
+        if most <= free {
+            return Ok(None);
+        }
+        let half = free / 2;
+        let c = &t.columns[column];
+        let width = KeySet::BESIDE + if c.ty.is_integer() { 9 } else { 2 };
+        let Some(starts) = self.asked.reads.runs_of(table, order, width, half)? else {
+            return Ok(None);
+        };
+        let (mut at, mut bounds) = (Vec::new(), Vec::new());
+        for start in starts {
+            let Some(k) = start.into_iter().next() else {
+                return Ok(None);
+            };
+            if at.last() == Some(&k) {
+                continue;
+            }
+            let (value, literal) = match &k {
+                KeyValue::Int(x) => (
+                    Value::Int(*x),
+                    sqlparser::ast::Value::Number(x.to_string(), false),
+                ),
+                KeyValue::Text(s) => (
+                    Value::Text(s.as_ref().into()),
+                    sqlparser::ast::Value::SingleQuotedString(s.to_string()),
+                ),
+                KeyValue::Null { .. } => break,
+                _ => return Ok(None),
+            };
+            if relations::kept_value(&value, c).as_ref() != Some(&k) {
+                return Ok(None);
+            }
+            at.push(k);
+            bounds.push(Expr::value(literal));
+        }
+        let most_parts = room
+            .as_ref()
+            .map_or(1, |r| r.sizes().bytes / (2 * crate::cut::PAGE as u64))
+            .max(8);
+        if at.is_empty() || at.len() as u64 >= most_parts {
+            return Ok(None);
+        }
+        let mut along = Along {
+            table,
+            column,
+            at,
+            bounds,
+            tie: tie.clone(),
+            first_held: true,
+        };
+        // A first run whose keys pass the room alone is met as the others are, after the rows.
+        let (met, _, _) = self.theirs_asked(plan, readied, false, None, &along.within(0))?;
+        if met.past {
+            along.first_held = false;
+            return Ok(Some((Met::default(), along)));
+        }
+        Ok(Some((met, along)))
+    }
+
+    /// The run of an EXISTS's keys cut along its order a row of the step asks of, by the place its
+    /// value of the tie keys on the order's leading column: the first where its tie is NULL, or no
+    /// value of the column is it.
+    fn run_of(
+        &self,
+        past: &Past<'a, 'q>,
+        along: &Along,
+        r: &[Value],
+        around: &[Value],
+    ) -> Result<usize> {
+        let joined = past.readied.joined.as_ref().expect("read as a join");
+        let places = past
+            .plan
+            .around
+            .as_deref()
+            .expect("a subquery reading around it");
+        let values: Vec<Value> = places.iter().map(|&i| value_at(r, i, around)).collect();
+        let Some(tie) = past.readied.ready.joined_values(joined, self.asked, &values)? else {
+            return Ok(0);
+        };
+        let c = &self.asked.reads.catalog().tables[along.table].columns[along.column];
+        Ok(match relations::kept_value(&tie[0], c) {
+            Some(k) => along.at.partition_point(|a| *a <= k),
+            None => 0,
+        })
+    }
+
+    /// The rows of the step the first run did not answer, written beside the runs of an EXISTS's
+    /// keys cut along its order (`asking`): each run's keys read from the file and held in turn,
+    /// its rows read back and handed to `each`; a run whose keys pass the room cut again on their
+    /// hash, as `meet_past` meets them.
+    fn meet_along(
+        &self,
+        past: &Past<'a, 'q>,
+        along: Along,
+        asking: super::spill::Parts,
+        around: &[Value],
+        each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+    ) -> Result<()> {
+        let runs = asking.into_parts(along.at.len() as u64)?;
+        for (run, _, ours) in runs {
+            if ours.len() == 0 {
+                continue;
+            }
+            let within = along.within(run as usize);
+            let (met, theirs, _) = self.theirs_asked(past.plan, &past.readied, true, None, &within)?;
+            *past.readied.met.borrow_mut() = Some(met);
+            let Some(theirs) = theirs else {
+                ours.each_chunk(each)?;
+                continue;
+            };
+            let again = theirs.like();
+            ours.each_chunk(&mut |c| {
+                let mut going = Vec::new();
+                for r in c {
+                    match self.held_answers(past, &r, around)? {
+                        true => going.push(r),
+                        false => again.push(self.hash_of(past, &r, around)?, r)?,
+                    }
+                }
+                match going.is_empty() {
+                    true => Ok(()),
+                    false => each(going),
+                }
+            })?;
+            self.meet_past(past, theirs, again, around, each)?;
+        }
+        Ok(())
+    }
+
+    /// The values a row of the step gives an EXISTS's ties; none where one is NULL.
+    fn tie_of(
+        &self,
+        past: &Past<'a, 'q>,
+        r: &[Value],
+        around: &[Value],
+    ) -> Result<Option<Vec<Key>>> {
+        let joined = past.readied.joined.as_ref().expect("read as a join");
+        let places = past
+            .plan
+            .around
+            .as_deref()
+            .expect("a subquery reading around it");
+        let values: Vec<Value> = places.iter().map(|&i| value_at(r, i, around)).collect();
+        let tie = past
+            .readied
+            .ready
+            .joined_values(joined, self.asked, &values)?;
+        Ok(tie.as_deref().map(keys_of))
+    }
+
+    /// Whether the keys an EXISTS whose keys passed the room holds answer a row of the step: one of
+    /// them meets it, or a NULL it gives meets none.
+    pub(super) fn held_answers(
+        &self,
+        past: &Past<'a, 'q>,
+        r: &[Value],
+        around: &[Value],
+    ) -> Result<bool> {
+        let Some(key) = self.tie_of(past, r, around)? else {
+            return Ok(true);
+        };
+        let met = past.readied.met.borrow();
+        Ok(met.as_ref().is_some_and(|m| m.keys.contains(&key)))
+    }
+
+    /// The hash a row of the step is cut by beside an EXISTS's keys past the room.
+    pub(super) fn hash_of(
+        &self,
+        past: &Past<'a, 'q>,
+        r: &[Value],
+        around: &[Value],
+    ) -> Result<u64> {
+        let key = self.tie_of(past, r, around)?.unwrap_or_default();
+        Ok(pipeline::parted::key_hash(&key, 0))
+    }
+
+    /// The rows of the step the keys held did not answer, written beside the parts of an EXISTS's
+    /// keys past the room by their hash (`asking`): each part's keys held in turn, its rows read
+    /// back and handed to `each`, the EXISTS answered for them by that part.
+    pub(super) fn meet_past(
+        &self,
+        past: &Past<'a, 'q>,
+        theirs: super::spill::Parts,
+        asking: super::spill::Parts,
+        around: &[Value],
+        each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+    ) -> Result<()> {
+        *past.readied.met.borrow_mut() = Some(Met::default());
+        let theirs = theirs.into_parts(u64::MAX)?;
+        let ours = asking.into_parts(u64::MAX)?;
+        for ((lo, hi, t), (_, _, o)) in theirs.into_iter().zip(ours) {
+            self.fed_part(past, t, o, (lo, hi), 0, around, each)?;
+        }
+        Ok(())
+    }
+
+    /// One part of an EXISTS's keys past the room and the rows of the step of the same hashes: its
+    /// keys held and its rows handed to `each`; where its keys pass the room, both cut again on
+    /// their hashes.
+    #[allow(clippy::too_many_arguments)]
+    fn fed_part(
+        &self,
+        past: &Past<'a, 'q>,
+        theirs: Run,
+        ours: Run,
+        (lo, hi): (u64, u64),
+        cut: u32,
+        around: &[Value],
+        each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+    ) -> Result<()> {
+        if ours.len() == 0 {
+            return Ok(());
+        }
+        let k = past.readied.joined.as_ref().expect("read as a join").ties();
+        let free = crate::room::current()
+            .map_or(u64::MAX, |r| r.free_bytes())
+            .max(super::spill::CHUNK);
+        if theirs.total() > free && cut < CUTS && hi > lo {
+            let n = theirs.total() / free.div_ceil(2) + 1;
+            let again = super::spill::Parts::of_count(lo, hi, n);
+            let asking = again.like();
+            theirs.each_chunk(&mut |c| {
+                for r in c {
+                    again.push(pipeline::parted::key_hash(&keys_of(&r[..k]), 0), r)?;
+                }
+                Ok(())
+            })?;
+            ours.each_chunk(&mut |c| {
+                for r in c {
+                    asking.push(self.hash_of(past, &r, around)?, r)?;
+                }
+                Ok(())
+            })?;
+            drop((theirs, ours));
+            let theirs = again.into_parts(hi)?;
+            let ours = asking.into_parts(hi)?;
+            for ((lo, hi, t), (_, _, o)) in theirs.into_iter().zip(ours) {
+                self.fed_part(past, t, o, (lo, hi), cut + 1, around, each)?;
+            }
+            return Ok(());
+        }
+        let mut met = Met {
+            held: Some(crate::room::holding(theirs.total())),
+            ..Met::default()
+        };
+        theirs.each_chunk(&mut |c| {
+            for mut r in c {
+                r.truncate(k);
+                met.hold(keys_of(&r), Vec::new(), false);
+            }
+            Ok(())
+        })?;
+        drop(theirs);
+        *past.readied.met.borrow_mut() = Some(met);
+        ours.each_chunk(each)
     }
 
     /// A row of the step, its `seq`th, asking an EXISTS whose rows passed the room: true where a
@@ -977,33 +1996,54 @@ impl<'a, 'q> Subs<'a, 'q> {
         at: usize,
         around: &[Value],
     ) -> Result<()> {
+        // An EXISTS no row may ask, still unread, finds the truth of this chunk's rows ahead once
+        // one of them asks it.
+        if self.placed.borrow().is_some() && self.unasked() {
+            *self.chunk.borrow_mut() = Some((at, rows.to_vec()));
+        }
         for plan in self.plans.plans.values() {
             let found = self.ready.borrow().get(&(plan as *const Plan)).cloned();
             let Some(Some(readied)) = found else {
-                continue;
-            };
-            let Some(joined) = &readied.joined else {
                 continue;
             };
             let mut met = readied.met.borrow_mut();
             let Some(m) = met.as_mut() else {
                 continue;
             };
-            let Some((bits, _)) = &m.ahead else {
-                continue;
-            };
-            let places = plan.around.as_ref().expect("a subquery reading around it");
-            let mut reading = HashMap::with_capacity(rows.len());
-            for (j, r) in rows.iter().enumerate() {
-                let values: Vec<Value> = places.iter().map(|&i| value_at(r, i, around)).collect();
-                if let Some(tie) = readied.ready.joined_values(joined, self.asked, &values)? {
-                    let seq = at + j;
-                    let truth = bits.get(seq / 64).is_some_and(|w| w >> (seq % 64) & 1 == 1);
-                    reading.insert(reading_key(&keys_of(&tie), &values, joined.by_pairs()), truth);
-                }
-            }
-            m.reading = reading;
+            self.reading_of(plan, &readied, m, rows, at, around)?;
         }
+        Ok(())
+    }
+
+    /// The truth found ahead of each row of the chunk of `rows` from the step's `at`th, by its
+    /// keys, where an EXISTS's rows passed the room.
+    fn reading_of(
+        &self,
+        plan: &Plan,
+        readied: &Readied<'a>,
+        m: &mut Met,
+        rows: &[Vec<Value>],
+        at: usize,
+        around: &[Value],
+    ) -> Result<()> {
+        let Some(joined) = &readied.joined else {
+            return Ok(());
+        };
+        let Some((bits, _)) = &m.ahead else {
+            return Ok(());
+        };
+        let places = plan.around.as_ref().expect("a subquery reading around it");
+        let mut reading =
+            super::hash::WordMap::with_capacity_and_hasher(rows.len(), Default::default());
+        for (j, r) in rows.iter().enumerate() {
+            let values: Vec<Value> = places.iter().map(|&i| value_at(r, i, around)).collect();
+            if let Some(tie) = readied.ready.joined_values(joined, self.asked, &values)? {
+                let seq = at + j;
+                let truth = bits.get(seq / 64).is_some_and(|w| w >> (seq % 64) & 1 == 1);
+                reading.insert(reading_key(&keys_of(&tie), &values, joined.by_pairs()), truth);
+            }
+        }
+        m.reading = reading;
         Ok(())
     }
 
@@ -1066,7 +2106,7 @@ impl<'a, 'q> Subs<'a, 'q> {
         if plan.kept.answers_now.replace(false) {
             // Its table lies past the room: every answer is made now, in the order of its rows.
             let sets = plan.kept.around.borrow().clone().unwrap_or_default();
-            for set in sets {
+            for set in sets.rows() {
                 let k = values_key(&set);
                 match self.answer_for(plan, set) {
                     Ok(r) => self.keep_answer(plan, k, r, true)?,
@@ -1081,6 +2121,139 @@ impl<'a, 'q> Subs<'a, 'q> {
         }
         self.keep_answer(plan, key, r.clone(), false)?;
         Ok(r)
+    }
+
+    /// A subquery made for each row that asks it, made for `row`: its rows handed one at a time
+    /// while `takes` takes the next, none made after, nothing kept for another row.
+    fn made_for_row(
+        &self,
+        plan: &'a Plan<'q>,
+        row: &[Value],
+        computed: &Computed,
+        takes: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let places = plan.around.as_ref().expect("a subquery reading around it");
+        let mut values: Vec<Value> = places.iter().map(|&i| row[i].clone()).collect();
+        for &a in &plan.lifted {
+            values.push(computed.of(a).ok_or_else(|| {
+                Error::new("an aggregate of the query around a subquery is not read here")
+            })?);
+        }
+        let outer = Outer {
+            columns: std::borrow::Cow::Borrowed(self.around_columns(plan)),
+            values,
+            kept: &plan.kept,
+            clause: None,
+            unseen: Vec::new(),
+        };
+        let cached = Cached {
+            reads: self.asked.reads,
+            kept: &plan.kept,
+        };
+        let asked = Asked {
+            reads: &cached,
+            answer_kept: true,
+            ..self.asked
+        };
+        let mut taken = Taken {
+            rows: Vec::new(),
+            takes,
+            more: true,
+        };
+        relations::made_each(
+            asked,
+            &plan.query,
+            self.made,
+            self.casings,
+            Some(&outer),
+            self.accrued,
+            &mut taken,
+        )?;
+        Ok(taken.rows)
+    }
+
+    /// What a subquery made for each row that asks it gives `row`: an EXISTS its first row, a
+    /// scalar subquery its first two, a comparison its rows until one decides it.
+    fn value_for_row(
+        &self,
+        plan: &'a Plan<'q>,
+        row: &[Value],
+        frame: &Frame,
+        computed: &Computed,
+    ) -> Result<Value> {
+        match &plan.asks {
+            Asks::Exists { negated } => {
+                let rows = self.made_for_row(plan, row, computed, &mut |_| Ok(false))?;
+                Ok(Value::Bool(rows.is_empty() == *negated))
+            }
+            Asks::Array => {
+                let rows = self.made_for_row(plan, row, computed, &mut |_| Ok(true))?;
+                pipeline::array_of_rows(plan.first, rows.into_iter().map(|mut r| r.swap_remove(0)).collect())
+            }
+            Asks::Scalar => {
+                let mut n = 0;
+                let rows = self.made_for_row(plan, row, computed, &mut |_| {
+                    n += 1;
+                    Ok(n < 2)
+                })?;
+                match rows.as_slice() {
+                    [] => Ok(Value::Null),
+                    [one] => Ok(one[0].clone()),
+                    _ => Err(Error::new(
+                        "more than one row returned by a subquery used as an expression",
+                    )),
+                }
+            }
+            Asks::Compared {
+                left,
+                op,
+                any,
+                negated,
+            } => {
+                let one: Box<dyn Fn(&[Value]) -> Result<Value>> = match left {
+                    Expr::Tuple(lefts) => {
+                        let xs = lefts
+                            .iter()
+                            .map(|x| pipeline::eval(x, row, frame, computed))
+                            .collect::<Result<Vec<_>>>()?;
+                        Box::new(move |r| rows_compared(op, &xs, lefts, &[r.to_vec()], *any))
+                    }
+                    _ => {
+                        let x = pipeline::eval(left, row, frame, computed)?;
+                        Box::new(move |r| {
+                            pipeline::compared_each(
+                                op,
+                                x.clone(),
+                                std::iter::once(r[0].clone()),
+                                left,
+                                *any,
+                            )
+                        })
+                    }
+                };
+                let (mut decided, mut unknown) = (None, false);
+                self.made_for_row(plan, row, computed, &mut |r| match one(r)? {
+                    Value::Bool(b) if b == *any => {
+                        decided = Some(b);
+                        Ok(false)
+                    }
+                    Value::Bool(_) => Ok(true),
+                    _ => {
+                        unknown = true;
+                        Ok(true)
+                    }
+                })?;
+                let v = match decided {
+                    Some(b) => Value::Bool(b),
+                    None if unknown => Value::Null,
+                    None => Value::Bool(!any),
+                };
+                Ok(match negated {
+                    true => not(v),
+                    false => v,
+                })
+            }
+        }
     }
 
     /// The answer kept for a set of values, read back where it was written.
@@ -1219,8 +2392,8 @@ impl<'a, 'q> Subs<'a, 'q> {
     }
 
     /// Where an EXISTS is read as the join it is: whether a row of its subquery meets the row
-    /// asking; none where it is not read so, or where its rows passed the room and this row's truth
-    /// is not held.
+    /// asking; none where it is not read so, or where its rows passed the room and none it holds
+    /// meets this row.
     fn exists(&self, plan: &'a Plan<'q>, row: &[Value]) -> Result<Option<bool>> {
         let Some(readied) = self.joining(plan)? else {
             return Ok(None);
@@ -1232,9 +2405,33 @@ impl<'a, 'q> Subs<'a, 'q> {
             return Ok(Some(false));
         };
         let key = keys_of(&tie);
+        // Unread until now, as an EXISTS no row may ask is: read as the first row asks it, keys
+        // first or the rows placed first as the step priced them. Past the room, the rows placed
+        // have their truth found ahead; the keys held first are cut on their hash, this row
+        // answered as they were read and the rows passing after it cut beside them.
         if readied.met.borrow().is_none() {
-            let (met, _) = self.theirs(plan, &readied, false)?;
-            *readied.met.borrow_mut() = Some(met);
+            if self.placed.borrow().is_some() {
+                self.foresee_one(plan, &readied)?;
+            } else {
+                let cuts = self.cuttable.get() && self.cut.borrow().is_none();
+                let (met, parts, found) =
+                    self.theirs_asked(plan, &readied, cuts, Some((&key, &values)), &[])?;
+                let past = met.past;
+                *readied.met.borrow_mut() = Some(met);
+                if let Some(theirs) = parts {
+                    *self.cut.borrow_mut() = Some(Cut {
+                        past: Past {
+                            plan,
+                            readied: readied.clone(),
+                        },
+                        asking: theirs.like(),
+                        cutting: Cutting::Hashed(theirs),
+                    });
+                }
+                if past {
+                    return Ok(Some(found));
+                }
+            }
         }
         let met = readied.met.borrow();
         let met = met.as_ref().expect("met");
@@ -1242,14 +2439,14 @@ impl<'a, 'q> Subs<'a, 'q> {
             let k = reading_key(&key, &values, joined.by_pairs());
             return Ok(met.reading.get(&k).copied());
         }
-        if met.past {
-            return Ok(None);
-        }
         let ready = &readied.ready;
-        met.meets(&key, joined.by_pairs(), &mut |r| {
+        let met_here = met.meets(&key, joined.by_pairs(), &mut |r| {
             ready.pair_holds(joined, self.asked, r, &values)
+        })?;
+        Ok(match met.past {
+            true => met_here.then_some(true),
+            false => Some(met_here),
         })
-        .map(Some)
     }
 
     /// An EXISTS's subquery's rows, read as the join it is: held where the room holds them. Where
@@ -1261,6 +2458,20 @@ impl<'a, 'q> Subs<'a, 'q> {
         readied: &Readied<'a>,
         ahead: bool,
     ) -> Result<(Met, Option<super::spill::Parts>)> {
+        let (met, parts, _) = self.theirs_asked(plan, readied, ahead, None, &[])?;
+        Ok((met, parts))
+    }
+
+    /// `theirs`, read as a row asks it (`asking`: the keys of the row's ties and its values): with
+    /// whether a row of the subquery meets that row, held or not; its rows those `within` keeps.
+    fn theirs_asked(
+        &self,
+        plan: &'a Plan<'q>,
+        readied: &Readied<'a>,
+        ahead: bool,
+        asking: Option<(&[Key], &[Value])>,
+        within: &[Expr],
+    ) -> Result<(Met, Option<super::spill::Parts>, bool)> {
         let joined = readied.joined.as_ref().expect("read as a join");
         let ready = &readied.ready;
         let by_pairs = joined.by_pairs();
@@ -1274,17 +2485,24 @@ impl<'a, 'q> Subs<'a, 'q> {
         let mut parts: Option<super::spill::Parts> = None;
         let (mut n, mut bytes, mut held_bytes) = (0u64, 0u64, 0u64);
         let most = std::cell::Cell::new(None);
-        ready.joined_rows(joined, asked, &outer, self.accrued, &most, &mut |tie, row| {
+        let mut found = false;
+        ready.joined_rows(joined, asked, &outer, self.accrued, &most, within, &mut |tie, row| {
             let w = super::spill::row_width(&tie) + super::spill::row_width(&row);
             n += 1;
             bytes += w;
             let key = keys_of(&tie);
+            if let Some((k, values)) = asking {
+                found = found
+                    || key.as_slice() == k
+                        && (!by_pairs || ready.pair_holds(joined, self.asked, &row, values)?);
+            }
             if parts.is_none() {
                 if met.past {
                     return Ok(());
                 }
-                if held.fits(w) {
-                    held_bytes += w;
+                let h = met.width(&key, &row, by_pairs);
+                if held.fits(h) {
+                    held_bytes += h;
                     met.hold(key, row, by_pairs);
                     return Ok(());
                 }
@@ -1322,7 +2540,7 @@ impl<'a, 'q> Subs<'a, 'q> {
         })?;
         plan.kept.let_go_around();
         met.held = Some(held);
-        Ok((met, parts))
+        Ok((met, parts, found))
     }
 
     /// One part of an EXISTS's rows met with the part of the step's rows that asks of the same
@@ -1426,6 +2644,121 @@ impl<'a, 'q> Subs<'a, 'q> {
     }
 }
 
+/// A query cut to its first row: LIMIT 1 where it has no LIMIT, or one of a positive count, its
+/// OFFSET kept; as it is under FETCH or a locking clause, or any other LIMIT.
+fn first_row(q: std::borrow::Cow<'_, Query>) -> std::borrow::Cow<'_, Query> {
+    use sqlparser::ast::{LimitClause, Value as Literal};
+    let one = || Expr::Value(Literal::Number("1".into(), false).into());
+    let counts = |limit: &Option<Expr>| match limit {
+        None => true,
+        Some(Expr::Value(v)) => match &v.value {
+            Literal::Number(n, _) => n.parse::<u64>().is_ok_and(|n| n >= 1),
+            Literal::Null => true,
+            _ => false,
+        },
+        Some(_) => false,
+    };
+    let cut = match &q.limit_clause {
+        _ if q.fetch.is_some() || !q.locks.is_empty() => return q,
+        None => LimitClause::LimitOffset {
+            limit: Some(one()),
+            offset: None,
+            limit_by: Vec::new(),
+        },
+        Some(LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() && counts(limit) => LimitClause::LimitOffset {
+            limit: Some(one()),
+            offset: offset.clone(),
+            limit_by: Vec::new(),
+        },
+        Some(_) => return q,
+    };
+    let mut q = q.into_owned();
+    q.limit_clause = Some(cut);
+    std::borrow::Cow::Owned(q)
+}
+
+/// A query whose last step is a SELECT: as it is where its body is one, else a SELECT of every
+/// column of it, so that its rows come to its reader one at a time.
+fn one_select(q: std::borrow::Cow<'_, Query>) -> Result<std::borrow::Cow<'_, Query>> {
+    if matches!(q.body.as_ref(), SetExpr::Select(_)) {
+        return Ok(q);
+    }
+    let text = format!("SELECT * FROM ({q}) AS \"*SELECT*\"");
+    let parsed =
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &text)?;
+    match parsed.into_iter().next() {
+        Some(sqlparser::ast::Statement::Query(s)) => Ok(std::borrow::Cow::Owned(*s)),
+        _ => Err(Error::new(format!("{q} is not read as one SELECT"))),
+    }
+}
+
+/// Whether a query is one SELECT 18.6 plans as a Result alone: no WITH, ORDER BY, grouping,
+/// aggregate, window or DISTINCT, its FROM empty or derived tables each such a SELECT or a VALUES
+/// list of one row.
+fn bare(q: &Query) -> bool {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return false;
+    };
+    let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(g, _) if g.is_empty());
+    let folds = s.projection.iter().any(|item| {
+        sqlparser::ast::visit_expressions(item, |x| match x {
+            Expr::Function(f)
+                if f.over.is_some() || pipeline::is_aggregate(&pipeline::function_name(f)) =>
+            {
+                std::ops::ControlFlow::Break(())
+            }
+            _ => std::ops::ControlFlow::Continue(()),
+        })
+        .is_break()
+    });
+    let derived = |t: &sqlparser::ast::TableWithJoins| {
+        t.joins.is_empty()
+            && match &t.relation {
+                TableFactor::Derived { subquery, .. } => match subquery.body.as_ref() {
+                    SetExpr::Values(v) => v.rows.len() == 1 && subquery.with.is_none(),
+                    _ => bare(subquery),
+                },
+                _ => false,
+            }
+    };
+    q.with.is_none()
+        && q.order_by.is_none()
+        && !grouped
+        && s.having.is_none()
+        && s.distinct.is_none()
+        && s.named_window.is_empty()
+        && !folds
+        && s.from.iter().all(derived)
+}
+
+/// What a subquery made for one row hands its rows to: each taken while `takes` says it takes the
+/// next.
+struct Taken<'t> {
+    rows: Vec<Vec<Value>>,
+    takes: &'t mut dyn FnMut(&[Value]) -> Result<bool>,
+    more: bool,
+}
+
+impl relations::Taking for Taken<'_> {
+    fn shape(&mut self, _: &[String], _: &[Option<ColumnType>]) -> Result<()> {
+        Ok(())
+    }
+
+    fn row(&mut self, row: Vec<Value>) -> Result<()> {
+        self.more = (self.takes)(&row)?;
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn more(&self) -> bool {
+        self.more
+    }
+}
+
 /// An EXISTS's query as PostgreSQL's planner reads it before it plans it (simplify_EXISTS_query):
 /// one SELECT that folds nothing, makes no set, has no HAVING, OFFSET or locking clause, writes
 /// nothing, and whose LIMIT cuts no row, read without its select list, its GROUP BY, WINDOW,
@@ -1478,7 +2811,99 @@ fn exists_read(q: &Query, release: u8, casings: &Casings) -> Option<Query> {
         s.named_window = Vec::new();
         s.distinct = None;
     }
+    // Its whole FROM a DISTINCT of one table's columns: repeats change no row's existence, so the
+    // table itself is read under the derived table's name, nothing made to drop them.
+    if let Some(table) = distinct_as_table(&read) {
+        if let SetExpr::Select(s) = read.body.as_mut() {
+            s.from[0].relation = table;
+        }
+    }
     Some(read)
+}
+
+/// Where an EXISTS's FROM is one derived table alone, `(SELECT DISTINCT cols FROM t) l`, its query
+/// a DISTINCT of `t`'s columns each under its own name and nothing else (no WHERE, grouping,
+/// order, limit, WITH, nor LATERAL or columns renamed), and every bare name the EXISTS reads one of
+/// those columns: `t` under the name `l`. None for any other FROM.
+fn distinct_as_table(q: &Query) -> Option<TableFactor> {
+    use crate::catalog::ident;
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return None;
+    };
+    let [only] = s.from.as_slice() else {
+        return None;
+    };
+    let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias: Some(alias),
+        sample: None,
+    } = &only.relation
+    else {
+        return None;
+    };
+    if !only.joins.is_empty() || !alias.columns.is_empty() {
+        return None;
+    }
+    let d = subquery.as_ref();
+    if d.with.is_some()
+        || d.order_by.is_some()
+        || d.limit_clause.is_some()
+        || d.fetch.is_some()
+        || !d.locks.is_empty()
+    {
+        return None;
+    }
+    let SetExpr::Select(ds) = d.body.as_ref() else {
+        return None;
+    };
+    let ungrouped = matches!(&ds.group_by, GroupByExpr::Expressions(g, m) if g.is_empty() && m.is_empty());
+    if !matches!(ds.distinct, Some(sqlparser::ast::Distinct::Distinct))
+        || ds.selection.is_some()
+        || ds.having.is_some()
+        || ds.qualify.is_some()
+        || ds.into.is_some()
+        || !ds.named_window.is_empty()
+        || !ungrouped
+    {
+        return None;
+    }
+    let [inner] = ds.from.as_slice() else {
+        return None;
+    };
+    if !inner.joins.is_empty() || !matches!(inner.relation, TableFactor::Table { args: None, .. }) {
+        return None;
+    }
+    let mut names = Vec::new();
+    for item in &ds.projection {
+        let (e, named) = match item {
+            SelectItem::UnnamedExpr(e) => (e, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident(alias))),
+            _ => return None,
+        };
+        let name = match e {
+            Expr::Identifier(i) => ident(i),
+            Expr::CompoundIdentifier(p) => ident(p.last()?),
+            _ => return None,
+        };
+        if named.is_some_and(|n| n != name) {
+            return None;
+        }
+        names.push(name);
+    }
+    // A bare name the derived table does not give could mean another of `t`'s columns.
+    let bare = sqlparser::ast::visit_expressions(q, |e| match e {
+        Expr::Identifier(i) if !names.contains(&ident(i)) => std::ops::ControlFlow::Break(()),
+        _ => std::ops::ControlFlow::Continue(()),
+    });
+    if bare.is_break() {
+        return None;
+    }
+    let mut table = inner.relation.clone();
+    if let TableFactor::Table { alias: a, .. } = &mut table {
+        *a = Some(alias.clone());
+    }
+    Some(table)
 }
 
 /// A set of values, as answers are kept by.
@@ -1566,6 +2991,9 @@ impl pipeline::Subqueries for Subs<'_, '_> {
             .plans
             .get(&(e as *const Expr))
             .ok_or_else(|| Error::new(format!("{e} is not read here")))?;
+        if plan.each_row {
+            return self.value_for_row(plan, row, frame, computed);
+        }
         if let Asks::Exists { negated } = &plan.asks {
             if let Some(found) = self.exists(plan, row)? {
                 return Ok(Value::Bool(found != *negated));
@@ -1574,6 +3002,16 @@ impl pipeline::Subqueries for Subs<'_, '_> {
         let returned = self.returned(plan, row, computed)?;
         let rows = &returned.rows;
         match &plan.asks {
+            Asks::Array => {
+                let mut values: Vec<Value> = rows.iter().map(|r| r[0].clone()).collect();
+                if let Some(past) = &returned.past {
+                    past.each_chunk(&mut |c| {
+                        values.extend(c.into_iter().map(|mut r| r.swap_remove(0)));
+                        Ok(())
+                    })?;
+                }
+                pipeline::array_of_rows(plan.first, values)
+            }
             Asks::Scalar => match rows.as_slice() {
                 [] => Ok(Value::Null),
                 [r] => Ok(r[0].clone()),
@@ -1608,7 +3046,7 @@ impl pipeline::Subqueries for Subs<'_, '_> {
                             match () {
                                 _ if returned.is_empty() => Value::Bool(false),
                                 _ if x.is_null() => Value::Null,
-                                _ if keys.contains(&pipeline::key(&x)) => Value::Bool(true),
+                                _ if keys.contains(&[pipeline::key(&x)]) => Value::Bool(true),
                                 _ if nulls => Value::Null,
                                 _ => Value::Bool(false),
                             }
@@ -1634,8 +3072,25 @@ impl pipeline::Subqueries for Subs<'_, '_> {
     }
 }
 
-/// Whether a question holds a subquery: in an expression of any of its steps, or as a LATERAL
-/// subquery in a FROM.
+/// A query's LIMIT and FETCH FIRST counts and its OFFSET, each with the clause PostgreSQL names it
+/// by.
+pub(super) fn counts(q: &Query) -> impl Iterator<Item = (&Expr, &'static str)> {
+    let (limit, offset) = match &q.limit_clause {
+        Some(sqlparser::ast::LimitClause::LimitOffset { limit, offset, .. }) => {
+            (limit.as_ref(), offset.as_ref().map(|o| &o.value))
+        }
+        _ => (None, None),
+    };
+    let fetch = q.fetch.as_ref().and_then(|f| f.quantity.as_ref());
+    limit
+        .into_iter()
+        .chain(fetch)
+        .map(|e| (e, "LIMIT"))
+        .chain(offset.map(|e| (e, "OFFSET")))
+}
+
+/// Whether a question holds a subquery: in an expression of any of its steps, its LIMIT and OFFSET
+/// among them, or as a LATERAL subquery in a FROM.
 pub(super) fn held(q: &Query) -> bool {
     fn expr(e: &Expr) -> bool {
         let mut found = Vec::new();
@@ -1687,6 +3142,7 @@ pub(super) fn held(q: &Query) -> bool {
             q.order_by.as_ref().map(|o| &o.kind),
             Some(OrderByKind::Expressions(os)) if os.iter().any(|o| expr(&o.expr))
         )
+        || counts(q).any(|(e, _)| expr(e))
 }
 
 /// The subqueries an expression read after its step groups holds, those inside an aggregate's
@@ -1967,7 +3423,9 @@ pub(super) fn each_query_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Query)) {
         | Expr::IsFalse(expr)
         | Expr::IsNotFalse(expr)
         | Expr::IsUnknown(expr)
-        | Expr::IsNotUnknown(expr) => each_query_mut(expr, f),
+        | Expr::IsNotUnknown(expr)
+        | Expr::IsNormalized { expr, .. }
+        | Expr::IsJson { expr, .. } => each_query_mut(expr, f),
         Expr::InList { expr, list, .. } => {
             each_query_mut(expr, f);
             list.iter_mut().for_each(|x| each_query_mut(x, f));
@@ -2020,6 +3478,17 @@ pub(super) fn each_query_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Query)) {
 }
 
 impl Plans<'_> {
+    /// Whether a subquery a LIMIT or an OFFSET holds reads a column of the step's own FROM.
+    pub(super) fn reads_own(&self, e: &Expr) -> bool {
+        let mut found = Vec::new();
+        pipeline::subqueries_in(e, &mut found);
+        found.iter().any(|s| {
+            self.plans
+                .get(&(*s as *const Expr))
+                .is_some_and(|p| p.reads_own)
+        })
+    }
+
     /// Whether an expression holds a subquery, each reading nothing of the query around it.
     pub(super) fn only_once(&self, e: &Expr) -> bool {
         let mut found = Vec::new();

@@ -68,6 +68,8 @@ pub enum Said {
     Copy(Box<super::copy::Copy>),
     /// EXPLAIN.
     Explain(Box<super::explain::Explain>),
+    /// VACUUM, ANALYZE, REINDEX or CLUSTER.
+    Maintenance(crate::ddl::Maintained),
 }
 
 /// The words of a statement but its white space and its last semicolon.
@@ -120,6 +122,27 @@ fn setting_name(w: &[&sqlparser::tokenizer::Token], mut i: usize, release: u8) -
         }
         return Ok((parts.join("."), i));
     }
+}
+
+/// SET's values of a list of names, as PostgreSQL's flatten_set_variable_args writes a list it
+/// quotes: each word or string as quote_identifier writes it, each number as written, a comma and
+/// a space between.
+fn quoted_list(w: &[&sqlparser::tokenizer::Token], i: usize) -> Result<String> {
+    use sqlparser::tokenizer::Token;
+    let values = set_values(w, i)?;
+    let mut at = i;
+    let mut out = Vec::with_capacity(values.len());
+    for v in values {
+        if matches!(w.get(at), Some(Token::Minus | Token::Plus)) {
+            at += 1;
+        }
+        out.push(match w.get(at) {
+            Some(Token::Number(..)) => v,
+            _ => super::calls::quote_ident(&v),
+        });
+        at += 2;
+    }
+    Ok(out.join(", "))
 }
 
 /// SET's values, as PostgreSQL's `var_list` reads them: each a word lower case unless quoted, a
@@ -211,6 +234,54 @@ fn zone_interval(w: &[&sqlparser::tokenizer::Token], mut i: usize) -> Result<Str
     Ok(format!("INTERVAL '{}'", crate::times::interval_out(v)))
 }
 
+/// A statement of a DDL that sets the search path its later statements read under, as psql runs
+/// a file a statement a transaction: SET or SET SCHEMA, RESET, or a dump's SELECT of
+/// `set_config('search_path', …, false)`. What it comes to: the path it leaves, none for the
+/// default; `Ok(None)` inside for SET LOCAL and a `set_config` LOCAL, which last no longer than
+/// their statement. None where the statement is another.
+pub(crate) fn path_set(
+    tokens: &[sqlparser::tokenizer::Token],
+    release: u8,
+) -> Option<Result<Option<Option<String>>>> {
+    use sqlparser::tokenizer::Token;
+    let w = words(tokens);
+    if keyword(w.first()) == "SELECT" {
+        let at = match (keyword(w.get(1)).as_str(), w.get(2)) {
+            ("PG_CATALOG", Some(Token::Period)) => 3,
+            _ => 1,
+        };
+        let text = |t: Option<&&Token>| match t {
+            Some(Token::SingleQuotedString(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let called = keyword(w.get(at)) == "SET_CONFIG"
+            && matches!(w.get(at + 1), Some(Token::LParen))
+            && text(w.get(at + 2)).is_some_and(|n| n.eq_ignore_ascii_case("search_path"))
+            && matches!(w.get(at + 3), Some(Token::Comma))
+            && matches!(w.get(at + 5), Some(Token::Comma))
+            && matches!(keyword(w.get(at + 6)).as_str(), "TRUE" | "FALSE")
+            && matches!(w.get(at + 7), Some(Token::RParen))
+            && w.len() == at + 8;
+        let value = text(w.get(at + 4))?;
+        if !called {
+            return None;
+        }
+        return Some(match keyword(w.get(at + 6)).as_str() {
+            "TRUE" => Ok(None),
+            _ => crate::path::checked(&value).map(|v| Some(Some(v.to_string()))),
+        });
+    }
+    match parse_setting(tokens, release)? {
+        Ok(Said::Set { name, values, local }) if name == "search_path" => Some(Ok(match local {
+            true => None,
+            false => Some(values.and_then(|v| v.into_iter().next())),
+        })),
+        Ok(Said::Reset { name: Some(name) }) if name == "search_path" => Some(Ok(Some(None))),
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// SET, SHOW and RESET read off their words; none where the words are no such statement, or one
 /// the snail reads elsewhere: SET TRANSACTION, SET SESSION CHARACTERISTICS and SET CONSTRAINTS.
 fn parse_setting(tokens: &[sqlparser::tokenizer::Token], release: u8) -> Option<Result<Said>> {
@@ -277,9 +348,17 @@ fn parse_setting(tokens: &[sqlparser::tokenizer::Token], release: u8) -> Option<
                         Err(e) => Some(Err(e)),
                     },
                 },
-                ("SCHEMA", _) => match set_values(&w, i + 1) {
-                    Ok(v) => named("search_path", Some(v)),
-                    Err(e) => Some(Err(e)),
+                // One string, as the grammar's SET SCHEMA Sconst is.
+                ("SCHEMA", _) => match w.get(i + 1) {
+                    Some(sqlparser::tokenizer::Token::SingleQuotedString(_))
+                        if w.len() == i + 2 =>
+                    {
+                        match quoted_list(&w, i + 1) {
+                            Ok(v) => named("search_path", Some(vec![v])),
+                            Err(e) => Some(Err(e)),
+                        }
+                    }
+                    other => Some(Err(syntax_at(other))),
                 },
                 ("XML", "OPTION") => match keyword(w.get(i + 2)).as_str() {
                     v @ ("DOCUMENT" | "CONTENT") if w.len() == i + 3 => {
@@ -315,6 +394,12 @@ fn parse_setting(tokens: &[sqlparser::tokenizer::Token], release: u8) -> Option<
                     };
                     if keyword(w.get(j)) == "DEFAULT" && w.len() == j + 1 {
                         return named(&name, None);
+                    }
+                    if name == "search_path" {
+                        return match quoted_list(&w, j) {
+                            Ok(v) => named(&name, Some(vec![v])),
+                            Err(e) => Some(Err(e)),
+                        };
                     }
                     match set_values(&w, j) {
                         Ok(v) => named(&name, Some(v)),
@@ -371,6 +456,7 @@ impl Said {
             Said::Close { .. } => "CLOSE CURSOR",
             Said::Copy(_) => "COPY",
             Said::Explain(_) => "EXPLAIN",
+            Said::Maintenance(m) => m.kind(),
         }
     }
 }
@@ -382,9 +468,7 @@ pub(super) fn locked_tables(catalog: &Catalog, names: &[String]) -> Result<Vec<u
         .iter()
         .map(|n| {
             catalog
-                .tables
-                .iter()
-                .position(|t| t.name == *n)
+                .table_place(n)
                 .ok_or_else(|| Error::new(format!("relation \"{n}\" does not exist")))
         })
         .collect()
@@ -403,9 +487,13 @@ pub(super) fn said(
     if !matches!(
         first.as_str(),
         "LOCK" | "SET" | "SHOW" | "RESET" | "PREPARE" | "DECLARE" | "FETCH" | "MOVE" | "EXPLAIN"
-            | "COPY" | "EXECUTE" | "DEALLOCATE" | "CLOSE"
+            | "COPY" | "EXECUTE" | "DEALLOCATE" | "CLOSE" | "VACUUM" | "ANALYZE" | "ANALYSE"
+            | "REINDEX" | "CLUSTER"
     ) {
         return Ok(None);
+    }
+    if let Some(read) = crate::ddl::maintenance(tokens) {
+        return Ok(Some(Said::Maintenance(read?)));
     }
     if let Some(read) = super::tablelock::parse_lock(tokens) {
         let (tables, mode, nowait) = read?;
@@ -503,7 +591,7 @@ impl Session {
 
 /// The settings a session has taken beside those the snail answers under, as PostgreSQL nests them:
 /// those it would keep after its transaction, and those that stand now, a SET LOCAL's among them.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Settings {
     session: BTreeMap<String, String>,
     now: BTreeMap<String, String>,
@@ -687,6 +775,7 @@ impl super::Snail {
             } => return self.fetch_cursor(fetch, &direction, &name),
             Said::Close { name } => self.close_cursor(name.as_deref())?,
             Said::Explain(e) => return super::explain::explain(self, &e),
+            Said::Maintenance(m) => return self.maintain(m),
             Said::Copy(c) => {
                 return match c.from_stdin() || !c.to() {
                     true => {
@@ -706,16 +795,15 @@ impl super::Snail {
     }
 
     /// The zone the session's TimeZone names, held for a statement: what reads and writes its
-    /// instants' text, casts and calendar, and the abbreviations it reads first.
-    pub(super) fn in_zone(&self) -> crate::zones::InZone {
-        crate::zones::in_zone(
-            self.session
-                .settings
-                .all()
-                .get("timezone")
-                .map(String::as_str),
+    /// instants' text, casts and calendar, and the abbreviations it reads first; and beside it the
+    /// search path its search_path names, which every name the statement reads is found along.
+    pub(super) fn in_zone(&self) -> (crate::zones::InZone, crate::path::Held) {
+        let settings = self.session.settings.all();
+        (
+            crate::zones::in_zone(settings.get("timezone").map(String::as_str))
+                .of_release(self.catalog.release),
+            crate::path::held(settings.get("search_path").map(String::as_str)),
         )
-        .of_release(self.catalog.release)
     }
 
     /// What set_config and current_setting read the session's settings and modes by.

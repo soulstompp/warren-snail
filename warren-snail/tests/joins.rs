@@ -747,30 +747,37 @@ fn what_a_join_does_not_read_is_refused_with_its_reason() {
     let d = data();
     let path = snail("joins_refused", &d);
     let mut snail = fresh(&path);
+    // A join on no key, or of two columns of one table, read a row at a time by the pipeline, as
+    // the plain path hands on what it does not read by its keys.
+    let year = |n: &str| d.sets.iter().find(|s| s.num == n).map(|s| (s.year, s.theme));
+    let of_year_3 = d.owned.iter().filter(|o| year(&o.set).is_some_and(|(y, _)| y == 3)).count();
+    let year_is_theme = d.owned.iter().filter(|o| year(&o.set).is_some_and(|(y, t)| y == t)).count();
+    for (q, n) in [
+        (
+            "SELECT count(*) FROM j.sets s JOIN j.owned o ON o.set_num = s.set_num JOIN j.themes t ON s.year = 3",
+            of_year_3 * d.themes.len(),
+        ),
+        ("SELECT count(*) FROM j.sets s, j.themes t", d.sets.len() * d.themes.len()),
+        (
+            "SELECT count(*) FROM j.sets s LEFT JOIN j.themes t ON t.name = 'theme 01'",
+            d.sets.len(),
+        ),
+        (
+            "SELECT count(*) FROM j.sets s JOIN j.owned o ON o.set_num = s.set_num AND s.year = s.theme_id",
+            year_is_theme,
+        ),
+    ] {
+        let (b, _) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(rows(&b), vec![vec![s(n)]], "{q}");
+    }
     for (q, why) in [
         (
             "SELECT count(*) FROM j.themes t FULL JOIN j.sets s ON s.theme_id < t.theme_id",
             "hash-joinable",
         ),
         (
-            "SELECT count(*) FROM j.sets s JOIN j.owned o ON o.set_num = s.set_num JOIN j.themes t ON s.year = 3",
-            "joined on no key",
-        ),
-        (
-            "SELECT count(*) FROM j.sets s, j.themes t",
-            "joined on no key",
-        ),
-        (
-            "SELECT count(*) FROM j.sets s LEFT JOIN j.themes t ON t.name = 'theme 01'",
-            "joined on no key",
-        ),
-        (
             "SELECT count(*) FROM j.sets s JOIN j.owned o ON o.set_num = s.theme_id",
-            "through a cast",
-        ),
-        (
-            "SELECT count(*) FROM j.sets s JOIN j.owned o ON o.set_num = s.set_num AND s.year = s.theme_id",
-            "one table",
+            "operator does not exist: text = integer",
         ),
         (
             "SELECT count(*) FROM j.sets s JOIN j.owned o ON o.set_num = t.name JOIN j.themes t ON t.theme_id = s.theme_id",
@@ -841,7 +848,7 @@ fn a_structured_type_postgresql_has_no_key_for_is_refused_as_postgresql_refuses_
         ("a.x = c.x", "operator does not exist: json = json"),
         ("a.p = c.p", "operator does not exist: point = point"),
         ("a.b = c.b", "compares areas"),
-        ("a.n = c.j", "through a cast"),
+        ("a.n = c.j", "operator does not exist: inet = jsonb"),
     ] {
         let q = format!("SELECT count(*) FROM s.a a JOIN s.c c ON {on}");
         let e = snail.ask(&q, None).unwrap_err().to_string();
@@ -904,6 +911,66 @@ fn a_join_s_forms_past_the_question_path_are_read_by_the_pipeline() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("hash-joinable"), "{e}");
+}
+
+#[test]
+fn an_on_s_conditions_beside_its_keys_are_read_on_each_pair_its_keys_meet() {
+    let d = data();
+    let path = snail("joins_rest_of_on", &d);
+    let mut snail = fresh(&path);
+    let owned = |b: &Buy| d.owned.iter().find(|o| o.builder == b.builder && o.row == b.row);
+    // Met by a hash in a step (a derived table is no table the question path reads): the pairs its
+    // two keys meet, each read by the condition beside them.
+    let n = d
+        .buys
+        .iter()
+        .filter(|b| owned(b).is_some() && b.paid.is_some_and(|p| p < 100))
+        .count();
+    let q = "SELECT count(*) FROM j.buys b \
+             JOIN (SELECT builder_id, row_no, set_num FROM j.owned) o \
+             ON o.builder_id = b.builder_id AND o.row_no = b.row_no AND b.paid < 100";
+    same(&mut snail, q, vec![vec![s(n)]]);
+    // A LEFT JOIN keeps a buy whose pair the condition beside the keys refuses, beside NULLs.
+    let kept = d
+        .buys
+        .iter()
+        .filter(|b| owned(b).is_some_and(|o| o.set.as_str() > "10500"))
+        .count();
+    let q = "SELECT count(*), count(o.set_num) FROM j.buys b \
+             LEFT JOIN (SELECT builder_id, row_no, set_num FROM j.owned) o \
+             ON o.builder_id = b.builder_id AND o.row_no = b.row_no AND o.set_num > '10500'";
+    same(&mut snail, q, vec![vec![s(d.buys.len()), s(kept)]]);
+    // An equality on one side's column alone is no key: read on each pair the other key meets.
+    let n: usize = d
+        .buys
+        .iter()
+        .map(|b| {
+            d.owned
+                .iter()
+                .filter(|o| o.builder == b.builder && o.row == 1)
+                .count()
+        })
+        .sum();
+    let q = "SELECT count(*) FROM j.buys b \
+             JOIN (SELECT builder_id, row_no FROM j.owned) o \
+             ON o.builder_id = b.builder_id AND o.row_no = 1";
+    same(&mut snail, q, vec![vec![s(n)]]);
+    // Grouped by the first table's key, its rows flowing in their order past the held side.
+    let mut by: BTreeMap<i64, usize> = BTreeMap::new();
+    for b in &d.buys {
+        if owned(b).is_some() && b.paid.is_some_and(|p| p < 100) {
+            *by.entry(b.builder).or_default() += 1;
+        }
+    }
+    let q = "SELECT b.builder_id, count(*) FROM j.buys b \
+             JOIN (SELECT builder_id, row_no FROM j.owned) o \
+             ON o.builder_id = b.builder_id AND o.row_no = b.row_no AND b.paid < 100 \
+             GROUP BY b.builder_id";
+    same(
+        &mut snail,
+        q,
+        by.iter().map(|(k, n)| vec![s(k), s(n)]).collect(),
+    );
 }
 
 #[test]

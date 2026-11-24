@@ -15,6 +15,50 @@ use std::rc::Rc;
 
 const INDENT_JOIN: i32 = 4;
 
+thread_local! {
+    /// The columns a relation's new names print under while its readers' questions are printed
+    /// again: each relation's name, its schema's OID, the column's place and its new name.
+    static RENAMED: std::cell::RefCell<Vec<(String, u32, usize, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Holds the columns `RENAMED` names until the guard goes.
+pub(crate) struct Renaming(Vec<(String, u32, usize, String)>);
+
+impl Drop for Renaming {
+    fn drop(&mut self) {
+        RENAMED.with(|r| *r.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+/// Prints the column at place `at` of the relation `name` in the schema of OID `namespace` under
+/// the name `to`, as a relation's current names print, until the guard goes.
+pub(crate) fn renaming(name: &str, namespace: u32, at: usize, to: &str) -> Renaming {
+    let held = (name.to_string(), namespace, at, to.to_string());
+    Renaming(RENAMED.with(|r| std::mem::replace(&mut *r.borrow_mut(), vec![held])))
+}
+
+/// A view's question printed plain as `viewdef` prints it, with no `;` after it: what the view
+/// keeps once a column it reads is renamed.
+pub(crate) fn view_text(cat: &Cat, v: &crate::catalog::View) -> Result<String> {
+    let (q, cols) = query::view_query(cat, v)?;
+    let names: Vec<String> = cols.into_iter().map(|c| c.0).collect();
+    let mut p = Printer {
+        cat,
+        paren: false,
+        indent: false,
+        level: 0,
+        buf: String::new(),
+        relations: Vec::new(),
+        q: Ctx {
+            wrap: -1,
+            ..Ctx::default()
+        },
+    };
+    p.query_def(Rc::new(q), Some(Rc::new(names)), true, 0)?;
+    Ok(p.buf.trim().to_string())
+}
+
 /// deparse_columns: the names a range table entry's columns print under.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Colinfo {
@@ -194,7 +238,21 @@ impl Naming<'_> {
     fn relation(&mut self, i: usize) {
         let rte = &self.q.rtable[i];
         let real: Vec<String> = match &rte.kind {
-            RteKind::Relation { columns, .. } => columns.clone(),
+            RteKind::Relation {
+                name,
+                namespace,
+                columns,
+            } => {
+                let mut real = columns.clone();
+                RENAMED.with(|r| {
+                    for (n, ns, at, to) in r.borrow().iter() {
+                        if n == name && ns == namespace && *at < real.len() {
+                            real[*at] = to.clone();
+                        }
+                    }
+                });
+                real
+            }
             _ => rte.ecols.clone(),
         };
         expand_to(&mut self.cols[i], real.len());
@@ -359,11 +417,10 @@ impl Dpns {
 fn relation_visible(cat: &Cat, name: &str, namespace: u32) -> bool {
     match namespace {
         11 => true,
-        2200 => !crate::pgcatalog::built_in("pg_class", cat.release).iter().any(|r| {
-            r.get("relname").cloned().flatten().as_deref() == Some(name)
-                && r.get("relnamespace").cloned().flatten().as_deref() == Some("11")
-        }),
-        _ => false,
+        _ => {
+            let key = crate::path::key(&cat.namespace(namespace), name);
+            cat.catalog.relation_key(name).as_deref() == Some(key.as_str())
+        }
     }
 }
 
@@ -1077,6 +1134,7 @@ impl Printer<'_, '_> {
                         resno: at,
                         desc: false,
                         nulls_first: false,
+                        using: None,
                     };
                     self.sortgroup(&s, false)?;
                 }
@@ -1107,7 +1165,10 @@ impl Printer<'_, '_> {
                 self.push(", ");
             }
             self.sortgroup(s, force)?;
-            if !s.desc {
+            if let Some(op) = s.using {
+                self.push(&format!(" USING {op}"));
+                self.push(if s.nulls_first { " NULLS FIRST" } else { " NULLS LAST" });
+            } else if !s.desc {
                 if s.nulls_first {
                     self.push(" NULLS FIRST");
                 }
@@ -1125,7 +1186,11 @@ impl Printer<'_, '_> {
     fn window_spec(&mut self, w: &Window) -> Result<()> {
         self.push("(");
         let mut space = false;
-        if !w.partition.is_empty() {
+        if let Some(r) = &w.refname {
+            self.push(&quote(r));
+            space = true;
+        }
+        if !w.partition.is_empty() && w.refname.is_none() {
             self.push("PARTITION BY ");
             for (i, p) in w.partition.iter().enumerate() {
                 if i > 0 {
@@ -1135,7 +1200,7 @@ impl Printer<'_, '_> {
             }
             space = true;
         }
-        if !w.order.is_empty() {
+        if !w.order.is_empty() && !w.copied_order {
             if space {
                 self.push(" ");
             }
@@ -1313,7 +1378,11 @@ impl Printer<'_, '_> {
 pub(crate) fn viewdef(cat: &Cat, oid: u32, pretty: bool, wrap: i32) -> Result<Option<String>> {
     let catalog = cat.catalog;
     if let Some(Object::Class(name)) = catalog.oids.object(oid) {
-        let Some(v) = catalog.views.iter().find(|v| full(&v.name) == *name) else {
+        let views = catalog.views.iter();
+        let Some(v) = views
+            .chain(catalog.materialized.iter().map(|m| &m.view))
+            .find(|v| full(&v.name) == *name)
+        else {
             return Ok(None);
         };
         let (q, cols) = query::view_query(cat, v)?;

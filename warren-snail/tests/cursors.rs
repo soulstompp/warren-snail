@@ -1,6 +1,7 @@
 //! WHERE CURRENT OF a cursor declared without FOR UPDATE or SHARE, taken only where the cursor's
 //! rows come along one of its table's orders, forward or backward, as PostgreSQL 18.6's plan reads
 //! them by a scan; where its ORDER BY is no order's, refused in 18.6's words, as its plan sorts.
+//! A relation a cursor still reads refused the DDL 18.6 refuses on one an active query holds open.
 //! Every answer and refusal is 18.6's over the same statements. A snail writes on its own only with
 //! `standalone`, as `tests/ddl.rs`.
 #![cfg(feature = "standalone")]
@@ -123,4 +124,340 @@ fn a_cursor_without_for_update_is_current_only_along_an_order() {
     let e = w.execute(UPDATE).unwrap_err();
     assert_eq!(e.sqlstate(), Some("24000"), "{e}");
     w.execute("ROLLBACK").unwrap();
+}
+
+const READ: &str = "CREATE SCHEMA w;
+     CREATE TABLE w.p (id integer PRIMARY KEY, a integer);
+     CREATE TABLE w.c (id integer PRIMARY KEY, pid integer,
+         CONSTRAINT c_p FOREIGN KEY (pid) REFERENCES w.p);
+     CREATE TABLE w.s (id integer PRIMARY KEY);
+     CREATE SEQUENCE w.q;
+     CREATE VIEW w.v AS SELECT * FROM w.p;
+     CREATE VIEW w.vv AS SELECT * FROM w.v;";
+
+fn read_by_cursors(name: &str) -> PathBuf {
+    let path = tmp(&format!("cursors-{name}.snail"));
+    write(&path, &Catalog::parse(READ).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in ["INSERT INTO w.p VALUES (1, 1), (2, 2)", "INSERT INTO w.s VALUES (1)"] {
+        w.execute(sql).unwrap();
+    }
+    path
+}
+
+/// 18.6's refusal of `what` on a relation a cursor of the session reads.
+fn in_use(what: &str, relation: &str) -> Result<(), String> {
+    Err(format!(
+        "cannot {what} \"{relation}\" because it is being used by active queries in this session"
+    ))
+}
+
+/// A declaration's outcome after `steps`, in a transaction rolled back after it.
+fn beside(w: &mut Snail, steps: &[&str], ddl: &str) -> Result<(), String> {
+    w.execute("BEGIN").unwrap();
+    for s in steps {
+        w.execute(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+    }
+    let got = w.execute(ddl).map(|_| ()).map_err(|e| e.to_string());
+    w.execute("ROLLBACK").unwrap();
+    got
+}
+
+const DEFAULT: &str = "ALTER TABLE w.p ALTER COLUMN a SET DEFAULT 3";
+
+#[test]
+fn a_relation_a_cursor_reads_is_refused_its_ddl_as_postgresql_refuses_it() {
+    let path = read_by_cursors("in-use");
+    let mut w = Snail::open_writing(&path).unwrap();
+    for (question, ddl, got) in [
+        // Read by its FROM, through a view of a view, a subquery, an EXISTS or a WITH query read,
+        // the table is refused ALTER TABLE before anything else of the statement is read.
+        ("SELECT * FROM w.p", DEFAULT, in_use("ALTER TABLE", "p")),
+        ("SELECT * FROM w.p", "ALTER TABLE w.p ADD COLUMN a integer", in_use("ALTER TABLE", "p")),
+        (
+            "SELECT * FROM w.p",
+            "ALTER TABLE IF EXISTS w.p DROP COLUMN nosuch",
+            in_use("ALTER TABLE", "p"),
+        ),
+        ("SELECT * FROM w.vv", DEFAULT, in_use("ALTER TABLE", "p")),
+        ("SELECT (SELECT count(*) FROM w.p)", DEFAULT, in_use("ALTER TABLE", "p")),
+        (
+            "SELECT * FROM w.s WHERE EXISTS (SELECT 1 FROM w.p WHERE w.p.id = w.s.id)",
+            DEFAULT,
+            in_use("ALTER TABLE", "p"),
+        ),
+        (
+            "WITH x AS MATERIALIZED (SELECT * FROM w.p) SELECT * FROM x",
+            DEFAULT,
+            in_use("ALTER TABLE", "p"),
+        ),
+        // A WITH query never read is never planned, nor another table opened.
+        ("WITH x AS (SELECT * FROM w.p) SELECT * FROM w.s", DEFAULT, Ok(())),
+        ("SELECT * FROM w.s", DEFAULT, Ok(())),
+        // CREATE INDEX names the table; a DROP names each relation it takes out, once their
+        // dependents are read.
+        ("SELECT * FROM w.p", "CREATE INDEX ON w.p (a)", in_use("CREATE INDEX", "p")),
+        ("SELECT * FROM w.p", "CREATE UNIQUE INDEX p_a ON w.p (a)", in_use("CREATE INDEX", "p")),
+        ("SELECT * FROM w.p", "DROP TABLE w.p CASCADE", in_use("DROP TABLE", "p")),
+        // A schema is a snail, removed by removing its file: DROP SCHEMA is refused by name.
+        (
+            "SELECT * FROM w.p",
+            "DROP SCHEMA w CASCADE",
+            Err("DROP SCHEMA is refused: a schema is a snail, removed by removing its file, never \
+                 by a statement"
+                .into()),
+        ),
+        // A foreign key added refuses its own table alone; one a cascade drops, neither table.
+        (
+            "SELECT * FROM w.c",
+            "ALTER TABLE w.c ADD CONSTRAINT c_s FOREIGN KEY (pid) REFERENCES w.s",
+            in_use("ALTER TABLE", "c"),
+        ),
+        (
+            "SELECT * FROM w.p",
+            "ALTER TABLE w.c ADD CONSTRAINT c_s FOREIGN KEY (pid) REFERENCES w.p",
+            Ok(()),
+        ),
+        ("SELECT * FROM w.p", "ALTER TABLE w.c ADD COLUMN b integer", Ok(())),
+        ("SELECT * FROM w.c", "DROP TABLE w.p CASCADE", Ok(())),
+        ("SELECT * FROM w.p", "DROP TABLE w.c", Ok(())),
+    ] {
+        let declared = format!("DECLARE k CURSOR FOR {question}");
+        assert_eq!(beside(&mut w, &[&declared], ddl), got, "{question}; {ddl}");
+    }
+    let declared = "DECLARE k CURSOR FOR SELECT * FROM w.p";
+    w.execute("BEGIN").unwrap();
+    w.execute(declared).unwrap();
+    let e = w.execute(DEFAULT).unwrap_err();
+    assert_eq!(e.sqlstate(), Some("55006"), "{e}");
+    w.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+fn a_cursor_reads_its_tables_until_it_is_closed_or_held_past_its_commit() {
+    let path = read_by_cursors("in-use-steps");
+    let mut w = Snail::open_writing(&path).unwrap();
+    let k = "DECLARE k CURSOR FOR SELECT * FROM w.p";
+    for (steps, got) in [
+        (vec![k, "FETCH ALL FROM k"], in_use("ALTER TABLE", "p")),
+        (vec![k, "CLOSE k"], Ok(())),
+        (vec!["SAVEPOINT s", k, "ROLLBACK TO s"], Ok(())),
+        (vec!["SAVEPOINT s", k, "RELEASE s"], in_use("ALTER TABLE", "p")),
+        (
+            vec!["DECLARE k CURSOR WITH HOLD FOR SELECT * FROM w.p"],
+            in_use("ALTER TABLE", "p"),
+        ),
+        (
+            vec![k, "DECLARE l CURSOR FOR SELECT * FROM w.p", "CLOSE k"],
+            in_use("ALTER TABLE", "p"),
+        ),
+    ] {
+        assert_eq!(beside(&mut w, &steps, DEFAULT), got, "{steps:?}");
+    }
+    // Held past its commit, its rows are kept and it reads no table.
+    w.execute("DECLARE h CURSOR WITH HOLD FOR SELECT * FROM w.p ORDER BY id")
+        .unwrap();
+    assert_eq!(beside(&mut w, &[], DEFAULT), Ok(()));
+    let d = w.execute("FETCH ALL FROM h").unwrap();
+    let rows = w.text_of(&d.answer.unwrap()).unwrap();
+    assert_eq!(
+        rows,
+        [["1", "1"], ["2", "2"]].map(|r| r.map(|v| Some(v.to_string())).to_vec())
+    );
+    w.execute("CLOSE h").unwrap();
+}
+
+#[test]
+fn a_relation_the_cursor_s_plan_reads_none_of_is_not_refused_its_ddl() {
+    let path = read_by_cursors("planned-away");
+    let mut w = Snail::open_writing(&path).unwrap();
+    for (question, got) in [
+        // A WHERE or an inner join's ON folding FALSE or NULL, at any level.
+        ("SELECT * FROM w.p WHERE false", Ok(())),
+        ("SELECT * FROM w.p WHERE 1 = 0", Ok(())),
+        ("SELECT * FROM w.p WHERE NULL", Ok(())),
+        ("SELECT * FROM w.p WHERE false AND a = 1", Ok(())),
+        ("SELECT * FROM w.p, w.s WHERE false", Ok(())),
+        ("SELECT * FROM w.p JOIN w.s ON false", Ok(())),
+        ("SELECT * FROM w.s UNION ALL SELECT id FROM w.p WHERE false", Ok(())),
+        ("SELECT * FROM (SELECT * FROM w.p WHERE false) x", Ok(())),
+        ("SELECT * FROM w.s WHERE EXISTS (SELECT 1 FROM w.p WHERE false)", Ok(())),
+        ("SELECT * FROM w.s WHERE w.s.id IN (SELECT id FROM w.p WHERE false)", Ok(())),
+        ("SELECT (SELECT count(*) FROM w.p WHERE false)", Ok(())),
+        ("SELECT * FROM w.vv WHERE false", Ok(())),
+        // IS NULL on a NOT NULL column, `=`s holding a column to two values; the join of each.
+        ("SELECT * FROM w.p WHERE id IS NULL", Ok(())),
+        ("SELECT * FROM w.p, w.s WHERE w.p.id IS NULL", Ok(())),
+        ("SELECT * FROM w.s LEFT JOIN w.p ON true WHERE w.s.id IS NULL", Ok(())),
+        ("SELECT * FROM w.p WHERE id = 1 AND id = 2", Ok(())),
+        ("SELECT * FROM w.p WHERE id = 1 AND id = 1 + 1", Ok(())),
+        ("SELECT * FROM w.s, w.p WHERE w.p.id = 1 AND w.s.id = w.p.id AND w.s.id = 2", Ok(())),
+        // A LEFT JOIN on its inner side's key, none of its columns read.
+        ("SELECT w.s.id FROM w.s LEFT JOIN w.p ON w.p.id = w.s.id", Ok(())),
+        // Each of these the plan reads.
+        ("SELECT * FROM w.s LEFT JOIN w.p ON w.p.id = w.s.id", in_use("ALTER TABLE", "p")),
+        ("SELECT w.s.id FROM w.s LEFT JOIN w.p ON w.p.a = w.s.id", in_use("ALTER TABLE", "p")),
+        ("SELECT * FROM w.p LIMIT 0", in_use("ALTER TABLE", "p")),
+        ("SELECT * FROM w.p WHERE a IS NULL", in_use("ALTER TABLE", "p")),
+        ("SELECT * FROM w.p WHERE id = 1 AND id = 1", in_use("ALTER TABLE", "p")),
+        ("SELECT * FROM w.p WHERE a = 1 OR false", in_use("ALTER TABLE", "p")),
+        ("SELECT * FROM w.p WHERE 1 = 1", in_use("ALTER TABLE", "p")),
+        ("SELECT * FROM w.p WHERE id IS NULL OR a = 1", in_use("ALTER TABLE", "p")),
+        ("SELECT * FROM w.p WHERE (SELECT false)", in_use("ALTER TABLE", "p")),
+    ] {
+        let declared = format!("DECLARE k CURSOR FOR {question}");
+        assert_eq!(beside(&mut w, &[&declared], DEFAULT), got, "{question}");
+    }
+}
+
+#[test]
+fn an_index_the_cursor_s_round_reads_along_is_refused_its_drop() {
+    let path = tmp("cursors-index-read.snail");
+    let ddl = format!("{READ}\n     CREATE INDEX p_a ON w.p (a);");
+    write(&path, &Catalog::parse(&ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO w.p SELECT g, g FROM generate_series(1, 4000) g")
+        .unwrap();
+    let k = "DECLARE k CURSOR FOR SELECT id FROM w.p WHERE a = 1";
+    let refused = Err(
+        "cannot DROP INDEX \"p_a\" because it is being used by active queries in this session"
+            .to_string(),
+    );
+    assert_eq!(beside(&mut w, &[k], "DROP INDEX w.p_a"), refused);
+    assert_eq!(beside(&mut w, &[k], "DROP TABLE w.p CASCADE"), refused);
+    // Read along the table's own order, the index is let go.
+    let whole = "DECLARE k CURSOR FOR SELECT * FROM w.p";
+    assert_eq!(beside(&mut w, &[whole], "DROP INDEX w.p_a"), Ok(()));
+    assert_eq!(beside(&mut w, &[k, "CLOSE k"], "DROP INDEX w.p_a"), Ok(()));
+}
+
+const DEFERRED: &str = "CREATE SCHEMA w;
+     CREATE TABLE w.t (id integer PRIMARY KEY);
+     CREATE TABLE w.ch2 (id integer PRIMARY KEY,
+         tid integer REFERENCES w.t DEFERRABLE INITIALLY DEFERRED);
+     CREATE TABLE w.ch3 (id integer PRIMARY KEY,
+         tid integer REFERENCES w.t DEFERRABLE INITIALLY IMMEDIATE);";
+
+/// 18.6's refusal of `what` on a relation holding pending trigger events.
+fn pending(what: &str, relation: &str) -> Result<(), String> {
+    Err(format!(
+        "cannot {what} \"{relation}\" because it has pending trigger events"
+    ))
+}
+
+#[test]
+fn a_table_holding_a_deferred_check_is_refused_its_ddl_as_postgresql_refuses_it() {
+    let path = tmp("cursors-deferred.snail");
+    write(&path, &Catalog::parse(DEFERRED).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in ["INSERT INTO w.t VALUES (1), (2), (3)", "INSERT INTO w.ch2 VALUES (10, 1)"] {
+        w.execute(sql).unwrap();
+    }
+    const SET: &str = "ALTER TABLE w.ch2 ALTER COLUMN tid SET DEFAULT 1";
+    const SET_T: &str = "ALTER TABLE w.t ALTER COLUMN id SET DEFAULT 9";
+    const INSERTED: &str = "INSERT INTO w.ch2 VALUES (1, 1)";
+    for (steps, ddl, got) in [
+        // A row written into the child queues its check there, its key NULL or not.
+        (vec![INSERTED], SET, pending("ALTER TABLE", "ch2")),
+        (vec![INSERTED], "CREATE INDEX ON w.ch2 (tid)", pending("CREATE INDEX", "ch2")),
+        (vec![INSERTED], "DROP TABLE w.ch2", pending("DROP TABLE", "ch2")),
+        (vec![INSERTED], "ALTER TABLE w.ch2 SET COLUMN IF NOT EXISTS id integer", pending("ALTER TABLE", "ch2")),
+        (vec![INSERTED], SET_T, Ok(())),
+        (vec!["INSERT INTO w.ch2 VALUES (1, NULL)"], SET, pending("ALTER TABLE", "ch2")),
+        (vec!["UPDATE w.ch2 SET tid = 2"], SET, pending("ALTER TABLE", "ch2")),
+        (vec!["UPDATE w.ch2 SET id = 11"], SET, Ok(())),
+        (vec!["DELETE FROM w.ch2"], SET, Ok(())),
+        // A key taken from the parent queues its check there, referenced or not.
+        (vec!["DELETE FROM w.t WHERE id = 3"], SET_T, pending("ALTER TABLE", "t")),
+        (vec!["DELETE FROM w.t WHERE id = 3"], SET, Ok(())),
+        (vec!["UPDATE w.t SET id = 4 WHERE id = 3"], SET_T, pending("ALTER TABLE", "t")),
+        (vec!["INSERT INTO w.t VALUES (5)"], SET_T, Ok(())),
+        // Checked now, or never deferred, none is pending.
+        (vec![INSERTED, "SET CONSTRAINTS ALL IMMEDIATE"], SET, Ok(())),
+        (vec!["INSERT INTO w.ch3 VALUES (1, 1)"], "ALTER TABLE w.ch3 ALTER COLUMN tid SET DEFAULT 1", Ok(())),
+        (
+            vec!["SET CONSTRAINTS ALL DEFERRED", "INSERT INTO w.ch3 VALUES (1, 1)"],
+            "ALTER TABLE w.ch3 ALTER COLUMN tid SET DEFAULT 1",
+            pending("ALTER TABLE", "ch3"),
+        ),
+        // A savepoint keeps it; one rolled back to lets go of what came after it.
+        (vec![INSERTED, "SAVEPOINT a"], SET, pending("ALTER TABLE", "ch2")),
+        (vec!["SAVEPOINT a", INSERTED, "ROLLBACK TO a"], SET, Ok(())),
+    ] {
+        assert_eq!(beside(&mut w, &steps, ddl), got, "{steps:?}; {ddl}");
+    }
+}
+
+#[test]
+fn a_deferred_check_stays_queued_though_its_row_goes_until_the_commit_or_set_constraints_lets_it_go() {
+    let path = tmp("cursors-queued.snail");
+    write(&path, &Catalog::parse(DEFERRED).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in ["INSERT INTO w.t VALUES (1), (2), (3)", "INSERT INTO w.ch2 VALUES (10, 1)"] {
+        w.execute(sql).unwrap();
+    }
+    const SET: &str = "ALTER TABLE w.ch2 ALTER COLUMN tid SET DEFAULT 1";
+    const SET_T: &str = "ALTER TABLE w.t ALTER COLUMN id SET DEFAULT 9";
+    const INSERTED: &str = "INSERT INTO w.ch2 VALUES (1, 1)";
+    const GONE: &str = "DELETE FROM w.ch2 WHERE id = 1";
+    for (steps, ddl, got) in [
+        // The row written and gone, its check stays queued on the child, and the child alone.
+        (vec![INSERTED, GONE], SET, pending("ALTER TABLE", "ch2")),
+        (vec![INSERTED, GONE], "CREATE INDEX ON w.ch2 (tid)", pending("CREATE INDEX", "ch2")),
+        (vec![INSERTED, GONE], "DROP TABLE w.ch2", pending("DROP TABLE", "ch2")),
+        (
+            vec![INSERTED, "UPDATE w.ch2 SET tid = NULL WHERE id = 1", "DELETE FROM w.ch2"],
+            SET,
+            pending("ALTER TABLE", "ch2"),
+        ),
+        (vec![INSERTED, GONE], SET_T, Ok(())),
+        // A key taken from the parent and given back stays queued there.
+        (
+            vec!["DELETE FROM w.t WHERE id = 3", "INSERT INTO w.t VALUES (3)"],
+            SET_T,
+            pending("ALTER TABLE", "t"),
+        ),
+        (
+            vec!["UPDATE w.t SET id = 4 WHERE id = 3", "UPDATE w.t SET id = 3 WHERE id = 4"],
+            SET_T,
+            pending("ALTER TABLE", "t"),
+        ),
+        // SET CONSTRAINTS … IMMEDIATE lets go of its keys' checks alone.
+        (vec![INSERTED, GONE, "SET CONSTRAINTS ALL IMMEDIATE"], SET, Ok(())),
+        (vec![INSERTED, GONE, "SET CONSTRAINTS w.ch2_tid_fkey IMMEDIATE"], SET, Ok(())),
+        (
+            vec![INSERTED, GONE, "SET CONSTRAINTS w.ch3_tid_fkey IMMEDIATE"],
+            SET,
+            pending("ALTER TABLE", "ch2"),
+        ),
+        // A rollback to before the row lets it go; one to after it, or a release, does not.
+        (vec!["SAVEPOINT a", INSERTED, GONE, "ROLLBACK TO a"], SET, Ok(())),
+        (
+            vec![INSERTED, "SAVEPOINT a", GONE, "ROLLBACK TO a", GONE],
+            SET,
+            pending("ALTER TABLE", "ch2"),
+        ),
+        (vec![INSERTED, "SAVEPOINT a", GONE, "RELEASE a"], SET, pending("ALTER TABLE", "ch2")),
+        // Never deferred, nothing is queued; deferred by SET CONSTRAINTS, it is.
+        (
+            vec!["INSERT INTO w.ch3 VALUES (1, 1)", "DELETE FROM w.ch3 WHERE id = 1"],
+            "ALTER TABLE w.ch3 ALTER COLUMN tid SET DEFAULT 1",
+            Ok(()),
+        ),
+        (
+            vec![
+                "SET CONSTRAINTS ALL DEFERRED",
+                "INSERT INTO w.ch3 VALUES (1, 1)",
+                "DELETE FROM w.ch3 WHERE id = 1",
+            ],
+            "ALTER TABLE w.ch3 ALTER COLUMN tid SET DEFAULT 1",
+            pending("ALTER TABLE", "ch3"),
+        ),
+    ] {
+        assert_eq!(beside(&mut w, &steps, ddl), got, "{steps:?}; {ddl}");
+    }
+    // The commit lets every one go.
+    for sql in ["BEGIN", INSERTED, GONE, "COMMIT", SET] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
 }

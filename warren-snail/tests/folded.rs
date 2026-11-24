@@ -12,7 +12,7 @@ mod weather;
 
 use warren_snail::catalog::Catalog;
 use warren_snail::read::Snail;
-use weather::{tmp, write};
+use weather::{tmp, write, writing_together, Session};
 
 const DDL: &str = "CREATE SCHEMA fo;
      CREATE TABLE fo.src (k integer NOT NULL, v integer, PRIMARY KEY (k));
@@ -30,7 +30,7 @@ fn snail(name: &str) -> Snail {
 
 /// A statement's answer, each row's values as PostgreSQL's output function writes them, `|`
 /// between them; or its refusal, its SQLSTATE and its words.
-fn outcome(w: &mut Snail, sql: &str) -> Result<Vec<String>, (Option<&'static str>, String)> {
+fn outcome(w: &mut impl Session, sql: &str) -> Result<Vec<String>, (Option<&'static str>, String)> {
     let done = w.execute(sql).map_err(|e| (e.sqlstate(), e.to_string()))?;
     Ok(done
         .answer
@@ -66,7 +66,7 @@ fn rows(r: &[&str]) -> Result<Vec<String>, (Option<&'static str>, String)> {
 
 /// Each statement answered or refused as 18.6 answers or refuses it, in its order; every one that
 /// is not, named.
-fn each(w: &mut Snail, asked: &[(&str, Result<Vec<String>, (Option<&'static str>, String)>)]) {
+fn each(w: &mut impl Session, asked: &[(&str, Result<Vec<String>, (Option<&'static str>, String)>)]) {
     let wrong: Vec<String> = asked
         .iter()
         .filter_map(|(sql, want)| {
@@ -302,11 +302,13 @@ fn a_volatile_call_is_drawn_for_each_row_never_while_folding() {
 /// the file's own; a varchar's text is its text.
 #[test]
 fn a_relabelled_constant_is_written_as_its_new_type_writes_it() {
-    let path = tmp("folded-reg.snail");
-    let ddl = "CREATE SCHEMA s; CREATE TABLE s.u (id integer PRIMARY KEY);
-         CREATE TABLE t (id integer PRIMARY KEY); CREATE TYPE mood AS ENUM ('a', 'b');";
-    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
-    let mut w = Snail::open_writing(&path).unwrap();
+    let mut w = writing_together(
+        "folded-reg",
+        &[
+            "CREATE TABLE t (id integer PRIMARY KEY); CREATE TYPE mood AS ENUM ('a', 'b');",
+            "CREATE SCHEMA s; CREATE TABLE s.u (id integer PRIMARY KEY);",
+        ],
+    );
     each(
         &mut w,
         &[

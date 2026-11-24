@@ -17,7 +17,8 @@
 //! and DDL in a transaction naming and making
 //! against the catalog as committed, at each level, a name another committed since refused in its
 //! kind's words, one dropped since made again, DDL over a table made since reading none of its rows,
-//! and writers of different names both committing; a type or a function a new object depends on
+//! a snapshot's rows of a table another reshaped since read as the table stands now, and writers
+//! of different names both committing; a type or a function a new object depends on
 //! holding off another's DROP of it, and one being dropped holding off what is made on it. Every
 //! answer and refusal is 18.6's over the same statements (`session.nu --suite sling`, and
 //! `sessions.nu --only serializable` for the writers, `sessions.nu --only "as committed"` for the
@@ -51,7 +52,7 @@ fn snail(name: &str) -> (std::path::PathBuf, Snail) {
 }
 
 /// A statement's refusal: its SQLSTATE and its words.
-fn refused(w: &mut Snail, sql: &str) -> (Option<&'static str>, String) {
+fn refused(w: &mut impl weather::Session, sql: &str) -> (Option<&'static str>, String) {
     let e = w
         .execute(sql)
         .err()
@@ -60,7 +61,7 @@ fn refused(w: &mut Snail, sql: &str) -> (Option<&'static str>, String) {
 }
 
 /// An answer's rows, each value as PostgreSQL's output function writes it, `|` between them.
-fn rows(w: &mut Snail, sql: &str) -> Vec<String> {
+fn rows(w: &mut impl weather::Session, sql: &str) -> Vec<String> {
     let done = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let b = done.answer.expect("an answer");
     w.text_of(&b)
@@ -529,6 +530,121 @@ fn a_read_alone_commits_nothing_and_its_prune_rides_the_writer_s_next_commit() {
             "trans|1|set trans"
         ]
     );
+}
+
+/// A host that applies each commit to a follower before it returns, and keeps it.
+struct Applied(
+    std::path::PathBuf,
+    std::sync::Arc<std::sync::Mutex<Vec<warren_snail::carry::Commit>>>,
+);
+
+impl warren_snail::carry::Host for Applied {
+    fn carry(&mut self, commit: &warren_snail::carry::Commit) -> warren_snail::Result<()> {
+        warren_snail::carry::apply(&self.0, commit)?;
+        self.1.lock().unwrap().push(commit.clone());
+        Ok(())
+    }
+}
+
+/// An answer's rows on the snail at `path` opened afresh, each value as `rows` writes it.
+fn rows_at(path: &std::path::Path, sql: &str) -> Vec<String> {
+    let mut s = Snail::open(path).unwrap();
+    let (b, _) = s.ask(sql, None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    s.text_of(&b)
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|v| v.unwrap_or_else(|| "NULL".into()))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+/// Where the snail at `path` holds its one sequence, opened afresh.
+fn drawn_to(path: &std::path::Path) -> Vec<(String, i64, bool)> {
+    Snail::open(path).unwrap().sequences().unwrap()
+}
+
+#[test]
+fn a_take_writes_a_root_and_only_a_text_s_own_commit_moves_the_generation_and_reaches_the_host() {
+    let path = tmp("sling-takes.snail");
+    let follower = tmp("sling-takes-follower.snail");
+    let _ = std::fs::remove_file(&follower);
+    let ddl = "CREATE SCHEMA s; CREATE SEQUENCE s.ids;
+         CREATE TABLE s.drawn (id bigint NOT NULL DEFAULT nextval('s.ids'), name text NOT NULL,
+             PRIMARY KEY (id));";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    warren_snail::carry::copy(&path, &follower).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    w.carried_by(Box::new(Applied(follower.clone(), log.clone())))
+        .unwrap();
+    let commits = || log.lock().unwrap().len();
+    let at = |p: &std::path::Path| Snail::open(p).unwrap().generation();
+    let g = w.generation();
+    // A text making two tables and filling them, each table's OIDs taken at the root's turn: one
+    // commit, the one the host is handed.
+    for st in [
+        "BEGIN",
+        "CREATE TABLE s.a (k integer NOT NULL, PRIMARY KEY (k))",
+        "INSERT INTO s.a VALUES (1)",
+        "CREATE TABLE s.b (k integer NOT NULL, PRIMARY KEY (k))",
+        "INSERT INTO s.b VALUES (2)",
+        "COMMIT",
+    ] {
+        w.execute(st).unwrap();
+    }
+    assert_eq!((w.generation(), at(&path), at(&follower), commits()), (g + 1, g + 1, g + 1, 1));
+    let both = "SELECT (SELECT k FROM s.a), (SELECT k FROM s.b)";
+    assert_eq!(rows_at(&path, both), ["1|2"]);
+    assert_eq!(rows_at(&follower, both), ["1|2"]);
+    // One refused part-way, its table's OIDs taken: neither moves.
+    w.execute("BEGIN").unwrap();
+    w.execute("CREATE TABLE s.c (k integer NOT NULL, PRIMARY KEY (k))")
+        .unwrap();
+    w.execute("INSERT INTO s.c VALUES (1)").unwrap();
+    let (state, _) = refused(&mut w, "INSERT INTO s.c VALUES (1)");
+    assert_eq!(state, Some("23505"));
+    assert_eq!(w.execute("COMMIT").unwrap().statement, "ROLLBACK");
+    assert_eq!((w.generation(), at(&path), commits()), (g + 1, g + 1, 1));
+    // Values drawn past the sequence's cache inside a text: one commit, which carries the draws.
+    for st in [
+        "BEGIN",
+        "INSERT INTO s.drawn (name) VALUES ('first')",
+        "INSERT INTO s.drawn (name) VALUES ('second')",
+        "COMMIT",
+    ] {
+        w.execute(st).unwrap();
+    }
+    assert_eq!((w.generation(), at(&path), at(&follower), commits()), (g + 2, g + 2, g + 2, 2));
+    assert_eq!(drawn_to(&follower), [("s.ids".to_string(), 2, true)]);
+    // A setval alone writes a root the file reads at once, and is no commit: the host has it with
+    // the next text's commit.
+    w.execute("SELECT setval('s.ids', 100)").unwrap();
+    assert_eq!((w.generation(), at(&path), commits()), (g + 2, g + 2, 2));
+    assert_eq!(drawn_to(&path), [("s.ids".to_string(), 100, true)]);
+    assert_eq!(drawn_to(&follower), [("s.ids".to_string(), 2, true)]);
+    w.execute("INSERT INTO s.drawn (name) VALUES ('third')")
+        .unwrap();
+    assert_eq!((w.generation(), at(&path), at(&follower), commits()), (g + 3, g + 3, g + 3, 3));
+    let drawn = "SELECT id, name FROM s.drawn ORDER BY id";
+    let want = ["1|first", "2|second", "101|third"];
+    assert_eq!(rows_at(&path, drawn), want);
+    assert_eq!(rows_at(&follower, drawn), want);
+    assert_eq!(drawn_to(&follower), [("s.ids".to_string(), 101, true)]);
+    // Each commit the host was handed began from the one before it.
+    let handed: Vec<(u64, u64)> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| (c.parent, c.generation))
+        .collect();
+    assert_eq!(handed, [(g, g + 1), (g + 1, g + 2), (g + 2, g + 3)]);
+    drop(w);
+    Snail::open(&path).unwrap().census().unwrap();
+    Snail::open(&follower).unwrap().census().unwrap();
 }
 
 /// A snail of the DDL given, its rows inserted, at a path of the test's name.
@@ -1951,7 +2067,9 @@ fn type_and_function_refusals_are_18_6_s_words() {
          CREATE TABLE k7.vc (id integer NOT NULL, b varchar(10), PRIMARY KEY (id));",
         &[],
     );
-    let mut w = Snail::open_writing(&path).unwrap();
+    // A snail is one schema: `public`'s, which the calls below name, opened beside.
+    let public = weather::public_snail("sling-type-words");
+    let mut w = warren_snail::read::Snails::open_writing(&[path.as_path(), public.as_path()]).unwrap();
     let taken = |n: &str| said("42710", &format!("type \"{n}\" already exists"));
     for (sql, want) in [
         ("CREATE TYPE k7.mood AS ENUM ('c')", taken("mood")),
@@ -2171,7 +2289,6 @@ fn each_kind_committed_since_is_refused_in_its_words() {
         "CREATE SEQUENCE s6",
         "CREATE VIEW v6 AS SELECT 1 AS one",
         "CREATE INDEX t_w6 ON t (w)",
-        "CREATE SCHEMA sc6",
         "CREATE TYPE mood6 AS ENUM ('a')",
         "CREATE DOMAIN dom6 AS integer",
         "CREATE FUNCTION f6(integer) RETURNS integer LANGUAGE sql RETURN $1",
@@ -2192,7 +2309,6 @@ fn each_kind_committed_since_is_refused_in_its_words() {
             "CREATE INDEX t_w6 ON t (y)",
             said("42P07", "relation \"t_w6\" already exists"),
         ),
-        ("CREATE SCHEMA sc6", said("42P06", "schema \"sc6\" already exists")),
         (
             "CREATE TYPE mood6 AS ENUM ('b')",
             said("42710", "type \"mood6\" already exists"),
@@ -2225,8 +2341,6 @@ fn each_kind_committed_since_is_refused_in_its_words() {
     let done = a.execute("DROP TABLE IF EXISTS d7").unwrap();
     assert_eq!(done.notices, ["NOTICE:  table \"d7\" does not exist, skipping"]);
     // What another made since is named as committed.
-    a.execute("CREATE TABLE sc6.inside (k integer NOT NULL, PRIMARY KEY (k))")
-        .unwrap();
     a.execute("CREATE TABLE typed6 (k integer NOT NULL, m mood6, d dom6, PRIMARY KEY (k))")
         .unwrap();
     assert_eq!(rows(&mut a, "SELECT nextval('s6')"), ["1"]);
@@ -2240,7 +2354,7 @@ fn each_kind_committed_since_is_refused_in_its_words() {
             "SELECT string_agg(relname, ',' ORDER BY relname) FROM pg_class \
              WHERE relname IN ('inside', 'typed6', 'd7')"
         ),
-        ["inside,typed6"]
+        ["typed6"]
     );
 }
 
@@ -2440,7 +2554,6 @@ fn a_name_being_made_waits_then_23505() {
             "pg_class_relname_nsp_index",
             "i21, 2200",
         ),
-        ("CREATE SCHEMA sc21", "CREATE SCHEMA sc21", "pg_namespace_nspname_index", "sc21"),
         (
             "CREATE TYPE mood21 AS ENUM ('a')",
             "CREATE TYPE mood21 AS ENUM ('b')",
@@ -2626,79 +2739,35 @@ fn ddl_of_a_table_being_changed_waits_then_answers() {
 }
 
 #[test]
-fn a_schema_an_object_is_being_made_in_holds_off_its_drop() {
+fn a_schema_statement_beside_an_object_being_made_is_refused_at_once() {
     let (mut a, _b, path) = named("being-made-in");
-    // Each kind made in a schema holds off another's DROP SCHEMA of it, as 18.6's lock on the
-    // schema does; on its rollback the schema is dropped.
-    let kinds = [
-        "CREATE TABLE {s}.x (k integer NOT NULL, PRIMARY KEY (k))",
-        "CREATE VIEW {s}.v AS SELECT 1 AS one",
-        "CREATE SEQUENCE {s}.q",
-        "CREATE TYPE {s}.e AS ENUM ('a')",
-        "CREATE FUNCTION {s}.f() RETURNS integer LANGUAGE sql RETURN 1",
-        "CREATE DOMAIN {s}.d AS integer",
-    ];
-    for (i, made) in kinds.iter().enumerate() {
-        let (s, made) = (format!("sc{i}"), made.replace("{s}", &format!("sc{i}")));
-        a.execute(&format!("CREATE SCHEMA {s}")).unwrap();
-        a.execute("BEGIN").unwrap();
-        a.execute(&made).unwrap_or_else(|e| panic!("{made}: {e}"));
-        let rx = later(&path, &[&format!("DROP SCHEMA {s}")]);
-        assert!(waits(&rx), "{made}");
-        a.execute("ROLLBACK").unwrap();
-        assert_eq!(next(&rx), Ok(0), "{made}");
-    }
-    // On its commit the DROP is refused, or takes what it made with CASCADE.
-    a.execute("CREATE SCHEMA s9").unwrap();
+    // A schema is a snail: CREATE, DROP and ALTER SCHEMA are refused by name, never waiting on what
+    // another writer is making in the snail's schema.
+    let refused = |kind: &str, why: &str| -> Ended {
+        Err((None, format!("{kind} is refused: a schema is a snail, {why}")))
+    };
     a.execute("BEGIN").unwrap();
-    a.execute("CREATE TABLE s9.x (k integer NOT NULL, PRIMARY KEY (k))")
+    a.execute("CREATE TABLE x (k integer NOT NULL, PRIMARY KEY (k))")
         .unwrap();
-    let rx = later(&path, &["DROP SCHEMA s9"]);
-    assert!(waits(&rx), "a DROP SCHEMA of a schema a table is made in");
-    assert_eq!(a.execute("INSERT INTO s9.x VALUES (1)").unwrap().rows, 1);
-    a.execute("COMMIT").unwrap();
-    assert_eq!(
-        next(&rx),
-        Err(said(
-            "2BP01",
-            &format!(
-                "cannot drop schema s9 because other objects depend on it: table s9.x depends on \
-                 schema s9{CASCADE}"
-            )
-        ))
-    );
-    drop(rx);
-    a.execute("BEGIN").unwrap();
-    a.execute("CREATE TABLE s9.y (k integer NOT NULL, PRIMARY KEY (k))")
-        .unwrap();
-    let rx = later(&path, &["DROP SCHEMA s9 CASCADE"]);
-    assert!(waits(&rx), "a DROP SCHEMA CASCADE");
-    a.execute("COMMIT").unwrap();
-    assert_eq!(next(&rx), Ok(0));
-    assert_eq!(
-        rows(&mut a, "SELECT count(*) FROM pg_class WHERE relname IN ('x', 'y')"),
-        ["0"]
-    );
-    // A schema another is dropping holds off what is made in it: refused once the DROP commits,
-    // made on its rollback. Two tables made in one schema never wait for each other.
-    for (end, ended) in [
-        ("COMMIT", Err(said("3F000", "schema \"s11\" does not exist"))),
-        ("ROLLBACK", Ok(0)),
+    for (sql, want) in [
+        ("DROP SCHEMA public", refused("DROP SCHEMA", "removed by removing its file, never by a statement")),
+        (
+            "DROP SCHEMA public CASCADE",
+            refused("DROP SCHEMA", "removed by removing its file, never by a statement"),
+        ),
+        (
+            "CREATE SCHEMA sc9",
+            refused("CREATE SCHEMA", "made by `write` or the library's create, never by a statement"),
+        ),
+        (
+            "ALTER SCHEMA public RENAME TO p9",
+            refused("ALTER SCHEMA", "its name the file's, never changed by a statement"),
+        ),
     ] {
-        a.execute("CREATE SCHEMA IF NOT EXISTS s11").unwrap();
-        a.execute("BEGIN").unwrap();
-        a.execute("DROP SCHEMA s11").unwrap();
-        let rx = later(&path, &["CREATE TABLE s11.a (k integer NOT NULL, PRIMARY KEY (k))"]);
-        assert!(waits(&rx), "a table made in a schema being dropped");
-        a.execute(end).unwrap();
-        assert_eq!(next(&rx), ended, "{end}");
+        let rx = later(&path, &[sql]);
+        assert_eq!(next(&rx), want, "{sql}");
     }
-    a.execute("BEGIN").unwrap();
-    a.execute("CREATE TABLE s11.b (k integer NOT NULL, PRIMARY KEY (k))")
-        .unwrap();
-    let rx = later(&path, &["CREATE TABLE s11.c (k integer NOT NULL, PRIMARY KEY (k))"]);
-    assert_eq!(next(&rx), Ok(0));
-    a.execute("COMMIT").unwrap();
+    a.execute("ROLLBACK").unwrap();
 }
 
 /// The HINT 18.6 gives under a DROP refused for what depends on what it drops.
@@ -2966,10 +3035,9 @@ fn a_declaration_whose_question_is_not_printed_waits_on_what_it_reads() {
     let (mut a, _b, path) = named("unprinted-read");
     let locked = "ALTER TABLE t ADD CONSTRAINT c40 CHECK (y > 0)";
     for theirs in [
-        "CREATE VIEW v40 AS SELECT k, sum(y) OVER (ORDER BY y RANGE BETWEEN 1 PRECEDING AND \
-         CURRENT ROW) AS s FROM t",
-        "CREATE FUNCTION f41() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) OVER (ORDER BY \
-         1 RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t LIMIT 1)",
+        "CREATE VIEW v40 AS SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY y) AS p FROM t",
+        "CREATE FUNCTION f41() RETURNS double precision LANGUAGE sql RETURN (SELECT \
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY y) FROM t)",
         "CREATE FUNCTION f42() RETURNS bigint LANGUAGE sql AS 'SELECT (SELECT count(*) FROM t)'",
     ] {
         a.execute("BEGIN").unwrap();
@@ -2987,12 +3055,54 @@ fn a_declaration_whose_question_is_not_printed_waits_on_what_it_reads() {
         &path,
         &[
             "CREATE FUNCTION f43() RETURNS bigint LANGUAGE sql AS 'SELECT (SELECT count(*) FROM t8)'",
-            "CREATE VIEW v44 AS WITH t AS (SELECT 1 AS y) SELECT y, sum(y) OVER (ORDER BY y RANGE \
-             BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t",
+            "CREATE VIEW v44 AS WITH t AS (SELECT 1 AS y) SELECT percentile_cont(0.5) WITHIN GROUP \
+             (ORDER BY y) AS p FROM t",
         ],
     );
     assert_eq!((next(&rx), next(&rx)), (Ok(0), Ok(0)));
     a.execute("ROLLBACK").unwrap();
+}
+
+// W29: beside a view the snail does not print, a declaration still locks the types its new object
+// depends on, as 18.6's does: another's DROP of one waits for it, and is refused by that view's name
+// once it goes on, as every DROP is while the view stands. (A DROP FUNCTION reads the catalog before
+// it locks, so the view refuses it at once.)
+#[test]
+fn beside_a_view_not_printed_a_declaration_locks_what_its_object_depends_on() {
+    let (mut a, _b, path) = named("unprinted-beside");
+    a.execute(
+        "CREATE VIEW v29 AS SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY y) AS p FROM t",
+    )
+    .unwrap();
+    let why = "the view v29 is not read: percentile_cont(0.5) WITHIN GROUP (ORDER BY y) is not \
+               printed as PostgreSQL prints it";
+    for (i, (made, dropped)) in [
+        (
+            "CREATE TABLE x{i} (k integer PRIMARY KEY, m e{i})",
+            "DROP TYPE e{i}",
+        ),
+        ("CREATE DOMAIN d{i} AS e{i}", "DROP TYPE e{i}"),
+        (
+            "CREATE FUNCTION f{i}(e{i}) RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+            "DROP TYPE e{i}",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (made, dropped) = (
+            made.replace("{i}", &i.to_string()),
+            dropped.replace("{i}", &i.to_string()),
+        );
+        a.execute(&format!("CREATE TYPE e{i} AS ENUM ('a')"))
+            .unwrap();
+        a.execute("BEGIN").unwrap();
+        a.execute(&made).unwrap_or_else(|e| panic!("{made}: {e}"));
+        let rx = later(&path, &[&dropped]);
+        assert!(waits(&rx), "{dropped} waits on {made}");
+        a.execute("ROLLBACK").unwrap();
+        assert_eq!(next(&rx), Err((None, why.to_string())), "{made}");
+    }
 }
 
 #[test]
@@ -3060,6 +3170,148 @@ fn a_question_names_as_committed_and_reads_its_snapshot() {
         rows(&mut c, "SELECT string_agg(k, ',' ORDER BY k) FROM notes11"),
         ["n1,n2"]
     );
+}
+
+#[test]
+fn a_snapshot_s_rows_of_a_table_reshaped_since_are_read_as_the_table_stands_now() {
+    let tables = [
+        ("r1", "b text"),
+        ("r2", "b text"),
+        ("r3", "b text, c integer"),
+        ("r4", "b text, c integer"),
+        ("r5", "b text"),
+        ("r6", "b text"),
+        ("r7", "b text"),
+        ("r8", "b text"),
+        ("r9", "b text"),
+        ("r10", "b text"),
+        ("r11", "b text"),
+    ];
+    let ddl: String = tables
+        .iter()
+        .map(|(t, cs)| format!("CREATE TABLE w5.{t} (id integer PRIMARY KEY, {cs});"))
+        .collect();
+    let path = declared(
+        "reshaped",
+        &format!(
+            "CREATE SCHEMA w5; CREATE SEQUENCE w5.q;
+             CREATE DOMAIN w5.pos AS integer CHECK (VALUE > 0); {ddl}"
+        ),
+        &[],
+    );
+    let (mut a, mut b) = (
+        Snail::open_writing(&path).unwrap(),
+        Snail::open_writing(&path).unwrap(),
+    );
+    for (t, cs) in tables {
+        let rows = match cs {
+            "b text" => "(1, 'a'), (2, 'b')",
+            _ => "(1, 'a', 10), (2, 'b', 20)",
+        };
+        b.execute(&format!("INSERT INTO w5.{t} VALUES {rows}")).unwrap();
+    }
+    // Another empties a table and changes its declaration after the snapshot is taken: the
+    // snapshot's rows read as the table is declared now, an added column NULL or its DEFAULT, a
+    // dropped one gone, a column added again under a dropped one's name NULL.
+    let since = |a: &mut Snail, b: &mut Snail, ddl: &[&str]| {
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+        assert_eq!(rows(a, "SELECT 1"), ["1"]);
+        for d in ddl {
+            b.execute(d).unwrap();
+        }
+    };
+    since(&mut a, &mut b, &["DELETE FROM w5.r1", "ALTER TABLE w5.r1 ADD COLUMN w integer"]);
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r1 ORDER BY id"), ["1|a|NULL", "2|b|NULL"]);
+    assert_eq!(rows(&mut a, "SELECT count(*) FROM w5.r1 WHERE w IS NULL"), ["2"]);
+    assert_eq!(rows(&mut a, "SELECT id, b FROM w5.r1 WHERE b = 'b'"), ["2|b"]);
+    a.execute("COMMIT").unwrap();
+    assert_eq!(rows(&mut a, "SELECT count(*) FROM w5.r1"), ["0"]);
+    since(
+        &mut a,
+        &mut b,
+        &["DELETE FROM w5.r2", "ALTER TABLE w5.r2 ADD COLUMN w integer DEFAULT 5"],
+    );
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r2 ORDER BY id"), ["1|a|5", "2|b|5"]);
+    assert_eq!(rows(&mut a, "SELECT sum(w) FROM w5.r2 WHERE w = 5"), ["10"]);
+    a.execute("COMMIT").unwrap();
+    since(&mut a, &mut b, &["DELETE FROM w5.r3", "ALTER TABLE w5.r3 DROP COLUMN b"]);
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r3 ORDER BY id"), ["1|10", "2|20"]);
+    assert_eq!(rows(&mut a, "SELECT id + c FROM w5.r3 ORDER BY 1"), ["11", "22"]);
+    a.execute("COMMIT").unwrap();
+    since(
+        &mut a,
+        &mut b,
+        &[
+            "DELETE FROM w5.r4",
+            "ALTER TABLE w5.r4 DROP COLUMN b, ADD COLUMN w text DEFAULT 'x'",
+        ],
+    );
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r4 ORDER BY id"), ["1|10|x", "2|20|x"]);
+    a.execute("COMMIT").unwrap();
+    since(
+        &mut a,
+        &mut b,
+        &[
+            "DELETE FROM w5.r11",
+            "ALTER TABLE w5.r11 DROP COLUMN b",
+            "ALTER TABLE w5.r11 ADD COLUMN b text",
+        ],
+    );
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r11 ORDER BY id"), ["1|NULL", "2|NULL"]);
+    a.execute("COMMIT").unwrap();
+    // An index made since reads them too.
+    since(&mut a, &mut b, &["DELETE FROM w5.r6", "CREATE INDEX r6_b ON w5.r6 (b)"]);
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r6 ORDER BY id"), ["1|a", "2|b"]);
+    assert_eq!(rows(&mut a, "SELECT id FROM w5.r6 WHERE b = 'b'"), ["2"]);
+    a.execute("COMMIT").unwrap();
+    // Where the ALTER writes every row again, or the table is made again, it reads none.
+    since(
+        &mut a,
+        &mut b,
+        &[
+            "DELETE FROM w5.r5",
+            "ALTER TABLE w5.r5 ADD COLUMN w integer DEFAULT nextval('w5.q')",
+        ],
+    );
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r5 ORDER BY id"), Vec::<String>::new());
+    a.execute("COMMIT").unwrap();
+    since(&mut a, &mut b, &["DELETE FROM w5.r10", "ALTER TABLE w5.r10 ADD COLUMN w w5.pos"]);
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r10 ORDER BY id"), Vec::<String>::new());
+    a.execute("COMMIT").unwrap();
+    since(
+        &mut a,
+        &mut b,
+        &[
+            "DROP TABLE w5.r7",
+            "CREATE TABLE w5.r7 (id integer PRIMARY KEY, b text, w integer)",
+        ],
+    );
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r7 ORDER BY id"), Vec::<String>::new());
+    a.execute("COMMIT").unwrap();
+    // Its own rows written beside them, and only those committed; a row of the snapshot another
+    // deleted refused as 18.6 refuses it.
+    since(
+        &mut a,
+        &mut b,
+        &[
+            "DELETE FROM w5.r8",
+            "ALTER TABLE w5.r8 ADD COLUMN w integer DEFAULT 5",
+            "INSERT INTO w5.r8 VALUES (5, 'e', 50)",
+        ],
+    );
+    a.execute("INSERT INTO w5.r8 VALUES (3, 'c')").unwrap();
+    assert_eq!(
+        rows(&mut a, "SELECT * FROM w5.r8 ORDER BY id"),
+        ["1|a|5", "2|b|5", "3|c|5"]
+    );
+    a.execute("COMMIT").unwrap();
+    assert_eq!(rows(&mut a, "SELECT * FROM w5.r8 ORDER BY id"), ["3|c|5", "5|e|50"]);
+    since(&mut a, &mut b, &["DELETE FROM w5.r9", "ALTER TABLE w5.r9 ADD COLUMN w integer"]);
+    assert_eq!(
+        refused(&mut a, "UPDATE w5.r9 SET b = 'z' WHERE id = 1"),
+        said("40001", "could not serialize access due to concurrent delete")
+    );
+    a.execute("ROLLBACK").unwrap();
 }
 
 #[test]
@@ -3235,6 +3487,22 @@ fn an_on_names_only_its_join_s_sides_and_the_query_around() {
                      k6.stated s JOIN k6.tiers t ON s.balance >= t.lower AND c.owner = o.owner)",
                     laid_before("c"),
                 ),
+                // A relation's whole row by its star, alone or an argument, is its relation.
+                (
+                    "SELECT count(*) FROM k6.owners o, k6.stated s JOIN k6.tiers t \
+                     ON s.balance >= t.lower AND row_to_json(o.*) IS NOT NULL",
+                    laid_before("o"),
+                ),
+                (
+                    "SELECT count(*) FROM k6.owners o, k6.stated s JOIN k6.tiers t \
+                     ON s.balance >= t.lower AND (o.*) IS NOT NULL",
+                    laid_before("o"),
+                ),
+                (
+                    "SELECT count(*) FROM k6.owners o, k6.stated s JOIN k6.tiers t \
+                     ON s.balance >= t.lower AND length(o::text) > 0",
+                    Err(said("42703", "column \"o\" does not exist")),
+                ),
                 (
                     "SELECT count(*) FROM k6.owners o, k6.stated s JOIN k6.tiers t \
                      ON s.balance >= t.lower AND nosuch.x = 1",
@@ -3300,6 +3568,81 @@ fn an_on_names_only_its_join_s_sides_and_the_query_around() {
         let want = vec!["0".to_string(); if none { 0 } else { 10 }];
         assert_eq!(outcome(&mut w, subquery), Ok(want), "{subquery}");
     }
+}
+
+/// A join's own side read whole in its ON, by its name alone or by its star, alone, cast or a call's
+/// argument, is that side's row, as 18.6's parser reads it; one laid before the join is no column.
+#[test]
+fn a_whole_row_of_a_join_s_own_side_in_its_on_is_its_row() {
+    let path = declared("on-whole-row", K6, &K6_ROWS);
+    let mut w = Snail::open_writing(&path).unwrap();
+    let count = |n: &str| Ok(vec![n.to_string()]);
+    const TIERED: &str = "SELECT count(*) FROM k6.owners o, k6.stated s JOIN k6.tiers t ON s.balance >= t.lower";
+    let tiered: Vec<String> = [
+        "length(s.*::text) > 0",
+        "length(s::text) > 0",
+        "length(t.*::text) > 0",
+        "length(CAST(s.* AS text)) > 0",
+        "length((s.*)::text) > 0",
+        "s::text <> ''",
+        "s IS NOT NULL",
+    ]
+    .iter()
+    .map(|c| format!("{TIERED} AND {c}"))
+    .collect();
+    let mut asked: Vec<(&str, Result<Vec<String>, (Option<&'static str>, String)>)> =
+        tiered.iter().map(|q| (q.as_str(), count("25"))).collect();
+    asked.extend([
+        (
+            "SELECT count(*) FROM k6.stated s JOIN k6.tiers t ON s.balance >= t.lower AND length(s.*::text) > 12",
+            count("5"),
+        ),
+        (
+            "SELECT count(*) FROM k6.stated s LEFT JOIN k6.tiers t ON s.balance >= t.lower AND length(t.*::text) > 12",
+            count("7"),
+        ),
+        (
+            "SELECT count(*) FROM k6.owners o JOIN k6.stated s ON o.acct = s.acct AND row_to_json(s.*)::text <> ''",
+            count("5"),
+        ),
+        (
+            "SELECT count(*) FROM k6.owners o JOIN k6.stated s ON o.acct = s.acct AND (s.*) IS NOT NULL",
+            count("4"),
+        ),
+        (
+            "SELECT count(*) FROM k6.owners o LEFT JOIN k6.stated s ON o.acct = s.acct AND s IS NOT NULL",
+            count("5"),
+        ),
+        (
+            "SELECT o.owner, s::text FROM k6.owners o JOIN k6.stated s ON o.acct = s.acct AND length(s::text) > 15 \
+             ORDER BY 1, 2",
+            Ok(vec![
+                "ann|(ACT-A-001,60.00)".to_string(),
+                "ann|(ACT-A-002,9999.00)".to_string(),
+                "bob|(ACT-B-001,1.00)".to_string(),
+                "bob|(ACT-B-002,50000.00)".to_string(),
+            ]),
+        ),
+        (
+            "SELECT count(*) FROM k6.owners o, k6.stated s JOIN k6.tiers t ON s.balance >= t.lower AND length(o::text) > 0",
+            Err(said("42703", "column \"o\" does not exist")),
+        ),
+    ]);
+    // A star of a relation laid before the join, under a cast in its ON: its entry, which 18.6
+    // finds and refuses there.
+    let unseen = "invalid reference to FROM-clause entry for table \"o\": There is an entry for \
+                  table \"o\", but it cannot be referenced from this part of the query.";
+    let starred: Vec<String> = [
+        "length(o.*::text) > 0",
+        "length(CAST(o.* AS text)) > 0",
+        "length((o.*)::text) > 0",
+        "length(row_to_json(o.*)::text) > 0",
+    ]
+    .iter()
+    .map(|c| format!("{TIERED} AND {c}"))
+    .collect();
+    asked.extend(starred.iter().map(|q| (q.as_str(), Err(said("42P01", unseen)))));
+    each_outcome(&mut w, &asked, true);
 }
 
 /// A relation an ON names that its FROM joins only after it is missing there, as 18.6's parser
@@ -3579,4 +3922,219 @@ fn an_aggregate_of_the_query_around_a_subquery_is_that_query_s() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+#[test]
+fn a_drop_reaching_a_table_waits_for_its_writers_as_postgresql_does() {
+    let (mut a, _b, path) = named("drop-reaches");
+    for sql in [
+        "CREATE TYPE e9 AS ENUM ('x')",
+        "CREATE TABLE w9 (id integer PRIMARY KEY, e e9)",
+        "CREATE TABLE fp9 (id integer PRIMARY KEY, k integer UNIQUE)",
+        "CREATE TABLE fc9 (id integer PRIMARY KEY, q integer REFERENCES fp9 (k))",
+    ] {
+        a.execute(sql).unwrap();
+    }
+    // A DROP TYPE … CASCADE reaching a table another writer fills waits for it, and drops the
+    // column once it ends: past the rows its COMMIT leaves there, or none after its ROLLBACK.
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO w9 VALUES (1, 'x')").unwrap();
+    let rx = later(&path, &["DROP TYPE e9 CASCADE"]);
+    assert!(waits(&rx), "a table another writer fills");
+    a.execute("COMMIT").unwrap();
+    assert_eq!(next(&rx), Ok(0));
+    drop(rx);
+    a.execute("CREATE TYPE e9 AS ENUM ('x')").unwrap();
+    a.execute("ALTER TABLE w9 ADD COLUMN e e9").unwrap();
+    a.execute("DELETE FROM w9").unwrap();
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO w9 VALUES (2, 'x')").unwrap();
+    let rx = later(&path, &["DROP TYPE e9 CASCADE"]);
+    assert!(waits(&rx), "a table another writer fills, rolled back");
+    a.execute("ROLLBACK").unwrap();
+    assert_eq!(next(&rx), Ok(0));
+    drop(rx);
+    // A drop that takes another table's foreign key waits for a writer of that table.
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO fc9 VALUES (1, NULL)").unwrap();
+    let rx = later(&path, &["ALTER TABLE fp9 DROP COLUMN k CASCADE"]);
+    assert!(waits(&rx), "a table whose foreign key the drop takes");
+    a.execute("COMMIT").unwrap();
+    assert_eq!(next(&rx), Ok(0));
+}
+
+/// An UPDATE … FROM a VALUES list joined on the table's whole key, as warren-sling sends a set's
+/// changed rows, changes the rows 18.6 changes (`UPDATE 3`: a key the table lacks and a NULL key
+/// meet none) and reads the table by the list's keys: four times the rows, at most half again the
+/// pages.
+#[test]
+fn an_update_from_a_values_list_on_the_whole_key_reads_the_table_by_its_keys() {
+    let ddl = "CREATE SCHEMA s;
+        CREATE TABLE s.t (a integer NOT NULL, b integer NOT NULL, v integer, PRIMARY KEY (a, b));";
+    let update = "UPDATE s.t SET v = r.v FROM (VALUES (1, 5, -1), (7, 3, -2), (19, 99, -3), \
+        (99, 9, -9), (NULL::integer, 1, -8)) AS r (k1, k2, v) WHERE t.a = r.k1 AND t.b = r.k2";
+    let mut read = Vec::new();
+    for n in [2_000, 8_000] {
+        let path = tmp(&format!("sling-keyed-{n}.snail"));
+        write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+        let mut w = Snail::open_writing(&path).unwrap();
+        w.execute(&format!(
+            "INSERT INTO s.t SELECT i / 100, i % 100, i FROM generate_series(0, {}) i",
+            n - 1
+        ))
+        .unwrap();
+        let done = w.execute(update).unwrap();
+        assert_eq!(done.rows, 3, "{n}");
+        read.push(done.pages_read);
+        answered(
+            &mut w,
+            &[(
+                "SELECT a, b, v FROM s.t WHERE v < 0 ORDER BY a, b",
+                &["1|5|-1", "7|3|-2", "19|99|-3"],
+            )],
+        );
+    }
+    assert!(read[1] <= read[0] + read[0] / 2, "{read:?}");
+}
+
+/// An OR of key pairs, as warren-sling's `rows_at_sql` writes its key reads and its DELETEs, answered
+/// as 18.6 answers it: a key written twice, a key two arms fix with another condition beside each,
+/// the one holding written second, an arm that keeps no row, a key the table lacks, and a condition
+/// beside the OR; the same OR's DELETE deletes the rows 18.6 deletes (`DELETE 3`).
+#[test]
+fn an_or_of_key_pairs_answers_each_key_by_its_own_arms() {
+    let ddl = "CREATE SCHEMA s;
+        CREATE TABLE s.t (a integer NOT NULL, b integer NOT NULL, v integer, PRIMARY KEY (a, b));";
+    let path = tmp("sling-or-keys.snail");
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO s.t SELECT i / 100, i % 100, i FROM generate_series(0, 1999) i")
+        .unwrap();
+    let or = "(a = 2 AND b = 1 AND v = 5) OR (a = 1 AND b = 2) OR (a = 1 AND b = 1 AND v = 0) \
+        OR (a = 2 AND b = 1 AND v = 201) OR (a = 1 AND b = 2) OR (a = 3 AND b = 3 AND false) \
+        OR (a = 19 AND b = 99) OR (a = 20 AND b = 0)";
+    let all = format!("SELECT a, b, v FROM s.t WHERE {or} ORDER BY a, b");
+    let beside = format!("SELECT a, b, v FROM s.t WHERE ({or}) AND v > 150 ORDER BY a, b");
+    answered(
+        &mut w,
+        &[
+            (all.as_str(), &["1|2|102", "2|1|201", "19|99|1999"][..]),
+            (beside.as_str(), &["2|1|201", "19|99|1999"][..]),
+        ],
+    );
+    let done = w.execute(&format!("DELETE FROM s.t WHERE {or}")).unwrap();
+    assert_eq!(done.rows, 3);
+    answered(&mut w, &[("SELECT count(*) FROM s.t", &["1997"][..])]);
+}
+
+/// warren-sling's asks 21 and 22: an OR whose every arm is a key and nothing beside, read as a join's
+/// keys are, each row of a block reached once. In a SERIALIZABLE write that made its table and wrote
+/// its rows (each after its block's last), the OR of nine (text, date) keys, one written twice and
+/// two the table lacks, answers the six rows 18.6 answers, a condition beside it held, walking no
+/// row twice; committed, the same, and its DELETE deletes the six (`DELETE 6`, 1,994 left).
+#[test]
+fn an_or_of_bare_keys_meets_a_writes_own_rows_once_by_its_keys() {
+    let path = tmp("sling-or-bare-keys.snail");
+    write(&path, &Catalog::parse("CREATE SCHEMA s;").unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+    answered(&mut w, &[("SELECT 1", &["1"][..])]);
+    w.execute(
+        "CREATE TABLE s.d (station varchar(11) NOT NULL, day date NOT NULL, v integer, \
+         PRIMARY KEY (station, day))",
+    )
+    .unwrap();
+    let day = |d: usize| match d {
+        0..31 => format!("2026-01-{:02}", d + 1),
+        _ => format!("2026-02-{:02}", d - 30),
+    };
+    for part in 0..4 {
+        let rows: Vec<String> = (part * 500..(part + 1) * 500)
+            .map(|i| format!("('S{:02}', '{}', {})", i / 50, day(i % 50), i / 50 * 100 + i % 50))
+            .collect();
+        w.execute(&format!("INSERT INTO s.d (station, day, v) VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    let or = "(station = 'S03' AND day = '2026-01-05') OR (day = '2026-02-19' AND station = 'S39') \
+        OR (station = 'S03' AND day = '2026-01-05') OR (station = 'S40' AND day = '2026-01-01') \
+        OR (station = 'S00' AND day = '2026-01-01') OR (station = 'S17' AND day = '2026-01-31') \
+        OR (station = 'S17' AND day = '2026-02-01') OR (station = 'S20' AND day = '2026-03-01') \
+        OR (station = 'S25' AND day = '2026-01-10')";
+    let all = format!("SELECT station, day, v FROM s.d WHERE {or} ORDER BY station, day");
+    let beside =
+        format!("SELECT station, day, v FROM s.d WHERE ({or}) AND v > 1000 ORDER BY station, day");
+    let six = [
+        "S00|2026-01-01|0",
+        "S03|2026-01-05|304",
+        "S17|2026-01-31|1730",
+        "S17|2026-02-01|1731",
+        "S25|2026-01-10|2509",
+        "S39|2026-02-19|3949",
+    ];
+    answered(&mut w, &[(all.as_str(), &six[..]), (beside.as_str(), &six[2..])]);
+    let (_, round) = w.ask(&all, None).unwrap();
+    assert!(round.rows_walked <= 2_000, "{} rows walked", round.rows_walked);
+    w.execute("COMMIT").unwrap();
+    w.execute("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+    answered(&mut w, &[(all.as_str(), &six[..]), (beside.as_str(), &six[2..])]);
+    let done = w.execute(&format!("DELETE FROM s.d WHERE {or}")).unwrap();
+    assert_eq!(done.rows, 6);
+    answered(&mut w, &[("SELECT count(*) FROM s.d", &["1994"][..])]);
+    w.execute("COMMIT").unwrap();
+}
+
+/// On a thread of 2 MiB, as warren-sling's server runs a session: a UNION ALL of 6,000 arms and an
+/// OR of 3,000 key pairs answered as 18.6 answers them, a long UNION ALL's arms typed left to right
+/// as 18.6 types them, and a sum too deep for the stack refused in 18.6's words, the session going on.
+#[test]
+fn long_chains_are_answered_on_a_small_stack_and_one_too_deep_is_refused_by_name() {
+    let ddl = "CREATE SCHEMA s;
+        CREATE TABLE s.t (a integer NOT NULL, b integer NOT NULL, v integer, PRIMARY KEY (a, b));";
+    let path = tmp("sling-chains.snail");
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let arms: Vec<String> = (0..6_000).map(|i| format!("SELECT {i} AS x")).collect();
+    let union = format!("SELECT sum(x), count(*) FROM ({}) u", arms.join(" UNION ALL "));
+    let pairs: Vec<String> = (1..=3_000)
+        .map(|k| format!("(a = {} AND b = {})", k % 20, (k * 7) % 100))
+        .collect();
+    let or = format!("SELECT count(*) FROM s.t WHERE {}", pairs.join(" OR "));
+    let mixed: Vec<String> = (1..=100)
+        .map(|n| match n {
+            1 => "SELECT '1' AS x".to_string(),
+            2 => "SELECT 2".to_string(),
+            3 => "SELECT 'a'".to_string(),
+            n => format!("SELECT {n}"),
+        })
+        .collect();
+    let mixed = format!("SELECT x FROM ({}) u LIMIT 1", mixed.join(" UNION ALL "));
+    let sum = format!("SELECT 0{}", " + 1".repeat(100_000));
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let mut w = Snail::open_writing(&path).unwrap();
+            w.execute("INSERT INTO s.t SELECT i / 100, i % 100, i FROM generate_series(0, 1999) i")
+                .unwrap();
+            answered(&mut w, &[(union.as_str(), &["17997000|6000"]), (or.as_str(), &["100"])]);
+            assert_eq!(
+                refused(&mut w, &mixed),
+                (
+                    Some("22P02"),
+                    "invalid input syntax for type integer: \"a\"".into()
+                )
+            );
+            assert_eq!(
+                refused(&mut w, &sum),
+                (
+                    Some("54001"),
+                    "stack depth limit exceeded\nHINT:  Increase the configuration parameter \
+                     \"max_stack_depth\" (currently 2048kB), after ensuring the platform's stack \
+                     depth limit is adequate."
+                        .into()
+                )
+            );
+            answered(&mut w, &[("SELECT 1", &["1"])]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

@@ -204,6 +204,9 @@ pub struct Entry {
     /// Whether every key under it sorts before its last, the separator above it, where its order
     /// keeps one separator between blocks and no key just below the separator can be named.
     pub open: bool,
+    /// Whether its first key is also the last key of the entry before it: a place cut by count,
+    /// its rows alike lying in neighbouring blocks.
+    pub shared: bool,
     /// One for each leaf the order holds, each column's in turn.
     pub columns: Vec<Summary>,
     /// The rows on each month, January first, for each of the order's month columns.
@@ -264,8 +267,9 @@ pub const WIDE_LEVEL: u32 = 1 << 31;
 /// be text: a bytea's, a bit string's.
 pub const BYTES_LEVEL: u32 = 1 << 30;
 
-/// The bit `Head::level_text` sets beside its sublevels for a level cut a bit a rung, or on its
-/// structure where it is composed: every level keyed by its bytes or its text but a bit string's.
+/// A bit format 9's earlier builds set in `Head::level_text` beside the sublevels of every level
+/// keyed by its bytes or its text but a bit string's, which nothing reads: never written now, and
+/// cleared where a level's sublevels are read.
 pub const BITS_LEVEL: u32 = 1 << 29;
 
 /// The top bit of a head's height, set where the order holds a column keyed in 128 bits: the
@@ -286,10 +290,11 @@ const HEAD_SPANS: u32 = 1 << 29;
 /// written as before.
 const HEAD_BOUNDS: u32 = 1 << 28;
 
-/// The bit of a head's height set where each entry keeps one key, the separator below it, its
-/// upper bound the separator above it: the next entry's, or for a page's last the entry above
-/// the page's, or for the top's last the order's greatest end, which follows the bounds' slots.
-/// Every head this build writes sets it.
+/// A bit format 9's earlier builds set on every head's height, saying what every head of format 9
+/// is: each entry keeps one key, the separator below it, its upper bound the separator above it
+/// (the next entry's, or for a page's last the entry above the page's, or for the top's last the
+/// order's greatest end, which follows the bounds' slots). Never written now, and cleared where a
+/// head is read.
 const HEAD_SEPARATED: u32 = 1 << 27;
 
 /// The bit of a head's height set where each entry keeps a BRIN summary: the slots follow the bounds'.
@@ -483,7 +488,8 @@ fn cut_above(key: &[KeyValue], other: &[KeyValue]) -> (Vec<KeyValue>, bool) {
 
 /// Neighbouring blocks written afresh, their first and last keys whole, given the bounds between
 /// them: each block's first the separator below it, its last the greatest key the separator above
-/// it leaves it. The first block's lower bound is `lower` where its first key reaches it, `lower`
+/// it leaves it; where a block's last key is the next one's first, that key itself, which the next
+/// shares. The first block's lower bound is `lower` where its first key reaches it, `lower`
 /// being also the upper bound of the block before, which a bound cut lower would leave keys of;
 /// else its first key as `cut_below` cuts it beside the last block's last, the lower of the two.
 /// The last block's upper bound is `upper`, with whether every key sorts before it, or its last key
@@ -500,6 +506,9 @@ pub fn separate(
     }
     let seps: Vec<Vec<KeyValue>> = (1..n)
         .map(|i| separator(&entries[i - 1].last, &entries[i].first))
+        .collect();
+    let shared: Vec<bool> = (1..n)
+        .map(|i| entries[i - 1].last == entries[i].first)
         .collect();
     let cut = cut_below(&entries[0].first, &entries[n - 1].last);
     let first = match lower {
@@ -519,9 +528,13 @@ pub fn separate(
     entries[0].first = first;
     entries[n - 1].last = last;
     entries[n - 1].open = open;
-    for (i, s) in seps.into_iter().enumerate() {
-        (entries[i].last, entries[i].open) = below(&s, level_text);
+    for (i, (s, shared)) in seps.into_iter().zip(shared).enumerate() {
+        (entries[i].last, entries[i].open) = match shared {
+            true => (s.clone(), false),
+            false => below(&s, level_text),
+        };
         entries[i + 1].first = s;
+        entries[i + 1].shared = shared;
     }
 }
 
@@ -597,6 +610,10 @@ const ENTRY_ENDS: u32 = 1 << 31;
 /// past them follows the spans. An entry with none is written as before.
 const ENTRY_TAILS: u32 = 1 << 30;
 
+/// The next bit, set where its first key is also the last key of the entry before it. An entry
+/// without it is written as before.
+const ENTRY_SHARED: u32 = 1 << 29;
+
 impl Entry {
     /// Whether any of its month columns holds an infinite instant.
     fn has_ends(&self) -> bool {
@@ -652,6 +669,7 @@ impl Entry {
         };
         let mut e = Entry {
             open: last.open,
+            shared: first.shared,
             depth: 0,
             rows: 0,
             dead: 0,
@@ -725,7 +743,12 @@ impl Entry {
     fn encode(&self, o: &mut Out) {
         let ends = self.has_ends();
         let tails = self.has_tails();
-        o.u32(self.depth | if ends { ENTRY_ENDS } else { 0 } | if tails { ENTRY_TAILS } else { 0 });
+        o.u32(
+            self.depth
+                | if ends { ENTRY_ENDS } else { 0 }
+                | if tails { ENTRY_TAILS } else { 0 }
+                | if self.shared { ENTRY_SHARED } else { 0 },
+        );
         o.u32(self.rows);
         o.u32(self.dead);
         keys_out(o, kept(&self.first));
@@ -778,7 +801,8 @@ impl Entry {
     fn decode(i: &mut In, head: &Head) -> Result<Entry> {
         let depth = i.u32()?;
         let (ends, tails) = (depth & ENTRY_ENDS != 0, depth & ENTRY_TAILS != 0);
-        let depth = depth & !(ENTRY_ENDS | ENTRY_TAILS);
+        let shared = depth & ENTRY_SHARED != 0;
+        let depth = depth & !(ENTRY_ENDS | ENTRY_TAILS | ENTRY_SHARED);
         let rows = i.u32()?;
         let dead = i.u32()?;
         let levels = head.level_text.len();
@@ -856,6 +880,7 @@ impl Entry {
         let child = i.extent()?;
         Ok(Entry {
             open: false,
+            shared,
             depth,
             rows,
             dead,
@@ -978,7 +1003,6 @@ pub fn encode_top(head: &Head, entries: &[Entry]) -> Vec<u8> {
     if !head.summed.is_empty() {
         height |= HEAD_SUMMED;
     }
-    height |= HEAD_SEPARATED;
     o.u32(height);
     if !head.wide_slots.is_empty() {
         u32s(&mut o, &head.wide_slots);
@@ -1070,8 +1094,8 @@ pub fn encode_page(entries: &[Entry]) -> Vec<u8> {
 }
 
 /// A directory page, its entries' kinds told by `head`. Each entry keeps one key: an entry's last is
-/// the greatest the next entry's separator leaves it, and the page's last entry's `upper`, the last
-/// of the entry above the page.
+/// the greatest the next entry's separator leaves it, or that separator itself where the next shares
+/// it; and the page's last entry's `upper`, the last of the entry above the page.
 pub fn decode_page(buf: &[u8], head: &Head, upper: (&[KeyValue], bool)) -> Result<Vec<Entry>> {
     let mut i = In::new(buf);
     let mut entries = (0..i.u32()?)
@@ -1079,6 +1103,7 @@ pub fn decode_page(buf: &[u8], head: &Head, upper: (&[KeyValue], bool)) -> Resul
         .collect::<Result<Vec<_>>>()?;
     for k in 0..entries.len() {
         (entries[k].last, entries[k].open) = match entries.get(k + 1) {
+            Some(next) if next.shared => (next.first.clone(), false),
             Some(next) => below(&next.first, &head.level_text),
             None => (
                 padded(upper.0.to_vec(), head.level_text.len(), GREATEST),
@@ -1430,6 +1455,7 @@ mod tests {
     fn block(i: i64, rows: u32, child: u64) -> Entry {
         Entry {
             open: false,
+            shared: false,
             depth: 24,
             rows,
             dead: 0,
@@ -1587,16 +1613,25 @@ mod tests {
         // A head holding no wide column is written as before: the same bytes.
         let h = head();
         let entries = vec![block(1, 3892, 40)];
-        let mut before = Out::default();
-        u32s(&mut before, &h.units);
-        u32s(&mut before, &h.month_slots);
-        u32s(&mut before, &h.text_slots);
-        u32s(&mut before, &h.level_text);
-        before.u32(h.height | HEAD_SEPARATED);
-        keys_out(&mut before, &entries[0].last);
-        before.u8(0);
-        before.0.extend_from_slice(&encode_page(&entries));
-        assert_eq!(encode_top(&h, &entries), before.0);
+        let written = |height: u32| {
+            let mut out = Out::default();
+            u32s(&mut out, &h.units);
+            u32s(&mut out, &h.month_slots);
+            u32s(&mut out, &h.text_slots);
+            u32s(&mut out, &h.level_text);
+            out.u32(height);
+            keys_out(&mut out, &entries[0].last);
+            out.u8(0);
+            out.0.extend_from_slice(&encode_page(&entries));
+            out.0
+        };
+        let before = written(h.height);
+        assert_eq!(encode_top(&h, &entries), before);
+        // A head an earlier build wrote, its height marked separated, is read alike.
+        assert_eq!(
+            decode_top(&written(h.height | HEAD_SEPARATED)).unwrap(),
+            decode_top(&before).unwrap()
+        );
         // A uuid level and a uuid column held beside an integer.
         let wide = Head {
             units: vec![1, 1],
@@ -1613,6 +1648,7 @@ mod tests {
         let key = |k: i128| vec![KeyValue::Wide(k)];
         let e = Entry {
             open: false,
+            shared: false,
             depth: 3,
             rows: 256,
             dead: 0,
@@ -2184,7 +2220,7 @@ mod tests {
         ends[0].last = t("sharedxxx4");
         ends[1].first = t("sharedxxx5");
         ends[1].last = t("sharedxxx9999");
-        separate(&mut ends, &[1 | BITS_LEVEL], None, None);
+        separate(&mut ends, &[1], None, None);
         assert_eq!(ends[0].first, t("sharedxxx1"));
         assert_eq!(
             (ends[1].last.clone(), ends[1].open),
@@ -2210,7 +2246,7 @@ mod tests {
         entries[0].columns[1].min = 5;
         entries[0].columns[1].max = 5;
         let h = Head {
-            level_text: vec![1 | BITS_LEVEL],
+            level_text: vec![1],
             bound_slots: vec![1],
             cut_under: vec![String::new()],
             ..head()

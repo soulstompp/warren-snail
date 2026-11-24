@@ -246,6 +246,31 @@ fn a_key_held_once_is_not_walked() {
     );
 }
 
+/// A partial strand holds only the rows its predicate admits, so it counts nothing for its column;
+/// an order of every row leading with the same column counts it.
+#[test]
+fn a_partial_order_counts_nothing_for_its_column() {
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.p (id bigint NOT NULL, k integer, PRIMARY KEY (id)); \
+               CREATE INDEX p_k ON s.p (k, id) WHERE id > 500;";
+    let rows = || Rows {
+        columns: vec![
+            Values::Int((0..1000).map(Some).collect()),
+            Values::Int((0..1000).map(|i| Some(i % 4)).collect()),
+        ],
+    };
+    let path = tmp("level-partial.snail");
+    write(&path, &Catalog::parse(ddl).unwrap(), &[("s.p".into(), rows())]).unwrap();
+    assert_eq!(
+        fresh(&path).level_counts("s.p", "k", u64::MAX).unwrap(),
+        None
+    );
+    let whole = format!("{ddl} CREATE INDEX p_all ON s.p (k, id);");
+    let path = tmp("level-partial-whole.snail");
+    write(&path, &Catalog::parse(&whole).unwrap(), &[("s.p".into(), rows())]).unwrap();
+    let l = fresh(&path).level_counts("s.p", "k", u64::MAX).unwrap().unwrap();
+    assert_eq!((l.order.as_str(), l.rows, l.nulls), ("p_all", 1000, 0));
+}
+
 /// A rescan's key holds the rows its place holds: where a value fills blocks of its own, exactly.
 #[test]
 fn a_rescan_s_key_holds_the_rows_on_its_place() {
@@ -606,4 +631,60 @@ fn a_column_under_a_library_this_build_holds_none_for_is_carried_without_bounds(
     let mut snail = fresh(&path);
     let (b, _) = snail.ask("SELECT c.id FROM s.c c", None).unwrap();
     assert_eq!(ints64(b.column(0).as_ref()), vec![Some(1), Some(2)]);
+}
+
+/// A month level's places are the months of its instants on UTC's clock and a scaled level's its
+/// units, keyed as doubles, each with the rows its directory counts, as a column's are; neither
+/// counted where no order holding every row leads with it.
+#[test]
+fn an_expression_levels_places_are_counted() {
+    let ddl = "CREATE SCHEMA s; CREATE FUNCTION s.clock(timestamptz) RETURNS timestamp IMMUTABLE \
+               LANGUAGE sql AS $$ SELECT $1 AT TIME ZONE 'UTC' $$; \
+               CREATE TABLE s.e (id bigint NOT NULL, x double precision, at timestamptz NOT NULL, \
+               PRIMARY KEY (id)); \
+               CREATE INDEX e_month ON s.e ((extract(month FROM s.clock(at))::smallint), at); \
+               CREATE INDEX e_cell ON s.e ((floor(x * 1000)), id);";
+    let n = 40_000i64;
+    let at = |i: i64| i * 2_220_000_000;
+    let x = |i: i64| (i % 50) as f64 / 1000.0 + 0.0001;
+    let rows = Rows {
+        columns: vec![
+            Values::Int((0..n).map(Some).collect()),
+            Values::Float8((0..n).map(|i| Some(x(i).to_bits())).collect()),
+            Values::Int((0..n).map(|i| Some(at(i))).collect()),
+        ],
+    };
+    let path = tmp("level-expressions.snail");
+    write(&path, &Catalog::parse(ddl).unwrap(), &[("s.e".into(), rows)]).unwrap();
+    let snail = fresh(&path);
+    let mut months = BTreeMap::new();
+    for i in 0..n {
+        *months
+            .entry(warren_snail::places::month_utc(at(i)))
+            .or_insert(0u64) += 1;
+    }
+    let l = snail.month_counts("s.e", "at", u64::MAX).unwrap().unwrap();
+    assert_eq!((l.order.as_str(), l.rows, l.nulls), ("e_month", n as u64, 0));
+    let places = l.places.unwrap();
+    assert_eq!(places.len(), 12, "{places:?}");
+    for p in &places {
+        let KeyValue::Int(m) = p.key else {
+            panic!("{p:?}")
+        };
+        assert!(p.low <= months[&m] && months[&m] <= p.high, "{p:?}");
+    }
+    let l = snail.scaled_counts("s.e", "x", 3, u64::MAX).unwrap().unwrap();
+    assert_eq!(l.order, "e_cell");
+    let places = l.places.unwrap();
+    let keys: Vec<i64> = places
+        .iter()
+        .map(|p| match p.key {
+            KeyValue::Int(k) => warren_snail::places::float8_of_key(k) as i64,
+            _ => panic!("{p:?}"),
+        })
+        .collect();
+    assert_eq!(keys, (0..50).collect::<Vec<i64>>());
+    assert!(places.iter().all(|p| p.low <= 800 && 800 <= p.high), "{places:?}");
+    assert_eq!(snail.scaled_counts("s.e", "x", 2, u64::MAX).unwrap(), None);
+    assert_eq!(snail.month_counts("s.e", "id", u64::MAX).unwrap(), None);
 }

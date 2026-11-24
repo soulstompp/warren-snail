@@ -39,6 +39,7 @@ enum R {
     First,
     ArrayOfFirst,
     Rows,
+    Names,
 }
 
 /// A form of a function: its name, its parameters and what it returns.
@@ -71,6 +72,7 @@ const SNAPSHOT: P = P::T(ColumnType::Textual(Textual::PgSnapshot));
 const TXID_SNAPSHOT: P = P::T(ColumnType::Textual(Textual::TxidSnapshot));
 const XID8: P = P::T(ColumnType::Xid8);
 const TID: P = P::T(ColumnType::Tid);
+const NUMERIC: P = P::T(super::typed::NUMERIC);
 
 /// The type a parameter names.
 const fn ty(p: P) -> ColumnType {
@@ -157,6 +159,10 @@ const FORMS: &[Form] = &[
     ("uuidv4", &[], R::T(ColumnType::Uuid)),
     ("uuidv7", &[], R::T(ColumnType::Uuid)),
     ("uuidv7", &[INTERVAL], R::T(ColumnType::Uuid)),
+    ("current_schema", &[], R::T(ColumnType::Name)),
+    ("current_schemas", &[BOOL], R::Names),
+    ("pg_my_temp_schema", &[], R::T(ColumnType::Oid)),
+    ("pg_is_other_temp_schema", &[OID], R::T(ColumnType::Boolean)),
     ("current_setting", &[TEXT], R::T(ColumnType::Text(None))),
     (
         "current_setting",
@@ -184,6 +190,8 @@ const FORMS: &[Form] = &[
     ("pg_snapshot_xmax", &[SNAPSHOT], R::T(ColumnType::Xid8)),
     ("pg_snapshot_xmin", &[SNAPSHOT], R::T(ColumnType::Xid8)),
     ("pg_typeof", &[P::Any], R::T(ty(REGTYPE))),
+    ("pg_size_pretty", &[I8], R::T(ty(TEXT))),
+    ("pg_size_pretty", &[NUMERIC], R::T(ty(TEXT))),
     (
         "pg_visible_in_snapshot",
         &[XID8, SNAPSHOT],
@@ -273,6 +281,8 @@ fn meets(t: ColumnType, p: ColumnType) -> Option<bool> {
         (C::Text(None), C::Text(None)) => true,
         (C::Text(Some(_)) | C::Bpchar(_) | C::Name | C::Char, C::Text(None)) => false,
         (C::Int2, C::Int4) | (C::Int2 | C::Int4, C::Int8) => false,
+        (C::Numeric { .. } | C::NumericText(_), C::NumericText(None)) => true,
+        (C::Int2 | C::Int4 | C::Int8, C::NumericText(None)) => false,
         (C::Int2 | C::Int4 | C::Int8 | C::Float4, C::Float8) => false,
         (t, C::Float8) if t.is_numeric() => false,
         (C::Int2 | C::Int4 | C::Int8 | C::Reg(..), C::Oid) => false,
@@ -444,6 +454,7 @@ fn returns(form: &Form, types: &[Option<ColumnType>]) -> Option<ColumnType> {
         R::First => first(),
         R::ArrayOfFirst => first().map(super::typed::array_of),
         R::Rows => Some(keyword_record()),
+        R::Names => Some(super::typed::array_of(ColumnType::Name)),
     }
 }
 
@@ -567,10 +578,80 @@ pub(super) fn call(
     if let Some(v) = uuids(name, &values)? {
         return Ok(Some(v));
     }
+    if let Some(v) = schemas(name, &values)? {
+        return Ok(Some(v));
+    }
     if let Some(v) = settings(name, &values)? {
         return Ok(Some(v));
     }
+    if name == "pg_size_pretty" {
+        return size_pretty(&values[0]).map(Some);
+    }
     the_rest(name, &types, &values).map(Some)
+}
+
+/// The units pg_size_pretty writes a size in: each one's name, the size below which it is written
+/// in it, whether it rounds half away from zero, and its bytes' power of two.
+const SIZE_UNITS: [(&str, i64, bool, u32); 6] = [
+    ("bytes", 10 * 1024, false, 0),
+    ("kB", 20 * 1024 - 1, true, 10),
+    ("MB", 20 * 1024 - 1, true, 20),
+    ("GB", 20 * 1024 - 1, true, 30),
+    ("TB", 20 * 1024 - 1, true, 40),
+    ("PB", 20 * 1024 - 1, true, 50),
+];
+
+/// pg_size_pretty of a bigint or a numeric, as dbsize.c writes it: in the first unit it falls below
+/// the limit of, or the last, divided towards zero on the way and rounded half away from zero in
+/// a unit that rounds.
+fn size_pretty(v: &Value) -> Result<Value> {
+    use crate::numeric::Numeric;
+    // The bits a size is divided by going from one unit to the next.
+    let shift = |i: usize| {
+        let (_, _, round, bits) = SIZE_UNITS[i];
+        let (_, _, next_round, next_bits) = SIZE_UNITS[i + 1];
+        next_bits - bits - u32::from(next_round) + u32::from(round)
+    };
+    let last = SIZE_UNITS.len() - 1;
+    if let Value::Int(n) = v {
+        let mut size = *n;
+        for (i, (unit, limit, round, _)) in SIZE_UNITS.iter().enumerate() {
+            if i == last || size.unsigned_abs() < *limit as u64 {
+                if *round {
+                    size = (size + if size < 0 { -1 } else { 1 }) / 2;
+                }
+                return Ok(Value::from_text(format!("{size} {unit}")));
+            }
+            size /= 1i64 << shift(i);
+        }
+    }
+    let Some(mut size) = v.to_numeric() else {
+        return Err(Error::new(format!("function pg_size_pretty({}) does not exist", kind_name(v))));
+    };
+    // Divided towards zero, a whole number, as numeric_div_trunc divides.
+    let truncated = |n: &Numeric, by: i64| -> Result<Numeric> {
+        if !n.is_finite() {
+            return Ok(n.clone());
+        }
+        let by = Numeric::of_int(by);
+        Ok(n.sub(&n.rem(&by)?)?.div(&by)?.round(0))
+    };
+    for (i, (unit, limit, round, _)) in SIZE_UNITS.iter().enumerate() {
+        let below = size.is_finite() && size.abs().sub(&Numeric::of_int(*limit))?.sign() < 0;
+        if i == last || below {
+            if *round {
+                let one = Numeric::of_int(1);
+                let away = match size.sign() >= 0 {
+                    true => size.add(&one)?,
+                    false => size.sub(&one)?,
+                };
+                size = truncated(&away, 2)?;
+            }
+            return Ok(Value::from_text(format!("{size} {unit}")));
+        }
+        size = truncated(&size, 1i64 << shift(i))?;
+    }
+    unreachable!("the last unit writes every size")
 }
 
 /// The values of a set-returning function of this module's over its arguments, as `call` takes
@@ -714,7 +795,7 @@ fn network(name: &str, form: &Form, values: &[Value]) -> Result<Option<Value>> {
             Ok(Some(match v? {
                 NetValue::Inet(s) => Value::Typed(ty(INET), s),
                 NetValue::Cidr(s) => Value::Typed(ty(CIDR), s),
-                NetValue::Text(s) => Value::Text(s),
+                NetValue::Text(s) => Value::Text(s.into()),
                 NetValue::Int(n) => Value::Int(i64::from(n)),
             }))
         }
@@ -1109,10 +1190,54 @@ fn is_c_space(c: char) -> bool {
 /// A text argument's string.
 fn text_of(v: &Value) -> Option<String> {
     match v {
-        Value::Text(s) => Some(s.clone()),
+        Value::Text(s) => Some(s.to_string()),
         v if v.is_null() => None,
         v => v.text(),
     }
+}
+
+/// current_schema() and current_schemas(implicit), as the session's search path answers them: the
+/// first schema it names that stands, NULL where none does; and the schemas it names that stand,
+/// pg_catalog first where `implicit` asks for every schema searched and the path does not name it.
+fn schemas(name: &str, values: &[Value]) -> Result<Option<Value>> {
+    // The session's TEMP schema, 0 before its first CREATE TEMP makes one; no other session's
+    // is seen.
+    match (name, values) {
+        ("pg_my_temp_schema", []) => {
+            let oid = match crate::path::temp() {
+                Some(t) => crate::oids::held_oid(&crate::oids::Object::Namespace(t.to_string()))?
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let key = crate::scalars::unsigned_key(u64::from(oid), 32);
+            return Ok(Some(Value::Scalar(ColumnType::Oid, key)));
+        }
+        ("pg_is_other_temp_schema", [v]) => {
+            return Ok(Some(match v.is_null() {
+                true => Value::Null,
+                false => Value::Bool(false),
+            }))
+        }
+        _ => {}
+    }
+    let implicit = match (name, values) {
+        ("current_schema", []) => false,
+        ("current_schemas", [Value::Bool(b)]) => *b,
+        _ => return Ok(None),
+    };
+    let found = crate::regs::current_schemas(name, implicit)?;
+    if name == "current_schema" {
+        return Ok(Some(found.first().map_or(Value::Null, |s| {
+            Value::Str(ColumnType::Name, s.clone())
+        })));
+    }
+    let ty = super::typed::array_of(ColumnType::Name);
+    let quoted: Vec<String> = found
+        .iter()
+        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    let item = crate::composed::text_in(ty, &format!("{{{}}}", quoted.join(",")))?;
+    Ok(Some(super::pipeline::composed(ty, item)))
 }
 
 /// current_setting and set_config of the fixed settings, and a value of pg_settings read; none
@@ -1130,7 +1255,7 @@ fn settings(name: &str, values: &[Value]) -> Result<Option<Value>> {
             let n = text_of(&values[0]).unwrap_or_default();
             let missing_ok = matches!(values.get(1), Some(Value::Bool(true)));
             if let Some(got) = super::settings::current_setting(&n, missing_ok) {
-                return Ok(Some(got?.map_or(Value::Null, Value::Text)));
+                return Ok(Some(got?.map_or(Value::Null, Value::from_text)));
             }
         }
         "set_config" => {
@@ -1140,7 +1265,7 @@ fn settings(name: &str, values: &[Value]) -> Result<Option<Value>> {
             let local = matches!(values.get(2), Some(Value::Bool(true)));
             if let Some(got) = super::settings::set_config(&n, text_of(&values[1]).as_deref(), local)
             {
-                return Ok(Some(Value::Text(got?)));
+                return Ok(Some(Value::Text(got?.into())));
             }
         }
         _ => {}
@@ -1450,7 +1575,7 @@ fn the_rest(name: &str, types: &[Option<ColumnType>], values: &[Value]) -> Resul
                     Value::Int(t) => Some(*t as i32),
                     _ => None,
                 };
-                Value::Text(format_type(oid, typmod)?)
+                Value::Text(format_type(oid, typmod)?.into())
             }
         },
         "pg_basetype" => {
@@ -1570,7 +1695,7 @@ mod tests {
         assert_eq!(all.len(), 499);
         let eighteen = rows("pg_get_keywords", &[], 18).unwrap().unwrap();
         assert_eq!(eighteen.len(), 494);
-        let named = |r: &[Value], w: &str| matches!(&r[0], Value::Text(t) if t == w);
+        let named = |r: &[Value], w: &str| matches!(&r[0], Value::Text(t) if &**t == w);
         for w in ["ignore", "lsn", "repack", "respect", "wait"] {
             assert!(all.iter().any(|r| named(r, w)) && !eighteen.iter().any(|r| named(r, w)), "{w}");
         }
@@ -1582,7 +1707,7 @@ mod tests {
         };
         let find = |w: &str| {
             all.iter()
-                .find(|r| matches!(&r[0], Value::Text(t) if t == w))
+                .find(|r| matches!(&r[0], Value::Text(t) if &**t == w))
                 .map(|r| text(r))
                 .unwrap()
         };

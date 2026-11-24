@@ -1148,6 +1148,7 @@ fn write_tables(
 ) -> Result<Vec<Written>> {
     let mut root = Root {
         generation: 1,
+        turn: 1,
         release: catalog.release,
         monetary: crate::file::monetary_of(catalog, carried.map_or(&[], |c| &c.monetary)),
         text_search: catalog.text_search.name().to_string(),
@@ -2077,6 +2078,57 @@ pub(crate) fn leaf_values<'a>(
     }
 }
 
+/// A column's missing value as the root keeps it: one row in each of the column's leaves' page form,
+/// each page its length and its bytes.
+pub(crate) fn missing_bytes(
+    table: &Table,
+    column: usize,
+    value: &crate::read::statement::Datum,
+) -> Result<Vec<u8>> {
+    let col = &table.columns[column];
+    let mut values = Values::new(col.ty);
+    crate::values::push_datum(&mut values, value);
+    let mut out = Vec::new();
+    for (leaf, v) in table.column_leaves(column).iter().zip(leaf_values(table, column, &values)) {
+        let desc = crate::encode::leaf_descriptor(&col.name, leaf, true)?;
+        for p in crate::encode::plain_pages(&desc, leaf.ty, &v, 1)?.pages {
+            out.extend_from_slice(&(p.bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&p.bytes);
+        }
+    }
+    Ok(out)
+}
+
+/// A column's missing value read back from the bytes `missing_bytes` wrote.
+pub(crate) fn missing_value(
+    table: &Table,
+    column: usize,
+    bytes: &[u8],
+) -> Result<crate::read::statement::Datum> {
+    let col = &table.columns[column];
+    let bad = || {
+        Error::new(format!(
+            "{}.{}: its missing value is not one row",
+            table.name, col.name
+        ))
+    };
+    let mut at = 0;
+    let mut leaves = Vec::new();
+    for leaf in table.column_leaves(column) {
+        let n = bytes.get(at..at + 4).ok_or_else(bad)?;
+        let n = u32::from_le_bytes(n.try_into().map_err(|_| bad())?) as usize;
+        let page = bytes.get(at + 4..at + 4 + n).ok_or_else(bad)?;
+        at += 4 + n;
+        let desc = crate::encode::leaf_descriptor(&col.name, &leaf, true)?;
+        leaves.push(crate::encode::decode_leaf(&desc, &leaf, None, &[page], 1)?);
+    }
+    let values = match table.is_group(column) {
+        true => Values::from_leaves(col.ty, leaves),
+        false => leaves.pop().ok_or_else(bad)?,
+    };
+    Ok(crate::values::datum_of(&values, 0, col.ty))
+}
+
 /// What a leaf takes written plain, its rows in the order `perm` lays them.
 fn width(leaf: &crate::catalog::Leaf, values: &Values, perm: &[usize]) -> Width {
     let ty = leaf.ty;
@@ -2122,25 +2174,20 @@ fn width(leaf: &crate::catalog::Leaf, values: &Values, perm: &[usize]) -> Width 
 }
 
 /// What each level of an order holds before any row is laid on it: a text level cut on one
-/// sublevel, a level keyed in 128 bits marked so, and a number 0; a level keyed by its bytes or its
-/// text, but a bit string's, marked to be cut a bit a rung, or on its structure.
+/// sublevel, a level keyed by its bytes marked so beside it, a level keyed in 128 bits marked so,
+/// and a number 0.
 pub(crate) fn level_kinds(table: &Table, order: &Order) -> Vec<u32> {
     order
         .levels
         .iter()
         .map(|l| {
             let ty = table.columns[l.column()].ty;
-            let bits = if !ty.is_bits() {
-                crate::directory::BITS_LEVEL
-            } else {
-                0
-            };
             if ty.is_wide() || crate::plane::on_plane(ty) {
                 WIDE_LEVEL
             } else if ty.keyed_by_bytes() || table.columns[l.column()].collated() {
-                crate::directory::BYTES_LEVEL | bits | 1
+                crate::directory::BYTES_LEVEL | 1
             } else if ty.keyed_by_text() {
-                bits | 1
+                1
             } else {
                 0
             }
@@ -2618,6 +2665,7 @@ pub(crate) fn write_block(
     }
     let entry = Entry {
         open: false,
+        shared: false,
         depth: b.place.len() as u32,
         rows: b.rows() as u32,
         dead: 0,

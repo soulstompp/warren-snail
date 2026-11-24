@@ -328,8 +328,9 @@ fn carried_rows(section: &str, release: u8) -> impl Iterator<Item = (u32, &'stat
 }
 
 /// An OID of `kind` as PostgreSQL's output function writes it under `release`: a built-in object's
-/// name from the carried catalog, an object of the file held its own name; 0 as `-`, or `0` for an
-/// operator; any other OID bare.
+/// name from the carried catalog, by `pg_catalog` where a schema the search path searches before
+/// it holds the held file's object of that name; an object of the file held its own name; 0 as
+/// `-`, or `0` for an operator; any other OID bare.
 pub fn reg_text(kind: RegKind, oid: u32, release: u8) -> String {
     if oid == 0 {
         return if matches!(kind, RegKind::Oper | RegKind::Operator) {
@@ -345,21 +346,89 @@ pub fn reg_text(kind: RegKind, oid: u32, release: u8) -> String {
             }
         }
     }
-    kind.section()
-        .and_then(|s| carried_text(s, oid, release))
-        .map_or_else(|| oid.to_string(), str::to_string)
+    let Some(text) = kind.section().and_then(|s| carried_text(s, oid, release)) else {
+        return oid.to_string();
+    };
+    let make: fn(String) -> crate::oids::Object = match kind {
+        RegKind::Type => crate::oids::Object::Type,
+        RegKind::Class => crate::oids::Object::Class,
+        RegKind::Collation => crate::oids::Object::Collation,
+        _ => return text.to_string(),
+    };
+    let own = text.strip_suffix("[]").unwrap_or(text);
+    let plain = !own.is_empty() && own.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    match plain && hidden_built_in(own, make) {
+        true => format!("pg_catalog.{text}"),
+        false => text.to_string(),
+    }
+}
+
+/// Whether a schema the search path searches before pg_catalog holds the held file's object of a
+/// built-in one's name, `make` making the object of a name in each: the built-in one is then
+/// written by its schema.
+fn hidden_built_in(own: &str, make: fn(String) -> crate::oids::Object) -> bool {
+    for s in crate::path::searched(|_| true) {
+        if s == "pg_catalog" {
+            return false;
+        }
+        if crate::oids::held_oid(&make(format!("{s}.{own}"))).ok().flatten().is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the search path finds the held file's object of the full name `name` by its own name
+/// alone: no schema searched before its own holding one of that name, pg_catalog among them where
+/// it holds one (`shadowed`), `make` making the object of a name in each.
+fn found_alone(name: &str, shadowed: bool, make: impl Fn(String) -> crate::oids::Object) -> bool {
+    let (schema, own) = crate::oids::parts(name);
+    for s in crate::path::searched(|_| true) {
+        if s == schema {
+            return true;
+        }
+        if s == "pg_catalog" {
+            if shadowed {
+                return false;
+            }
+            continue;
+        }
+        if !schema_stands(&s).unwrap_or(false) {
+            continue;
+        }
+        if crate::oids::held_oid(&make(format!("{s}.{own}"))).ok().flatten().is_some() {
+            return false;
+        }
+    }
+    false
 }
 
 /// A file's object named as PostgreSQL's output functions name it: bare where the search path
-/// finds it by its name alone, `public` searched after `pg_catalog`; otherwise qualified by its
-/// schema. None where it is no object of `kind`.
+/// finds it by its name alone; otherwise qualified by its schema. None where it is no object of
+/// `kind`.
 fn file_text(kind: RegKind, o: &crate::oids::Object, release: u8) -> Option<String> {
     use crate::oids::Object as O;
     let q = crate::read::calls::quote_ident;
     let n = names(release);
     let shown = |name: &str, shadowed: bool| -> String {
         let (schema, own) = crate::oids::parts(name);
-        if schema == "public" && !shadowed {
+        let alone = match o {
+            O::Class(_) => found_alone(name, shadowed, O::Class),
+            O::Type(_) | O::Array(_) => found_alone(name, shadowed, O::Type),
+            O::Collation(_) => found_alone(name, shadowed, O::Collation),
+            O::Proc(_, args) if kind == RegKind::Procedure => {
+                found_alone(name, shadowed, |m| O::Proc(m, args.clone()))
+            }
+            // regproc by its name alone, whatever its arguments.
+            _ => !shadowed && path_schemas().unwrap_or_default().into_iter().find(|s| {
+                let m = format!("{s}.{own}");
+                crate::oids::held_each(|oids| {
+                    oids.each().any(|(_, x)| matches!(x, O::Proc(f, _) if *f == m))
+                })
+                .unwrap_or(false)
+            }).as_deref() == Some(schema),
+        };
+        if alone {
             q(own)
         } else {
             format!("{}.{}", q(schema), q(own))
@@ -410,6 +479,11 @@ fn in_catalog_signed(name: &str, args: &str, release: u8) -> bool {
         .is_some_and(|(f, _)| !f.contains('.'))
 }
 
+/// Whether pg_catalog holds a type of that name, under a release.
+pub(crate) fn release_type(name: &str, release: u8) -> bool {
+    names(release).typnames.contains_key(name)
+}
+
 /// The OID of pg_catalog's relation of exactly that name, under a release.
 pub(crate) fn catalog_class(name: &str, release: u8) -> Option<u32> {
     names(release)
@@ -431,33 +505,38 @@ pub(crate) fn visibility_kind(name: &str) -> Option<RegKind> {
 
 /// Whether the search path finds the relation, the type or the function an OID names by its name
 /// alone, as PostgreSQL's visibility tests answer; none where the OID names no object of `kind`.
-/// A snail's search path is pg_catalog, then public. A built-in object is visible where it is
-/// pg_catalog's, by its carried row; a file's where it is public's and pg_catalog holds none of
-/// its name: a type's array by the array's own name, `_` before its type's, and a function by its
-/// name and its arguments.
+/// A built-in object is visible where it is pg_catalog's, by its carried row; a file's where
+/// pg_catalog holds none of its name and no schema the path searches before its own holds one: a
+/// type's array by the array's own name, `_` before its type's, and a function by its name and
+/// its arguments.
 pub(crate) fn is_visible(kind: RegKind, oid: u32, release: u8) -> Option<bool> {
     use crate::oids::Object as O;
     if oid >= crate::oids::FIRST {
         let o = crate::oids::held_object(oid).ok().flatten()?;
         let n = names(release);
-        let public = |name: &str| crate::oids::parts(name).0 == "public";
         let own = |name: &str| crate::oids::parts(name).1.to_string();
         return match (kind, &o) {
-            (RegKind::Class, O::Class(name)) => Some(
-                public(name)
-                    && !n
-                        .named
-                        .contains_key(&("class", "pg_catalog".to_string(), own(name))),
-            ),
-            (RegKind::Type, O::Type(name)) => {
-                Some(public(name) && !n.typnames.contains_key(&own(name)))
-            }
-            (RegKind::Type, O::Array(name)) => {
-                Some(public(name) && !n.typnames.contains_key(&format!("_{}", own(name))))
-            }
-            (RegKind::Procedure, O::Proc(name, args)) => {
-                Some(public(name) && !in_catalog_signed(&own(name), args, release))
-            }
+            (RegKind::Class, O::Class(name)) => Some(found_alone(
+                name,
+                n.named
+                    .contains_key(&("class", "pg_catalog".to_string(), own(name))),
+                O::Class,
+            )),
+            (RegKind::Type, O::Type(name)) => Some(found_alone(
+                name,
+                n.typnames.contains_key(&own(name)),
+                O::Type,
+            )),
+            (RegKind::Type, O::Array(name)) => Some(found_alone(
+                name,
+                n.typnames.contains_key(&format!("_{}", own(name))),
+                O::Type,
+            )),
+            (RegKind::Procedure, O::Proc(name, args)) => Some(found_alone(
+                name,
+                in_catalog_signed(&own(name), args, release),
+                |m| O::Proc(m, args.clone()),
+            )),
             _ => None,
         };
     }
@@ -474,23 +553,130 @@ pub(crate) fn is_visible(kind: RegKind, oid: u32, release: u8) -> Option<bool> {
 const PG_CATALOG: &str = "11";
 
 /// A name the carried catalog does not hold, looked for among the held file's objects: in its
-/// schema, or in `public` where it names none, as the search path finds it after `pg_catalog`. A
+/// schema, or in each schema the search path searches after `pg_catalog` where it names none. A
 /// schema that stands nowhere is refused first, as PostgreSQL's lookup of every kind of name but a
 /// relation's refuses it.
 fn file_named(
     parts: &[String],
     make: impl Fn(String) -> crate::oids::Object,
 ) -> Result<Option<u32>> {
-    let name = match parts {
-        [n] => format!("public.{n}"),
-        [s, n] if s != "pg_catalog" => format!("{s}.{n}"),
-        _ => return Ok(None),
+    // `pg_temp` names the session's TEMP schema.
+    let temp;
+    let parts = match (parts, crate::path::temp()) {
+        ([s, n], Some(t)) if s == "pg_temp" => {
+            temp = [t.to_string(), n.clone()];
+            &temp[..]
+        }
+        _ => parts,
     };
-    let made = make(name);
-    if let ([s, _], false) = (parts, matches!(made, crate::oids::Object::Class(_))) {
-        schema_found(s)?;
+    match parts {
+        [n] => {
+            for s in path_schemas()? {
+                let made = make(format!("{s}.{n}"));
+                if let Some(oid) = crate::oids::held_oid(&made)? {
+                    return Ok(Some(oid));
+                }
+                crate::oids::of_another_snail(&made)?;
+            }
+            Ok(None)
+        }
+        [s, n] if s != "pg_catalog" => {
+            let made = make(format!("{s}.{n}"));
+            let held = crate::oids::held_oid(&made)?;
+            if held.is_none() {
+                crate::oids::of_another_snail(&made)?;
+            }
+            if !matches!(made, crate::oids::Object::Class(_)) {
+                schema_found(s)?;
+            }
+            Ok(held)
+        }
+        _ => Ok(None),
     }
-    crate::oids::held_oid(&made)
+}
+
+/// A type of the file's a name of one part finds along the search path, pg_catalog in its place,
+/// ahead of pg_catalog's of that name: none where pg_catalog comes first or the file holds none.
+fn file_type_first(name: &str) -> Result<Option<u32>> {
+    for s in crate::path::searched(|_| true) {
+        if s == "pg_catalog" {
+            return Ok(None);
+        }
+        if !schema_stands(&s)? {
+            continue;
+        }
+        if let Some(oid) = crate::oids::held_oid(&crate::oids::Object::Type(format!("{s}.{name}")))? {
+            return Ok(Some(oid));
+        }
+        if let Some(oid) = file_array_named(&[s.clone(), name.to_string()])? {
+            return Ok(Some(oid));
+        }
+    }
+    Ok(None)
+}
+
+/// The schema a type of the file's a name of one part finds along the search path, pg_catalog in
+/// its place, ahead of pg_catalog's of that name: none where pg_catalog holds none of the name or
+/// comes first, the file holds none, or no one file is held.
+pub(crate) fn file_type_schema(name: &str) -> Option<String> {
+    if !release_type(name, crate::read::handed::release_held()) {
+        return None;
+    }
+    for s in crate::path::searched(|_| true) {
+        if s == "pg_catalog" {
+            return None;
+        }
+        if !schema_stands(&s).ok()? {
+            continue;
+        }
+        let held = crate::oids::held_oid(&crate::oids::Object::Type(format!("{s}.{name}")));
+        if held.ok()?.is_some() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// A file's array type by the name PostgreSQL gives it, an underscore before its element's name;
+/// none where the name holds no underscore first, or the file no such element.
+fn file_array_named(parts: &[String]) -> Result<Option<u32>> {
+    let Some((last, before)) = parts.split_last() else {
+        return Ok(None);
+    };
+    let Some(element) = last.strip_prefix('_') else {
+        return Ok(None);
+    };
+    let mut named = before.to_vec();
+    named.push(element.to_string());
+    file_named(&named, crate::oids::Object::Array)
+}
+
+/// The schemas current_schemas answers under the search path held: those it names that stand, in
+/// its order, and pg_catalog first where `implicit` asks for every schema searched and the path
+/// does not name it.
+pub(crate) fn current_schemas(what: &str, implicit: bool) -> Result<Vec<String>> {
+    let mut out = crate::path::explicit(what, |s| schema_stands(s).unwrap_or(false))?;
+    if implicit && !out.iter().any(|s| s == "pg_catalog") {
+        out.insert(0, "pg_catalog".to_string());
+    }
+    // The session's TEMP schema is searched first where the path does not name it.
+    if let Some(t) = crate::path::temp().filter(|_| implicit) {
+        if !out.iter().any(|s| **s == *t) {
+            out.insert(0, t.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// The schemas the search path searches for a name of the held file's, after `pg_catalog`.
+fn path_schemas() -> Result<Vec<String>> {
+    let mut stands = Vec::new();
+    for s in crate::path::searched(|_| true) {
+        if s != "pg_catalog" && schema_stands(&s)? {
+            stands.push(s);
+        }
+    }
+    Ok(stands)
 }
 
 /// Refuses a name in a schema that stands nowhere, as PostgreSQL's lookup of a type's, a function's
@@ -503,12 +689,15 @@ pub(crate) fn schema_found(schema: &str) -> Result<()> {
 }
 
 /// Whether a schema stands for a name to be found in: one of the release's, `public` until the
-/// held file drops it; or one the held file made.
+/// held file drops it; one the held file made; or the schema of a snail beside it in a session.
 fn schema_stands(schema: &str) -> Result<bool> {
     let dropped = crate::oids::held_each(|o| o.public_dropped()).unwrap_or(false);
     let release = matches!(schema, "pg_catalog" | "pg_toast" | "information_schema")
         || (schema == "public" && !dropped);
-    Ok(release || crate::oids::held_oid(&crate::oids::Object::Namespace(schema.into()))?.is_some())
+    Ok(release
+        || crate::ddl::is_beside(schema)
+        || (schema == "pg_temp" && crate::path::temp().is_some())
+        || crate::oids::held_oid(&crate::oids::Object::Namespace(schema.into()))?.is_some())
 }
 
 /// The refusal of a schema that stands nowhere, in PostgreSQL's words.
@@ -728,7 +917,7 @@ pub fn reg_parse(kind: RegKind, s: &str, release: u8) -> Result<u32> {
     let n = names(release);
     let syntax = || Error::new("invalid name syntax");
     match kind {
-        RegKind::Type => type_oid(s, release),
+        RegKind::Type => typed_along_path(s, release),
         RegKind::Procedure | RegKind::Operator => {
             let (parts, args) = name_and_args(s, operator, release)?;
             // A built-in function of a schema the search path does not find, by that schema.
@@ -872,11 +1061,12 @@ fn qualified(kind: RegKind, s: &str, release: u8) -> Result<u32> {
     made.ok_or_else(|| unknown(kind, &shown, release))
 }
 
-/// The file's functions of a name, in its schema or in `public`.
+/// The file's functions of a name, in its schema, or in the first schema the search path searches
+/// that holds one where it names none.
 fn file_procs(parts: &[String]) -> Result<Vec<u32>> {
-    let name = match parts {
-        [n] => format!("public.{n}"),
-        [s, n] if s != "pg_catalog" => format!("{s}.{n}"),
+    let names = match parts {
+        [n] => path_schemas()?.iter().map(|s| format!("{s}.{n}")).collect(),
+        [s, n] if s != "pg_catalog" => vec![format!("{s}.{n}")],
         _ => return Ok(Vec::new()),
     };
     // Several snails name no object of theirs.
@@ -884,13 +1074,19 @@ fn file_procs(parts: &[String]) -> Result<Vec<u32>> {
     if let [s, _] = parts {
         schema_found(s)?;
     }
-    Ok(crate::oids::held_each(|o| {
-        o.each()
-            .filter(|(_, x)| matches!(x, crate::oids::Object::Proc(m, _) if *m == name))
-            .map(|(oid, _)| oid)
-            .collect()
-    })
-    .unwrap_or_default())
+    for name in names {
+        let found: Vec<u32> = crate::oids::held_each(|o| {
+            o.each()
+                .filter(|(_, x)| matches!(x, crate::oids::Object::Proc(m, _) if *m == name))
+                .map(|(oid, _)| oid)
+                .collect()
+        })
+        .unwrap_or_default();
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// A text cast to a regclass, as PostgreSQL's `text_regclass` reads it: a relation's name alone,
@@ -1184,6 +1380,16 @@ fn tokens(s: &str) -> Result<Vec<Token>> {
 /// the SQL standard's spellings, a type's own name, qualified or not, its modifiers checked as its
 /// type checks them, and array bounds. Its OID.
 pub fn type_oid(s: &str, release: u8) -> Result<u32> {
+    type_read(s, release, false)
+}
+
+/// A type's name read as `type_oid` reads it, but as regtype's input reads it: a name of one part
+/// along the search path, pg_catalog in its place.
+fn typed_along_path(s: &str, release: u8) -> Result<u32> {
+    type_read(s, release, true)
+}
+
+fn type_read(s: &str, release: u8, along_path: bool) -> Result<u32> {
     let toks = tokens(s)?;
     if toks.is_empty() {
         return Err(Error::new(format!("invalid type name \"{s}\"")));
@@ -1193,6 +1399,7 @@ pub fn type_oid(s: &str, release: u8) -> Result<u32> {
         at: 0,
         text: s,
         release,
+        along_path,
     };
     let oid = p.type_name()?;
     if p.at != toks.len() {
@@ -1206,6 +1413,9 @@ struct TypeReader<'a> {
     at: usize,
     text: &'a str,
     release: u8,
+    /// Whether a name of one part is read along the search path, the file's type ahead of
+    /// pg_catalog's where the path names its schema first; else pg_catalog's first.
+    along_path: bool,
 }
 
 /// The built-in types PostgreSQL's spellings name, by their OIDs.
@@ -1558,7 +1768,10 @@ impl TypeReader<'_> {
         }
         let shown = parts.join(".");
         let carried = match parts.as_slice() {
-            [name] => names(self.release).typnames.get(name).copied(),
+            [name] => match self.along_path.then(|| file_type_first(name)).transpose()?.flatten() {
+                Some(oid) => return self.modified_or(oid),
+                None => names(self.release).typnames.get(name).copied(),
+            },
             [schema, name] if schema == "pg_catalog" => {
                 names(self.release).typnames.get(name).copied()
             }
@@ -1571,9 +1784,17 @@ impl TypeReader<'_> {
         };
         let oid = match carried {
             Some(oid) => oid,
-            None => file_named(&parts, crate::oids::Object::Type)?
-                .ok_or_else(|| unknown(RegKind::Type, &shown, self.release))?,
+            None => match file_named(&parts, crate::oids::Object::Type)? {
+                Some(oid) => oid,
+                None => file_array_named(&parts)?
+                    .ok_or_else(|| unknown(RegKind::Type, &shown, self.release))?,
+            },
         };
+        self.modified_or(oid)
+    }
+
+    /// A type's OID, with the modifiers written after its name.
+    fn modified_or(&mut self, oid: u32) -> Result<u32> {
         match self.modifier_list()? {
             None => Ok(oid),
             Some(list) => self.modified(oid, &list),

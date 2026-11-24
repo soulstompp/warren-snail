@@ -711,15 +711,119 @@ fn a_join_keeps_each_side_to_the_keys_the_other_holds() {
     got.sort();
     assert_eq!(got, want);
 
-    // What a join does not read is refused with its reason.
+    // What a join cannot meet is refused in PostgreSQL's words: two types no operator compares, a
+    // name two tables bear. A join on no key is read a row at a time (`census`).
     for (q, why) in [
-        ("SELECT count(*) FROM weather.readings r JOIN weather.stations s ON s.name = r.observed_at", "through a cast"),
+        ("SELECT count(*) FROM weather.readings r JOIN weather.stations s ON s.name = r.observed_at", "timestamp with time zone"),
         ("SELECT network_id FROM weather.readings r JOIN weather.stations s ON s.network_id = r.network_id", "column reference \"network_id\" is ambiguous"),
-        ("SELECT count(*) FROM weather.readings r JOIN weather.stations s ON r.station_no = 3", "joined on no key"),
     ] {
-        let e = snail.ask(q, None).unwrap_err().to_string();
-        assert!(e.contains(why), "{q}: {e}");
+        let e = snail.ask(q, None).unwrap_err();
+        assert!(e.to_string().contains(why), "{q}: {e}");
+        assert!(e.sqlstate().is_some(), "{q}: {e}");
     }
+
+    // A join on no key: each side read by its own conjuncts of the ON before the two are met, the
+    // count each side's rows times the other's (an outer join's NULL side its own alone).
+    let stations = stations_of(&s);
+    let third = s.station_no.iter().filter(|&&n| n == 3).count() as i64;
+    let third_stations = stations.iter().filter(|p| p.1 == 3).count() as i64;
+    let first = stations.iter().filter(|p| p.0 == 1).count() as i64;
+    let first_third = stations.iter().filter(|p| **p == (1, 3)).count() as i64;
+    let first_third_readings = (0..s.station_no.len())
+        .filter(|&i| s.station_no[i] == 3 && s.network_id[i] == 1)
+        .count() as i64;
+    for (q, want) in [
+        (
+            "SELECT count(*) FROM weather.readings r JOIN weather.stations s ON r.station_no = 3 \
+             AND s.network_id = 1",
+            third * first,
+        ),
+        (
+            "SELECT count(*) FROM weather.stations s JOIN weather.stations t ON s.station_no = 3 \
+             AND t.station_no = 3 AND t.network_id = 1",
+            third_stations * first_third,
+        ),
+        (
+            "SELECT count(*) FROM weather.stations s LEFT JOIN weather.readings r ON r.station_no \
+             = 3 AND r.network_id = 1",
+            stations.len() as i64 * first_third_readings.max(1),
+        ),
+    ] {
+        let (b, _) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(ints64(b.column(0).as_ref())[0], Some(want), "{q}");
+    }
+
+    // Where only a count reads them, the pairs are counted, no pair made: each side's rows its own
+    // conjuncts keep counted alone, and the counts multiplied, an outer join's NULL side at least
+    // one. PostgreSQL 18.6's answers over the same rows: station 3's readings beside every station
+    // are some 192 million pairs.
+    for (q, want) in [
+        (
+            "SELECT count(*) FROM weather.readings r JOIN weather.stations s ON r.station_no = 3",
+            &[191_990_656][..],
+        ),
+        (
+            "SELECT count(*) FROM weather.stations s JOIN weather.stations t ON s.station_no = 3 \
+             AND t.station_no = 3",
+            &[22_944_100],
+        ),
+        (
+            "SELECT count(*) FROM weather.readings r CROSS JOIN weather.stations s",
+            &[1_131_520_000],
+        ),
+        (
+            "SELECT count(*) FROM weather.readings r, weather.stations s WHERE r.station_no = 3 \
+             AND s.network_id < 100",
+            &[2_042_887],
+        ),
+        (
+            "SELECT count(*) FROM weather.stations s LEFT JOIN weather.readings r ON r.station_no \
+             = 3",
+            &[191_990_656],
+        ),
+        (
+            "SELECT count(*) FROM weather.stations s LEFT JOIN weather.readings r ON r.station_no \
+             = 9",
+            &[28_288],
+        ),
+        (
+            "SELECT count(*) FROM weather.readings r RIGHT JOIN weather.stations s ON r.station_no \
+             = 3 AND r.feed = 'observer'",
+            &[34_624_512],
+        ),
+        (
+            "SELECT count(*) AS n, count(*) FROM weather.readings r JOIN weather.stations s ON \
+             r.station_no = 3 AND s.station_no = 3",
+            &[32_509_730, 32_509_730],
+        ),
+        (
+            "SELECT count(*) FROM weather.readings r JOIN weather.stations s ON r.station_no = 3 \
+             JOIN weather.stations t ON t.network_id = 1",
+            &[575_971_968],
+        ),
+        (
+            "SELECT count(*) FROM weather.readings r JOIN weather.stations s ON r.station_no = 3 \
+             WHERE s.network_id = 7",
+            &[27_148],
+        ),
+    ] {
+        let (b, _) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let got: Vec<Option<i64>> = (0..b.num_columns())
+            .map(|c| ints64(b.column(c).as_ref())[0])
+            .collect();
+        let want: Vec<Option<i64>> = want.iter().map(|&n| Some(n)).collect();
+        assert_eq!(got, want, "{q}");
+    }
+    let (b, _) = snail
+        .ask(
+            "SELECT count(*) AS n, count(*) FROM weather.readings r JOIN weather.stations s ON \
+             r.station_no = 3",
+            None,
+        )
+        .unwrap();
+    let schema = b.schema();
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, ["n", "count"]);
 }
 
 #[test]
@@ -949,6 +1053,79 @@ fn a_snail_held_open_reads_again_only_the_root_and_what_did_not_fit() {
         s2.column_pages_held > 0 && s2.column_pages_read > 0,
         "{s2:?}"
     );
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn a_snail_open_to_write_holds_the_pages_its_rounds_read_up_to_the_bytes_its_host_gives() {
+    let s = sample(40_000);
+    let path = snail("writer-held", &s);
+    let q = format!(
+        "SELECT s.name, count(*) AS readings FROM weather.readings r \
+         JOIN weather.stations s ON s.network_id = r.network_id AND s.station_no = r.station_no \
+         WHERE {SPAN} GROUP BY s.name ORDER BY 1"
+    );
+    // What one round touches past the root, as a reader holding everything reads it.
+    let mut whole = Snail::open(&path).unwrap();
+    let (a1, r1) = whole.ask(&q, None).unwrap();
+    let touched = whole.pages_at_open - 2 + r1.directory_pages + r1.column_pages_predicted;
+    drop(whole);
+    // A writer given bytes for half of it holds what a reader given as many holds: the second round
+    // reads the root and the rest from the file, its column pages as predicted.
+    let cap = touched / 2;
+    let mut reader = Snail::open_holding(&path, cap as usize * warren_snail::cut::PAGE).unwrap();
+    reader.ask(&q, None).unwrap();
+    let read = reader.pages_read();
+    reader.ask(&q, None).unwrap();
+    let reread = reader.pages_read() - read;
+    let held = reader.pages_held();
+    drop(reader);
+    let mut w =
+        Snail::open_writing_holding(&path, cap as usize * warren_snail::cut::PAGE).unwrap();
+    w.ask(&q, None).unwrap();
+    let read = w.pages_read();
+    let (b2, s2) = w.ask(&q, None).unwrap();
+    assert_eq!(b2, a1);
+    assert_eq!((w.pages_read() - read, w.pages_held()), (reread, held), "{s2:?}");
+    assert_eq!(reread, 2 + touched - cap, "{s2:?}");
+    assert!(held <= cap, "{held} {cap}");
+    // Held or not, it writes: a snail opened to read is refused the statement.
+    w.execute("DELETE FROM weather.readings WHERE false").unwrap();
+    drop(w);
+    // Given nothing, every round reads its pages from the file again, as a reader given nothing
+    // does; open_writing holds all.
+    let mut reader = Snail::open_holding(&path, 0).unwrap();
+    reader.ask(&q, None).unwrap();
+    let read = reader.pages_read();
+    reader.ask(&q, None).unwrap();
+    let reread = reader.pages_read() - read;
+    drop(reader);
+    let mut none = Snail::open_writing_holding(&path, 0).unwrap();
+    none.ask(&q, None).unwrap();
+    let read = none.pages_read();
+    none.ask(&q, None).unwrap();
+    assert_eq!((none.pages_read() - read, none.pages_held()), (reread, 0));
+    assert!(reread > 2 + touched - cap, "{reread}");
+    drop(none);
+    let mut all = Snail::open_writing(&path).unwrap();
+    all.ask(&q, None).unwrap();
+    let read = all.pages_read();
+    all.ask(&q, None).unwrap();
+    assert_eq!(all.pages_read() - read, 2);
+    drop(all);
+    // Several snails opened to write take one figure, divided equally among them: each holds what
+    // one snail given its share holds.
+    let other = tmp("writer-held-other.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (k integer PRIMARY KEY);";
+    write(&other, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let paths = [path.as_path(), other.as_path()];
+    let bytes = 2 * cap as usize * warren_snail::cut::PAGE;
+    let mut both = warren_snail::read::Snails::open_writing_holding(&paths, bytes).unwrap();
+    both.ask(&q).unwrap();
+    both.ask(&q).unwrap();
+    let each: Vec<u64> = both.snails().iter().map(|s| s.pages_held()).collect();
+    assert!(each[0] > held / 2 && each[0] <= cap && each[1] <= cap, "{each:?} {held} {cap}");
+    both.execute("INSERT INTO fo.t VALUES (1)").unwrap();
 }
 
 #[cfg(feature = "standalone")]
@@ -1238,4 +1415,124 @@ fn a_blocks_page_map_shares_a_page_with_its_neighbours_and_a_round_reads_each_su
         readings.index_pages + readings.map_pages,
         "{round:?}"
     );
+}
+
+#[test]
+fn a_question_renaming_its_table_s_columns_is_read_along_the_order_named() {
+    let path = tmp("renamed.snail");
+    let catalog = Catalog::parse(
+        "CREATE SCHEMA n8; CREATE TABLE n8.k (id integer PRIMARY KEY, b text); \
+         CREATE INDEX k_b ON n8.k (b);",
+    )
+    .unwrap();
+    let k = Rows {
+        columns: vec![
+            Values::Int(vec![Some(1), Some(2)]),
+            Values::Text(vec![Some("y".into()), Some("x".into())]),
+        ],
+    };
+    write(&path, &catalog, &[("n8.k".into(), k)]).unwrap();
+    let mut snail = Snail::open(&path).unwrap();
+    let rendered = |b: &arrow::record_batch::RecordBatch| -> Vec<String> {
+        let cols: Vec<Vec<Option<String>>> = (0..b.num_columns())
+            .map(|i| match b.column(i).as_any().is::<arrow::array::StringArray>() {
+                true => texts(b.column(i).as_ref()),
+                false => ints64(b.column(i).as_ref())
+                    .into_iter()
+                    .map(|v| v.map(|v| v.to_string()))
+                    .collect(),
+            })
+            .collect();
+        (0..b.num_rows())
+            .map(|r| {
+                let row: Vec<String> = cols.iter().map(|c| c[r].clone().unwrap_or_default()).collect();
+                row.join("|")
+            })
+            .collect()
+    };
+    for order in ["k_pkey", "k_b"] {
+        for (q, names, want) in [
+            ("SELECT a, c FROM n8.k AS x(a, c) ORDER BY a", vec!["a", "c"], vec!["1|y", "2|x"]),
+            ("SELECT x.a, x.c FROM n8.k x(a, c) WHERE x.c = 'y'", vec!["a", "c"], vec!["1|y"]),
+            ("SELECT a, b FROM n8.k AS x(a) WHERE a = 1", vec!["a", "b"], vec!["1|y"]),
+            ("SELECT a, c FROM n8.k AS x(a, c) ORDER BY a DESC", vec!["a", "c"], vec!["2|x", "1|y"]),
+            // ORDER BY a name an output gives reads that output.
+            ("SELECT c AS a FROM n8.k AS x(a, c) ORDER BY a", vec!["a"], vec!["x", "y"]),
+        ] {
+            let (b, round) = snail.ask(q, Some(order)).unwrap_or_else(|e| panic!("{q} along {order}: {}", e.0));
+            let got: Vec<String> = b.schema().fields().iter().map(|f| f.name().clone()).collect();
+            assert_eq!(got, names, "{q} along {order}");
+            assert_eq!(rendered(&b), want, "{q} along {order}");
+            assert_eq!(round.order, order, "{q}");
+        }
+        // A star: the names the alias gives, then the table's own.
+        for (q, names) in [
+            ("SELECT * FROM n8.k AS x(a, c)", ["a", "c"]),
+            ("SELECT x.* FROM n8.k AS x(a)", ["a", "b"]),
+        ] {
+            let (b, round) = snail.ask(q, Some(order)).unwrap_or_else(|e| panic!("{q} along {order}: {}", e.0));
+            let got: Vec<String> = b.schema().fields().iter().map(|f| f.name().clone()).collect();
+            assert_eq!(got, names, "{q} along {order}");
+            let mut rows: Vec<(Option<i64>, Option<String>)> = ints64(b.column(0).as_ref())
+                .into_iter()
+                .zip(texts(b.column(1).as_ref()))
+                .collect();
+            rows.sort();
+            assert_eq!(rows, [(Some(1), Some("y".into())), (Some(2), Some("x".into()))], "{q}");
+            assert_eq!(round.order, order, "{q}");
+        }
+    }
+    // A name the alias renamed away, and more names than columns: refused as PostgreSQL refuses them.
+    for (q, code, words) in [
+        ("SELECT id FROM n8.k AS x(a)", "42703", "column \"id\" does not exist"),
+        (
+            "SELECT a, c FROM n8.k AS x(a, c, d)",
+            "42P10",
+            "table \"x\" has 2 columns available but 3 columns specified",
+        ),
+    ] {
+        let e = snail.ask(q, Some("k_b")).unwrap_err();
+        assert_eq!(e.sqlstate(), Some(code), "{q}: {}", e.0);
+        assert!(e.0.starts_with(words), "{q}: {}", e.0);
+    }
+}
+
+#[test]
+fn a_question_of_one_table_the_pipeline_reads_is_read_along_the_order_named() {
+    let path = tmp("pipeline-along.snail");
+    let catalog = Catalog::parse(
+        "CREATE SCHEMA n8; CREATE TABLE n8.k (id integer PRIMARY KEY, b text); \
+         CREATE INDEX k_b ON n8.k (b);",
+    )
+    .unwrap();
+    let k = Rows {
+        columns: vec![
+            Values::Int(vec![Some(1), Some(2)]),
+            Values::Text(vec![Some("y".into()), Some("x".into())]),
+        ],
+    };
+    write(&path, &catalog, &[("n8.k".into(), k)]).unwrap();
+    let mut snail = Snail::open(&path).unwrap();
+    for order in ["k_pkey", "k_b"] {
+        // A cast, a call, an ORDER BY of a column it does not return: each 18.6's answer.
+        for (q, want) in [
+            ("SELECT id::text FROM n8.k ORDER BY 1", vec!["1", "2"]),
+            ("SELECT upper(b) FROM n8.k ORDER BY id DESC", vec!["X", "Y"]),
+            ("SELECT id FROM n8.k ORDER BY b", vec!["2", "1"]),
+            ("SELECT length(b) + id FROM n8.k WHERE id > 1", vec!["3"]),
+            ("SELECT id, b || '!' FROM n8.k ORDER BY b DESC", vec!["1|y!", "2|x!"]),
+        ] {
+            let (b, round) = snail
+                .ask(q, Some(order))
+                .unwrap_or_else(|e| panic!("{q} along {order}: {}", e.0));
+            let got: Vec<String> = snail
+                .text_of(&b)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+                .collect();
+            assert_eq!(got, want, "{q} along {order}");
+            assert_eq!(round.order, order, "{q}");
+        }
+    }
 }

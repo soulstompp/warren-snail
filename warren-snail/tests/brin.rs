@@ -453,11 +453,11 @@ fn a_brin_index_is_read_with_its_parameters_and_several_keys_as_postgresql_19_re
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a) WITH (pages_per_range = 0)",
-            "value 0 out of bounds for option \"pages_per_range\"",
+            "value 0 out of bounds for option \"pages_per_range\"\nDETAIL:  Valid values are between \"1\" and \"131072\".",
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a) WITH (pages_per_range = 131073)",
-            "value 131073 out of bounds for option \"pages_per_range\"",
+            "value 131073 out of bounds for option \"pages_per_range\"\nDETAIL:  Valid values are between \"1\" and \"131072\".",
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a) WITH (autosummarize = maybe)",
@@ -469,23 +469,23 @@ fn a_brin_index_is_read_with_its_parameters_and_several_keys_as_postgresql_19_re
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a int4_minmax_multi_ops (values_per_range = 7))",
-            "value 7 out of bounds for option \"values_per_range\"",
+            "value 7 out of bounds for option \"values_per_range\"\nDETAIL:  Valid values are between \"8\" and \"256\".",
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a int4_minmax_multi_ops (values_per_range = 257))",
-            "value 257 out of bounds for option \"values_per_range\"",
+            "value 257 out of bounds for option \"values_per_range\"\nDETAIL:  Valid values are between \"8\" and \"256\".",
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a int4_bloom_ops (false_positive_rate = 0.00001))",
-            "value 0.00001 out of bounds for option \"false_positive_rate\"",
+            "value 0.00001 out of bounds for option \"false_positive_rate\"\nDETAIL:  Valid values are between \"0.000100\" and \"0.250000\".",
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a int4_bloom_ops (false_positive_rate = 0.26))",
-            "value 0.26 out of bounds for option \"false_positive_rate\"",
+            "value 0.26 out of bounds for option \"false_positive_rate\"\nDETAIL:  Valid values are between \"0.000100\" and \"0.250000\".",
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a int4_bloom_ops (n_distinct_per_range = -1.5))",
-            "value -1.5 out of bounds for option \"n_distinct_per_range\"",
+            "value -1.5 out of bounds for option \"n_distinct_per_range\"\nDETAIL:  Valid values are between \"-1.000000\" and \"2147483647.000000\".",
         ),
         (
             "CREATE INDEX e ON s.t USING brin (a int4_minmax_ops (values_per_range = 8))",
@@ -1269,8 +1269,9 @@ fn a_table_declaring_no_brin_keeps_its_pages_byte_for_byte() {
     const PLAIN: &str = "CREATE TABLE s.u (id bigint NOT NULL, v integer, PRIMARY KEY (id));";
     let alone = written("alone", PLAIN, &[("s.u".into(), rows(16384))]);
     // The bytes a table declaring none has always written (crate e99804f, `cmp` of the two builds' files
-    // past their roots), by their sum: no field of a summary lies in its head, entries or maps.
-    assert_eq!(fnv(&pages_past_the_root(&alone)), 0x63c9_a205_cae8_1b80);
+    // past their roots), by their sum: no field of a summary lies in its head, entries or maps. Moved
+    // once at 617474c, which stopped writing each head's separated flag, and by nothing else.
+    assert_eq!(fnv(&pages_past_the_root(&alone)), 0x7326_e81f_2bdc_6918);
     // Beside a table that declares one, its directory and its pages are the same bytes.
     let beside = written(
         "beside",
@@ -1716,7 +1717,7 @@ mod written {
     }
 
     #[test]
-    fn a_brin_declared_on_an_empty_table_is_summed_and_on_one_holding_rows_is_refused() {
+    fn a_brin_declared_on_an_empty_table_is_summed_and_on_one_holding_rows_is_laid_over_them() {
         let path = tmp("brin-declared.snail");
         write(
             &path,
@@ -1743,12 +1744,10 @@ mod written {
         exact("v = 8010", &round);
         assert_eq!(b.num_rows(), 16);
         assert!(round.blocks_read <= 2, "{round:?}");
-        let e = w
-            .execute("CREATE INDEX t_w ON s.t USING brin (v)")
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(e.contains("it holds rows"), "{e}");
+        run(&mut w, "CREATE INDEX t_w ON s.t USING brin (v)");
+        let (b, round) = w.ask("SELECT id FROM s.t WHERE v = 8010", None).unwrap();
+        exact("v = 8010 beside t_w", &round);
+        assert_eq!(b.num_rows(), 16);
     }
 
     #[test]
