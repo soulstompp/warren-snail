@@ -120,6 +120,22 @@ fn near(what: impl std::fmt::Display) -> Error {
     Error::new(format!("syntax error at or near \"{what}\""))
 }
 
+/// Whether an expression holds a COLLATE outside any parentheses, a call or a subquery: through
+/// its operators and `::` casts alone.
+fn collated_bare(e: &Expr) -> bool {
+    match e {
+        Expr::Collate { .. } => true,
+        Expr::BinaryOp { left, right, .. } => collated_bare(left) || collated_bare(right),
+        Expr::UnaryOp { expr, .. } => collated_bare(expr),
+        Expr::Cast {
+            kind: sqlparser::ast::CastKind::DoubleColon,
+            expr,
+            ..
+        } => collated_bare(expr),
+        _ => false,
+    }
+}
+
 /// The syntax error PostgreSQL's grammar gives a NORMALIZE call whose argument begins with a query
 /// in no parentheses, which sqlparser refuses in its own words: at the query's first word, as
 /// written. None where the text holds no such call.
@@ -294,6 +310,72 @@ impl Walk<'_> {
             (false, true) => written(at + 2),
             (false, false) => None,
         }
+    }
+
+    /// The word, as the statement writes it, at which PostgreSQL's grammar stops reading a
+    /// COALESCE, GREATEST, LEAST or NULLIF written with an aggregate's or a window's clause: its
+    /// grammar takes a list of expressions alone. None for any other call.
+    fn form_clause(&self, f: &sqlparser::ast::Function) -> Option<String> {
+        use sqlparser::ast::DuplicateTreatment;
+        use sqlparser::tokenizer::Token;
+        let [sqlparser::ast::ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
+            return None;
+        };
+        let form = ["coalesce", "greatest", "least", "nullif"]
+            .iter()
+            .any(|w| name.value.eq_ignore_ascii_case(w));
+        if name.quote_style.is_some() || !form {
+            return None;
+        }
+        let list = match &f.args {
+            FunctionArguments::List(l) => Some(l),
+            _ => None,
+        };
+        let word = if let Some(d) = list.and_then(|l| l.duplicate_treatment) {
+            match d {
+                DuplicateTreatment::Distinct => "distinct",
+                DuplicateTreatment::All => "all",
+            }
+        } else if list.is_some_and(|l| {
+            l.args.iter().any(|a| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Wildcard)))
+        }) {
+            return Some("*".into());
+        } else if let Some(c) = list.and_then(|l| l.clauses.first()) {
+            match c {
+                FunctionArgumentClause::OrderBy(_) => "order",
+                FunctionArgumentClause::Limit(_) => "limit",
+                FunctionArgumentClause::IgnoreOrRespectNulls(n) => match n {
+                    sqlparser::ast::NullTreatment::IgnoreNulls => "ignore",
+                    sqlparser::ast::NullTreatment::RespectNulls => "respect",
+                },
+                _ => return None,
+            }
+        } else if !f.within_group.is_empty() {
+            "within"
+        } else if f.filter.is_some() {
+            "filter"
+        } else if f.over.is_some() {
+            "over"
+        } else {
+            return None;
+        };
+        // The word as written: the first of its spelling inside the call's parentheses or after
+        // them.
+        let tokens = super::image::tokens(self.after(name.span.start)).ok()?;
+        let same = |w: &sqlparser::tokenizer::Word| {
+            w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word)
+        };
+        let mut depth = 0i32;
+        let written = tokens.iter().find_map(|t| {
+            match &t.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Word(w) if depth <= 1 && same(w) => return Some(w.value.clone()),
+                _ => {}
+            }
+            None
+        });
+        Some(written.unwrap_or_else(|| word.to_ascii_uppercase()))
     }
 
     fn statement(&self, s: &mut Statement) -> Result<()> {
@@ -817,6 +899,9 @@ impl Walk<'_> {
                 if crate::normalize::spelled(f) {
                     normalize_written(f).map_err(|e| self.normalize_stop(f).map_or(e, near))?;
                 }
+                if let Some(word) = self.form_clause(f) {
+                    return Err(near(word));
+                }
                 // WITHIN GROUP's ORDER BY and an aggregate's own share one place in PostgreSQL's
                 // grammar, which refuses the two together, and DISTINCT beside WITHIN GROUP.
                 if let (FunctionArguments::List(l), false) = (&f.args, f.within_group.is_empty()) {
@@ -909,6 +994,11 @@ impl Walk<'_> {
             Expr::Between {
                 expr, low, high, ..
             } => {
+                // Its first bound is an expression PostgreSQL's grammar takes no COLLATE in, but
+                // within parentheses.
+                if collated_bare(super::question::between_low(low).0) {
+                    return Err(near("COLLATE"));
+                }
                 self.expr(expr)?;
                 self.expr(low)?;
                 self.expr(high)

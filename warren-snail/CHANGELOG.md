@@ -7,6 +7,9 @@ at once, and a snail written inside a host that decides its commits.
 
 ### What a user of 0.1.1 meets
 
+- **MIT OR Apache-2.0, at the user's option,** where 0.1.0 and 0.1.1 were GPL-3.0-or-later. What
+  the crate translates from PostgreSQL, its regular expression package and Snowball stays under
+  the notices in NOTICE, each given whole.
 - **Unsafe code only where the crate calls C,** in one module, every other module built under
   `#![deny(unsafe_code)]`: the machine's libm where PostgreSQL reads `errno` after a function or
   std's method parts from it, glibc's C.UTF-8 classes and case, its monetary data and, under

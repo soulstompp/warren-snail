@@ -215,9 +215,13 @@ mod written {
     fn a_write_to_one_table_of_hundreds_writes_that_tables_path() {
         let path = written("writes", MANY, &[300]);
         let named = whole(&path);
-        // A reader opened before the writes reads the generation it opened on, and the newest once
-        // it begins a round again.
+        // A reader whose round read before the writes reads what was committed when its next round
+        // begins, as 18.6 takes a statement's snapshot at its start.
         let mut before = fresh(&path);
+        assert_eq!(
+            count(&mut before, "SELECT count(*) FROM s.table_00300"),
+            100
+        );
         let mut w = Snail::open_writing(&path).unwrap();
         let one = w.execute(&insert(300, 1001)).unwrap();
         assert!(one.pages_written <= 10, "{one:?}");
@@ -226,10 +230,6 @@ mod written {
             .execute("CREATE TABLE s.extra (a bigint PRIMARY KEY, b text)")
             .unwrap();
         assert!(made.pages_written <= 10, "{made:?}");
-        assert_eq!(
-            count(&mut before, "SELECT count(*) FROM s.table_00300"),
-            100
-        );
         // Begun again, it reads the root and the pages written since: the catalog's two, the list's
         // leaves the two commits wrote, and its table's.
         let at = before.pages_read();

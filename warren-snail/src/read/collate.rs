@@ -8,9 +8,12 @@ use crate::catalog::{object_name, ColumnType};
 use crate::{Error, Result};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
-    Value as SqlValue,
+    ObjectNamePart, Query, Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut,
 };
+use sqlparser::tokenizer::{Location, Span};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The database's default collation, as a column that names none carries it.
 pub(super) const DEFAULT: &str = "default";
@@ -150,15 +153,192 @@ impl Derived {
 
 /// PostgreSQL's refusal of a function or operator called under no collation.
 fn undetermined(what: &str) -> Error {
-    Error::new(format!(
-        "could not determine which collation to use for {what}"
-    ))
+    Error::coded(
+        "42P22",
+        format!("could not determine which collation to use for {what}"),
+    )
+}
+
+/// How a column carrying a collation is read where a step reads it: implicitly under its own;
+/// under none, marked unsettled, where two implicit ones met in what made it; under none else.
+fn read_as(carried: &Carried) -> Derived {
+    match carried {
+        Carried::Named(c) => Derived::of(Strength::Implicit, c),
+        Carried::Unsettled => Derived {
+            unsettled: true,
+            ..Derived::none()
+        },
+        Carried::None => Derived::none(),
+    }
+}
+
+/// The line a carried column's names and literals are marked on, which no text read gives a token.
+const CARRIED: u64 = u64::MAX;
+
+/// The next carried column's mark.
+static CARRIERS: AtomicU64 = AtomicU64::new(1);
+
+/// A derived table's column written where the query that takes the table up reads it: in
+/// parentheses, and, where its collation may be read otherwise there than where it was made (it
+/// holds a COLLATE, or two or more names, casts, typed literals or calls), with each of its names
+/// and literals outside its subqueries marked as one column's, so that a step reads it as that
+/// column.
+pub(super) fn carry(mut e: Expr) -> Expr {
+    if may_differ(&e) {
+        let mark = CARRIERS.fetch_add(1, Ordering::Relaxed);
+        let mut n = 0;
+        leaves_mut(&mut e, &mut |_| n += 1);
+        let at = Span::new(Location::new(CARRIED, mark), Location::new(CARRIED, n));
+        leaves_mut(&mut e, &mut |s| *s = at);
+    }
+    Expr::Nested(Box::new(e))
+}
+
+/// Whether a query holds a column `carry` marked.
+pub(super) fn carries(q: &Query) -> bool {
+    let mut any = false;
+    struct Any<'a>(&'a mut bool);
+    impl Visitor for Any<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if let Expr::Nested(x) = e {
+                *self.0 |= carried(x);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = q.visit(&mut Any(&mut any));
+    any
+}
+
+/// Whether an expression is one column `carry` marked, whole: every name and literal of it outside
+/// its subqueries marked with one mark, and as many as were marked.
+fn carried(e: &Expr) -> bool {
+    let mut first: Option<Span> = None;
+    let (mut n, mut all) = (0, true);
+    leaves(e, &mut |s| {
+        n += 1;
+        all &= s.start.line == CARRIED && first.is_none_or(|f| f == *s);
+        first.get_or_insert(*s);
+    });
+    all && first.is_some_and(|f| f.end.column == n)
+}
+
+/// Whether an expression's collation may be read otherwise in the query around it than where it
+/// was made: it holds a COLLATE, or two or more of names, casts, typed literals, calls and
+/// subqueries, any two of which may meet.
+fn may_differ(e: &Expr) -> bool {
+    let mut sources = 0;
+    let mut collate = false;
+    let _ = sqlparser::ast::visit_expressions(e, |x| {
+        match x {
+            Expr::Collate { .. } => collate = true,
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Cast { .. }
+            | Expr::TypedString(_)
+            | Expr::Function(_)
+            | Expr::Subquery(_) => sources += 1,
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    collate || sources >= 2
+}
+
+/// Each name and literal an expression holds outside its subqueries: its names, its literals, the
+/// names its COLLATEs give.
+fn leaves(e: &Expr, each: &mut dyn FnMut(&Span)) {
+    struct Leaves<'a> {
+        depth: usize,
+        each: &'a mut dyn FnMut(&Span),
+    }
+    impl Visitor for Leaves<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if self.depth > 0 {
+                return ControlFlow::Continue(());
+            }
+            match e {
+                Expr::Identifier(i) => (self.each)(&i.span),
+                Expr::CompoundIdentifier(ps) => ps.iter().for_each(|i| (self.each)(&i.span)),
+                Expr::Value(v) => (self.each)(&v.span),
+                Expr::TypedString(t) => (self.each)(&t.value.span),
+                Expr::Collate { collation, .. } => {
+                    for p in &collation.0 {
+                        if let ObjectNamePart::Identifier(i) = p {
+                            (self.each)(&i.span);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = e.visit(&mut Leaves { depth: 0, each });
+}
+
+/// `leaves`, each span to change.
+fn leaves_mut(e: &mut Expr, each: &mut dyn FnMut(&mut Span)) {
+    struct Leaves<'a> {
+        depth: usize,
+        each: &'a mut dyn FnMut(&mut Span),
+    }
+    impl VisitorMut for Leaves<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            if self.depth > 0 {
+                return ControlFlow::Continue(());
+            }
+            match e {
+                Expr::Identifier(i) => (self.each)(&mut i.span),
+                Expr::CompoundIdentifier(ps) => {
+                    ps.iter_mut().for_each(|i| (self.each)(&mut i.span))
+                }
+                Expr::Value(v) => (self.each)(&mut v.span),
+                Expr::TypedString(t) => (self.each)(&mut t.value.span),
+                Expr::Collate { collation, .. } => {
+                    for p in &mut collation.0 {
+                        if let ObjectNamePart::Identifier(i) = p {
+                            (self.each)(&mut i.span);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = e.visit(&mut Leaves { depth: 0, each });
 }
 
 /// A collation's name as a column or a COLLATE writes it, the schema PostgreSQL's own live in left
-/// off.
+/// off where the search path finds the name there first; kept where another schema comes first.
 pub(super) fn named(name: &str) -> String {
-    name.strip_prefix("pg_catalog.").unwrap_or(name).to_string()
+    let first = crate::path::searched(|_| true)
+        .into_iter()
+        .find(|s| !crate::path::is_temp(s));
+    match name.strip_prefix("pg_catalog.") {
+        Some(bare) if first.as_deref() == Some("pg_catalog") => bare.to_string(),
+        _ => name.to_string(),
+    }
 }
 
 /// Whether a type's values are ordered under a collation: a string's, and an array's of strings.
@@ -226,16 +406,8 @@ impl Deriving<'_> {
             q.as_deref(),
             &n,
         );
-        let carried = match found.as_slice() {
-            [i] => self.columns.get(*i).map(|c| &c.2),
-            _ => None,
-        };
-        match carried {
-            Some(Carried::Named(c)) => Derived::of(Strength::Implicit, c),
-            Some(Carried::Unsettled) => Derived {
-                unsettled: true,
-                ..Derived::none()
-            },
+        match found.as_slice() {
+            [i] => self.columns.get(*i).map_or_else(Derived::none, |c| read_as(&c.2)),
             _ => Derived::none(),
         }
     }
@@ -253,6 +425,15 @@ impl Deriving<'_> {
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 let d = self.column(e);
                 (d.clone(), d)
+            }
+            // A column taken up out of the level that made it is read as that level's column.
+            Expr::Nested(x) if carried(x) => {
+                let d = self.derive(x)?;
+                let collatable = self
+                    .types
+                    .get(&(&**x as *const Expr))
+                    .is_none_or(|t| collatable(*t));
+                (read_as(&d.carried(collatable)), d)
             }
             Expr::Nested(x) => {
                 let d = self.derive(x)?;

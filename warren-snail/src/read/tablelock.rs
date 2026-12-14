@@ -383,8 +383,9 @@ impl Snail {
             match crate::deparse::query::view_query(&cat, v) {
                 Ok((q, _)) => read.extend(relations_read(&cat, &q)),
                 Err(_) => {
-                    let bound = crate::grammar::bound(&v.query);
-                    let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&v.query))?;
+                    let text = crate::ddl::only_read(&v.query).0;
+                    let bound = crate::grammar::bound(&text);
+                    let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&text))?;
                     named.extend(named_in(catalog, &parsed));
                 }
             }
@@ -400,10 +401,10 @@ impl Snail {
             // A body naming a relation that does not stand is refused, as its parse analysis is.
             // A body in quotes is analyzed as it is made, and one deparse does not read is still
             // opened: each locks the relations its expression names.
-            match crate::deparse::funcs::own_body(&cat, f) {
-                Ok(Some(q)) => read.extend(relations_read(&cat, &q)),
+            match crate::deparse::funcs::own_bodies(&cat, f) {
+                Ok(qs) if !qs.is_empty() => qs.iter().for_each(|q| read.extend(relations_read(&cat, q))),
                 Err(e) if e.sqlstate() == Some("42P01") => return Err(e),
-                Ok(None) | Err(_) => named.extend(named_in(catalog, &f.body)),
+                Ok(_) | Err(_) => named.extend(named_in(catalog, &f.body)),
             }
         }
         let mut wanted: Vec<(Locked, Mode)> = Vec::new();
@@ -620,7 +621,7 @@ pub(super) fn opened_elsewhere(
             if let Some(why) = &v.elsewhere {
                 return Some((v.name.clone(), why.clone()));
             }
-            names.extend(named(&v.query));
+            names.extend(named(&crate::ddl::only_read(&v.query).0));
         }
     }
     None

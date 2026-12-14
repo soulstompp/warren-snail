@@ -16,6 +16,8 @@ use sqlparser::ast::{Expr, Statement};
 pub(in crate::read) struct Call {
     called: String,
     args: Vec<(Option<String>, Expr)>,
+    /// Whether its last argument is written VARIADIC.
+    marked: bool,
 }
 
 /// A statement that is a CALL, read; none for any other.
@@ -37,7 +39,8 @@ fn read_call(sql: &str) -> Result<Call> {
         return Err(Error::new(format!("{f}: its arguments are not read")));
     };
     let args = written.into_iter().map(|(n, x)| (n, x.clone())).collect();
-    Ok(Call { called, args })
+    let marked = super::super::image::marked_variadic(f);
+    Ok(Call { called, args, marked })
 }
 
 /// A parameter of a routine as a CALL gives it: its name, its type, and whether it is an input.
@@ -64,13 +67,31 @@ fn parameters(g: &Function) -> Vec<Parameter> {
 /// Where each parameter takes its value in a CALL, as 18.6 matches one with its OUT arguments: the
 /// call's argument at its place, by place and then by name, or the DEFAULT of an input it leaves;
 /// each argument's type one its parameter takes implicitly. None where the call does not match.
-fn matched(g: &Function, written: &[(Option<String>, Option<ColumnType>)]) -> Option<Vec<Slot>> {
+fn matched(g: &Function, written: &[(Option<String>, Option<ColumnType>)], marked: bool) -> Option<Vec<Slot>> {
     let params = parameters(g);
-    if written.len() > params.len() {
+    // A VARIADIC last parameter takes the arguments from its place on, by place; a variadic routine
+    // is called by names only with its last argument written VARIADIC, which takes the array.
+    let variadic = g.modes.iter().rfind(|m| **m != 't') == Some(&'v');
+    let last = params.len().saturating_sub(1);
+    if variadic && !marked && written.iter().any(|(n, _)| n.is_some()) {
+        return None;
+    }
+    let spread = variadic && !marked && written.len() >= params.len();
+    let given = match spread {
+        true => &written[..last],
+        false => written,
+    };
+    if given.len() > params.len() {
         return None;
     }
     let mut slots: Vec<Option<Slot>> = vec![None; params.len()];
-    for (i, (name, _)) in written.iter().enumerate() {
+    if spread {
+        if written[last..].iter().any(|(n, _)| n.is_some()) {
+            return None;
+        }
+        slots[last] = Some(Slot::Variadic(last));
+    }
+    for (i, (name, _)) in given.iter().enumerate() {
         let at = match name {
             None => i,
             Some(n) => params.iter().position(|(x, _, _)| x.as_deref() == Some(n.as_str()))?,
@@ -80,12 +101,21 @@ fn matched(g: &Function, written: &[(Option<String>, Option<ColumnType>)]) -> Op
         }
         slots[at] = Some(Slot::Arg(i));
     }
+    if marked && written.iter().any(|(n, _)| n.is_some()) {
+        let end = written.len() - 1;
+        if !matches!(slots.get(end), Some(Some(Slot::Arg(i))) if *i == end) {
+            return None;
+        }
+    }
     let required = g.args.len() - g.defaults.len();
     let mut input = 0;
     let mut out = Vec::with_capacity(params.len());
     for (slot, (_, to, is_input)) in slots.into_iter().zip(&params) {
         let slot = match slot {
             Some(Slot::Arg(i)) => super::super::handed::implicit(written[i].1, *to).map(|_| Slot::Arg(i)),
+            Some(Slot::Variadic(i)) => super::super::typed::element_of(*to)
+                .filter(|e| written[i..].iter().all(|(_, t)| super::super::handed::implicit(*t, *e).is_some()))
+                .map(|_| Slot::Variadic(i)),
             _ if *is_input && input >= required => Some(Slot::Default(input - required)),
             _ => None,
         }?;
@@ -95,11 +125,12 @@ fn matched(g: &Function, written: &[(Option<String>, Option<ColumnType>)]) -> Op
     Some(out)
 }
 
-/// Where a parameter's value comes from in one CALL.
+/// Where a parameter's value comes from in one CALL, a VARIADIC one's the arguments from a place on.
 #[derive(Clone, Copy, Debug)]
 enum Slot {
     Arg(usize),
     Default(usize),
+    Variadic(usize),
 }
 
 /// A value as a constant of `t` in a statement: its text read by the type, or NULL of it.
@@ -112,7 +143,7 @@ fn constant(text: Option<&str>, t: ColumnType) -> String {
 
 /// The command a statement of a transaction's is, as 18.6 names it refusing one in an SQL
 /// function; none for any other statement.
-fn transaction_command(text: &str) -> Option<&'static str> {
+pub(super) fn transaction_command(text: &str) -> Option<&'static str> {
     let mut words = text
         .split(|c: char| !c.is_ascii_alphabetic())
         .filter(|w| !w.is_empty())
@@ -213,7 +244,7 @@ impl Snail {
         // Of several that match, the one whose parameters take the most arguments as they are, an
         // untyped literal as text, as 18.6's func_select_candidate prefers; else none is chosen.
         let all: Vec<(&Function, Vec<Slot>)> =
-            named.iter().filter_map(|g| matched(g, &written).map(|s| (*g, s))).collect();
+            named.iter().filter_map(|g| matched(g, &written, call.marked).map(|s| (*g, s))).collect();
         let kept = |(g, slots): &(&Function, Vec<Slot>)| {
             let params = parameters(g);
             slots
@@ -224,7 +255,7 @@ impl Snail {
                         Some(w) => w == *t,
                         None => matches!(t, ColumnType::Text(_)),
                     },
-                    Slot::Default(_) => false,
+                    Slot::Default(_) | Slot::Variadic(_) => false,
                 })
                 .count()
         };
@@ -247,6 +278,7 @@ impl Snail {
                 if let Some(why) = &g.elsewhere {
                     return Err(Error::new(format!("{}: {why}", call.called)));
                 }
+                crate::read::settings::held_locally(&g.config)?;
                 if !g.config.is_empty() {
                     return Err(Error::new(format!(
                         "{}: a procedure's SET clauses are not held through its CALL, whose \
@@ -270,6 +302,9 @@ impl Snail {
     /// A procedure's body run as the CALL's work: its inputs computed once, then each statement in
     /// turn, each input a constant in it; the answer its INOUT and OUT parameters' row.
     fn run_procedure(&mut self, g: &Function, call: &Call, slots: &[Slot]) -> Result<Done> {
+        if let Some(why) = &g.unread {
+            return Err(Error::new(crate::ddl::unread_refused(g, why)));
+        }
         let params = parameters(g);
         // Each input's value, computed once in the order of the parameters.
         let mut computed = Vec::new();
@@ -280,6 +315,10 @@ impl Snail {
             let x = match *slot {
                 Slot::Arg(i) => call.args[i].1.to_string(),
                 Slot::Default(k) => g.defaults[k].to_string(),
+                Slot::Variadic(i) => {
+                    let each: Vec<&Expr> = call.args[i..].iter().map(|(_, x)| x).collect();
+                    super::gathered_text(*t, &each)
+                }
             };
             computed.push(format!("CAST(({x}) AS {})", t.pg_name()));
         }
@@ -319,7 +358,7 @@ impl Snail {
                 true => self.outputs_question(g, &text),
                 false => text,
             };
-            let done = self.execute(&text)?;
+            let done = super::planned::in_statement(self.execute(&text), &g.name, &g.source, at + 1)?;
             if outputs && last {
                 answer = done.answer;
             }
@@ -340,6 +379,9 @@ impl Snail {
             return Ok(text.to_string());
         }
         let release = self.catalog.release;
+        // Each table it reads without ONLY read with every table under it.
+        let through = crate::hierarchy::through(&self.catalog, text)?;
+        let text = through.as_deref().unwrap_or(text);
         let scanned = super::super::spelled::scanned(text, release)?;
         let spelled = super::super::spelled::spelled(&scanned)?;
         let mut parsed = super::super::image::parse_sql(&spelled)?;
@@ -351,7 +393,7 @@ impl Snail {
         let mut named = 0;
         for st in &mut parsed {
             let (uses, beyond) =
-                super::parameters_named(st, &g.name, &g.arg_names, Some(&relations), &|n| {
+                super::parameters_named(st, &g.name, &g.arg_names, &g.args, Some(&relations), &|n| {
                     given[n - 1].clone()
                 });
             if let Some(why) = beyond {

@@ -899,6 +899,9 @@ fn csv_rows(data: &str, c: &Copy) -> Result<Vec<Vec<(String, bool)>>> {
         given: Option<&[u8]>,
         exec: &mut dyn FnMut(&str) -> Result<super::Done>,
     ) -> Result<super::Done> {
+        if let Some(e) = c.table.as_ref().and_then(|(ti, _)| super::policed::copy_from_refused(&catalog.tables[*ti])) {
+            return Err(e);
+        }
         let bytes = match (&c.end, given) {
             (End::File(f), _) => std::fs::read(f).map_err(|e| {
                 Error::new(format!("could not open file \"{f}\" for reading: {e}"))

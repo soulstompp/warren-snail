@@ -741,7 +741,7 @@ fn a_table_s_row_type_is_read_as_a_composite() {
     );
     assert_eq!(
         refused(&mut s, "SELECT (ROW(1, 'x')::a.inv).name"),
-        "cannot cast type record to a.inv"
+        "cannot cast type record to a.inv\nDETAIL:  Input has too few columns."
     );
 }
 

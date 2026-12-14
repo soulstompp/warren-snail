@@ -243,7 +243,7 @@ fn a_values_row_refused_stops_before_the_next_row_draws() {
         ),
         (
             Some("23514"),
-            "new row for relation \"t\" violates check constraint \"t_n_check\": Failing row \
+            "new row for relation \"t\" violates check constraint \"t_n_check\"\nDETAIL:  Failing row \
              contains (2, -1, 1)."
                 .to_string()
         )
@@ -296,7 +296,7 @@ fn a_row_that_draws_is_checked_as_it_is_made_so_a_refusal_stops_the_draws() {
         (
             Some("23514"),
             format!(
-                "new row for relation \"c\" violates check constraint \"c_k_check\": Failing row \
+                "new row for relation \"c\" violates check constraint \"c_k_check\"\nDETAIL:  Failing row \
                  contains {row}."
             ),
         )
@@ -304,7 +304,7 @@ fn a_row_that_draws_is_checked_as_it_is_made_so_a_refusal_stops_the_draws() {
     let key = |k: &str| {
         (
             Some("23505"),
-            format!("duplicate key value violates unique constraint \"t_pkey\": Key (id)=({k}) already exists."),
+            format!("duplicate key value violates unique constraint \"t_pkey\"\nDETAIL:  Key (id)=({k}) already exists."),
         )
     };
     // Each refused at 18.6's row, the sequence's next value 18.6's after it (2026-11-15).
@@ -351,8 +351,8 @@ fn a_row_that_draws_is_checked_as_it_is_made_so_a_refusal_stops_the_draws() {
             "INSERT INTO w1.n (b, k) SELECT nextval('w1.q'), NULLIF(k, 2) FROM w1.src ORDER BY k",
             (
                 Some("23502"),
-                "null value in column \"k\" of relation \"n\" violates not-null constraint: \
-                 Failing row contains (4, 3, null)."
+                "null value in column \"k\" of relation \"n\" violates not-null constraint\n\
+                 DETAIL:  Failing row contains (4, 3, null)."
                     .to_string(),
             ),
             "5",
@@ -402,7 +402,7 @@ fn a_row_that_draws_is_checked_as_it_is_made_so_a_refusal_stops_the_draws() {
         refused(&mut w, "INSERT INTO w1.g (n) VALUES (generate_series(1, 3))"),
         (
             Some("23514"),
-            "new row for relation \"g\" violates check constraint \"g_n_check\": Failing row \
+            "new row for relation \"g\" violates check constraint \"g_n_check\"\nDETAIL:  Failing row \
              contains (2, 2)."
                 .to_string()
         )
@@ -439,7 +439,7 @@ fn a_set_operation_s_rows_and_a_question_drawing_nothing_are_checked_as_they_are
         (
             Some("23514"),
             format!(
-                "new row for relation \"{t}\" violates check constraint \"{t}_k_check\": Failing \
+                "new row for relation \"{t}\" violates check constraint \"{t}_k_check\"\nDETAIL:  Failing \
                  row contains {row}."
             ),
         )
@@ -513,7 +513,7 @@ fn the_row_a_question_errs_on_is_read_column_by_column_and_every_question_s_rows
         (
             Some("23514"),
             format!(
-                "new row for relation \"{t}\" violates check constraint \"{t}_{c}_check\": Failing \
+                "new row for relation \"{t}\" violates check constraint \"{t}_{c}_check\"\nDETAIL:  Failing \
                  row contains {row}."
             ),
         )
@@ -521,7 +521,7 @@ fn the_row_a_question_errs_on_is_read_column_by_column_and_every_question_s_rows
     let key = |k: &str| {
         (
             Some("23505"),
-            format!("duplicate key value violates unique constraint \"k_pkey\": Key (id)=({k}) already exists."),
+            format!("duplicate key value violates unique constraint \"k_pkey\"\nDETAIL:  Key (id)=({k}) already exists."),
         )
     };
     let zero = || (Some("22012"), "division by zero".to_string());
@@ -639,7 +639,7 @@ fn a_value_given_a_generated_column_is_refused_in_postgresql_s_words() {
         refused(&mut w, "INSERT INTO v4.g VALUES (3, 1, 1 + 1)"),
         (
             Some("428C9"),
-            "cannot insert a non-DEFAULT value into column \"m\": Column \"m\" is a generated \
+            "cannot insert a non-DEFAULT value into column \"m\"\nDETAIL:  Column \"m\" is a generated \
              column."
                 .to_string()
         )
@@ -679,7 +679,7 @@ fn a_set_in_a_one_row_values_inserts_a_row_for_each_value() {
         ),
         (
             Some("23502"),
-            "null value in column \"n\" of relation \"v\" violates not-null constraint: Failing \
+            "null value in column \"n\" of relation \"v\" violates not-null constraint\nDETAIL:  Failing \
              row contains (null)."
                 .to_string()
         )
@@ -1287,7 +1287,7 @@ fn check_e(failing: &str) -> Result<String, (Option<&'static str>, String)> {
     Err((
         Some("23514"),
         format!(
-            "new row for relation \"e\" violates check constraint \"e_k_check\": Failing row \
+            "new row for relation \"e\" violates check constraint \"e_k_check\"\nDETAIL:  Failing row \
              contains ({failing})."
         ),
     ))
@@ -1332,6 +1332,14 @@ fn a_drawing_with_read_by_several_parts_of_an_insert_is_one_step_the_statement_h
                  RETURNING id, m, (SELECT a FROM h)"
             ),
             "1|1|1",
+            "2",
+        ),
+        (
+            format!(
+                "{H1} INSERT INTO fo.d (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET m = (SELECT a + 100 FROM h) \
+                 RETURNING id, m, n, (SELECT a FROM h)"
+            ),
+            "1|101|a|1",
             "2",
         ),
         (

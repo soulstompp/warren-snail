@@ -202,7 +202,7 @@ fn relations_a_from_names_meet_by_their_on() {
             &path,
             &format!("{steps} SELECT a.id FROM a.k k, a JOIN b ON b.w = k.lo")
         ),
-        "invalid reference to FROM-clause entry for table \"k\": There is an entry for table \
+        "invalid reference to FROM-clause entry for table \"k\"\nDETAIL:  There is an entry for table \
          \"k\", but it cannot be referenced from this part of the query."
     );
 }
@@ -627,4 +627,166 @@ fn a_function_in_from_makes_rows_for_each_row_before_it() {
          FROM a.t t JOIN x ON x.t_id = t.id ORDER BY 1, 2",
         &["1,1", "1,1", "2,3", "4,4"],
     );
+}
+
+// R547: a LATERAL VALUES list reading the row before it, each answer 18.6's over the same rows
+// (2026-12-07).
+#[test]
+fn a_lateral_values_list_reads_the_row_before_it() {
+    let path = snail("lateral-values");
+    same(
+        &path,
+        "SELECT count(*), sum(x) FROM a.t t, LATERAL (VALUES (t.id), (t.id + 1)) AS v(x)",
+        &["10,35"],
+    );
+    // Typed as VALUES types its columns, here a derived table inside the LATERAL.
+    same(
+        &path,
+        "SELECT t.id, v.x FROM a.t t, LATERAL (SELECT c FROM (VALUES (t.v), (1.5)) AS q(c)) AS v(x) \
+         WHERE t.id < 3 ORDER BY 1, 2",
+        &["1,1.5", "1,10", "2,1.5", "2,-"],
+    );
+    // Its columns named as VALUES names them.
+    same(
+        &path,
+        "SELECT t.id, v.* FROM a.t t LEFT JOIN LATERAL (VALUES (t.v, t.s)) AS v ON v.column1 > 15 \
+         ORDER BY 1",
+        &["1,-,-", "2,-,-", "3,30,-", "4,40,x", "5,-,-"],
+    );
+}
+
+// A derived table 18.6 pulls up into the query around it (`pull_up_simple_subquery`), at any level:
+// read as that query written out, its round the same; each answer 18.6's over the same rows
+// (2026-12-07).
+#[test]
+fn a_plain_derived_table_is_read_as_part_of_the_query_around_it() {
+    let path = snail("pulled-up");
+    let written_out = same(&path, "SELECT count(*) FROM a.t t WHERE t.id < 4", &["3"]);
+    let pulled = same(&path, "SELECT count(*) FROM (SELECT v FROM a.t WHERE id < 4) AS d", &["3"]);
+    assert_eq!(
+        (pulled.order.as_str(), pulled.column_pages_predicted, pulled.reads.len()),
+        (written_out.order.as_str(), written_out.column_pages_predicted, written_out.reads.len()),
+        "{pulled:?}"
+    );
+    same(
+        &path,
+        "SELECT d.x, d.y FROM (SELECT id AS x, v + 1 AS y FROM a.t WHERE id > 3) AS d ORDER BY 1",
+        &["4,41", "5,-"],
+    );
+    same(
+        &path,
+        "SELECT * FROM (SELECT id, s AS a, v AS a FROM a.t WHERE id < 3) AS d(p, q) ORDER BY p",
+        &["1,x,10", "2,y,-"],
+    );
+    same(
+        &path,
+        "SELECT y FROM (SELECT id AS x FROM a.t WHERE id < 3) AS d(y) WHERE y > 1",
+        &["2"],
+    );
+    same(
+        &path,
+        "SELECT sum(x) FROM (SELECT id AS x FROM a.t) AS d GROUP BY x % 2 ORDER BY 1",
+        &["6", "9"],
+    );
+    same(
+        &path,
+        "SELECT (SELECT max(z) FROM (SELECT u.w AS z FROM a.u u WHERE u.t_id < t.id) AS e) \
+         FROM a.t t ORDER BY 1",
+        &["7", "9", "9", "9", "-"],
+    );
+    // A literal with no type of its own is typed as text by the derived table, which stays one.
+    same(
+        &path,
+        "SELECT x, pg_typeof(x)::text FROM (SELECT 'a' AS x FROM a.t WHERE id = 1) AS d",
+        &["a,text"],
+    );
+}
+
+// A derived table beside other relations, or in an inner or LEFT join's place, is read as part of
+// the query around it, its WHERE the query's or its join's ON, as 18.6's pull_up_subqueries takes
+// it up: each round the question's written out; one whose column is no bare column on a LEFT
+// join's side stays a derived table. Each answer 18.6's over the same rows (2026-12-08).
+#[test]
+fn a_derived_table_beside_others_or_in_a_join_is_read_as_part_of_the_query_around_it() {
+    let path = snail("pulled-joined");
+    for (taken, written, want) in [
+        (
+            "SELECT t.id, d.w FROM a.t t JOIN (SELECT t_id, w FROM a.u WHERE w > 6) d ON d.t_id = t.id ORDER BY 1, 2",
+            "SELECT t.id, u.w FROM a.t t JOIN a.u u ON u.t_id = t.id WHERE u.w > 6 ORDER BY 1, 2",
+            &["1,7", "2,9"][..],
+        ),
+        (
+            "SELECT t.id, d.w FROM a.t t, (SELECT t_id, w FROM a.u WHERE w > 6) d WHERE d.t_id = t.id ORDER BY 1, 2",
+            "SELECT t.id, u.w FROM a.t t, a.u u WHERE u.t_id = t.id AND u.w > 6 ORDER BY 1, 2",
+            &["1,7", "2,9"],
+        ),
+        (
+            "SELECT t.id, d.w FROM a.t t LEFT JOIN (SELECT t_id, w FROM a.u WHERE w > 6) d ON d.t_id = t.id ORDER BY 1, 2",
+            "SELECT t.id, u.w FROM a.t t LEFT JOIN a.u u ON u.t_id = t.id AND u.w > 6 ORDER BY 1, 2",
+            &["1,7", "2,9", "3,-", "4,-", "5,-"],
+        ),
+    ] {
+        let taken = same(&path, taken, want);
+        let written = same(&path, written, want);
+        assert_eq!(
+            (taken.order.as_str(), taken.column_pages_predicted, taken.reads.len()),
+            (written.order.as_str(), written.column_pages_predicted, written.reads.len()),
+            "{taken:?}"
+        );
+    }
+    same(
+        &path,
+        "SELECT t.id, d.y FROM a.t t LEFT JOIN (SELECT t_id, coalesce(w, 0) AS y FROM a.u) d \
+         ON d.t_id = t.id ORDER BY 1, 2",
+        &["1,5", "1,7", "2,9", "3,-", "4,0", "5,-"],
+    );
+    // One naming a relation beside it, unmarked LATERAL, is refused as 18.6 refuses it.
+    let words = refused(
+        &path,
+        "SELECT t.id, x.w FROM a.t t, (SELECT v.w FROM a.u u JOIN a.u v ON v.id = t.id) x",
+    );
+    assert!(words.contains("mark this subquery with LATERAL"), "{words}");
+}
+
+// C260: a LATERAL set operation reading the row before it, its arms' tables read once and met with
+// each row by their ties, as a LATERAL SELECT's are; 18.6 a Nested Loop over an Append of two index
+// scans, its answers over the same rows (2026-12-12).
+#[test]
+fn a_lateral_set_operation_reads_its_arms_tables_once_for_every_row() {
+    let path = tmp("relations-lateral-arms.snail");
+    let catalog = Catalog::parse(
+        "CREATE SCHEMA s; CREATE TABLE s.ro (id bigint PRIMARY KEY, k bigint NOT NULL); \
+         CREATE TABLE s.ru (id bigint PRIMARY KEY, k bigint NOT NULL, v bigint NOT NULL); \
+         CREATE INDEX ru_k ON s.ru (k);",
+    )
+    .unwrap();
+    let ints = |v: Vec<i64>| Values::Int(v.into_iter().map(Some).collect());
+    let ro = Rows {
+        columns: vec![ints((1..=2_000).collect()), ints((1..=2_000).map(|g| g % 200).collect())],
+    };
+    let ru = Rows {
+        columns: vec![
+            ints((1..=20_000).collect()),
+            ints((1..=20_000).map(|g| g % 2_000).collect()),
+            ints((1..=20_000).collect()),
+        ],
+    };
+    write(&path, &catalog, &[("s.ro".into(), ro), ("s.ru".into(), ru)]).unwrap();
+    let one = same(
+        &path,
+        "SELECT count(*), sum(v) FROM s.ro, LATERAL (SELECT ru.v FROM s.ru WHERE ru.k = ro.k) AS v(v)",
+        &["20000,182190000"],
+    );
+    let both = same(
+        &path,
+        "SELECT count(*), sum(v) FROM s.ro, LATERAL (SELECT ru.v FROM s.ru WHERE ru.k = ro.k \
+         UNION ALL SELECT ru.v FROM s.ru WHERE ru.k = ro.k + 1) AS v(v)",
+        &["40000,364200000"],
+    );
+    let pages = |r: &Round| (r.directory_pages, r.column_pages_read, r.spill_pages_written);
+    eprintln!("one arm {:?}, two {:?}", pages(&one), pages(&both));
+    // Each row's arms named anew, the set operation's rows read again for every distinct row and
+    // kept past the room: 53,788 directory pages and 112,996 written past the room for the same
+    // rows in a snail `exec` wrote (`ledgers/costs.md`, Y22 item 3).
+    assert_eq!((pages(&one), pages(&both)), ((8, 158, 0), (14, 158, 0)));
 }

@@ -344,7 +344,9 @@ pub fn opclass(method: Method, ty: ColumnType, named: Option<&str>, release: u8)
     match named {
         None => default.ok_or_else(|| {
             Error::new(format!(
-                "data type {} has no default operator class for access method \"{am}\"",
+                "data type {} has no default operator class for access method \"{am}\"\nHINT:  \
+                 You must specify an operator class for the index or define a default operator \
+                 class for the data type.",
                 bare_name(ty)
             ))
         }),

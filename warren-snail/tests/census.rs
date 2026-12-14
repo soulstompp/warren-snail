@@ -425,7 +425,7 @@ fn a_cast_to_a_bit_string_cuts_it_and_a_type_s_name_called_is_its_cast() {
 
 #[test]
 fn a_quoted_array_cast_to_an_array_of_a_length_or_a_scale_gives_each_element_its_own() {
-    let path = census("arrays");
+    let path = census("arrays-typmod");
     let mut s = Snail::open(&path).unwrap();
     answered(
         &mut s,
@@ -1066,7 +1066,7 @@ fn a_row_cast_to_a_table_s_row_type_by_its_schema_or_in_parentheses_is_read() {
             ("SELECT ((1, 'one'))::pair::text", "(1,one)"),
         ],
     );
-    refused(&mut s, &[("SELECT ((1, 10))::a::text", "42846", "cannot cast type record to a")]);
+    refused(&mut s, &[("SELECT ((1, 10))::a::text", "42846", "cannot cast type record to a\nDETAIL:  Input has too few columns.")]);
 }
 
 #[test]
@@ -1177,6 +1177,96 @@ fn a_limit_s_subquery_is_read_beside_with_ties_a_locking_clause_and_as_values() 
                 "42804",
                 "argument of LIMIT must be type bigint, not type text",
             ),
+        ],
+    );
+}
+
+// A VALUES list in parentheses where an expression stands, a subquery of the list, as 18.6 reads
+// it (asked 2026-12-04 in `warren_snail_probe_line6`, phase 36's `r281t.probe`), R281.
+#[test]
+fn a_values_list_in_parentheses_is_a_subquery_where_an_expression_stands() {
+    let mut s = Snail::open(&census("values-scalar")).unwrap();
+    answered(
+        &mut s,
+        &[
+            ("SELECT (VALUES (7))", "7"),
+            ("SELECT x.column1 FROM (SELECT (VALUES (7))) x", "7"),
+            ("SELECT ((VALUES (7))), (VALUES (7) ORDER BY 1)", "7|7"),
+            (
+                "SELECT (VALUES (7), (8) LIMIT 1), (VALUES (1) UNION ALL VALUES (2) ORDER BY 1 DESC \
+                 LIMIT 1)",
+                "7|2",
+            ),
+            ("SELECT (VALUES (7)) + 1, (VALUES ('a'::text)) || 'b'", "8|ab"),
+            ("SELECT id, (VALUES (id * 2)) FROM a WHERE id < 4 ORDER BY id", "1|2;2|4;3|6"),
+            ("SELECT id FROM a WHERE g = (VALUES (20)) ORDER BY id", "3;4"),
+            ("SELECT g, count(*) FROM a GROUP BY g HAVING g > (VALUES (15)) ORDER BY g", "20|2;30|2"),
+            (
+                "SELECT coalesce(NULL, (VALUES (3))), CASE WHEN true THEN (VALUES (5)) END, \
+                 (VALUES ((VALUES (4))))",
+                "3|5|4",
+            ),
+            ("SELECT EXISTS (VALUES (1)), (VALUES (NULL::int)) IS NULL", "t|t"),
+            ("SELECT v.x FROM a, (VALUES (1)) AS v(x) WHERE a.id = 1", "1"),
+            ("(VALUES (1)) UNION (VALUES (2)) ORDER BY 1", "1;2"),
+        ],
+    );
+    refused(
+        &mut s,
+        &[
+            ("SELECT (VALUES (1), (2))", "21000", "more than one row returned by a subquery used as an expression"),
+            ("SELECT (VALUES (7, 8))", "42601", "subquery must return only one column"),
+        ],
+    );
+}
+
+// An IN whose parentheses open on another: a subquery where they hold one question, a list whose
+// first expression is a subquery where they hold more, as 18.6's grammar reads them (asked
+// 2026-12-04 in `warren_snail_probe_line6`, phase 38's `r351t.probe`), R351.
+#[test]
+fn an_in_list_opening_on_a_subquery_in_parentheses_is_read_as_18_6_reads_it() {
+    let mut s = Snail::open(&census("in-parenthesized")).unwrap();
+    answered(
+        &mut s,
+        &[
+            ("SELECT 1 IN ((SELECT 1)), 1 IN ((SELECT 1), 2), 3 IN ((SELECT 1), 2), 1 IN ((VALUES (1)))", "t|t|f|t"),
+            (
+                "SELECT 1 NOT IN ((SELECT 1)), 1 NOT IN ((SELECT 1), 2), 3 NOT IN ((SELECT 1), 2), 1 NOT IN \
+                 ((VALUES (1)))",
+                "f|f|t|f",
+            ),
+            (
+                "SELECT 2 IN ((SELECT 1 UNION SELECT 2)), 2 IN ((SELECT 1), (SELECT 2)), 2 IN ((SELECT 1) \
+                 UNION (SELECT 2))",
+                "t|t|t",
+            ),
+            ("SELECT 2 IN (((SELECT 1)), 2), 2 IN (((SELECT 2))), 1 IN ((VALUES (1)), 2)", "t|t|t"),
+            (
+                "SELECT NULL::int IN ((SELECT 1), 2), 2 IN ((SELECT NULL::int), 2), 3 IN ((SELECT NULL::int), 2)",
+                "|t|",
+            ),
+            ("SELECT 'a' IN ((SELECT 'a'), 'b'), 'b' IN ((SELECT 'a'::text), 'b')", "t|t"),
+            ("SELECT id FROM a WHERE g IN ((SELECT max(g) FROM a), 10) ORDER BY id", "1;2;5;6"),
+            ("SELECT id FROM a WHERE g NOT IN ((SELECT min(g) FROM a), 20) ORDER BY id", "5;6"),
+            (
+                "SELECT id FROM a WHERE id IN ((SELECT a_id FROM b WHERE b.v = 10 * a.g + 100), 6) ORDER BY id",
+                "1;6",
+            ),
+            ("SELECT id FROM a WHERE id IN ((SELECT a_id FROM b WHERE v > 450)) ORDER BY id", "3;4;5;6"),
+            ("SELECT id FROM a WHERE id IN ((SELECT a_id FROM b ORDER BY v DESC LIMIT 1)) ORDER BY id", "6"),
+            ("SELECT id FROM a WHERE id IN ((SELECT a_id FROM b ORDER BY v DESC) LIMIT 1) ORDER BY id", "6"),
+            ("SELECT id, g IN ((SELECT 10), (SELECT 30)) FROM a ORDER BY id", "1|t;2|t;3|f;4|f;5|t;6|t"),
+        ],
+    );
+    refused(
+        &mut s,
+        &[
+            (
+                "SELECT 2 IN ((SELECT 1 UNION SELECT 2), 3)",
+                "21000",
+                "more than one row returned by a subquery used as an expression",
+            ),
+            ("SELECT 1 IN ((SELECT 1, 2), 3)", "42601", "subquery must return only one column"),
         ],
     );
 }

@@ -256,11 +256,25 @@ fn target(st: &Sql) -> Option<&ObjectName> {
     }
 }
 
+/// The refusal of a write to a view its relation does not take: 18.6's DETAIL says why, its HINT
+/// what would take it.
+fn not_updatable(st: &Sql, view: &str, detail: &str) -> Error {
+    let (what, hint, word) = match st {
+        Sql::Insert(_) => ("insert into", "inserting into", "INSERT"),
+        Sql::Update(_) => ("update", "updating", "UPDATE"),
+        _ => ("delete from", "deleting from", "DELETE"),
+    };
+    Error::new(format!(
+        "cannot {what} view \"{view}\"\nDETAIL:  {detail}\nHINT:  To enable {hint} the view, provide \
+         an INSTEAD OF {word} trigger or an unconditional ON {word} DO INSTEAD rule."
+    ))
+}
+
 /// The refusal of a write to a view's column that is no column of its relation.
 fn not_a_column(what: &str, column: &str, view: &str) -> Error {
     Error::new(format!(
-        "cannot {what} column \"{column}\" of view \"{view}\": View columns that are not columns of \
-         their base relation are not updatable."
+        "cannot {what} column \"{column}\" of view \"{view}\"\nDETAIL:  View columns that are not \
+         columns of their base relation are not updatable."
     ))
 }
 
@@ -270,19 +284,41 @@ fn not_a_column(what: &str, column: &str, view: &str) -> Error {
 /// meets no second relation of that name; an ON CONFLICT's update meets a row the view does not
 /// show, the view's WHERE narrowing only what UPDATE and DELETE find.
 pub(crate) fn rewritten(catalog: &Catalog, st: &Sql) -> Result<(Sql, Vec<(String, Expr)>)> {
+    rewritten_to(catalog, st, false)
+}
+
+/// A write to a view over a view holding an INSTEAD OF trigger of its event, written as the write
+/// to that view, as 18.6's rewriter hands it to the trigger: the write and the view's key; none
+/// where no such view lies under it, or where a CHECK OPTION stands between.
+pub(crate) fn to_instead(catalog: &Catalog, st: &Sql) -> Option<(Sql, String)> {
+    let (st, checks) = rewritten_to(catalog, st, true).ok()?;
+    let view = target(&st).and_then(|n| view_named(catalog, n))?;
+    checks.is_empty().then(|| (st, view.name.clone()))
+}
+
+fn rewritten_to(catalog: &Catalog, st: &Sql, to_instead: bool) -> Result<(Sql, Vec<(String, Expr)>)> {
     let mut st = st.clone();
     let mut checks: Vec<(String, Expr)> = Vec::new();
     let mut cascading = false;
     while let Some(view) = target(&st).and_then(|n| view_named(catalog, n)).cloned() {
         let bare = view.name.rsplit('.').next().unwrap_or(&view.name).to_string();
-        let t = through(catalog, &view)?.map_err(|hint| {
-            let what = match &st {
-                Sql::Insert(_) => "insert into",
-                Sql::Update(_) => "update",
-                _ => "delete from",
-            };
-            Error::new(format!("cannot {what} view \"{bare}\": {hint}"))
-        })?;
+        // A view holding an INSTEAD OF trigger of the write's event is written through it only as a
+        // write alone names it.
+        let event = match &st {
+            Sql::Insert(_) => super::fired::Event::Insert,
+            Sql::Update(_) => super::fired::Event::Update,
+            _ => super::fired::Event::Delete,
+        };
+        if super::fired::instead_stands(catalog, &view.name, event) {
+            if to_instead {
+                return Ok((st, checks));
+            }
+            return Err(Error::new(format!(
+                "a write on view \"{bare}\" is refused: its INSTEAD OF trigger is fired only for a \
+                 write on it written alone"
+            )));
+        }
+        let t = through(catalog, &view)?.map_err(|detail| not_updatable(&st, &bare, detail))?;
         // The name the write gives the view: its alias, or its name.
         let alias: Option<Ident> = match &st {
             Sql::Insert(i) => i.table_alias.as_ref().map(|a| a.alias.clone()),
@@ -320,16 +356,12 @@ pub(crate) fn rewritten(catalog: &Catalog, st: &Sql) -> Result<(Sql, Vec<(String
         };
         // A view none of whose columns is its relation's takes a DELETE alone.
         if !t.columns.iter().any(|(_, e)| matches!(e, Expr::Identifier(_))) {
-            let what = match &st {
-                Sql::Insert(_) => Some("insert into"),
-                Sql::Update(_) => Some("update"),
-                _ => None,
-            };
-            if let Some(what) = what {
-                return Err(Error::new(format!(
-                    "cannot {what} view \"{bare}\": Views that have no updatable columns are not \
-                     automatically updatable."
-                )));
+            if matches!(&st, Sql::Insert(_) | Sql::Update(_)) {
+                return Err(not_updatable(
+                    &st,
+                    &bare,
+                    "Views that have no updatable columns are not automatically updatable.",
+                ));
             }
         }
         let relation = ObjectName(

@@ -12,11 +12,13 @@ use super::{Done, Snail};
 use crate::{Error, Result};
 
 /// A MERGE as the snail runs it: the WITH of its clauses' writes, its question reading what they
-/// returned; the question that finds a target row two of its source's rows would change; and
-/// whether it returns rows.
+/// returned; the question that finds a target row two of its source's rows would change; the
+/// questions that find a row an UPDATE or a DELETE of its meets failing its table's policies, each
+/// with its refusal; and whether it returns rows.
 pub(super) struct Merged {
     writes: String,
     twice: Option<String>,
+    met: Vec<(String, Error)>,
     returning: bool,
 }
 
@@ -59,10 +61,8 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
     }
     // The target's columns, which its star in RETURNING writes out.
     let columns: Vec<String> = catalog
-        .table(&crate::catalog::object_name(match &m.table {
-            TableFactor::Table { name, .. } => name,
-            _ => unreachable!("a table"),
-        }))
+        .relation_key(&target)
+        .and_then(|k| catalog.table(&k))
         .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
         .unwrap_or_default();
     let source = m.source.to_string();
@@ -95,6 +95,7 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
     let mut matched: Vec<(Option<String>, bool)> = Vec::new();
     let mut taken: [Vec<String>; 3] = Default::default();
     let mut closed = [false; 3];
+    let mut met = Vec::new();
     for c in &m.clauses {
         let kind = match c.clause_kind {
             MergeClauseKind::Matched => 0,
@@ -127,13 +128,35 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
         }
         let ret = match &returned {
             Some(items) => acted(items, action, &alias, &from, &columns),
-            None => "1 AS n".to_string(),
+            None => format!("1 AS \"{}\"", super::policed::UNASKED),
         };
         // A target row no source row meets returns the source's columns NULL.
         let unmet = match reads_source {
             true => format!(" (SELECT 1) AS \"merge none\" LEFT JOIN {source} ON false"),
             false => String::new(),
         };
+        // The rows an UPDATE or a DELETE meets, each held to its command's policies before it
+        // is changed.
+        let command = match &c.action {
+            MergeAction::Update(_) => Some('w'),
+            MergeAction::Delete { .. } => Some('d'),
+            _ => None,
+        };
+        if let Some(command) = command.filter(|_| kind != 1) {
+            let rows = match kind {
+                0 => format!("EXISTS (SELECT 1 FROM {source} WHERE {})", and(format!("({on})"))),
+                _ => and(format!("NOT EXISTS (SELECT 1 FROM {source} WHERE {on})")),
+            };
+            for (condition, refusal) in super::policed::merge_met(catalog, &target, command) {
+                met.push((
+                    format!(
+                        "SELECT 1 FROM {target} AS {alias} WHERE {rows} AND ({condition}) IS NOT \
+                         TRUE LIMIT 1"
+                    ),
+                    refusal,
+                ));
+            }
+        }
         let write = match (&c.action, kind) {
             (MergeAction::DoNothing { .. }, _) => continue,
             (MergeAction::Update(u), 0) => format!(
@@ -210,7 +233,12 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
         }
     };
     // A target row two source rows would change: the first matched clause each pair takes, where it
-    // changes the row.
+    // changes the row, a row of a table under the target known by its table too.
+    let heads = catalog.relation_key(&target).is_some_and(|k| catalog.hierarchy.heads(&k));
+    let row = match heads {
+        true => format!("{alias}.tableoid, {alias}.ctid"),
+        false => format!("{alias}.ctid"),
+    };
     let twice = matched.iter().any(|(_, changes)| *changes).then(|| {
         let arms: Vec<String> = matched
             .iter()
@@ -224,13 +252,14 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
             .collect();
         format!(
             "SELECT 1 FROM {target} AS {alias} JOIN {source} ON {on} WHERE CASE {} ELSE 0 END = 1 \
-             GROUP BY {alias}.ctid HAVING count(*) > 1",
+             GROUP BY {row} HAVING count(*) > 1",
             arms.join(" ")
         )
     });
     Ok(Some(Merged {
         writes,
         twice,
+        met,
         returning: returned.is_some(),
     }))
 }
@@ -333,13 +362,35 @@ impl Snail {
                 ));
             }
         }
+        for (question, refusal) in &merged.met {
+            let (failing, _) = self.ask_given(&bind(question)?, None, &[])?;
+            if failing.num_rows() > 0 {
+                return Err(refusal.clone());
+            }
+        }
         if merged.writes.is_empty() {
             return Ok(Done {
                 statement: "MERGE",
                 ..Default::default()
             });
         }
-        let mut done = self.executed_with(&bind(&merged.writes)?, &[])?;
+        // Its UPDATE or DELETE of a table heading others runs on each table under it, and the
+        // rest read through the hierarchy as a statement is.
+        let writes = bind(&merged.writes)?;
+        let split = {
+            let _zoned = self.in_zone();
+            crate::hierarchy::with_per_table(&self.catalog, &writes)
+        };
+        let mut done = match split {
+            Some((roots, written)) => self.written_per_table(&roots, vec![written], &[])?,
+            None => {
+                let through = {
+                    let _zoned = self.in_zone();
+                    crate::hierarchy::through_split(&self.catalog, &writes)?
+                };
+                self.executed_with(through.as_deref().unwrap_or(&writes), &[])?
+            }
+        };
         done.statement = "MERGE";
         if !merged.returning {
             done.answer = None;

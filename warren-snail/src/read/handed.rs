@@ -313,9 +313,15 @@ thread_local! {
     /// The domain each column of each step the round has made is of, by the step's name.
     static STEPS: RefCell<std::collections::HashMap<String, Vec<Option<String>>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// The steps each set operation the round lays reads as its arms, by the operation's name.
+    static ARMS: RefCell<std::collections::HashMap<String, Vec<String>>> =
+        RefCell::new(std::collections::HashMap::new());
     /// The enums of the snail the round under way reads, each by its key with its labels as they
     /// now stand.
     static ENUMS: RefCell<Rc<Vec<(String, Vec<String>)>>> = RefCell::new(Rc::new(Vec::new()));
+    /// The types the DDL of the snail the round under way reads declares, each by its key as it now
+    /// stands: none where no round holds a snail.
+    static TYPES: RefCell<Option<Rc<Vec<(String, ColumnType)>>>> = const { RefCell::new(None) };
 }
 
 /// The labels an enum of the snail the round under way reads now holds, by its key.
@@ -328,9 +334,34 @@ pub(crate) fn step_made(name: &str, domains: Vec<Option<String>>) {
     STEPS.with(|s| s.borrow_mut().insert(name.to_string(), domains));
 }
 
-/// The domain each column of a step the round made is of.
+/// Records the steps a set operation reads as its arms, in place of any step of its name before.
+pub(crate) fn step_arms(name: &str, arms: Vec<String>) {
+    STEPS.with(|s| s.borrow_mut().remove(name));
+    ARMS.with(|a| a.borrow_mut().insert(name.to_string(), arms));
+}
+
+/// The domain each column of a step the round made is of; of a set operation, the one every arm's
+/// column is of.
 pub(crate) fn step_domains(name: &str) -> Option<Vec<Option<String>>> {
-    STEPS.with(|s| s.borrow().get(name).cloned())
+    if let Some(d) = STEPS.with(|s| s.borrow().get(name).cloned()) {
+        return Some(d);
+    }
+    arms_domains(name)
+}
+
+/// The domain each column of a set operation the round made is of: the one every arm's is of.
+fn arms_domains(name: &str) -> Option<Vec<Option<String>>> {
+    arms_agreeing(&ARMS.with(|a| a.borrow().get(name).cloned())?)
+}
+
+/// The domain each column of a set operation whose arms are the steps `arms` is of: the one every
+/// arm's is of.
+pub(crate) fn arms_agreeing(arms: &[String]) -> Option<Vec<Option<String>>> {
+    let mut each = arms.iter().map(|a| step_domains(a));
+    let first = each.next()??;
+    each.try_fold(first, |d, a| {
+        Some(d.into_iter().zip(a?).map(|(d, a)| d.filter(|d| a.as_ref() == Some(d))).collect())
+    })
 }
 
 /// A domain of the snail the pipeline under way reads, by the name a type names, and the domains
@@ -379,6 +410,8 @@ pub(crate) struct Rows(
     Rc<Vec<crate::catalog::Domain>>,
     std::collections::HashMap<String, Vec<Option<String>>>,
     Rc<Vec<(String, Vec<String>)>>,
+    Option<Rc<Vec<(String, ColumnType)>>>,
+    std::collections::HashMap<String, Vec<String>>,
 );
 
 /// Holds the row types of a catalog's tables.
@@ -414,6 +447,8 @@ pub(crate) fn rows_of(catalog: &crate::catalog::Catalog) -> Rows {
         DOMAINS.with(|d| d.replace(Rc::new(catalog.domains.clone()))),
         STEPS.with(|s| std::mem::take(&mut *s.borrow_mut())),
         ENUMS.with(|e| e.replace(Rc::new(enums))),
+        TYPES.with(|t| t.replace(Some(Rc::new(crate::ddl::declared_types(catalog))))),
+        ARMS.with(|a| std::mem::take(&mut *a.borrow_mut())),
     )
 }
 
@@ -428,7 +463,21 @@ impl Drop for Rows {
         STEPS.with(|s| *s.borrow_mut() = steps);
         let enums = std::mem::take(&mut self.4);
         ENUMS.with(|e| *e.borrow_mut() = enums);
+        let types = self.5.take();
+        TYPES.with(|t| *t.borrow_mut() = types);
+        let arms = std::mem::take(&mut self.6);
+        ARMS.with(|a| *a.borrow_mut() = arms);
     }
+}
+
+/// A type the DDL of the snail the round under way reads declares, by its key; `None` where no
+/// round holds a snail, `Some(None)` where the snail declares none of the key.
+pub(crate) fn declared(key: &str) -> Option<Option<ColumnType>> {
+    TYPES.with(|t| {
+        let t = t.borrow();
+        let own = t.as_ref()?;
+        Some(own.iter().find(|(n, _)| n == key).map(|(_, ty)| *ty))
+    })
 }
 
 /// The release of the snail the round under way reads.
@@ -527,6 +576,17 @@ pub(super) fn implicit(from: Option<ColumnType>, to: ColumnType) -> Option<bool>
     };
     if base(from) == base(to) {
         return Some(true);
+    }
+    // An array to an array whose element its element casts to implicitly, element by element.
+    let element = |t: ColumnType| match t {
+        C::Composed(r) => match r.def() {
+            crate::composed::Composed::Array { element, .. } => Some(*element),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let (Some(a), Some(b)) = (element(from), element(to)) {
+        return implicit(Some(a), b).map(|_| false);
     }
     let place = |t: ColumnType| -> Option<(u8, u8)> {
         Some(match t {

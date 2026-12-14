@@ -394,6 +394,74 @@ const PAST_THE_ROOM: &str = "a join's rows lie past the round's room";
 thread_local! {
     /// The reads of a round that stopped so, for the round that takes it up.
     static STOPPED: std::cell::RefCell<Option<Round>> = const { std::cell::RefCell::new(None) };
+    /// The rows of its first table a round that stopped so had read, for the round that takes it up.
+    static HANDED: std::cell::RefCell<Option<Handed>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A join's first table's rows, read before the round stopped for its room before its second, handed
+/// on to the pipeline that takes the round up: written once past the room, each row the values of
+/// `columns`, kept to the table's own conditions.
+pub(super) struct Handed {
+    pub(super) table: String,
+    pub(super) goes_by: String,
+    pub(super) columns: Vec<String>,
+    pub(super) rows: super::spill::Run,
+}
+
+/// The rows a round that stopped for its room handed on.
+pub(super) fn handed_rows() -> Option<Handed> {
+    HANDED.with(|h| h.borrow_mut().take())
+}
+
+/// The rows of `side` held in `t`, handed on as `Handed`, where each of its columns is one the
+/// pipeline reads as `plain_kind` does and no month of one is held; nothing handed otherwise.
+fn hand_rows_on(t: &Tables, side: usize, goes_by: &str) -> Result<()> {
+    let table = t.tables[side];
+    let columns = &t.columns[side];
+    let kinds: Option<Vec<Option<u32>>> = columns
+        .iter()
+        .map(|&(c, month)| match month {
+            true => None,
+            false => super::answer::plain_kind(table.column_at(c)),
+        })
+        .collect();
+    let Some(kinds) = kinds else {
+        return Ok(());
+    };
+    let held = &t.held[side];
+    let rows = super::spill::Run::past();
+    let mut row = vec![NONE; t.held.len()];
+    for r in 0..held.len() {
+        row[side] = r as u32;
+        let mut values = Vec::with_capacity(columns.len());
+        for (&(c, _), kind) in columns.iter().zip(&kinds) {
+            let cell = t.cell(&row, side, c, false);
+            let plain = matches!(
+                (&cell, kind),
+                (Cell::Null, _) | (Cell::Int(_), Some(_)) | (Cell::Text(_) | Cell::Keyed(_), None)
+            );
+            if !plain {
+                return Ok(());
+            }
+            values.push(super::answer::plain_value(&cell, *kind));
+        }
+        for _ in 1..held.weights[r] {
+            rows.push(values.clone())?;
+        }
+        rows.push(values)?;
+    }
+    let columns = columns
+        .iter()
+        .map(|&(c, _)| table.column_at(c).name.clone())
+        .collect();
+    let handed = Handed {
+        table: table.name.clone(),
+        goes_by: goes_by.to_string(),
+        columns,
+        rows,
+    };
+    HANDED.with(|h| *h.borrow_mut() = Some(handed));
+    Ok(())
 }
 
 /// What a round says where the rows it holds pass the room.
@@ -461,6 +529,7 @@ pub(super) fn ask_join_within(
     each: Option<Hand<'_>>,
 ) -> Result<(RecordBatch, Round)> {
     let n = q.sides.len();
+    HANDED.with(|h| h.borrow_mut().take());
     let tables: Vec<&Table> = at
         .iter()
         .map(|&(s, t)| &snails[s].catalog.tables[t])
@@ -535,7 +604,157 @@ pub(super) fn ask_join_within(
         needed: &needed,
     };
     let mut merged = false;
-    for (i, &side) in order.iter().enumerate() {
+    // Every table the join holds is priced from its directory before any column page is read, its
+    // rows by its own conditions: where together they may not fit the room, the round stops there,
+    // nothing of it read, or meets them along their orders.
+    let mut priced: Vec<Option<(super::Part, Round)>> = (0..n).map(|_| None).collect();
+    if let Some(room) = crate::room::current().filter(|_| may_stop) {
+        let (mut bound, mut holds) = (0u64, 0u64);
+        let mut side_rows = vec![0u64; n];
+        for (i, &side) in order.iter().enumerate() {
+            if stream && side == last {
+                continue;
+            }
+            let snail = snails[at[side].0];
+            let table = tables[side];
+            let columns = reading(q, &order, i, table, false, &needed[side]).columns;
+            let want = Want {
+                table,
+                side: &sides[side],
+                columns: columns.iter().map(|c| c.0).collect(),
+                countable: None,
+                keys: None,
+            };
+            let (before, held_before) = (snail.touched(), snail.pages_held());
+            let part = snail.part(&want, None)?;
+            let width: u64 = columns
+                .iter()
+                .map(|c| super::strands::held_width(table.column_at(c.0).ty))
+                .sum();
+            // A side the answer does not read holds its alike rows as one, counted: priced at the
+            // distinct values of the columns it keeps, as they are estimated before it reads.
+            let rows = match answers[side] {
+                true => part.rows.1,
+                false => {
+                    let (rows, table_rows) = (part.rows.1, part.table_rows);
+                    super::together::distinct_of(snail, table, &columns, rows, table_rows, table_rows)?.0
+                }
+            };
+            // Its pages and the distinct values' counts are the round's own directory pages.
+            let mine = Round {
+                directory_pages: snail.touched() - before,
+                directory_pages_held: snail.pages_held() - held_before,
+                ..Default::default()
+            };
+            // Where the two tables can be met along their orders, the first read is priced at what
+            // it holds: its rows at the bytes its directory says they were written in, and the
+            // keys the table read after it is kept to as a key set holds them.
+            holds = holds.max(match (&along, i) {
+                (Some(_), 0) if order.len() == 2 => {
+                    let kept: Vec<usize> = keeps(q, order[1], side)
+                        .iter()
+                        .map(|m| m.b.column)
+                        .collect();
+                    let row = super::row_bytes(&part.plan, table, columns.iter().map(|c| c.0));
+                    let key = super::row_bytes(&part.plan, table, kept.iter().copied())
+                        + (kept.len() * std::mem::size_of::<KeyValue>()) as u64;
+                    rows.saturating_mul(row + key)
+                }
+                // Where no orders meet them and the second is read as the first is met, it is
+                // priced with the meeting's index too: each row's place and next, its key's end
+                // and slot.
+                (None, 0) if order.len() == 2 && stream => {
+                    let kept: Vec<usize> = keeps(q, order[1], side)
+                        .iter()
+                        .map(|m| m.b.column)
+                        .collect();
+                    let key = super::row_bytes(&part.plan, table, kept.iter().copied())
+                        + 8
+                        + super::held::SLOT;
+                    rows.saturating_mul(width + 4 + 4 + key)
+                }
+                _ => 0,
+            });
+            // A side the answer does not read is held with the index its rows are found by.
+            let index = match answers[side] {
+                true => 0,
+                false => Slots::bytes_of(rows),
+            };
+            bound = bound.saturating_add(rows.saturating_mul(width).saturating_add(index));
+            side_rows[side] = rows;
+            priced[side] = Some((part, mine));
+        }
+        // The rows the tables held meet in, and the index the last is met through where it is read
+        // as it is met, priced with them where a unique key bounds each meeting: of three tables or
+        // more, two being priced at what they hold.
+        let made: Vec<usize> = order.iter().copied().filter(|&s| !(stream && s == last)).collect();
+        if made.len() >= 2 + usize::from(!stream) {
+            if let Some(met) = met_bound(q, &tables, &made, &side_rows) {
+                bound = bound.saturating_add(met.saturating_mul(4 * n as u64));
+                if stream {
+                    let key: u64 = made
+                        .iter()
+                        .flat_map(|&d| keeps(q, last, d))
+                        .map(|m| super::strands::held_width(tables[m.b.side].column_at(m.b.column).ty))
+                        .sum();
+                    bound = bound.saturating_add(met.saturating_mul(key + 8 + super::held::SLOT));
+                }
+            }
+        }
+        // Of two tables met neither along their orders nor as the second is read, the second is
+        // kept to a key set of the first's keys, and the rows they meet in are held: each priced
+        // with the sides, the rows met where a unique key bounds them.
+        if made.len() == 2 && !stream && along.is_none() {
+            let kept = keeps(q, made[1], made[0]);
+            if !kept.is_empty() {
+                let key: u64 = kept
+                    .iter()
+                    .map(|m| super::strands::held_width(tables[m.b.side].column_at(m.b.column).ty) + 1)
+                    .sum();
+                bound = bound.saturating_add(side_rows[made[0]].saturating_mul(key + Keys::BESIDE));
+                if let Some(met) = met_bound(q, &tables, &made, &side_rows) {
+                    bound = bound.saturating_add(met.saturating_mul(4 * n as u64 + 8));
+                }
+            }
+        }
+        let free = room.free_bytes();
+        if bound > free || holds > free {
+            for (side, p) in priced.iter_mut().enumerate() {
+                let Some((_, mine)) = p.take() else {
+                    continue;
+                };
+                for r in [&mut round, &mut parts[at[side].0]] {
+                    r.directory_pages += mine.directory_pages;
+                    r.directory_pages_held += mine.directory_pages_held;
+                    r.directory_pages_predicted += mine.directory_pages;
+                }
+            }
+            let given = held_sides(&mut t, &[]);
+            let hand = hand_on
+                .as_mut()
+                .map(|h| h as &mut dyn FnMut(&mut Answer) -> Result<()>);
+            merged = meet_instead(
+                &sources,
+                q,
+                along.as_ref(),
+                given,
+                &mut answer,
+                hand,
+                &mut round,
+                &mut parts,
+                &mut names,
+            )?;
+            if !merged {
+                if snails.len() > 1 {
+                    round.snails = parts;
+                }
+                stop_with(round);
+                return Err(crate::Error::new(PAST_THE_ROOM));
+            }
+        }
+    }
+    let walked: &[usize] = if merged { &[] } else { &order };
+    for (i, &side) in walked.iter().enumerate() {
         let (at_snail, _) = at[side];
         let snail = snails[at_snail];
         let table = tables[side];
@@ -590,33 +809,17 @@ pub(super) fn ask_join_within(
             countable: None,
             keys: keys.as_ref(),
         };
-        let mut mine = Round::default();
         let (before, held_before) = (snail.touched(), snail.pages_held());
-        let part = snail.part(&want, None)?;
+        // A table priced before the round read a page is read as priced where nothing keeps it.
+        let (part, mut mine) = match (keys.is_none(), priced[side].take()) {
+            (true, Some(p)) => p,
+            (_, p) => (snail.part(&want, None)?, p.map_or_else(Round::default, |p| p.1)),
+        };
         snail.mark_read(want.side.table, &part.plan.walk)?;
-        let width: u64 = columns
-            .iter()
-            .map(|c| super::strands::held_width(table.column_at(c.0).ty))
-            .sum();
-        if may_stop && !streamed {
-            let free = crate::room::current().map_or(u64::MAX, |r| r.free_bytes());
-            // Where the two tables can be met along their orders, the first read is priced at what
-            // it holds: its rows at the bytes its directory says they were written in, and the
-            // keys the table read after it is kept to as a key set holds them.
-            let holds = match (&along, i) {
-                (Some(_), 0) if order.len() == 2 => {
-                    let kept: Vec<usize> = keeps(q, order[1], side)
-                        .iter()
-                        .map(|m| m.b.column)
-                        .collect();
-                    let row = super::row_bytes(&part.plan, table, columns.iter().map(|c| c.0));
-                    let key = super::row_bytes(&part.plan, table, kept.iter().copied())
-                        + (kept.len() * std::mem::size_of::<KeyValue>()) as u64;
-                    part.rows.1.saturating_mul(row + key)
-                }
-                _ => 0,
-            };
-            if part.rows.1.saturating_mul(width) > free || holds > free {
+        // The key set a side read as it is met is kept to, past the room, stops the round: the
+        // tables are met by hash, in batches past the room.
+        let keys_past = may_stop && streamed && keys.is_some() && room_over();
+        if keys_past {
                 // The tables read before it are met as they are held, none read again.
                 drop(part);
                 drop(want);
@@ -647,10 +850,9 @@ pub(super) fn ask_join_within(
                 }
                 stop_with(round);
                 return Err(crate::Error::new(PAST_THE_ROOM));
-            }
         }
-        mine.directory_pages = snail.touched() - before;
-        mine.directory_pages_held = snail.pages_held() - held_before;
+        mine.directory_pages += snail.touched() - before;
+        mine.directory_pages_held += snail.pages_held() - held_before;
         mine.directory_pages_predicted = mine.directory_pages + part.plan.map_pages;
         snail.keep_held(&part.plan, &want)?;
         let mid = snail.reader.pages_read();
@@ -692,6 +894,10 @@ pub(super) fn ask_join_within(
                         merged = true;
                         break;
                     }
+                } else if i == 1 && snails.len() == 1 && q.outer.is_empty() && !q.full {
+                    // The rows of the table read first go on to the pipeline, never read again.
+                    drop(joined);
+                    hand_rows_on(&t, order[0], &q.sides[order[0]].goes_by)?;
                 }
                 if snails.len() > 1 {
                     round.snails = parts;
@@ -919,19 +1125,19 @@ fn meet_instead(
 }
 
 /// The rows held of the tables `sides`, taken from `t` with the columns they are of, by each table's
-/// place, where each stands for itself; none for any other, nor for a table whose alike rows are
-/// held as one, counted.
+/// place; a table whose alike rows are held as one with how many rows each stands for.
 fn held_sides(t: &mut Tables, sides: &[usize]) -> Vec<Option<super::along_orders::Given>> {
     let mut given: Vec<Option<super::along_orders::Given>> = (0..t.held.len()).map(|_| None).collect();
     for &s in sides {
         let held = std::mem::take(&mut t.held[s]);
-        if held.weights.iter().all(|&w| w == 1) {
-            given[s] = Some(super::along_orders::Given {
-                rows: held.len() as u32,
-                cells: held.cells,
-                columns: t.columns[s].clone(),
-            });
-        }
+        let rows = held.len() as u32;
+        let weights = (!held.weights.iter().all(|&w| w == 1)).then_some(held.weights);
+        given[s] = Some(super::along_orders::Given {
+            rows,
+            cells: held.cells,
+            columns: t.columns[s].clone(),
+            weights,
+        });
     }
     given
 }
@@ -1247,6 +1453,64 @@ fn keeps(q: &Question, side: usize, by: usize) -> Vec<Meet> {
         }
     }
     out
+}
+
+/// The most rows the tables `sides` meet in, in that order, each at the rows `rows` gives it: none
+/// where one meets those before it on no key unique on either side, or under a FULL join.
+fn met_bound(q: &Question, tables: &[&Table], sides: &[usize], rows: &[u64]) -> Option<u64> {
+    if q.full {
+        return None;
+    }
+    let unique = |side: usize, columns: &[usize]| {
+        tables[side].orders.iter().any(|o| {
+            o.unique
+                && !o.levels.is_empty()
+                && o.levels.iter().all(|l| matches!(l, Level::Column(c) if columns.contains(c)))
+        })
+    };
+    let (&first, rest) = sides.split_first()?;
+    let mut met = rows[first];
+    // How many of the rows met one row of each table may stand in.
+    let mut times = vec![0u64; q.sides.len()];
+    times[first] = 1;
+    let mut done = vec![first];
+    for &s in rest {
+        // Unique on its own side, a row met meets one of it at most; unique on the other's, one of
+        // it meets one of the other's, which stands in so many rows met.
+        let mut best: Option<(u64, bool, usize)> = None;
+        for &d in &done {
+            let meets = keeps(q, s, d);
+            if meets.is_empty() {
+                continue;
+            }
+            let own: Vec<usize> = meets.iter().map(|m| m.a.column).collect();
+            let other: Vec<usize> = meets.iter().map(|m| m.b.column).collect();
+            let found = if unique(s, &own) {
+                Some((met, true, d))
+            } else if unique(d, &other) {
+                Some((rows[s].saturating_mul(times[d]), false, d))
+            } else {
+                None
+            };
+            if let Some(f) = found.filter(|f| best.is_none_or(|b| f.0 < b.0)) {
+                best = Some(f);
+            }
+        }
+        let (made, own_unique, d) = best?;
+        let outer = q.outer.iter().any(|o| o.side == s);
+        met = match (outer, own_unique) {
+            (true, false) => made.saturating_add(met),
+            _ => made,
+        };
+        times[s] = if own_unique { met } else { times[d] };
+        if !own_unique {
+            for &x in &done {
+                times[x] = times[x].saturating_mul(rows[s].max(1));
+            }
+        }
+        done.push(s);
+    }
+    Some(met)
 }
 
 /// The tables no outer join may leave NULL, in the order they are read, each joined to one joined

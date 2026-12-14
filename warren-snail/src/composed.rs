@@ -102,6 +102,11 @@ impl TypeRef {
         TypeRef(all.len() as u32 - 1)
     }
 
+    /// Its place among the definitions held: two references of one place are one definition.
+    pub fn place(self) -> u32 {
+        self.0
+    }
+
     pub fn def(self) -> &'static Composed {
         held().read().unwrap()[self.0 as usize]
     }
@@ -407,6 +412,28 @@ pub fn key(ty: ColumnType, item: &Item) -> Vec<u8> {
     out
 }
 
+/// A record's field's key, as its record's key holds it: a NULL after any value.
+pub(crate) fn field_key(f: &Field, item: &Item) -> Vec<u8> {
+    let mut out = Vec::new();
+    field_into(&mut out, f, item);
+    out
+}
+
+fn field_into(out: &mut Vec<u8>, f: &Field, v: &Item) {
+    if v.is_null() {
+        out.push(2);
+        return;
+    }
+    out.push(1);
+    // Text under a library collation by the collation's key, as its field orders it.
+    match (f.collation, v) {
+        (Some(id), Item::Scalar(Datum::Text(s))) => {
+            ended(out, &crate::collations::get(id).key(s.as_bytes()))
+        }
+        _ => key_into(out, f.ty, v),
+    }
+}
+
 fn key_into(out: &mut Vec<u8>, ty: ColumnType, item: &Item) {
     let def = match ty {
         ColumnType::Composed(r) => Some(r.def()),
@@ -441,18 +468,7 @@ fn key_into(out: &mut Vec<u8>, ty: ColumnType, item: &Item) {
         ) => array_key(out, *element, elements, dims, lower),
         (Some(Composed::Record { fields, .. }), Item::Record(values)) => {
             for (f, v) in fields.iter().zip(values) {
-                if v.is_null() {
-                    out.push(2);
-                } else {
-                    out.push(1);
-                    // Text under a library collation by the collation's key, as its field orders it.
-                    match (f.collation, v) {
-                        (Some(id), Item::Scalar(Datum::Text(s))) => {
-                            ended(out, &crate::collations::get(id).key(s.as_bytes()))
-                        }
-                        _ => key_into(out, f.ty, v),
-                    }
-                }
+                field_into(out, f, v);
             }
         }
         (
@@ -3782,6 +3798,21 @@ pub fn resolve(dt: &sqlparser::ast::DataType) -> Option<ColumnType> {
             | ArrayElemTypeDef::Parenthesis(inner)
             | ArrayElemTypeDef::Qualified(inner, _),
         ) => {
+            // An array of a domain the round's snail declares: its elements in the domain's base
+            // type, the array named by the domain.
+            if let Some((d, _)) = crate::read::handed::domain_named(inner) {
+                let base = crate::ddl::parse_type(&d.base).ok()?;
+                let element = crate::catalog::held_type(&base)
+                    .ok()
+                    .or_else(|| resolve(&base))?;
+                return match element {
+                    ColumnType::Composed(r) if matches!(r.def(), Composed::Array { .. }) => None,
+                    element => Some(type_of(Composed::Array {
+                        element,
+                        domain: Some(d.name),
+                    })),
+                };
+            }
             let element = crate::catalog::held_type(inner)
                 .ok()
                 .or_else(|| resolve(inner))?;
@@ -3813,8 +3844,12 @@ pub fn resolve(dt: &sqlparser::ast::DataType) -> Option<ColumnType> {
             }
             let all = held().read().unwrap();
             // Its key: by its schema where it names one, else the first schema the search path
-            // searches that holds one of the name.
+            // searches that holds one of the name; among the types the snail the round reads
+            // declares, as they now stand, where a round holds one.
             let keyed = |key: &str| {
+                if let Some(own) = crate::read::handed::declared(key) {
+                    return own;
+                }
                 let found: Vec<usize> = all
                     .iter()
                     .enumerate()

@@ -346,3 +346,36 @@ fn a_literal_cast_across_types_and_is_distinct_from_are_read_as_18_6_reads_them(
     assert_eq!(changed(&mut w, "DELETE FROM k5.z WHERE k IS NOT DISTINCT FROM NULL"), 1);
     asked(&mut w, "SELECT id FROM k5.z ORDER BY id", &["2"]);
 }
+
+#[test]
+fn a_typed_literal_of_any_types_name_takes_an_alias_as_18_6_reads_it() {
+    // Each answered or refused as PostgreSQL 18.6 did on 28818 (2026-12-04), R259: a type's name
+    // and a string after it where an expression begins are a literal of that type, whatever name
+    // the type has, an alias after it as after any literal.
+    let path = declared(
+        "typed",
+        "CREATE SCHEMA k6; CREATE TYPE k6.mood AS ENUM ('ok', 'no'); \
+         CREATE TABLE k6.b (id integer PRIMARY KEY);",
+        &["INSERT INTO k6.b VALUES (1), (2)"],
+    );
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("SET search_path = k6, public").unwrap();
+    for (q, want) in [
+        ("SELECT int4range '[1,2)' AS x", "[1,2)"),
+        ("SELECT pg_catalog.int4range '[1,2)' AS x", "[1,2)"),
+        ("SELECT k6.mood 'ok' AS x", "ok"),
+        ("SELECT mood 'ok' AS x", "ok"),
+        ("SELECT date '2020-01-01' AS d", "2020-01-01"),
+        ("SELECT int4range '[1,2)' x", "[1,2)"),
+        ("SELECT k6.mood 'ok' x, int4range '[3,4)' AS \"Y\"", "ok|[3,4)"),
+        ("SELECT int4range '[1,2)' AS x, pg_typeof(int4range '[1,2)')", "[1,2)|int4range"),
+        ("SELECT x FROM (SELECT int4range '[1,5)' AS x) q", "[1,5)"),
+        ("SELECT 1 FROM k6.b WHERE int4range '[1,2)' @> 1 AND id = 1", "1"),
+        ("SELECT int8range '[1,2)' AS r, numrange '[1,2)' AS n", "[1,2)|[1,2)"),
+        ("SELECT mood 'ok'", "ok"),
+        ("SELECT varchar(3) 'abcd' AS v, numeric(5,1) '1.25' AS n", "abc|1.3"),
+        ("SELECT k6.mood 'ok' AS x ORDER BY x", "ok"),
+    ] {
+        asked(&mut w, q, &[want]);
+    }
+}

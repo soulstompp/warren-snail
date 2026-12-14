@@ -17,12 +17,20 @@ pub(crate) const CONSTRAINT: u32 = 2606;
 pub(crate) const TRIGGER: u32 = 2620;
 pub(crate) const OPERATOR: u32 = 2617;
 pub(crate) const REWRITE: u32 = 2618;
+pub(crate) const POLICY: u32 = 3256;
+pub(crate) const STATISTIC_EXT: u32 = 3381;
+pub(crate) const FOREIGN_DATA_WRAPPER: u32 = 2328;
+pub(crate) const FOREIGN_SERVER: u32 = 1417;
+pub(crate) const USER_MAPPING: u32 = 1418;
+pub(crate) const PUBLICATION: u32 = 6104;
+pub(crate) const PUBLICATION_REL: u32 = 6106;
+pub(crate) const PUBLICATION_NAMESPACE: u32 = 6237;
 pub(crate) const CAST: u32 = 2605;
 pub(crate) const NAMESPACE: u32 = 2615;
 pub(crate) const COLLATION: u32 = 3456;
 pub(crate) const OPCLASS: u32 = 2616;
-const TS_CONFIG: u32 = 3602;
-const TS_DICT: u32 = 3600;
+pub(crate) const TS_CONFIG: u32 = 3602;
+pub(crate) const TS_DICT: u32 = 3600;
 
 /// The default collation's OID, which PostgreSQL never records a dependency on.
 pub(crate) const DEFAULT_COLLATION: u32 = 100;
@@ -142,6 +150,17 @@ impl<'c, 'a> Refs<'c, 'a> {
         }
         for t in &q.targets {
             self.node(&t.expr);
+        }
+        // A write's columns, each by its number, and the values written to them.
+        if let Some(w) = &q.write {
+            if let Some(Some(rel)) = self.rtables.last().and_then(|l| l.get(w.result.wrapping_sub(1))).cloned() {
+                for &c in &w.columns {
+                    self.add(CLASS, rel, i32::from(c));
+                }
+            }
+            for n in w.values.iter().chain(w.rows.iter().flatten()).flatten() {
+                self.node(n);
+            }
         }
         for j in &q.from {
             self.join_tree(j, q);
@@ -298,6 +317,7 @@ impl<'c, 'a> Refs<'c, 'a> {
             | N::Domain { arg, .. }
             | N::NullTest { arg, .. }
             | N::BoolTest { arg, .. }
+            | N::JsonIs { arg, .. }
             | N::Collate { arg, .. }
             | N::Field { arg, .. }
             | N::Named { arg, .. } => self.node(arg),
@@ -429,6 +449,20 @@ pub(crate) fn output_collation(cat: &Cat, q: &Query, n: &Node) -> Result<u32> {
     })
 }
 
+/// What a body's statements name, as `recordDependencyOnExpr` gathers it for its function.
+pub(crate) fn of_queries(cat: &Cat, qs: &[Query]) -> Vec<Addr> {
+    let mut r = Refs {
+        cat,
+        addrs: Vec::new(),
+        rtables: Vec::new(),
+        read: Vec::new(),
+    };
+    for q in qs {
+        r.query(q);
+    }
+    eliminated(r.addrs)
+}
+
 /// What a view's question names, as `recordDependencyOnExpr` gathers it for its rule.
 pub(crate) fn of_query(cat: &Cat, q: &Query) -> Vec<Addr> {
     let mut r = Refs {
@@ -486,4 +520,57 @@ mod tests {
         assert!(Addr::of(TYPE, 23).pinned() && !Addr::of(NAMESPACE, 2200).pinned());
         assert!(!Addr::of(COLLATION, 12345).pinned());
     }
+}
+
+impl Refs<'_, '_> {
+    /// A level's range table pushed as the one around what is walked next, each plain relation it
+    /// reads whole.
+    fn level(&mut self, q: &Query) {
+        let level: Vec<Option<u32>> = q
+            .rtable
+            .iter()
+            .map(|r| match &r.kind {
+                RteKind::Relation { name, namespace, .. } => Some(relation_oid(self.cat, name, *namespace)),
+                _ => None,
+            })
+            .collect();
+        for rel in level.iter().flatten() {
+            self.add(CLASS, *rel, 0);
+        }
+        self.rtables.push(level);
+    }
+}
+
+/// What a rule's actions name, as `recordDependencyOnExpr` gathers it for the rule: each action
+/// with its `old` and `new` in its range table.
+pub(crate) fn of_rule(cat: &Cat, level: &Query, actions: &[Query]) -> Vec<Addr> {
+    let mut r = Refs {
+        cat,
+        addrs: Vec::new(),
+        rtables: Vec::new(),
+        read: Vec::new(),
+    };
+    for q in actions {
+        r.level(level);
+        r.query(q);
+        r.rtables.pop();
+    }
+    if actions.is_empty() {
+        r.level(level);
+    }
+    eliminated(r.addrs)
+}
+
+/// What an expression over a level's range table names, that table's relations whole left out.
+pub(crate) fn of_level_expr(cat: &Cat, level: &Query, n: &Node) -> Vec<Addr> {
+    let mut r = Refs {
+        cat,
+        addrs: Vec::new(),
+        rtables: Vec::new(),
+        read: Vec::new(),
+    };
+    r.level(level);
+    r.addrs.clear();
+    r.node(n);
+    eliminated(r.addrs)
 }

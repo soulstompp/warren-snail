@@ -44,6 +44,17 @@ impl Pulled {
         })
     }
 
+    /// A step of these columns whose rows are all made, held in `rows`.
+    pub(super) fn made(names: Vec<String>, types: Vec<Option<ColumnType>>, rows: Run) -> Rc<Pulled> {
+        Rc::new(Pulled {
+            names,
+            types,
+            rows,
+            ended: Cell::new(true),
+            making: RefCell::new(Box::new(Given(Vec::new().into_iter()))),
+        })
+    }
+
     /// One row more made and kept: false once its last is made.
     fn more(&self, snail: &Snail) -> Result<bool> {
         if self.ended.get() {

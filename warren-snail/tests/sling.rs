@@ -1316,7 +1316,7 @@ fn a_subquery_in_an_on_is_refused_in_postgresql_s_words() {
              (SELECT max(u.lower) FROM k6.tiers u WHERE o.acct = s.acct)",
             (
                 Some("42P01"),
-                "invalid reference to FROM-clause entry for table \"o\": There is an entry for \
+                "invalid reference to FROM-clause entry for table \"o\"\nDETAIL:  There is an entry for \
                  table \"o\", but it cannot be referenced from this part of the query.",
             ),
         ),
@@ -1812,7 +1812,7 @@ fn an_outer_column_in_a_join_s_on_inside_a_subquery_is_answered_as_postgresql_an
 /// name it was asked by, `entry` the one found, with its HINT where LATERAL would have let it.
 fn not_lateral(relation: &str, entry: &str, hint: bool) -> (Option<&'static str>, String) {
     let words = format!(
-        "invalid reference to FROM-clause entry for table \"{relation}\": There is an entry for \
+        "invalid reference to FROM-clause entry for table \"{relation}\"\nDETAIL:  There is an entry for \
          table \"{entry}\", but it cannot be referenced from this part of the query."
     );
     match hint {
@@ -1830,7 +1830,7 @@ fn not_lateral(relation: &str, entry: &str, hint: bool) -> (Option<&'static str>
 fn a_subquery_in_from_reading_a_relation_laid_before_it_is_refused_in_postgresql_s_words() {
     let path = declared("from-before", K8, &K8_ROWS);
     let mut w = Snail::open_writing(&path).unwrap();
-    let column = "column \"to_account\" does not exist: There is a column named \"to_account\" \
+    let column = "column \"to_account\" does not exist\nDETAIL:  There is a column named \"to_account\" \
          in table \"t\", but it cannot be referenced from this part of the query.";
     for (sql, want) in [
         (
@@ -1914,7 +1914,7 @@ fn a_subquery_in_from_reading_a_relation_laid_before_it_is_refused_in_postgresql
              JOIN k8.accounts r ON r.account = to_account) x",
             said(
                 "42703",
-                "column \"to_account\" does not exist: There are columns named \"to_account\", \
+                "column \"to_account\" does not exist\nDETAIL:  There are columns named \"to_account\", \
                  but they are in tables that cannot be referenced from this part of the query.\n\
                  HINT:  Try using a table-qualified name.",
             ),
@@ -1924,7 +1924,7 @@ fn a_subquery_in_from_reading_a_relation_laid_before_it_is_refused_in_postgresql
              JOIN k8.accounts r ON r.account = c) x",
             said(
                 "42703",
-                "column \"c\" does not exist: There is a column named \"c\" in table \"t\", but it \
+                "column \"c\" does not exist\nDETAIL:  There is a column named \"c\" in table \"t\", but it \
                  cannot be referenced from this part of the query.\nHINT:  To reference that \
                  column, you must mark this subquery with LATERAL.",
             ),
@@ -1935,7 +1935,7 @@ fn a_subquery_in_from_reading_a_relation_laid_before_it_is_refused_in_postgresql
              ON r.account = t.bank) x)",
             said(
                 "42703",
-                "column t.bank does not exist: There is a column named \"bank\" in table \"t\", \
+                "column t.bank does not exist\nDETAIL:  There is a column named \"bank\" in table \"t\", \
                  but it cannot be referenced from this part of the query.\nHINT:  To reference \
                  that column, you must mark this subquery with LATERAL.",
             ),
@@ -1953,7 +1953,7 @@ fn a_lateral_reference_to_a_right_or_full_join_s_left_side_is_refused_in_postgre
         said(
             "42P10",
             &format!(
-                "invalid reference to FROM-clause entry for table \"{name}\": The combining JOIN \
+                "invalid reference to FROM-clause entry for table \"{name}\"\nDETAIL:  The combining JOIN \
                  type must be INNER or LEFT for a LATERAL reference."
             ),
         )
@@ -2515,7 +2515,7 @@ fn duplicate(index: &str, key: &str) -> (Option<&'static str>, String) {
     said(
         "23505",
         &format!(
-            "duplicate key value violates unique constraint \"{index}\": Key ({columns})=({key}) \
+            "duplicate key value violates unique constraint \"{index}\"\nDETAIL:  Key ({columns})=({key}) \
              already exists."
         ),
     )
@@ -2805,7 +2805,7 @@ fn a_type_an_object_is_being_made_on_holds_off_its_drop() {
         assert_eq!(
             words,
             format!(
-                "cannot drop type e{i} because other objects depend on it: {dependent}{CASCADE}"
+                "cannot drop type e{i} because other objects depend on it\nDETAIL:  {dependent}{CASCADE}"
             )
         );
     }
@@ -2823,7 +2823,7 @@ fn a_type_an_object_is_being_made_on_holds_off_its_drop() {
         Err(said(
             "2BP01",
             &format!(
-                "cannot drop type h because other objects depend on it: column m of table h1 \
+                "cannot drop type h because other objects depend on it\nDETAIL:  column m of table h1 \
                  depends on type h\ncolumn m of table h2 depends on type h{CASCADE}"
             )
         ))
@@ -2877,6 +2877,47 @@ fn a_type_an_object_is_being_made_on_holds_off_its_drop() {
 }
 
 #[test]
+fn a_restricted_drop_waits_for_what_its_walk_reaches_and_names_every_dependent() {
+    let (mut a, _b, path) = named("restricted-walk");
+    // A domain being made over a domain over the type: the DROP waits for it as its walk reaches
+    // the first domain, and then names both.
+    a.execute("CREATE TYPE c0 AS ENUM ('a')").unwrap();
+    a.execute("CREATE DOMAIN dc AS c0").unwrap();
+    a.execute("BEGIN").unwrap();
+    a.execute("CREATE DOMAIN dc2 AS dc").unwrap();
+    let rx = later(&path, &["DROP TYPE c0"]);
+    assert!(waits(&rx), "a DROP TYPE reaching a domain a domain is being made over");
+    a.execute("COMMIT").unwrap();
+    assert_eq!(
+        next(&rx),
+        Err(said(
+            "2BP01",
+            &format!(
+                "cannot drop type c0 because other objects depend on it\nDETAIL:  type dc depends on type \
+                 c0\ntype dc2 depends on type dc{CASCADE}"
+            )
+        ))
+    );
+    // A view being made on a function holds off its DROP FUNCTION, which then names it.
+    a.execute("CREATE FUNCTION f(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'").unwrap();
+    a.execute("BEGIN").unwrap();
+    a.execute("CREATE VIEW v AS SELECT f(1)").unwrap();
+    let rx = later(&path, &["DROP FUNCTION f(integer)"]);
+    assert!(waits(&rx), "a DROP FUNCTION of a function a view is being made on");
+    a.execute("COMMIT").unwrap();
+    assert_eq!(
+        next(&rx),
+        Err(said(
+            "2BP01",
+            &format!(
+                "cannot drop function f(integer) because other objects depend on it\nDETAIL:  view v \
+                 depends on function f(integer){CASCADE}"
+            )
+        ))
+    );
+}
+
+#[test]
 fn a_function_an_object_is_being_made_on_holds_off_its_drop() {
     let (mut a, _b, path) = named("made-on-a-function");
     for f in ["f1(integer)", "f2(integer)", "f3()", "f4()"] {
@@ -2899,7 +2940,7 @@ fn a_function_an_object_is_being_made_on_holds_off_its_drop() {
         Err(said(
             "2BP01",
             &format!(
-                "cannot drop function f1(integer) because other objects depend on it: view vf \
+                "cannot drop function f1(integer) because other objects depend on it\nDETAIL:  view vf \
                  depends on function f1(integer){CASCADE}"
             )
         ))
@@ -2990,12 +3031,22 @@ fn ddl_reading_a_relation_another_is_changing_waits_then_answers() {
         held_off(&mut a, &locked, "ALTER SEQUENCE s21 OWNED BY t.y", "ROLLBACK"),
         Ok(0)
     );
-    for (made, theirs, gone) in [
-        ("d22", "CREATE SEQUENCE s22 OWNED BY d22.k", "d22"),
+    // The body's refusal placed in the statement as 18.6 placed it, the statement sent as psql
+    // sends it (2026-12-14, `tmp/p35l/sl.sql`, answer `sl.pg`).
+    for (made, theirs, words) in [
+        (
+            "d22",
+            "CREATE SEQUENCE s22 OWNED BY d22.k",
+            "relation \"d22\" does not exist".to_string(),
+        ),
         (
             "d23",
-            "CREATE FUNCTION f23() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM d23)",
-            "d23",
+            "CREATE FUNCTION f23() RETURNS bigint LANGUAGE sql RETURN (SELECT count(*) FROM d23);",
+            format!(
+                "relation \"d23\" does not exist\nLINE 1: ...TURNS bigint LANGUAGE sql RETURN \
+                 (SELECT count(*) FROM d23);\n{}^",
+                " ".repeat(66)
+            ),
         ),
     ] {
         a.execute(&format!("CREATE TABLE {made} (k integer NOT NULL, PRIMARY KEY (k))"))
@@ -3003,7 +3054,7 @@ fn ddl_reading_a_relation_another_is_changing_waits_then_answers() {
         let drop = format!("DROP TABLE {made}");
         assert_eq!(
             held_off(&mut a, &[drop.as_str()], theirs, "COMMIT"),
-            Err(said("42P01", &format!("relation \"{gone}\" does not exist"))),
+            Err(said("42P01", &words)),
             "{theirs}"
         );
     }
@@ -3353,7 +3404,7 @@ fn laid_before(relation: &str) -> Result<Vec<String>, (Option<&'static str>, Str
     Err(said(
         "42P01",
         &format!(
-            "invalid reference to FROM-clause entry for table \"{relation}\": There is an entry for \
+            "invalid reference to FROM-clause entry for table \"{relation}\"\nDETAIL:  There is an entry for \
              table \"{relation}\", but it cannot be referenced from this part of the query."
         ),
     ))
@@ -3414,7 +3465,7 @@ fn an_on_names_only_its_join_s_sides_and_the_query_around() {
         Err(said(
             "42703",
             &format!(
-                "column \"{n}\" does not exist: There is a column named \"{n}\" in table \"{t}\", \
+                "column \"{n}\" does not exist\nDETAIL:  There is a column named \"{n}\" in table \"{t}\", \
                  but it cannot be referenced from this part of the query."
             ),
         ))
@@ -3630,7 +3681,7 @@ fn a_whole_row_of_a_join_s_own_side_in_its_on_is_its_row() {
     ]);
     // A star of a relation laid before the join, under a cast in its ON: its entry, which 18.6
     // finds and refuses there.
-    let unseen = "invalid reference to FROM-clause entry for table \"o\": There is an entry for \
+    let unseen = "invalid reference to FROM-clause entry for table \"o\"\nDETAIL:  There is an entry for \
                   table \"o\", but it cannot be referenced from this part of the query.";
     let starred: Vec<String> = [
         "length(o.*::text) > 0",
@@ -4083,6 +4134,213 @@ fn an_or_of_bare_keys_meets_a_writes_own_rows_once_by_its_keys() {
     w.execute("COMMIT").unwrap();
 }
 
+/// warren-sling's ask 23: an OR of any length walked as deep as the log of its arms, in any build. On
+/// a thread of 2 MiB, as a server's session runs, the OR of 47 key pairs sling reads back answers
+/// its 47 rows, and the OR of 52 to 64 text keys its rows; a view whose WHERE is a run of 70 arms
+/// holding a parenthesized pair is made and printed as 18.6 prints it, the run flat and the pair
+/// kept whole.
+#[test]
+fn an_or_of_any_length_is_read_and_printed_as_postgresql_reads_and_prints_it() {
+    let ddl = "CREATE SCHEMA s;
+        CREATE TABLE s.t (a integer NOT NULL, b integer NOT NULL, v integer, PRIMARY KEY (a, b));
+        CREATE TABLE s.accounts (account varchar(10) NOT NULL, balance integer, PRIMARY KEY (account));";
+    let path = tmp("sling-or-any-length.snail");
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let pairs: Vec<String> = (0..47).map(|k| format!("(a = {} AND b = {})", k / 10, k % 10 * 7)).collect();
+    let or = format!("SELECT count(*) FROM s.t WHERE {}", pairs.join(" OR "));
+    let texts: Vec<(String, String)> = [52, 58, 64]
+        .iter()
+        .map(|&n| {
+            let keys: Vec<String> = (0..n).map(|k| format!("(account = 'A-{}')", 101 + k)).collect();
+            let sql = format!(
+                "SELECT count(*) FROM s.accounts WHERE {}",
+                keys.join(" OR ")
+            );
+            (sql, n.to_string())
+        })
+        .collect();
+    let arms: Vec<String> = (0..70)
+        .filter(|&i| i != 31)
+        .map(|i| match i {
+            30 => "(a = 30 OR a = 31)".to_string(),
+            i => format!("a = {i}"),
+        })
+        .collect();
+    let view = format!("CREATE VIEW s.w AS SELECT a FROM s.t WHERE {}", arms.join(" OR "));
+    let printed: Vec<String> = (0..70)
+        .filter(|&i| i != 31)
+        .map(|i| match i {
+            30 => "((a = 30) OR (a = 31))".to_string(),
+            i => format!("(a = {i})"),
+        })
+        .collect();
+    let printed = format!(" SELECT a\n   FROM s.t\n  WHERE ({});", printed.join(" OR "));
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let mut w = Snail::open_writing(&path).unwrap();
+            w.execute("INSERT INTO s.t SELECT i / 100, i % 100, i FROM generate_series(0, 1999) i")
+                .unwrap();
+            w.execute("INSERT INTO s.accounts SELECT 'A-' || (101 + i), i FROM generate_series(0, 99) i")
+                .unwrap();
+            answered(&mut w, &[(or.as_str(), &["47"][..])]);
+            for (sql, n) in &texts {
+                answered(&mut w, &[(sql.as_str(), &[n.as_str()][..])]);
+            }
+            w.execute(&view).unwrap();
+            answered(
+                &mut w,
+                &[("SELECT pg_get_viewdef('s.w'::regclass)", &[printed.as_str()][..])],
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// On a thread of 2 MiB: a run of UNION ALL of three arms or more, held balanced, typed arm by arm
+/// in the order written and printed as the chain written, as 18.6 types and prints it; a run in
+/// parentheses of its own on the right typed as one arm and printed in its parentheses, one on the
+/// left folded into the chain, a UNION inside a run nested; a view of 70 arms printed flat.
+#[test]
+fn a_union_all_of_any_length_is_typed_and_printed_as_postgresql_types_and_prints_it() {
+    let path = tmp("sling-union-all-any-length.snail");
+    write(&path, &Catalog::parse("CREATE TABLE t (a integer, b integer);").unwrap(), &[]).unwrap();
+    let seventy: Vec<String> = (0..70).map(|i| format!("SELECT a + {i} FROM t")).collect();
+    let seventy = format!("CREATE VIEW v70 AS {}", seventy.join(" UNION ALL "));
+    let mut printed70 = String::from(" SELECT (t.a + 0) AS \"?column?\"\n   FROM t");
+    for i in 1..70 {
+        printed70.push_str(&format!("\nUNION ALL\n SELECT (t.a + {i})\n   FROM t"));
+    }
+    printed70.push(';');
+    let typed = |q: &str| format!("SELECT x, pg_typeof(x) FROM ({q}) s");
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let mut w = Snail::open_writing(&path).unwrap();
+            w.execute("INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+            for v in [
+                "CREATE VIEW v3 AS SELECT a FROM t UNION ALL SELECT b FROM t UNION ALL SELECT a + b FROM t",
+                "CREATE VIEW v5 AS SELECT a FROM t UNION ALL SELECT b FROM t UNION ALL SELECT a + b FROM t \
+                 UNION ALL SELECT a * b FROM t UNION ALL SELECT 0",
+                "CREATE VIEW vr AS SELECT a FROM t UNION ALL (SELECT b FROM t UNION ALL SELECT a + b FROM t) \
+                 UNION ALL SELECT 0",
+                "CREATE VIEW vl AS (SELECT a FROM t UNION ALL SELECT b FROM t) UNION ALL SELECT a + b FROM t \
+                 UNION ALL SELECT 0",
+                "CREATE VIEW vm AS SELECT a FROM t UNION ALL SELECT b FROM t UNION SELECT a + b FROM t \
+                 UNION ALL SELECT 0",
+                "CREATE VIEW vn AS SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT NULL UNION ALL SELECT NULL \
+                 UNION ALL SELECT 3",
+                seventy.as_str(),
+            ] {
+                w.execute(v).unwrap_or_else(|e| panic!("{v}: {e}"));
+            }
+            let arm = |e: &str, name: &str| match name {
+                "a" => format!(" SELECT {e}\n   FROM t"),
+                _ => format!(" SELECT {e} AS a\n   FROM t"),
+            };
+            let v3 = format!(
+                "{}\nUNION ALL\n{}\nUNION ALL\n{};",
+                arm("t.a", "a"),
+                arm("t.b", "b"),
+                arm("(t.a + t.b)", "")
+            );
+            let v5 = format!(
+                "{}\nUNION ALL\n{}\nUNION ALL\n{}\nUNION ALL\n{}\nUNION ALL\n SELECT 0 AS a;",
+                arm("t.a", "a"),
+                arm("t.b", "b"),
+                arm("(t.a + t.b)", ""),
+                arm("(t.a * t.b)", "")
+            );
+            let vr = " SELECT t.a\n   FROM t\nUNION ALL (\n         SELECT t.b AS a\n           FROM t\n        \
+                      UNION ALL\n         SELECT (t.a + t.b) AS a\n           FROM t\n)\nUNION ALL\n SELECT 0 AS a;";
+            let vl = format!(
+                "{}\nUNION ALL\n{}\nUNION ALL\n{}\nUNION ALL\n SELECT 0 AS a;",
+                arm("t.a", "a"),
+                arm("t.b", "b"),
+                arm("(t.a + t.b)", "")
+            );
+            let vm = "(\n        (\n                 SELECT t.a\n                   FROM t\n                \
+                      UNION ALL\n                 SELECT t.b AS a\n                   FROM t\n        ) UNION\n         \
+                      SELECT (t.a + t.b) AS a\n           FROM t\n) UNION ALL\n SELECT 0 AS a;";
+            answered(
+                &mut w,
+                &[
+                    ("SELECT pg_get_viewdef('v3'::regclass)", &[v3.as_str()][..]),
+                    ("SELECT pg_get_viewdef('v5'::regclass)", &[v5.as_str()]),
+                    ("SELECT pg_get_viewdef('vr'::regclass)", &[vr]),
+                    ("SELECT pg_get_viewdef('vl'::regclass)", &[vl.as_str()]),
+                    ("SELECT pg_get_viewdef('vm'::regclass)", &[vm]),
+                    ("SELECT pg_get_viewdef('v70'::regclass)", &[printed70.as_str()]),
+                    (
+                        "SELECT pg_get_viewdef('vn'::regclass)",
+                        &[" SELECT 1 AS x\nUNION ALL\n SELECT 2 AS x\nUNION ALL\n SELECT NULL::integer AS x\n\
+                           UNION ALL\n SELECT NULL::integer AS x\nUNION ALL\n SELECT 3 AS x;"],
+                    ),
+                    (
+                        "SELECT x, pg_typeof(x) FROM vn",
+                        &["1|integer", "2|integer", "NULL|integer", "NULL|integer", "3|integer"],
+                    ),
+                    // The recursive term stays the run's last arm.
+                    (
+                        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL \
+                         SELECT n + 3 FROM r WHERE n < 9) SELECT n FROM r ORDER BY n",
+                        &["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"],
+                    ),
+                    ("SELECT * FROM v5", &["1", "2", "10", "20", "11", "22", "10", "40", "0"]),
+                    ("SELECT * FROM vm ORDER BY 1", &["0", "1", "2", "10", "11", "20", "22"]),
+                    (
+                        &typed("SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 2.5 UNION ALL SELECT 3"),
+                        &["1|numeric", "2|numeric", "2.5|numeric", "3|numeric"],
+                    ),
+                    (
+                        &typed("SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT NULL UNION ALL SELECT NULL"),
+                        &["1|integer", "2|integer", "NULL|integer", "NULL|integer"],
+                    ),
+                    (
+                        &typed("SELECT 1 AS x UNION ALL (SELECT 2 UNION ALL SELECT 2.5)"),
+                        &["1|numeric", "2|numeric", "2.5|numeric"],
+                    ),
+                ],
+            );
+            let mismatch = |l: &str, r: &str| {
+                (Some("42804"), format!("UNION types {l} and {r} cannot be matched"))
+            };
+            for (q, want) in [
+                (
+                    typed("SELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT 1 UNION ALL SELECT 2"),
+                    mismatch("text", "integer"),
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 'a' UNION ALL SELECT 'b'".to_string(),
+                    (Some("22P02"), "invalid input syntax for type integer: \"a\"".into()),
+                ),
+                (
+                    "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 'a'::text UNION ALL SELECT 'b'".to_string(),
+                    mismatch("integer", "text"),
+                ),
+                (
+                    typed("SELECT 'a' AS x UNION ALL SELECT 'b' UNION ALL SELECT 1 UNION ALL SELECT 2"),
+                    mismatch("text", "integer"),
+                ),
+                // A run in parentheses of its own is typed before the arm on its left meets it.
+                (
+                    typed("SELECT 1 AS x UNION ALL (SELECT NULL UNION ALL SELECT NULL)"),
+                    mismatch("integer", "text"),
+                ),
+                (
+                    typed("SELECT 1 AS x UNION ALL (SELECT '2' UNION ALL SELECT '3')"),
+                    mismatch("integer", "text"),
+                ),
+            ] {
+                assert_eq!(refused(&mut w, &q), want, "{q}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// On a thread of 2 MiB, as warren-sling's server runs a session: a UNION ALL of 6,000 arms and an
 /// OR of 3,000 key pairs answered as 18.6 answers them, a long UNION ALL's arms typed left to right
 /// as 18.6 types them, and a sum too deep for the stack refused in 18.6's words, the session going on.
@@ -4133,6 +4391,27 @@ fn long_chains_are_answered_on_a_small_stack_and_one_too_deep_is_refused_by_name
                 )
             );
             answered(&mut w, &[("SELECT 1", &["1"])]);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// On a thread of 2 MiB, a UNION ALL of 10,000 arms read once, as warren-sling sends it: answered,
+/// its arms laid and read in turn (`ledgers/costs.md`, Y16 item 1). 18.6 answers it under a
+/// max_stack_depth of 7MB, and refuses it past its default of 2MB.
+#[test]
+fn a_union_all_of_ten_thousand_arms_is_answered_on_a_small_stack() {
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a));";
+    let path = tmp("sling-ten-thousand.snail");
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let arms: Vec<String> = (0..10_000).map(|i| format!("SELECT {i} AS x")).collect();
+    let union = format!("SELECT sum(x), count(*) FROM ({}) u", arms.join(" UNION ALL "));
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let mut w = Snail::open_writing(&path).unwrap();
+            answered(&mut w, &[(union.as_str(), &["49995000|10000"])]);
         })
         .unwrap()
         .join()

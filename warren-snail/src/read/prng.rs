@@ -167,6 +167,13 @@ impl Drop for Lending {
     }
 }
 
+/// The state lent to the statement under way put where it stood once a call it reaches again ran.
+pub(super) fn lent_stands_at(at: Option<State>) {
+    LENT.with(|l| l.borrow().clone())
+        .unwrap_or_else(|| OWN.with(Drawing::clone))
+        .put_back(at);
+}
+
 /// A draw on the state lent, seeded first where nothing has seeded it.
 fn drawn<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let d = LENT

@@ -535,6 +535,7 @@ pub(super) fn prepare(
     ) {
         return Err(Error::new(format!("syntax error at or near \"{first}\"")));
     }
+    super::registered::checked_kept(catalog, body)?;
     use crate::deparse::params;
     // typenameTypeId: each type named, read before the statement, its typmod dropped.
     let named: Vec<u32> = given
@@ -623,7 +624,7 @@ pub(super) fn bound(kept: &Kept, catalog: &Catalog, name: &str, args: &[String])
         })?;
         if args.len() != p.types.len() {
             return Err(Error::new(format!(
-                "wrong number of parameters for prepared statement \"{name}\": Expected {} \
+                "wrong number of parameters for prepared statement \"{name}\"\nDETAIL:  Expected {} \
                  parameters but got {}.",
                 p.types.len(),
                 args.len()
@@ -713,6 +714,22 @@ impl Snail {
     pub(super) fn execute_prepared(&mut self, name: &str, args: &[String]) -> Result<super::Done> {
         let text = bound(&self.session.prepared, &self.catalog, name, args)?;
         result_unchanged(&self.session.prepared, &self.catalog, name)?;
+        // A write its rules act on, rewritten by them as the statement written out is.
+        let replica = self.replica_role();
+        let ruled = {
+            let _zoned = self.in_zone();
+            super::ruled::read(&self.catalog, &text, replica)
+        };
+        let ruled = match ruled {
+            Err(e) if self.begun.is_some() && !self.aborted && self.ruling.is_empty() => {
+                self.failed()?;
+                return Err(e);
+            }
+            r => r?,
+        };
+        if let Some(r) = ruled {
+            return self.ruled(r, &[]);
+        }
         // Its type names were read, and warned of, where it was prepared.
         self.executed_with(&text, &[])
     }

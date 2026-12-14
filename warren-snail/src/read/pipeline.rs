@@ -318,6 +318,9 @@ fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>> {
             }
             x.key.cmp(&y.key)
         }
+        (Value::Composed(a, x), Value::Composed(b, y)) if is_record(*a) && is_record(*b) => {
+            return records_compared(*a, x, *b, y).map(Some)
+        }
         (Value::Composed(a, _), Value::Composed(b, _)) => {
             return Err(Error::new(format!(
                 "operator does not exist: {} = {}{NO_OPERATOR}",
@@ -446,6 +449,62 @@ pub(super) fn held_key(v: &Value) -> Key {
         Value::Composed(_, c) if !c.item.is_null() => Key::Text(format!("{c:?}").into()),
         _ => key(v),
     }
+}
+
+/// Two rows of two composite types compared as record_eq and record_cmp compare them: field by
+/// field until two differ, a NULL after any value; refused at the first two fields of two types, or
+/// where the narrower's fields are all equal and the widths differ.
+fn records_compared(
+    a: ColumnType,
+    x: &crate::composed::Compound,
+    b: ColumnType,
+    y: &crate::composed::Compound,
+) -> Result<Ordering> {
+    use crate::composed::{Composed, Field, Item};
+    let fields = |t: ColumnType| match t {
+        ColumnType::Composed(r) => match r.def() {
+            Composed::Record { fields, .. } => fields.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let (fa, fb) = (fields(a), fields(b));
+    let (Item::Record(va), Item::Record(vb)) = (&x.item, &y.item) else {
+        return Ok(x.key.cmp(&y.key));
+    };
+    // A field's type as the row's descriptor holds it: its domain, `unknown` for a literal's.
+    let named = |f: &Field| match &f.domain {
+        Some(d) => d.clone(),
+        None => super::typed::type_name(f.ty),
+    };
+    for (i, ((f, v), (g, w))) in fa.iter().zip(va).zip(fb.iter().zip(vb)).enumerate() {
+        let typed = |f: &Field| (super::typed::unmodified(f.ty), f.domain.clone());
+        if typed(f) != typed(g) {
+            return Err(Error::coded(
+                "42804",
+                format!(
+                    "cannot compare dissimilar column types {} and {} at record column {}",
+                    named(f),
+                    named(g),
+                    i + 1
+                ),
+            ));
+        }
+        if let Some(part) = f.ty.unequal_part() {
+            return Err(unequal(part));
+        }
+        let o = crate::composed::field_key(f, v).cmp(&crate::composed::field_key(g, w));
+        if o != Ordering::Equal {
+            return Ok(o);
+        }
+    }
+    if fa.len() != fb.len() {
+        return Err(Error::coded(
+            "42804",
+            "cannot compare record types with different numbers of columns",
+        ));
+    }
+    Ok(Ordering::Equal)
 }
 
 /// Why a value of a type PostgreSQL finds no equality for is compared by none.
@@ -805,9 +864,46 @@ pub(super) fn is_subquery(e: &Expr) -> bool {
         Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
             matches!(right.as_ref(), Expr::Subquery(_))
         }
+        Expr::BinaryOp { .. } | Expr::Like { .. } | Expr::ILike { .. } => row_against_subquery(e),
         Expr::Function(f) => is_array_of(f),
         _ => false,
     }
+}
+
+/// Whether an expression is a row compared with a subquery's one row, `(a, b) < (SELECT …)`, by
+/// any operator.
+pub(super) fn row_against_subquery(e: &Expr) -> bool {
+    row_and_subquery(e).is_some()
+}
+
+/// A row compared with a subquery's one row: the row, the operator, LIKE's among them, and the
+/// subquery.
+pub(super) fn row_and_subquery(e: &Expr) -> Option<(&Expr, BinaryOperator, &Expr)> {
+    let (left, op, right) = match e {
+        Expr::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor, .. } => {
+            return None
+        }
+        Expr::BinaryOp { left, op, right } => (left, op.clone(), right),
+        Expr::Like { negated, any: false, expr, pattern, escape_char: None } => (
+            expr,
+            match negated {
+                false => BinaryOperator::PGLikeMatch,
+                true => BinaryOperator::PGNotLikeMatch,
+            },
+            pattern,
+        ),
+        Expr::ILike { negated, any: false, expr, pattern, escape_char: None } => (
+            expr,
+            match negated {
+                false => BinaryOperator::PGILikeMatch,
+                true => BinaryOperator::PGNotILikeMatch,
+            },
+            pattern,
+        ),
+        _ => return None,
+    };
+    (cast_row_parts(left).is_some() && matches!(right.as_ref(), Expr::Subquery(_)))
+        .then_some((left.as_ref(), op, right.as_ref()))
 }
 
 /// Whether a call is ARRAY of a subquery, `ARRAY(SELECT …)`.
@@ -835,7 +931,8 @@ pub(super) fn subqueries_in<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
     if is_subquery(e) {
         if let Expr::InSubquery { expr, .. }
         | Expr::AnyOp { left: expr, .. }
-        | Expr::AllOp { left: expr, .. } = e
+        | Expr::AllOp { left: expr, .. }
+        | Expr::BinaryOp { left: expr, .. } = e
         {
             subqueries_in(expr, out);
         }
@@ -846,9 +943,11 @@ pub(super) fn subqueries_in<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
     if parts.is_empty() {
         parts = super::collate::children(e);
     }
-    // A call's sort keys, an aggregate's ORDER BY and WITHIN GROUP, read on each row it folds.
+    // A call's sort keys, an aggregate's ORDER BY and WITHIN GROUP, and its FILTER, read on each
+    // row it folds.
     if let Expr::Function(f) = e {
         parts.extend(sorted_parts(f));
+        parts.extend(f.filter.as_deref());
     }
     for p in parts {
         subqueries_in(p, out);
@@ -875,9 +974,9 @@ pub struct Casings {
     text_search: crate::tsearch::TextSearch,
     text_search_split: bool,
     /// The collation each relation's columns carry, by the relation's name.
-    relations: HashMap<String, Vec<(String, super::collate::Carried)>>,
+    relations: std::rc::Rc<HashMap<String, Vec<(String, super::collate::Carried)>>>,
     /// Each step expression's collation, and the one it is called under.
-    nodes: HashMap<*const Expr, (super::collate::Derived, super::collate::Derived)>,
+    nodes: std::rc::Rc<HashMap<*const Expr, (super::collate::Derived, super::collate::Derived)>>,
     /// The casing each collation the steps name maps case and orders text by, or why none.
     resolved: HashMap<String, std::result::Result<Casing, String>>,
 }
@@ -941,9 +1040,19 @@ impl Casings {
             }
             c.unheld.extend(one.unheld);
             c.library |= one.library;
-            c.relations.extend(one.relations);
+            std::rc::Rc::make_mut(&mut c.relations)
+                .extend(std::rc::Rc::unwrap_or_clone(one.relations));
         }
         c
+    }
+
+    /// What a step took into casings of its own, `own`, over these, that a step after it reads: the
+    /// collations its columns carry, under its name, and whether it orders text through a library.
+    pub(super) fn took(&mut self, own: &Casings, name: &str) {
+        if let Some(r) = own.relations.get(name) {
+            std::rc::Rc::make_mut(&mut self.relations).insert(name.to_string(), r.clone());
+        }
+        self.library |= own.library;
     }
 
     /// The collation each column of a relation carries, by the relation's name.
@@ -953,7 +1062,7 @@ impl Casings {
 
     /// A relation's columns renamed, each keeping the collation it carries.
     pub(super) fn renamed(&mut self, name: &str, names: &[String]) {
-        if let Some(r) = self.relations.get_mut(name) {
+        if let Some(r) = std::rc::Rc::make_mut(&mut self.relations).get_mut(name) {
             for ((n, _), to) in r.iter_mut().zip(names) {
                 *n = to.clone();
             }
@@ -973,8 +1082,8 @@ impl Casings {
             monetary: table.monetary,
             text_search: table.text_search,
             text_search_split: false,
-            relations: HashMap::new(),
-            nodes: HashMap::new(),
+            relations: Default::default(),
+            nodes: Default::default(),
             resolved: HashMap::new(),
         };
         let carried = table
@@ -990,7 +1099,7 @@ impl Casings {
                 (col.name.clone(), carried)
             })
             .collect();
-        c.relations.insert(table.name.clone(), carried);
+        std::rc::Rc::make_mut(&mut c.relations).insert(table.name.clone(), carried);
         for col in &table.columns {
             let named = match (&col.collation, col.ty) {
                 (Some(n), _) => match crate::catalog::collation_casing(n, declared) {
@@ -1023,10 +1132,10 @@ impl Casings {
             .filter(|k| matches!(k, Casing::Library(_))))
     }
 
-    /// How the collation named maps case, where the snail holds it.
+    /// How the collation named maps case, where the snail holds it; refused as 18.6 refuses a name
+    /// the search path finds no collation of.
     fn named(&self, name: &str) -> Result<Casing> {
-        crate::catalog::collation_held(name, &self.declared)
-            .ok_or_else(|| Error::new(format!("COLLATE {name}: {}", crate::catalog::NOT_HELD)))
+        crate::catalog::collation_casing(name, &self.declared)
     }
 
     /// The casing a collation's name maps case and orders text by, or why this build holds none,
@@ -1037,6 +1146,50 @@ impl Casings {
             Some(Err(e)) => Err(Error::new(e.clone())),
             None => self.resolve(name),
         }
+    }
+
+    /// Whether a column of these, by its relation where that is known and its name, may carry a
+    /// collation that calls two values equal that differ: a nondeterministic one, one this build
+    /// holds none of, or one not settled.
+    pub(super) fn equal_apart(&self, relation: Option<&str>, name: &str) -> bool {
+        let apart = |k: Result<Casing>| match k {
+            Ok(Casing::Library(id)) => !crate::collations::get(id).spec.deterministic,
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        let carried = |c: &super::collate::Carried| match c {
+            super::collate::Carried::Named(c) => apart(self.casing_named(c)),
+            super::collate::Carried::Unsettled => true,
+            super::collate::Carried::None => false,
+        };
+        if let Some(r) = relation.and_then(|r| self.relations.get(r)) {
+            return r.iter().any(|(n, c)| n == name && carried(c));
+        }
+        self.unheld.contains_key(name)
+            || self.columns.get(name).is_some_and(|k| apart(Ok(*k)))
+            || self.relations.values().flatten().any(|(n, c)| n == name && carried(c))
+    }
+
+    /// The name of the collation a column of these carries, by its relation where that is known and
+    /// its name, where it carries one named; and the collations the DDL makes.
+    pub(super) fn carried_name(
+        &self,
+        relation: Option<&str>,
+        name: &str,
+    ) -> (Option<String>, &[crate::catalog::Collation]) {
+        let named = |c: &super::collate::Carried| match c {
+            super::collate::Carried::Named(n) => Some(n.clone()),
+            _ => None,
+        };
+        let found = match relation.and_then(|r| self.relations.get(r)) {
+            Some(r) => r.iter().find(|(n, _)| n == name).and_then(|(_, c)| named(c)),
+            None => self.unheld.get(name).cloned().or_else(|| {
+                let mut all = self.relations.values().flatten().filter(|(n, _)| n == name);
+                let one = all.next().and_then(|(_, c)| named(c));
+                one.filter(|_| all.next().is_none())
+            }),
+        };
+        (found, &self.declared)
     }
 
     /// The library collation a relation's column is compared under where rows are met by their
@@ -1165,7 +1318,8 @@ impl Casings {
         Ok(match c {
             super::collate::Carried::Named(n) => Some(self.casing_named(n)?),
             super::collate::Carried::Unsettled => {
-                return Err(Error::new(
+                return Err(Error::coded(
+                    "42P22",
                     "could not determine which collation to use for string comparison",
                 ))
             }
@@ -1257,7 +1411,7 @@ impl Casings {
         let mut d = super::collate::Deriving {
             columns,
             types: &p.types,
-            nodes: std::mem::take(&mut self.nodes),
+            nodes: std::rc::Rc::unwrap_or_clone(std::mem::take(&mut self.nodes)),
         };
         let mut carried = Vec::with_capacity(p.items.len());
         let mut outs = Vec::with_capacity(p.items.len());
@@ -1287,7 +1441,7 @@ impl Casings {
                 None => d.derive(p.hidden[at - outs.len()])?.keyed()?,
             };
         }
-        self.nodes = d.nodes;
+        self.nodes = std::rc::Rc::new(d.nodes);
         // Each collation the step names, resolved once.
         let named: Vec<String> = self
             .nodes
@@ -1305,7 +1459,7 @@ impl Casings {
             matches!(c, super::collate::Carried::Named(n)
                 if matches!(self.casing_named(n), Ok(Casing::Library(_))))
         });
-        self.relations.insert(
+        std::rc::Rc::make_mut(&mut self.relations).insert(
             name.to_string(),
             p.items
                 .iter()
@@ -1335,6 +1489,13 @@ impl Frame<'_> {
     /// The type the step resolved an expression to, where it resolved one.
     pub(super) fn type_of(&self, e: &Expr) -> Option<ColumnType> {
         self.types.get(&(e as *const Expr)).copied()
+    }
+
+    /// The domain an expression's value is of, where it is of one.
+    pub(super) fn domain_of(&self, e: &Expr) -> Option<String> {
+        let columns = self.columns.iter().map(|(q, n)| (q.as_deref(), n.as_str()));
+        super::typed::domain_among(e, columns, self.columns.len())
+            .or_else(|| super::typed::element_domain(e, &|x| super::typed::array_domain(self.type_of(x))))
     }
 
     /// An integer an operator or a function returns, held to the range of the type the step
@@ -1574,6 +1735,7 @@ const AGGREGATES: [&str; 37] = [
 pub(crate) fn is_aggregate(name: &str) -> bool {
     AGGREGATES.contains(&name) || super::json::AGGREGATES.contains(&name)
         || super::handed::is_aggregate(name)
+        || super::own::is_aggregate(name)
         || super::sqljson::made::is_aggregate(name)
 }
 
@@ -1953,8 +2115,9 @@ fn depth(e: &Expr, stops: &[*const Expr]) -> usize {
 }
 
 /// The set-returning functions a step's select list reads.
-const SET_RETURNING: [&str; 18] = [
+const SET_RETURNING: [&str; 19] = [
     "unnest",
+    "pg_listening_channels",
     "generate_series",
     "pg_prepared_statement",
     "range_minus_multi",
@@ -1983,11 +2146,13 @@ pub(crate) fn is_set_returning(name: &str) -> bool {
         || super::handed::is_set_returning(name)
         || super::populate::SETS.contains(&name)
         || super::own::is_set_returning(name)
+        || name == super::published::NAME
+        || name == super::published::BY_OID
 }
 
 /// PostgreSQL's set-returning functions no step reads: refused where PostgreSQL refuses any set, in
 /// its words for the clause.
-const UNREAD_SETS: [&str; 57] = [
+const UNREAD_SETS: [&str; 54] = [
     "json_to_recordset",
     "jsonb_to_recordset",
     "pg_available_extension_versions",
@@ -2003,7 +2168,6 @@ const UNREAD_SETS: [&str; 57] = [
     "pg_get_catalog_foreign_keys",
     "pg_get_loaded_modules",
     "pg_get_multixact_members",
-    "pg_get_publication_tables",
     "pg_get_replication_slots",
     "pg_get_shmem_allocations",
     "pg_get_shmem_allocations_numa",
@@ -2011,7 +2175,6 @@ const UNREAD_SETS: [&str; 57] = [
     "pg_get_wal_resource_managers",
     "pg_hba_file_rules",
     "pg_ident_file_mappings",
-    "pg_listening_channels",
     "pg_lock_status",
     "pg_logical_slot_get_binary_changes",
     "pg_logical_slot_get_changes",
@@ -2044,7 +2207,6 @@ const UNREAD_SETS: [&str; 57] = [
     "pg_stat_get_wal_senders",
     "pg_tablespace_databases",
     "pg_wal_summary_contents",
-    "ts_stat",
 ];
 
 /// Whether a name is a set-returning function of PostgreSQL's, read or not.
@@ -2066,12 +2228,18 @@ pub(super) fn parts_of(e: &Expr) -> Vec<&Expr> {
                     | FunctionArg::Named {
                         arg: FunctionArgExpr::Expr(x),
                         ..
+                    }
+                    | FunctionArg::ExprNamed {
+                        arg: FunctionArgExpr::Expr(x),
+                        ..
                     } => crate::normalize::keyword_at(f, i, x).is_none().then_some(x),
                     _ => None,
                 })
                 .collect(),
             _ => Vec::new(),
         },
+        // A row compared with a subquery: its row the step's, the subquery's columns its own.
+        _ if row_against_subquery(e) => vec![row_and_subquery(e).unwrap().0],
         Expr::BinaryOp { left, right, .. }
         | Expr::IsDistinctFrom(left, right)
         | Expr::IsNotDistinctFrom(left, right) => {
@@ -2849,7 +3017,7 @@ fn cast_on(
         if dom.not_null && v.is_null() {
             return Err(Error::new(format!(
                 "domain {} does not allow null values",
-                dom.name
+                crate::regs::file_type_shown(&dom.name)
             )));
         }
         for k in &dom.checks {
@@ -2866,7 +3034,8 @@ fn cast_on(
             if matches!(held, Value::Bool(false)) {
                 return Err(Error::new(format!(
                     "value for domain {} violates check constraint \"{}\"",
-                    dom.name, k.name
+                    crate::regs::file_type_shown(&dom.name),
+                    k.name
                 )));
             }
         }
@@ -3077,7 +3246,22 @@ fn cast_on(
                     let texts = composed_value(texts, &t)?;
                     return cast_on(texts, to, base, release, monetary, literal);
                 }
-                Value::Text(t) => composed_value(ty, &t)?,
+                Value::Text(t) => {
+                    let v = composed_value(ty, &t)?;
+                    // An array of a domain: each element held to the domain, as its input does.
+                    if let (Some(element), true, Value::Composed(_, c)) = (
+                        super::typed::element_of(ty),
+                        super::handed::domain_named(innermost(to)).is_some(),
+                        &v,
+                    ) {
+                        if let crate::composed::Item::Array { elements, .. } = &c.item {
+                            for p in elements {
+                                cast(part_value(element, p), innermost(to), release, monetary, false)?;
+                            }
+                        }
+                    }
+                    v
+                }
                 // An array of one type to an array of another, each element cast, its shape kept;
                 // a vector is cast from, and to no other.
                 Value::Composed(from, c)
@@ -4647,6 +4831,7 @@ pub(super) fn row_parts(e: &Expr) -> Option<Result<Vec<&Expr>>> {
         Expr::Function(f) if crate::catalog::object_name(&f.name).eq_ignore_ascii_case("row") => {
             Some(args(f))
         }
+        Expr::Function(f) if function_name(f) == super::typed::WHOLE => Some(args(f)),
         _ => None,
     }
 }
@@ -5239,7 +5424,11 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
             if parts.len() != fields.len() {
                 return Err(Error::coded(
                     "42846",
-                    format!("cannot cast type record to {}", ty.pg_name()),
+                    format!(
+                        "cannot cast type record to {}\nDETAIL:  Input has too {} columns.",
+                        crate::regs::type_shown(ty),
+                        if parts.len() < fields.len() { "few" } else { "many" }
+                    ),
                 ));
             }
             let items = parts
@@ -5898,12 +6087,8 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
                         kind_name(&y)
                     )));
                 }
-                let matched = Expr::BinaryOp {
-                    left: left.clone(),
-                    op: op.clone(),
-                    right: Box::new(inner.clone()),
-                };
-                return eval(&matched, row, frame, computed);
+                // Read on the statement's own nodes, by which each row's reading of them is kept.
+                return operated_on(e, left, op, inner, x, y, frame);
             }
             if row_parts(left).is_some() && row_parts(right).is_some() && !matches!(op, BinaryOperator::Overlaps) {
                 // Two rows compared by `=` or `<>` are their pairs' comparisons, as PostgreSQL's
@@ -6203,6 +6388,12 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
         Expr::Function(f) if function_name(f) == super::image::EXPANDED => {
             return Err(super::image::expansion_refused())
         }
+        // An argument written VARIADIC: its value.
+        Expr::Function(_) if super::image::variadic_of(e).is_some() => {
+            ev(super::image::variadic_of(e).unwrap())?
+        }
+        // A form read in FROM as a function: its value.
+        Expr::Function(f) if super::image::valued_of(f).is_some() => ev(super::image::valued_of(f).unwrap())?,
         Expr::Function(f) if function_name(f) == super::image::ASSIGNED => {
             let parts = parts_of(e);
             let [column, value, subs @ ..] = parts.as_slice() else {
@@ -6359,24 +6550,52 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
                     }
                 }
                 ("timezone", [zone, x]) => super::clock::at_zone(ev(x)?, ev(zone)?)?,
+                // The text read by the type's input, as a literal cast to the type reads it.
+                ("pg_input_is_valid", [x, ty]) => {
+                    let cast = |s: &str, ty: &str| -> Result<Value> {
+                        let e = super::image::parse_expr(&format!(
+                            "CAST('{}' AS {ty})",
+                            s.replace('\'', "''")
+                        ))?;
+                        eval_on(&e, &[], &[], frame.release, frame.casings)
+                    };
+                    super::rest::input_is_valid(&[ev(x)?, ev(ty)?], &cast)?
+                }
                 ("array_append" | "array_prepend" | "array_cat", [x, y]) => {
                     array_joined(&name, (ev(x)?, x), (ev(y)?, y), frame.type_of(e))?
                 }
                 _ => {
-                    let values = a.iter().map(|x| ev(x)).collect::<Result<Vec<_>>>()?;
+                    let mut values = a.iter().map(|x| ev(x)).collect::<Result<Vec<_>>>()?;
                     if let Some(v) = super::sequences::call(&name, &values)? {
                         return Ok(v);
                     }
                     if let Some(v) = super::prng::call(&name, &values, frame.type_of(e))? {
                         return Ok(v);
                     }
-                    let types: Vec<Option<ColumnType>> =
+                    let mut types: Vec<Option<ColumnType>> =
                         a.iter().map(|x| frame.type_of(x)).collect();
-                    let given: Vec<(Value, bool)> = values
-                        .iter()
-                        .cloned()
-                        .zip(a.iter().map(|x| quoted(x)))
-                        .collect();
+                    let mut quotes: Vec<bool> = a.iter().map(|x| quoted(x)).collect();
+                    if super::json::PATHS.contains(&name.as_str()) {
+                        let given: Vec<(Value, bool)> =
+                            values.iter().cloned().zip(quotes.iter().copied()).collect();
+                        let marked = super::image::marked_variadic(f);
+                        if let Some(v) = super::json::path_call(&name, &given, marked)? {
+                            return Ok(v);
+                        }
+                    }
+                    // A variadic built-in's array written VARIADIC: its elements its arguments.
+                    let at = super::calls::variadic_place(&name);
+                    if let Some(at) = at.filter(|at| at + 1 == a.len() && super::image::marked_variadic(f)) {
+                        let Some((element, items)) = super::calls::variadic_spread(&name, values.remove(at))? else {
+                            return Ok(Value::Null);
+                        };
+                        types.truncate(at);
+                        quotes.truncate(at);
+                        types.extend(std::iter::repeat_n(Some(element), items.len()));
+                        quotes.extend(std::iter::repeat_n(false, items.len()));
+                        values.extend(items);
+                    }
+                    let given: Vec<(Value, bool)> = values.iter().cloned().zip(quotes).collect();
                     if let Some(v) = super::tsearch::setting(&name, &given, &frame.casings)? {
                         return Ok(v);
                     }
@@ -6387,10 +6606,24 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
                         .zip(&types)
                         .map(|((v, q), t)| (v, q, *t))
                         .collect();
+                    // A domain's value is of its domain.
+                    if let ("pg_typeof", [x]) = (name.as_str(), a.as_slice()) {
+                        if let Some(v) = frame.domain_of(x).and_then(super::rest::domain_type) {
+                            return Ok(v);
+                        }
+                    }
                     if let Some(v) = super::rest::call(&name, &resolved)? {
                         return Ok(v);
                     }
                     if let Some(v) = super::ranges::ranges(&name, &given)? {
+                        return Ok(v);
+                    }
+                    if let Some(v) = super::tsearch::rewritten_by(&name, &given, frame.reads)? {
+                        return Ok(v);
+                    }
+                    if let Some(v) =
+                        super::xmlkin::call(&name, &given, frame.reads, frame.release)?
+                    {
                         return Ok(v);
                     }
                     if let Some(v) = super::tsearch::call(&name, &given)? {
@@ -6478,6 +6711,10 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
                             quoted(x),
                         );
                     }
+                    // SYSTEM_USER: no authenticated identity, as 18.6 under trust.
+                    if name == super::image::SYSTEM_USER && values.is_empty() {
+                        return Ok(Value::Null);
+                    }
                     crate::functions::refuse_server(&name, frame.release)?;
                     return Err(Error::new(format!("{e} is not read")));
                 }
@@ -6547,13 +6784,14 @@ fn typed_from(
 /// Each column a step reads of its FROM's, refused before any row in PostgreSQL's words where none
 /// or two answer to it: a qualifier no relation goes by an invalid reference (the alias that hides
 /// the table in a HINT, or the entry found) or a missing entry; a column its relation lacks, with
-/// the HINT naming one spelled alike.
+/// the HINT naming one spelled alike among every column of the relations, the table's `whole`.
 fn step_names(
     p: &Prepared,
     columns: &[super::typed::TypedColumn],
     items: &[TableWithJoins],
     typed: &HashMap<String, (Vec<String>, Vec<Option<ColumnType>>)>,
     table: &str,
+    whole: &[String],
 ) -> Result<()> {
     let mut relations: Vec<(String, Vec<String>)> = Vec::new();
     for (q, n, _) in columns {
@@ -6563,13 +6801,21 @@ fn step_names(
             None => relations.push((name, vec![n.clone()])),
         }
     }
+    // The table's columns it does not read, under each name the table goes by.
+    let based = base_qualifiers(items, typed, table);
+    let mut hinted = relations.clone();
+    for (r, cs) in &mut hinted {
+        if based.contains(r) {
+            *cs = whole.to_vec();
+        }
+    }
     let missing = |q: Option<&str>, n: &str| {
         let relation = q.map(relation_named);
         let words = match relation {
             Some(r) => format!("column {r}.{n} does not exist"),
             None => format!("column \"{n}\" does not exist"),
         };
-        let hint = super::hint::column_hint(&relations, relation, n).unwrap_or_default();
+        let hint = super::hint::column_hint(&hinted, relation, n).unwrap_or_default();
         Error::new(format!("{words}{hint}"))
     };
     for (q, n) in p.reads() {
@@ -6610,8 +6856,9 @@ fn no_entry_of_step(
     let by_schema = q.strip_prefix(TABLE);
     let entry = |name: &str| {
         Error::new(format!(
-            "invalid reference to FROM-clause entry for table \"{relation}\": There is an entry \
-             for table \"{name}\", but it cannot be referenced from this part of the query."
+            "invalid reference to FROM-clause entry for table \"{relation}\"\nDETAIL:  \
+             There is an entry for table \"{name}\", but it cannot be referenced from this part of \
+             the query."
         ))
     };
     let mut goes_by = false;
@@ -6970,8 +7217,46 @@ fn named(e: &Expr) -> (String, u8) {
                 _ => None,
             })
             .unwrap_or_else(|| named(root)),
+        // A subquery by its first column's name, as its words give it; EXISTS by its kind.
+        Expr::Subquery(q) => first_named(q).map_or(("?column?".into(), 0), |n| (n, 2)),
+        Expr::Exists { negated: false, .. } => ("exists".into(), 2),
+        // A special form by its function's name.
+        Expr::Extract { .. } => ("extract".into(), 2),
+        Expr::Substring { .. } => ("substring".into(), 2),
+        Expr::Position { .. } => ("position".into(), 2),
+        Expr::Overlay { .. } => ("overlay".into(), 2),
+        Expr::Trim { trim_where, .. } => (
+            match trim_where {
+                Some(sqlparser::ast::TrimWhereField::Leading) => "ltrim",
+                Some(sqlparser::ast::TrimWhereField::Trailing) => "rtrim",
+                _ => "btrim",
+            }
+            .into(),
+            2,
+        ),
         _ => ("?column?".into(), 0),
     }
+}
+
+/// The name a question's first column takes, as its words give it: its alias, or the name its
+/// expression gives; a set operation's its first arm's, a VALUES list's `column1`. None where a
+/// star stands first.
+fn first_named(q: &sqlparser::ast::Query) -> Option<String> {
+    use sqlparser::ast::{SelectItem, SetExpr};
+    fn of(body: &SetExpr) -> Option<String> {
+        match body {
+            SetExpr::Select(s) => match s.projection.first()? {
+                SelectItem::ExprWithAlias { alias, .. } => Some(ident(alias)),
+                SelectItem::UnnamedExpr(e) => Some(named(e).0),
+                _ => None,
+            },
+            SetExpr::SetOperation { left, .. } => of(left),
+            SetExpr::Values(_) => Some("column1".into()),
+            SetExpr::Query(q) => of(&q.body),
+            _ => None,
+        }
+    }
+    of(&q.body)
 }
 
 /// The name a cast to a type gives its item: the type's own name in PostgreSQL's catalog for those
@@ -7200,6 +7485,9 @@ fn raw_elements(v: &Value) -> Option<Vec<Value>> {
     })
 }
 
+/// The round an aggregate of the file's calls its functions in: the frame's `reads`.
+type Reader<'r> = Option<&'r dyn super::relations::Reads>;
+
 /// One aggregate, folded a row at a time.
 #[derive(Clone, Debug)]
 enum Acc {
@@ -7256,7 +7544,7 @@ struct Folds<'q> {
 
 impl Acc {
     /// The aggregate a call folds, and what it folds from each row: no expression for count(*).
-    fn of<'e>(call: &'e Expr, types: &super::typed::Types) -> Result<(Acc, Folds<'e>)> {
+    fn of<'e>(call: &'e Expr, types: &super::typed::Types, now: i64) -> Result<(Acc, Folds<'e>)> {
         let Expr::Function(f) = call else {
             unreachable!()
         };
@@ -7272,6 +7560,17 @@ impl Acc {
                 direct: Vec::new(),
             };
             return Ok((Acc::Count(0), folds));
+        }
+        // An aggregate of the file's over no arguments, `*`.
+        if is_count_star(f) {
+            if let Some(form) = super::own::aggregate_of(f, &[])? {
+                let folds = Folds {
+                    args: Vec::new(),
+                    filter,
+                    direct: Vec::new(),
+                };
+                return Ok((Acc::More(Box::new(super::aggregates::Agg::own(form, now))), folds));
+            }
         }
         let mut by: Vec<&sqlparser::ast::OrderByExpr> = Vec::new();
         let distinct = match &f.args {
@@ -7322,11 +7621,18 @@ impl Acc {
             true => super::handed::aggregate(f, &arg_types)?,
             false => None,
         };
+        let own = match handed.is_none() && super::own::is_aggregate(&name) {
+            true => super::own::aggregate_of(f, &arg_types)?,
+            false => None,
+        };
         let acc = match (name.as_str(), a.as_slice()) {
             _ if handed.is_some() => Acc::More(Box::new(super::aggregates::Agg::Handed {
                 form: handed.unwrap(),
                 rows: Vec::new(),
             })),
+            _ if own.is_some() => {
+                Acc::More(Box::new(super::aggregates::Agg::own(own.unwrap(), now)))
+            }
             ("count", [_]) => Acc::Count(0),
             ("sum", [_]) if types.get(&(call as *const Expr)) == Some(&ColumnType::Int8) => {
                 Acc::IntSum(None)
@@ -7437,9 +7743,9 @@ impl Acc {
         }
     }
 
-    fn add_row(&mut self, values: Vec<Value>, under: &[Option<Casing>]) -> Result<()> {
+    fn add_row(&mut self, values: Vec<Value>, under: &[Option<Casing>], reads: Reader) -> Result<()> {
         match self {
-            Acc::More(agg) => agg.add(&values, under),
+            Acc::More(agg) => agg.add(&values, under, reads),
             Acc::Ordered {
                 by,
                 args,
@@ -7482,7 +7788,7 @@ impl Acc {
                 }
                 Ok(())
             }
-            _ => self.add(values.into_iter().next(), under.first().copied().flatten()),
+            _ => self.add(values.into_iter().next(), under.first().copied().flatten(), reads),
         }
     }
 
@@ -7495,7 +7801,7 @@ impl Acc {
 
     /// Folds in one row: its value, or none for count(*). A NULL is passed over. min and max compare
     /// strings under `under`.
-    fn add(&mut self, v: Option<Value>, under: Option<Casing>) -> Result<()> {
+    fn add(&mut self, v: Option<Value>, under: Option<Casing>, reads: Reader) -> Result<()> {
         let v = match v {
             None => {
                 if let Acc::Count(n) = self {
@@ -7739,8 +8045,8 @@ impl Acc {
                 let t = truth(&v)?.unwrap_or(false);
                 *a = Some(a.map_or(t, |x| x || t));
             }
-            Acc::More(agg) => agg.add(&[v], &[under])?,
-            Acc::Distinct { .. } | Acc::Ordered { .. } => self.add_row(vec![v], &[under])?,
+            Acc::More(agg) => agg.add(&[v], &[under], reads)?,
+            Acc::Distinct { .. } | Acc::Ordered { .. } => self.add_row(vec![v], &[under], reads)?,
             // Reached only by a value no interval is: the first was one.
             Acc::Intervals(..) => {
                 return Err(Error::new(format!(
@@ -7779,7 +8085,7 @@ impl Acc {
         Ok(())
     }
 
-    fn value(&self) -> Result<Value> {
+    fn value(&self, reads: Reader) -> Result<Value> {
         Ok(match self {
             Acc::Count(n) => Value::Int(*n),
             Acc::Sum(v) => v.clone(),
@@ -7795,7 +8101,7 @@ impl Acc {
             Acc::Intervals(s, avg) => {
                 (if *avg { s.avg()? } else { s.sum()? }).map_or(Value::Null, Value::Interval)
             }
-            Acc::More(agg) => agg.value()?,
+            Acc::More(agg) => agg.value(reads)?,
             Acc::Ordered {
                 by,
                 args,
@@ -7846,9 +8152,9 @@ impl Acc {
                         }
                         last = Some(k);
                     }
-                    acc.add_row(r, under)?;
+                    acc.add_row(r, under, reads)?;
                 }
-                acc.value()?
+                acc.value(reads)?
             }
             Acc::Distinct {
                 values, under, of, ..
@@ -7879,9 +8185,9 @@ impl Acc {
                 }
                 let mut acc = (**of).clone();
                 for v in values {
-                    acc.add_row(v, under)?;
+                    acc.add_row(v, under, reads)?;
                 }
-                acc.value()?
+                acc.value(reads)?
             }
         })
     }
@@ -7889,6 +8195,17 @@ impl Acc {
 
 /// Each window call's running fold, for each of its partitions.
 type Running = HashMap<*const Expr, HashMap<Vec<Key>, Value>>;
+
+/// Whether a window's value `v` keeps its run going under the condition `op` to `bound`.
+fn holds_run(v: &Value, op: &BinaryOperator, bound: &Value) -> Result<bool> {
+    Ok(compare(v, bound)?.is_some_and(|o| match op {
+        BinaryOperator::Lt => o.is_lt(),
+        BinaryOperator::LtEq => o.is_le(),
+        BinaryOperator::Gt => o.is_gt(),
+        BinaryOperator::GtEq => o.is_ge(),
+        _ => o.is_eq(),
+    }))
+}
 
 /// A SELECT of the pipeline as it is read: what it returns, its windows and aggregates, and how it
 /// groups.
@@ -7905,6 +8222,12 @@ pub(super) struct Prepared<'q> {
     by_value: Vec<std::cell::OnceCell<Option<std::rc::Rc<ByValue>>>>,
     /// The condition each group it makes is kept by.
     having: Option<&'q Expr>,
+    /// Its HAVING's conjuncts read on each group, in the order 18.6's planner reads them, but those
+    /// read in `wheres`.
+    havings: Vec<&'q Expr>,
+    /// The run condition the query around gives one of its windows (`pushed::run_of`): the window
+    /// call, the comparison and the constant it is held to.
+    run: Option<(&'q Expr, BinaryOperator, &'q Expr)>,
     /// The expressions its FROM reads its relations by: each join's ON, each function's call.
     pub(super) joined: Vec<&'q Expr>,
     order_by: Option<&'q sqlparser::ast::OrderBy>,
@@ -7939,6 +8262,8 @@ pub(super) struct Prepared<'q> {
     /// Where its groups are made in its ORDER BY's order: each item's place in `grouping`, and
     /// whether it is DESC.
     groups_ordered: Option<Vec<(usize, bool)>>,
+    /// Each ORDER BY item's place in `grouping`, where it is one there.
+    sorted_grouped: Vec<Option<usize>>,
     /// Where it groups by more than one grouping set: each set by its members' places in
     /// `grouping`, and each place one of them stands whole in its select list, its ORDER BY, its
     /// HAVING or an aggregate's direct arguments, read from the set a group is made for.
@@ -7957,6 +8282,9 @@ pub(super) struct Prepared<'q> {
     distinct_along: bool,
     /// The rows it returns of those it makes, where it says.
     limit: Option<Limit<'q>>,
+    /// Where an item calls what may be volatile beside windows nothing groups or sorts after: the
+    /// order their rows leave 18.6's last WindowAgg in, each row's items made in it.
+    beside: Option<Vec<sqlparser::ast::OrderByExpr>>,
     /// Whether a window reads its partition whole: the step then holds its rows until they have
     /// all come.
     whole_windows: bool,
@@ -7967,6 +8295,8 @@ pub(super) struct Prepared<'q> {
     pub(super) carried: Vec<super::collate::Carried>,
     /// The clock its statement reads.
     now: i64,
+    /// The domain each column it reads is of, as it was typed.
+    domains: Vec<Option<String>>,
 }
 
 impl<'q> Prepared<'q> {
@@ -8121,6 +8451,82 @@ impl<'q> Prepared<'q> {
         Ok(made)
     }
 
+    /// The rows of `rel` its run condition leaves unmade (`windows::past_run`), each marked in its
+    /// windows' values by the condition's constant, which `project_each` makes nothing of.
+    fn ran(
+        &self,
+        rel: &Relation,
+        values: &mut [HashMap<*const Expr, Value>],
+        frame: &Frame,
+        given: Option<&[Computed]>,
+    ) -> Result<()> {
+        let Some((call, op, bound)) = &self.run else {
+            return Ok(());
+        };
+        let b = eval(bound, &[], frame, &computed_none())?;
+        let holds = |v: &Value| holds_run(v, op, &b);
+        let past = windows::past_run(call, rel, frame, given, values, &holds)?;
+        for (w, p) in values.iter_mut().zip(past) {
+            if p {
+                w.insert(*bound as *const Expr, Value::Null);
+            }
+        }
+        Ok(())
+    }
+
+    /// The same for rows read along the order a chunk at a time, `ended` holding, for each partition
+    /// whose run condition has failed, the rows its window reads past that row: one for an aggregate
+    /// in a partition, none otherwise.
+    fn ran_along(
+        &self,
+        rel: &Relation,
+        values: &mut [HashMap<*const Expr, Value>],
+        frame: &Frame,
+        ended: &mut HashMap<Vec<Key>, usize>,
+    ) -> Result<()> {
+        let Some((call, op, bound)) = &self.run else {
+            return Ok(());
+        };
+        let Expr::Function(f) = call else {
+            return Ok(());
+        };
+        let Some(WindowType::WindowSpec(spec)) = &f.over else {
+            return Ok(());
+        };
+        let none = computed_none();
+        let b = eval(bound, &[], frame, &none)?;
+        let ahead = usize::from(
+            !spec.partition_by.is_empty()
+                && !matches!(function_name(f).as_str(), "row_number" | "rank" | "dense_rank"),
+        );
+        let parted_under = spec
+            .partition_by
+            .iter()
+            .map(|p| frame.casings.keyed(p))
+            .collect::<Result<Vec<_>>>()?;
+        for (r, row) in rel.rows.iter().enumerate() {
+            let part: Vec<Key> = spec
+                .partition_by
+                .iter()
+                .zip(&parted_under)
+                .map(|(p, &u)| eval(p, row, frame, &none).map(|v| key_under(&v, u)))
+                .collect::<Result<_>>()?;
+            match ended.get_mut(&part) {
+                Some(0) => {
+                    values[r].insert(*bound as *const Expr, Value::Null);
+                }
+                Some(n) => *n -= 1,
+                None => {
+                    let v = values[r].get(&(*call as *const Expr)).cloned().unwrap_or(Value::Null);
+                    if !holds_run(&v, op, &b)? {
+                        ended.insert(part, ahead);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The same, each row handed to `each` as it is made, none once `each` takes no more.
     fn project_each(
         &self,
@@ -8129,6 +8535,9 @@ impl<'q> Prepared<'q> {
         computed: Computed,
         each: &mut dyn FnMut(Vec<Value>) -> Result<bool>,
     ) -> Result<()> {
+        if self.run.as_ref().is_some_and(|(_, _, b)| computed.calls.contains_key(&(*b as *const Expr))) {
+            return Ok(());
+        }
         // An item made after the sort is NULL until then.
         let before = |i: usize, e: &Expr, c: &Computed| match self.drawn.contains(&i) {
             true => Ok(Value::Null),
@@ -8223,34 +8632,102 @@ impl<'q> Prepared<'q> {
         self.project(row, frame, computed)
     }
 
+    /// What a group's row is made with beside its row, but its windows, in their order: each
+    /// aggregate's and GROUPING's value, and each grouped value in its place (`whole`).
+    fn group_folded(&self) -> Vec<*const Expr> {
+        self.calls
+            .aggregates
+            .iter()
+            .chain(&self.calls.groupings)
+            .map(|&c| c as *const Expr)
+            .chain(self.whole.iter().map(|&(p, _)| p))
+            .collect()
+    }
+
+    /// A group's row held for the windows that read the groups: its row, then its values beside
+    /// it in `group_folded`'s order, by the hash of its windows' partition.
+    fn hold_windowed(
+        &self,
+        held: &mut parted::Parted,
+        row: Vec<Value>,
+        calls: HashMap<*const Expr, Value>,
+        frame: &Frame,
+    ) -> Result<()> {
+        let given = Computed {
+            calls,
+            bound: None,
+            _q: std::marker::PhantomData,
+        };
+        let by = windows::shared_partition(&self.calls.windows);
+        let hash = parted::partition_hash_given(by, &row, frame, &given)?;
+        let mut row = row;
+        row.extend(
+            self.group_folded()
+                .iter()
+                .map(|c| given.calls.get(c).cloned().unwrap_or(Value::Null)),
+        );
+        held.push(hash, row)
+    }
+
     /// The rows the groups return where windows read them, once every group is made: each window
-    /// over the groups' rows, reading each group's values, then each group made into its rows.
+    /// over the groups' rows a partition at a time or more, as a window over rows reads them,
+    /// reading each group's values, then each group made into its rows, handed to `emit`.
     fn windowed_groups(
         &self,
-        groups: Vec<(Vec<Value>, HashMap<*const Expr, Value>)>,
+        held: parted::Parted,
         frame: &Frame,
-    ) -> Result<Vec<Vec<Value>>> {
-        let (rows, calls): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
-        let given: Vec<Computed> = calls
-            .into_iter()
-            .map(|calls| Computed {
-                calls,
+        emit: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+    ) -> Result<()> {
+        let folded = self.group_folded();
+        let split = |mut row: Vec<Value>| -> (Vec<Value>, Computed<'q>) {
+            let values = row.split_off(row.len() - folded.len());
+            let given = Computed {
+                calls: folded.iter().copied().zip(values).collect(),
                 bound: None,
                 _q: std::marker::PhantomData,
-            })
-            .collect();
-        let rel = Relation {
-            names: Vec::new(),
-            rows,
-            order: None,
+            };
+            (row, given)
         };
-        let per_row = windows::values(&self.calls.windows, &rel, frame, Some(&given))?;
-        let mut out = Vec::with_capacity(rel.rows.len());
-        for ((row, mut g), w) in rel.rows.iter().zip(given).zip(per_row) {
-            g.calls.extend(w);
-            out.extend(self.project(row, frame, g)?);
-        }
-        Ok(out)
+        let by = windows::shared_partition(&self.calls.windows);
+        let hash_of = |r: &[Value]| {
+            let (row, given) = split(r.to_vec());
+            parted::partition_hash_given(by, &row, frame, &given)
+        };
+        held.finish(&hash_of, false, &mut |part| {
+            let rel = match part {
+                parted::Windowed::Held(rel) => rel,
+                parted::Windowed::Within(_) => unreachable!(),
+                parted::Windowed::Past(tape) => {
+                    let (mut out, mut bytes) = (Vec::new(), 0);
+                    windows::values_past(&self.calls.windows, tape, frame, &split, &mut |row, g| {
+                        let made = self.project(&row, frame, g)?;
+                        bytes += super::spill::rows_width(&made);
+                        out.extend(made);
+                        if bytes >= super::spill::CHUNK {
+                            emit(std::mem::take(&mut out))?;
+                            bytes = 0;
+                        }
+                        Ok(true)
+                    })?;
+                    return emit(out);
+                }
+            };
+            let (rows, given): (Vec<_>, Vec<_>) = rel.rows.into_iter().map(split).unzip();
+            let rel = Relation {
+                names: Vec::new(),
+                rows,
+                order: None,
+            };
+            let mut per_row = windows::values(&self.calls.windows, &rel, frame, Some(&given))?;
+            self.ran(&rel, &mut per_row, frame, Some(&given))?;
+            let mut out = Vec::with_capacity(rel.rows.len());
+            for ((row, mut g), w) in rel.rows.iter().zip(given).zip(per_row) {
+                g.calls.extend(w);
+                out.extend(self.project(row, frame, g)?);
+            }
+            emit(out)
+        })?;
+        Ok(())
     }
 
     /// The values `folded` names a row is made with, in their order.
@@ -8632,6 +9109,15 @@ fn set_values(c: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
         }
     }
     let name = function_name(f);
+    // A question its text names, read on the round under way; no channel listened to.
+    match name.as_str() {
+        "ts_stat" => return super::tsearch::stat(&values, frame.reads),
+        super::published::NAME | super::published::BY_OID => {
+            return super::published::rows(&name, &values, frame.reads, frame.release)
+        }
+        "pg_listening_channels" => return Ok(Vec::new()),
+        _ => {}
+    }
     if let Some(v) = super::populate::sets(&name, &values, frame.type_of(c))? {
         return Ok(v);
     }
@@ -8661,14 +9147,9 @@ fn set_values(c: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
     super::sets::values(&name, values, frame.type_of(c), casing)
 }
 
-/// Whether a function in FROM gives one row a call: a scalar function handed in or of the file's,
-/// or one making a value of a row type.
+/// Whether a function in FROM gives one row a call: any that returns no set.
 pub(super) fn gives_a_row(f: &sqlparser::ast::Function) -> bool {
-    let name = function_name(f);
-    !is_set_returning(&name)
-        && (super::handed::is_handed(f)
-            || super::populate::ROWS.contains(&name.as_str())
-            || super::own::names_own(f))
+    !returns_set(&function_name(f))
 }
 
 /// The values a function in FROM gives for one row of the relations before it.
@@ -8691,6 +9172,11 @@ pub(super) fn defined_rows(
         return Err(Error::new(format!("{c} is not read")));
     };
     let none = computed_none();
+    // The file's own function returning a set of records of no OUT parameters.
+    if !super::populate::RECORDS.contains(&function_name(f).as_str()) {
+        let rows = super::own::rows_listed(f, row, frame, &none, Some(record))?;
+        return rows.ok_or_else(|| Error::new(format!("{c} is not read")));
+    }
     let given = args(f)?
         .iter()
         .map(|x| Ok((eval(x, row, frame, &none)?, quoted(x))))
@@ -9158,7 +9644,9 @@ fn ungrouped_met(
         _ if is_subquery(e) => {
             let left = match e {
                 Expr::InSubquery { expr, .. } => Some(expr.as_ref()),
-                Expr::AnyOp { left, .. } | Expr::AllOp { left, .. } => Some(left.as_ref()),
+                Expr::AnyOp { left, .. }
+                | Expr::AllOp { left, .. }
+                | Expr::BinaryOp { left, .. } => Some(left.as_ref()),
                 _ => None,
             };
             left.and_then(met)
@@ -9203,7 +9691,9 @@ fn grouped_places(
                 || !f.within_group.is_empty() => {}
         // What a subquery is compared with is the step's; the subquery its own.
         Expr::InSubquery { expr, .. } => grouped_places(expr, grouping, same, out),
-        Expr::AnyOp { left, .. } | Expr::AllOp { left, .. } if is_subquery(e) => {
+        Expr::AnyOp { left, .. } | Expr::AllOp { left, .. } | Expr::BinaryOp { left, .. }
+            if is_subquery(e) =>
+        {
             grouped_places(left, grouping, same, out)
         }
         e if is_subquery(e) => {}
@@ -9418,6 +9908,7 @@ pub(super) fn prepare<'q>(
     seeded: super::typed::Types,
     around: &[usize],
     plans: Option<&super::subqueries::Plans<'_>>,
+    casings: Option<&Casings>,
 ) -> Result<Prepared<'q>> {
     let s = match q.body.as_ref() {
         SetExpr::Select(s) => s,
@@ -9872,6 +10363,8 @@ pub(super) fn prepare<'q>(
     let costly = |e: &Expr| {
         postponing
             && (plans.is_some_and(|p| p.made_each_row(e))
+                // A subquery made once is made where it is first used, after the draws before it.
+                || plans.is_some_and(|p| p.only_once(e))
                 || super::own::expensive(
                     e,
                     &|x| typing.types.get(&(x as *const Expr)).copied(),
@@ -9912,9 +10405,98 @@ pub(super) fn prepare<'q>(
     let type_of = |x: &Expr| typing.types.get(&(x as *const Expr)).copied();
     let once = |x: &Expr| plans.is_some_and(|p| p.read_once(x));
     let fits = |x: &Expr| plans.is_none_or(|p| p.hash_fits(x));
+    let shut = |x: &Expr| plans.is_some_and(|p| p.shut(x));
+    let mut havings: Vec<&'q Expr> = Vec::new();
+    if let Some(h) = having {
+        super::relations::conjuncts(h, &mut havings);
+    }
+    // A HAVING conjunct of a GROUP BY of one set that folds nothing, calls nothing volatile, holds no
+    // subquery and reads a column whose collation may call two values equal that differ only where
+    // it is a GROUP BY column read as `pushed::direct` reads it is read in the WHERE, after its
+    // own, as 18.6 moves it there.
+    if !grouping.is_empty() && sets.is_none() {
+        // The relation a column's qualifier names in the FROM, where one table there bears it.
+        let relation_of = |q: Option<&str>| {
+            let found: Vec<String> = s
+                .from
+                .iter()
+                .flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation)))
+                .filter_map(|t| match t {
+                    TableFactor::Table { name, alias, .. } => {
+                        let n = crate::catalog::object_name(name);
+                        let bound = alias
+                            .as_ref()
+                            .map(|a| ident(&a.name))
+                            .unwrap_or_else(|| n.rsplit('.').next().unwrap_or(&n).to_string());
+                        q.is_none_or(|q| q == bound).then_some(n)
+                    }
+                    _ => None,
+                })
+                .collect();
+            match <[String; 1]>::try_from(found) {
+                Ok([n]) => Some(n),
+                Err(_) => None,
+            }
+        };
+        // Each GROUP BY column, by its place, whose collation may call two values equal that
+        // differ, and the name of the collation it carries.
+        let plain = |i: usize| {
+            columns[i].2.is_some_and(|t| {
+                !super::collate::collatable(t)
+                    || casings.is_some_and(|k| {
+                        let relation = relation_of(columns[i].0.as_deref());
+                        !k.equal_apart(relation.as_deref(), &columns[i].1)
+                    })
+            })
+        };
+        let apart: Vec<bool> = (0..columns.len())
+            .map(|i| !plain(i) && grouping.iter().any(|g| resolved_place(g, columns) == Some(i)))
+            .collect();
+        let (mut carried, mut declared) = (vec![None; columns.len()], &[][..]);
+        if let Some(k) = casings {
+            for i in (0..columns.len()).filter(|&i| apart[i]) {
+                let relation = relation_of(columns[i].0.as_deref());
+                let (name, made) = k.carried_name(relation.as_deref(), &columns[i].1);
+                carried[i] = name.map(|n| crate::oids::full(&n));
+                declared = made;
+            }
+        }
+        let at = |e: &Expr| resolved_place(e, columns);
+        // A column no GROUP BY item is read by no grouping, where each item is a column.
+        let by_columns = grouping.iter().all(|g| resolved_place(g, columns).is_some());
+        let moved = |c: &&'q Expr| {
+            let (mut read, mut held) = (Vec::new(), Vec::new());
+            columns_read(c, &mut read);
+            subqueries_in(c, &mut held);
+            !folds_or_makes_sets(c)
+                && held.is_empty()
+                && !super::own::volatile(c, &type_of, release)
+                && read.iter().all(|(q, n)| {
+                    let named = columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str()));
+                    match naming(named, q.as_deref(), n).as_slice() {
+                        &[i] => apart[i] || plain(i) || by_columns,
+                        _ => false,
+                    }
+                })
+                && !super::relations::pushed::conflicts(c, &at, &apart, &carried, declared)
+        };
+        let (into, kept): (Vec<&'q Expr>, Vec<&'q Expr>) = havings.into_iter().partition(moved);
+        wheres.extend(into);
+        havings = kept;
+    }
+    // The rest read on each group by cost as the WHERE is, but under grouping sets as written.
+    if sets.is_none() {
+        let costs: Vec<f64> = havings
+            .iter()
+            .map(|c| super::own::cost(c, &type_of, release, &once, &fits, &shut))
+            .collect();
+        let mut by_cost: Vec<usize> = (0..havings.len()).collect();
+        by_cost.sort_by(|&a, &b| costs[a].total_cmp(&costs[b]));
+        havings = by_cost.into_iter().map(|i| havings[i]).collect();
+    }
     let costs: Vec<f64> = wheres
         .iter()
-        .map(|c| super::own::cost(c, &type_of, release, &once, &fits))
+        .map(|c| super::own::cost(c, &type_of, release, &once, &fits, &shut))
         .collect();
     let mut by_cost: Vec<usize> = (0..wheres.len()).collect();
     by_cost.sort_by(|&a, &b| costs[a].total_cmp(&costs[b]));
@@ -9977,6 +10559,19 @@ pub(super) fn prepare<'q>(
             wheres.extend(anti);
         }
     }
+    // A run condition is written in its QUALIFY, the window item by its name on the left.
+    let run = match &s.qualify {
+        Some(Expr::BinaryOp { left, op, right }) => match left.as_ref() {
+            Expr::Identifier(n) => items
+                .iter()
+                .find(|(_, m)| *m == n.value)
+                .map(|(e, _)| *e)
+                .filter(|e| calls.windows.iter().any(|w| std::ptr::eq(*w, *e)))
+                .map(|e| (e, op.clone(), right.as_ref())),
+            _ => None,
+        },
+        _ => None,
+    };
     // Where its ORDER BY reads only keys it groups by, the first the leading column of a B-tree
     // index of the one table its FROM reads, every item one way with its NULLs where that way puts
     // them: its groups are made in that order.
@@ -10009,9 +10604,49 @@ pub(super) fn prepare<'q>(
         let &(g, desc) = out.first()?;
         (out.iter().all(|(_, d)| *d == desc) && leads_an_index(grouping[g])).then_some(out)
     })();
+    let sorted_grouped: Vec<Option<usize>> = match q.order_by.as_ref().map(|o| &o.kind) {
+        Some(OrderByKind::Expressions(os)) if grouped => (os.iter().zip(&sorted))
+            .map(|(_, &at)| grouping.iter().position(|g| alike(g, item_at(at), columns, None)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    // The windows it makes: not those of an item nothing around reads, which the outputs write
+    // as made by nothing (`CASE WHEN false THEN … END`).
+    let mut unmade: Vec<*const Expr> = Vec::new();
+    for (e, _) in &items {
+        if let Expr::Case { operand: None, conditions, else_result: None, .. } = e {
+            if matches!(conditions.as_slice(), [w] if matches!(&w.condition,
+                Expr::Value(v) if v.value == sqlparser::ast::Value::Boolean(false)))
+            {
+                let _ = sqlparser::ast::visit_expressions(*e, |x| {
+                    unmade.push(x as *const Expr);
+                    std::ops::ControlFlow::<()>::Continue(())
+                });
+            }
+        }
+    }
+    let made: Vec<&Expr> = calls
+        .windows
+        .iter()
+        .copied()
+        .filter(|w| !unmade.contains(&(*w as *const Expr)))
+        .collect();
+    let beside = match q.order_by.is_none()
+        && !grouped
+        && !distinct
+        && on.is_empty()
+        && !made.is_empty()
+        && items.iter().any(|(e, _)| volatile(e))
+    {
+        true => windows::last_sorted(&made),
+        false => None,
+    };
     Ok(Prepared {
+        domains: super::typed::domains_now(),
         drawn,
+        beside,
         groups_ordered,
+        sorted_grouped,
         distinct_along,
         late_where: false,
         late_sets,
@@ -10026,6 +10661,8 @@ pub(super) fn prepare<'q>(
         by_value: wheres.iter().map(|_| std::cell::OnceCell::new()).collect(),
         wheres,
         having,
+        havings,
+        run,
         joined: joined.to_vec(),
         order_by: q.order_by.as_ref(),
         sorted,
@@ -10240,7 +10877,8 @@ fn fold_partition(
         rows,
         order: None,
     };
-    let per_row = windows::values(&p.calls.windows, &rel, frame, None)?;
+    let mut per_row = windows::values(&p.calls.windows, &rel, frame, None)?;
+    p.ran(&rel, &mut per_row, frame, None)?;
     for (row, w) in rel.rows.iter().zip(per_row) {
         let computed = Computed {
             calls: w,
@@ -10252,15 +10890,52 @@ fn fold_partition(
     Ok(())
 }
 
+/// One partition's rows folded by a step's windows, held or, past the room, on `tape` in the order
+/// they came, and the rows the step returns for them.
+fn fold_partition_past(
+    p: &Prepared,
+    rows: Vec<Vec<Value>>,
+    tape: Option<super::spill::Tape>,
+    frame: &Frame,
+    out: &mut Vec<Vec<Value>>,
+) -> Result<()> {
+    let Some(mut tape) = tape else {
+        return fold_partition(p, rows, frame, out);
+    };
+    tape.seal()?;
+    windows::values_along(
+        &p.calls.windows,
+        tape,
+        frame,
+        &|r| (r, computed_none()),
+        &mut |row, computed| {
+            out.extend(p.project(&row, frame, computed)?);
+            Ok(true)
+        },
+    )
+}
+
 /// A step's groups of one set: each one's first row and its aggregates' folds, its key's place
 /// among them, and past the room, the rows of the groups none has come for yet, written for a pass
 /// of their own. `set` is the places of its members among the step's grouping expressions; where
 /// the step groups by sets, a group's first row carries each grouping expression's value after it.
+/// A batch of runs whose groups end together: the places of the grouping expressions its runs are
+/// of, the run the last row lay in, the rows the batch has held, how many runs have begun, and the
+/// run each group it holds began in.
+#[derive(Default)]
+struct Batch {
+    places: Vec<usize>,
+    last: Option<Vec<Key>>,
+    rows: u64,
+    run: u64,
+    runs: Vec<u64>,
+}
+
 struct Groups {
     set: Vec<usize>,
     at: super::held::KeySet,
     firsts: super::held::Columns,
-    accs: Vec<Vec<Acc>>,
+    states: States,
     held: crate::room::Holding,
     past: Option<super::spill::Parts>,
     queue: super::spill::Queue,
@@ -10271,8 +10946,156 @@ struct Groups {
     /// What its aggregates keep of the rows they are given, in the round's room.
     kept: crate::room::Holding,
     met: Met,
+    /// Where its rows come in runs of some of its grouping expressions' values, its groups ended a
+    /// batch of runs at a time.
+    batch: Option<Batch>,
+    /// Where its rows come in the order of its groups and it folds no aggregate: each group handed on
+    /// at its first row, as 18.6's Group hands it on; the key of the one handed last.
+    first_handed: Option<Option<Vec<Key>>>,
 }
 
+/// The folds' states of a step's groups, a column an aggregate, a group's state at its place in
+/// each: a count its number, a sum of integers its number and whether any came, a sum, a min or a
+/// max its value, a truth's fold its truth; any other aggregate its state whole. A state of another
+/// kind turns its column into whole states.
+#[derive(Default)]
+struct States {
+    columns: Vec<State>,
+    len: usize,
+}
+
+enum State {
+    Count(Vec<i64>),
+    IntSum(Vec<Option<i64>>),
+    Sum(Vec<Value>),
+    Least(Vec<Option<Value>>),
+    Greatest(Vec<Option<Value>>),
+    All(Vec<Option<bool>>),
+    Any(Vec<Option<bool>>),
+    Whole(Vec<Acc>),
+}
+
+impl State {
+    fn of(acc: &Acc) -> State {
+        match acc {
+            Acc::Count(_) => State::Count(Vec::new()),
+            Acc::IntSum(_) => State::IntSum(Vec::new()),
+            Acc::Sum(_) => State::Sum(Vec::new()),
+            Acc::Least(_) => State::Least(Vec::new()),
+            Acc::Greatest(_) => State::Greatest(Vec::new()),
+            Acc::All(_) => State::All(Vec::new()),
+            Acc::Any(_) => State::Any(Vec::new()),
+            _ => State::Whole(Vec::new()),
+        }
+    }
+
+    /// The bytes a group's state of `acc`'s kind takes in its column.
+    fn width(acc: &Acc) -> u64 {
+        (match State::of(acc) {
+            State::Count(_) => std::mem::size_of::<i64>(),
+            State::IntSum(_) => std::mem::size_of::<Option<i64>>(),
+            State::Sum(_) => std::mem::size_of::<Value>(),
+            State::Least(_) | State::Greatest(_) => std::mem::size_of::<Option<Value>>(),
+            State::All(_) | State::Any(_) => std::mem::size_of::<Option<bool>>(),
+            State::Whole(_) => std::mem::size_of::<Acc>(),
+        }) as u64
+    }
+
+    /// Group `i`'s state, taken out.
+    fn take(&mut self, i: usize) -> Acc {
+        match self {
+            State::Count(c) => Acc::Count(c[i]),
+            State::IntSum(c) => Acc::IntSum(c[i]),
+            State::Sum(c) => Acc::Sum(std::mem::replace(&mut c[i], Value::Null)),
+            State::Least(c) => Acc::Least(c[i].take()),
+            State::Greatest(c) => Acc::Greatest(c[i].take()),
+            State::All(c) => Acc::All(c[i]),
+            State::Any(c) => Acc::Any(c[i]),
+            State::Whole(c) => std::mem::replace(&mut c[i], Acc::Count(0)),
+        }
+    }
+
+    /// Group `i`'s state put back, or pushed where `i` is the next group's place.
+    fn put(&mut self, i: usize, acc: Acc) {
+        fn at<T>(c: &mut Vec<T>, i: usize, v: T) {
+            match i == c.len() {
+                true => c.push(v),
+                false => c[i] = v,
+            }
+        }
+        let kind = matches!(
+            (&*self, &acc),
+            (State::Count(_), Acc::Count(_))
+                | (State::IntSum(_), Acc::IntSum(_))
+                | (State::Sum(_), Acc::Sum(_))
+                | (State::Least(_), Acc::Least(_))
+                | (State::Greatest(_), Acc::Greatest(_))
+                | (State::All(_), Acc::All(_))
+                | (State::Any(_), Acc::Any(_))
+                | (State::Whole(_), _)
+        );
+        if !kind {
+            let whole: Vec<Acc> = (0..self.len()).map(|j| self.take(j)).collect();
+            *self = State::Whole(whole);
+        }
+        match (self, acc) {
+            (State::Count(c), Acc::Count(n)) => at(c, i, n),
+            (State::IntSum(c), Acc::IntSum(n)) => at(c, i, n),
+            (State::Sum(c), Acc::Sum(v)) => at(c, i, v),
+            (State::Least(c), Acc::Least(v)) => at(c, i, v),
+            (State::Greatest(c), Acc::Greatest(v)) => at(c, i, v),
+            (State::All(c), Acc::All(v)) => at(c, i, v),
+            (State::Any(c), Acc::Any(v)) => at(c, i, v),
+            (State::Whole(c), acc) => at(c, i, acc),
+            _ => unreachable!("a column of the state's kind"),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            State::Count(c) => c.len(),
+            State::IntSum(c) => c.len(),
+            State::Sum(c) => c.len(),
+            State::Least(c) | State::Greatest(c) => c.len(),
+            State::All(c) | State::Any(c) => c.len(),
+            State::Whole(c) => c.len(),
+        }
+    }
+}
+
+impl States {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// A new group's states, its place the next.
+    fn push(&mut self, accs: Vec<Acc>) {
+        if self.columns.is_empty() {
+            self.columns = accs.iter().map(State::of).collect();
+        }
+        for (c, acc) in self.columns.iter_mut().zip(accs) {
+            c.put(self.len, acc);
+        }
+        self.len += 1;
+    }
+
+    /// Aggregate `k`'s state of group `i` handed to `f`, then put back.
+    fn with<R>(&mut self, k: usize, i: usize, f: impl FnOnce(&mut Acc) -> R) -> R {
+        let mut acc = self.columns[k].take(i);
+        let r = f(&mut acc);
+        self.columns[k].put(i, acc);
+        r
+    }
+
+    /// Group `i`'s states, taken out.
+    fn take(&mut self, i: usize) -> Vec<Acc> {
+        self.columns.iter_mut().map(|c| c.take(i)).collect()
+    }
+}
 /// How a step's rows are read for its groups, once a chunk: each aggregate's parts, the casing each
 /// grouping expression keys under and each aggregate compares under.
 struct Reading<'e> {
@@ -10288,12 +11111,14 @@ type Given = Vec<Option<(Vec<Value>, Vec<Value>)>>;
 
 impl<'e> Reading<'e> {
     fn of(p: &'e Prepared, frame: &Frame) -> Result<Reading<'e>> {
-        let folded: Vec<Folds> = p
+        let (fresh, folded): (Vec<Acc>, Vec<Folds>) = p
             .calls
             .aggregates
             .iter()
-            .map(|&c| Acc::of(c, &p.types).map(|(_, f)| f))
-            .collect::<Result<_>>()?;
+            .map(|&c| Acc::of(c, &p.types, p.now))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
         let grouped_under = p
             .grouping
             .iter()
@@ -10310,8 +11135,7 @@ impl<'e> Reading<'e> {
             folded,
             grouped_under,
             folded_under,
-            group_bytes: (std::mem::size_of::<Vec<Acc>>()
-                + std::mem::size_of::<Acc>() * p.calls.aggregates.len()) as u64,
+            group_bytes: fresh.iter().map(State::width).sum(),
         })
     }
 
@@ -10361,16 +11185,23 @@ impl<'e> Reading<'e> {
 
 /// Rows folded into the groups of each of a step's sets, each row's keys read once for all of them,
 /// and what it gives the aggregates once for those it is folded in (`Groups::place`). Where `along`
-/// is given, rows come in the order of their groups, each ended as its key changes.
+/// is given, rows come in the order of their groups, each ended as its key changes. Where `keep` is
+/// given, it says of each row as it comes whether it is folded, or that no row more is.
 fn fold_rows(
     groups: &mut [Groups],
     p: &Prepared,
     rows: Vec<Vec<Value>>,
     frame: &Frame,
     mut along: Option<&mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>>,
+    mut keep: Option<&mut dyn FnMut(&[Value]) -> Result<Option<bool>>>,
 ) -> Result<()> {
     let reading = Reading::of(p, frame)?;
     for row in rows {
+        match keep.as_mut().map(|k| k(&row)).transpose()? {
+            Some(None) => break,
+            Some(Some(false)) => continue,
+            _ => {}
+        }
         let (keys, values) = reading.keyed(p, &row, frame)?;
         let mut given: Option<Given> = None;
         for g in groups.iter_mut() {
@@ -10380,7 +11211,7 @@ fn fold_rows(
             if given.is_none() {
                 given = Some(reading.given(&row, frame)?);
             }
-            g.add(i, &reading, given.clone().expect("just read"))?;
+            g.add(i, &reading, given.clone().expect("just read"), frame.reads)?;
         }
     }
     Ok(())
@@ -10392,7 +11223,7 @@ impl Groups {
             set,
             at: Default::default(),
             firsts: Default::default(),
-            accs: Vec::new(),
+            states: States::default(),
             held: crate::room::holding(0),
             past: None,
             queue: Default::default(),
@@ -10402,6 +11233,8 @@ impl Groups {
             closed: false,
             kept: crate::room::holding(0),
             met: Met::default(),
+            batch: None,
+            first_handed: None,
         }
     }
 
@@ -10409,7 +11242,7 @@ impl Groups {
         p.calls
             .aggregates
             .iter()
-            .map(|&c| Acc::of(c, &p.types).map(|(a, _)| a))
+            .map(|&c| Acc::of(c, &p.types, p.now).map(|(a, _)| a))
             .collect()
     }
 
@@ -10430,8 +11263,32 @@ impl Groups {
         // A row constructor's record is compared as rows meet (`met`), over this set's values.
         let met: Vec<Value> = self.set.iter().map(|&i| values[i].clone()).collect();
         self.met.meet(&met)?;
-        if let Some(end) = along {
-            if !self.accs.is_empty() && !self.at.contains(&k) {
+        if self.first_handed.as_ref().is_some_and(|h| h.as_ref() == Some(&k)) {
+            return Ok(None);
+        }
+        // Rows in runs end their groups a batch at a time: 32 rows at least, then on to where the
+        // run changes, as 18.6's Incremental Sort fills its batch beneath a Group; the batch's
+        // groups handed on together.
+        let batch_ended = self.batch.as_mut().map(|b| {
+            let run: Vec<Key> = b.places.iter().map(|&i| keys[i].clone()).collect();
+            let changed = b.last.as_ref().is_some_and(|l| *l != run);
+            let ended = b.rows >= 32 && changed;
+            b.rows = if ended { 1 } else { b.rows + 1 };
+            b.run += u64::from(changed);
+            b.last = Some(run);
+            ended
+        });
+        if let (Some(end), Some(ended)) = (along.as_mut(), batch_ended) {
+            if ended && !self.states.is_empty() {
+                let mut rows = Vec::new();
+                self.project(p, frame, false, &mut |row, calls| {
+                    rows.extend(p.group_rows(&row, calls, frame)?);
+                    Ok(true)
+                })?;
+                end(rows)?;
+            }
+        } else if let Some(end) = along {
+            if !self.states.is_empty() && !self.at.contains(&k) {
                 self.project(p, frame, false, &mut |row, calls| {
                     end(p.group_rows(&row, calls, frame)?)?;
                     Ok(true)
@@ -10446,7 +11303,7 @@ impl Groups {
             first.extend_from_slice(values);
         }
         let w = self.firsts.width_of(&first) + reading.group_bytes + self.at.width();
-        if !self.accs.is_empty() && (self.closed || !self.held.fits(w)) {
+        if !self.states.is_empty() && (self.closed || !self.held.fits(w)) {
             self.closed = true;
             if self.expected.is_none() {
                 self.expected = self.rows_to_come.map(|n| n * w);
@@ -10458,40 +11315,56 @@ impl Groups {
                 .push(parted::key_hash(&k, 0), first)?;
             return Ok(None);
         }
-        if self.accs.is_empty() {
+        if self.states.is_empty() {
             self.held.more(w);
         }
         self.firsts.push(first);
-        self.accs.push(Self::fresh(p)?);
+        self.states.push(Self::fresh(p)?);
         self.at.hold();
-        Ok(Some(self.accs.len() - 1))
+        if let Some(b) = self.batch.as_mut() {
+            b.runs.push(b.run);
+        }
+        if let (Some(handed), Some(end)) = (self.first_handed.as_mut(), along) {
+            *handed = Some(k);
+            self.project(p, frame, false, &mut |row, calls| {
+                end(p.group_rows(&row, calls, frame)?)?;
+                Ok(true)
+            })?;
+            return Ok(None);
+        }
+        Ok(Some(self.states.len() - 1))
     }
 
-    /// What a row gives the aggregates (`Given`) folded into its group.
-    fn add(&mut self, i: usize, reading: &Reading, given: Given) -> Result<()> {
-        for (((acc, f), (u, refused)), given) in self.accs[i]
-            .iter_mut()
-            .zip(&reading.folded)
+    /// What a row gives the aggregates (`Given`) folded into its group, in the round `reads` reads.
+    fn add(&mut self, i: usize, reading: &Reading, given: Given, reads: Reader) -> Result<()> {
+        let kept = &mut self.kept;
+        for (k, ((f, (u, refused)), given)) in reading
+            .folded
+            .iter()
             .zip(&reading.folded_under)
             .zip(given)
+            .enumerate()
         {
             let Some((direct, values)) = given else {
                 continue;
             };
-            if !f.direct.is_empty() {
-                acc.direct(direct);
-            }
-            if let Some(e) = refused.as_ref().filter(|_| acc.compares(&values)) {
-                return Err(Error::new(e.clone()));
-            }
-            let before = acc.distinct_held();
-            if acc.keeps_rows() && before.is_none() {
-                self.kept.more(super::spill::row_width(&values));
-            }
-            acc.add_row(values, u)?;
-            if let (Some(b), Some(a)) = (before, acc.distinct_held()) {
-                self.kept.more(a - b);
-            }
+            self.states.with(k, i, |acc| -> Result<()> {
+                if !f.direct.is_empty() {
+                    acc.direct(direct);
+                }
+                if let Some(e) = refused.as_ref().filter(|_| acc.compares(&values)) {
+                    return Err(Error::new(e.clone()));
+                }
+                let before = acc.distinct_held();
+                if acc.keeps_rows() && before.is_none() {
+                    kept.more(super::spill::row_width(&values));
+                }
+                acc.add_row(values, u, reads)?;
+                if let (Some(b), Some(a)) = (before, acc.distinct_held()) {
+                    kept.more(a - b);
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -10576,14 +11449,31 @@ impl Groups {
             lacks.insert(g as *const Expr, Value::Int(bits));
         }
         let firsts = std::mem::take(&mut self.firsts);
-        let order = match (ordered, &p.groups_ordered) {
-            (true, Some(by)) => Groups::in_order(p, by, &firsts, self.accs.len(), frame)?,
-            _ => (0..self.accs.len()).collect(),
+        let order = match (ordered, &p.groups_ordered, &self.batch) {
+            // A batch's groups run by run as they came, each run's by their other grouping expressions
+            // ascending, which its ORDER BY's ties keep, as 18.6's Incremental Sort sorts by the
+            // Group's keys after its ORDER BY's.
+            (_, _, Some(b)) => {
+                let by: Vec<(usize, bool)> =
+                    (0..p.grouping.len()).filter(|g| !b.places.contains(g)).map(|g| (g, false)).collect();
+                let within = Groups::in_order(p, &by, &firsts, self.states.len(), frame)?;
+                let mut rank = vec![0; within.len()];
+                for (r, &g) in within.iter().enumerate() {
+                    rank[g] = r;
+                }
+                let mut order: Vec<usize> = (0..self.states.len()).collect();
+                order.sort_by_key(|&g| (b.runs[g], rank[g]));
+                order
+            }
+            (true, Some(by), _) => Groups::in_order(p, by, &firsts, self.states.len(), frame)?,
+            _ => (0..self.states.len()).collect(),
         };
-        let mut all: Vec<Option<Vec<Acc>>> =
-            std::mem::take(&mut self.accs).into_iter().map(Some).collect();
+        if let Some(b) = self.batch.as_mut() {
+            b.runs.clear();
+        }
+        let mut states = std::mem::take(&mut self.states);
         for i in order {
-            let Some(accs) = all[i].take() else { continue };
+            let accs = states.take(i);
             let first = firsts.row(i);
             let (mut row, values) = match &p.sets {
                 Some(_) => {
@@ -10616,9 +11506,9 @@ impl Groups {
                 .zip(&accs)
                 .map(|(&c, a)| {
                     // A direct argument is read once a group, from no row where none came.
-                    let (_, f) = Acc::of(c, &p.types)?;
+                    let (_, f) = Acc::of(c, &p.types, p.now)?;
                     if f.direct.is_empty() {
-                        return Ok((c, a.value()?));
+                        return Ok((c, a.value(frame.reads)?));
                     }
                     let mut a = a.clone();
                     a.direct(
@@ -10627,14 +11517,14 @@ impl Groups {
                             .map(|x| eval(x, &row, frame, &grouped))
                             .collect::<Result<_>>()?,
                     );
-                    Ok((c, a.value()?))
+                    Ok((c, a.value(frame.reads)?))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let computed = grouped.and(folds);
-            if let Some(h) = p.having {
-                if holds(h, &row, frame, &computed)? != Some(true) {
-                    continue;
-                }
+            if !p.havings.iter().try_fold(true, |k, h| {
+                Ok::<_, Error>(k && holds(h, &row, frame, &computed)? == Some(true))
+            })? {
+                continue;
             }
             if !out(row, computed.calls)? {
                 break;
@@ -10645,6 +11535,35 @@ impl Groups {
         self.held = crate::room::holding(0);
         self.kept = crate::room::holding(0);
         Ok(())
+    }
+}
+
+/// The fewest rows a sort a run at a time holds before a run's end ends its batch, where nothing
+/// bounds it: 18.6's Incremental Sort's `DEFAULT_MIN_GROUP_SIZE`.
+const UNBOUNDED_BATCH: usize = 32;
+
+thread_local! {
+    static UNBOUNDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held while a question is read whose own step sorts a run at a time unbounded, its LIMIT the
+/// rows a reader above it may ask for.
+pub(super) struct Unbounded(bool);
+
+/// The question read next sorts a run at a time unbounded, as 18.6's Incremental Sort under a
+/// LockRows, which hands it no bound.
+pub(super) fn batches_unbounded() -> Unbounded {
+    Unbounded(UNBOUNDED.with(|u| u.replace(true)))
+}
+
+/// Whether the question about to be read sorts unbounded: asked once, by the question itself.
+pub(super) fn unbounded_taken() -> bool {
+    UNBOUNDED.with(|u| u.replace(false))
+}
+
+impl Drop for Unbounded {
+    fn drop(&mut self) {
+        UNBOUNDED.with(|u| u.set(self.0));
     }
 }
 
@@ -10672,6 +11591,23 @@ struct Going {
     /// values make a run, and the run the last row lay in.
     run: Option<u64>,
     run_key: Option<Vec<Key>>,
+    /// Where it hands its rows on as they come, the rows of the run the last row lay in, sorted as
+    /// any sort is and handed on once the run ends, each once, as 18.6's Unique reads the group its
+    /// Incremental Sort sorts; a run's first row held alone until a second comes.
+    run_rows: Option<sorted::Sorter>,
+    run_first: Option<Vec<Value>>,
+    /// Whether the rows the run met no longer fit beside its sort: let go, the sort keeping each
+    /// row once.
+    run_unmet: bool,
+    /// Where its rows come in the order of its ORDER BY's first items, as many as it says: those of
+    /// the run the last row lay in, sorted and handed on once the run ends, as 18.6's Incremental
+    /// Sort sorts them.
+    part: Option<(usize, Option<Vec<Key>>)>,
+    /// Whether the run it holds is handed on at once as its groups end, a batch of runs at a time.
+    part_batches: bool,
+    /// The fewest rows it holds before a run's end ends its batch, and the rows it holds.
+    part_least: usize,
+    part_held: usize,
     /// The row its LIMIT and OFFSET read the query around the step from: NULL for the step's own
     /// columns, then that query's values; none where it stands in none.
     around: Vec<Value>,
@@ -10683,7 +11619,14 @@ impl Going {
         if let (None, Some(l)) = (&self.cut, &p.limit) {
             self.cut = Some(sorted::Cut::of(l, &self.around, frame)?);
         }
-        Ok(self.cut.as_ref().is_some_and(sorted::Cut::ended))
+        Ok(self.met_cut())
+    }
+
+    /// Whether its LIMIT keeps no row past those it has and no row past them is made. A DISTINCT's
+    /// rows are all made before it hands one on, as 18.6's hashing makes them, but where they come
+    /// in runs no row repeats a row outside of, as 18.6's Unique reads an order.
+    fn met_cut(&self) -> bool {
+        self.cut.as_ref().is_some_and(sorted::Cut::ended) && (!self.distinct || self.run.is_some())
     }
 
     /// Of rows the step returns, those to hand on now.
@@ -10694,6 +11637,14 @@ impl Going {
         rows: Vec<Vec<Value>>,
     ) -> Result<Vec<Vec<Value>>> {
         let casings = frame.casings;
+        // Past its cut, each row is met and let go.
+        if self.distinct && self.cut.as_ref().is_some_and(sorted::Cut::ended) {
+            for r in &rows {
+                self.met.meet(r)?;
+            }
+            return Ok(Vec::new());
+        }
+        let runs = self.run.is_some() && !self.sorts;
         let rows = if self.distinct {
             let mut new = Vec::with_capacity(rows.len());
             for r in rows {
@@ -10705,12 +11656,43 @@ impl Going {
                         .map(|i| key(&r[i]))
                         .collect();
                     if self.run_key.as_ref() != Some(&k) {
+                        if runs {
+                            new.extend(self.sorted_run()?);
+                        }
                         if self.run_key.is_some() {
                             self.seen = Default::default();
                             self.seen_held = crate::room::holding(0);
                         }
+                        self.run_unmet = false;
                         self.run_key = Some(k);
                     }
+                }
+                if runs {
+                    // A row the run met before is let go as it comes, while the room holds what
+                    // the run met; past it the sort's rows are each kept once as they are handed on.
+                    if !self.run_unmet {
+                        let k: Vec<Key> = r.iter().map(key).collect();
+                        match self.seen.ask(&k) {
+                            Some(_) => continue,
+                            None if self.seen_held.fits(self.seen.width()) => _ = self.seen.hold(),
+                            None => {
+                                self.seen = Default::default();
+                                self.seen_held = crate::room::holding(0);
+                                self.run_unmet = true;
+                            }
+                        }
+                    }
+                    match (&mut self.run_rows, self.run_first.take()) {
+                        (Some(s), _) => s.push(r)?,
+                        (None, None) => self.run_first = Some(r),
+                        (None, Some(first)) => {
+                            let mut s = sorted::Sorter::by_items(p, casings)?;
+                            s.push(first)?;
+                            s.push(r)?;
+                            self.run_rows = Some(s);
+                        }
+                    }
+                    continue;
                 }
                 let k: Vec<Key> = r.iter().map(key).collect();
                 if self.seen.ask(&k).is_some() {
@@ -10744,6 +11726,50 @@ impl Going {
         } else {
             rows
         };
+        self.handed(p, frame, rows)
+    }
+
+    /// The rows of the run it holds, once no row of the run is to come, of those it handed.
+    fn run_ended(&mut self, p: &Prepared, frame: &Frame) -> Result<Vec<Vec<Value>>> {
+        if self.run_rows.is_none() && self.run_first.is_none() {
+            return Ok(Vec::new());
+        }
+        let rows = self.sorted_run()?;
+        self.handed(p, frame, rows)
+    }
+
+    /// The run it holds, sorted, each row once: of rows that sort alike, the first that came.
+    fn sorted_run(&mut self) -> Result<Vec<Vec<Value>>> {
+        let Some(s) = self.run_rows.take() else {
+            return Ok(self.run_first.take().into_iter().collect());
+        };
+        let mut out = Vec::new();
+        let mut tie: Option<Vec<Key>> = None;
+        let mut met: std::collections::HashSet<Vec<Key>> = Default::default();
+        s.finish(&mut |rows, keys| {
+            for (r, k) in rows.into_iter().zip(keys) {
+                let k: Vec<Key> = k.iter().map(key).collect();
+                if tie.as_ref() != Some(&k) {
+                    met.clear();
+                    tie = Some(k);
+                }
+                if met.insert(r.iter().map(key).collect()) {
+                    out.push(r);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Of a DISTINCT's new rows, or the rows of a step that returns every row, those to hand on now.
+    fn handed(
+        &mut self,
+        p: &Prepared,
+        frame: &Frame,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let casings = frame.casings;
         if !self.sorts {
             let Some(l) = &p.limit else {
                 // Rows that come in their order make what waits for the sort as they come.
@@ -10763,6 +11789,31 @@ impl Going {
             }
             return p.after_sort(rows, &keys, self.cut.as_mut(), frame);
         }
+        if let Some((given, _)) = self.part {
+            // A run ends as its first items' values change: its rows sorted and handed on, none
+            // read past the run its LIMIT ends in.
+            let mut out = Vec::new();
+            for r in rows {
+                let k: Vec<Key> = p.sorted[..given].iter().map(|&i| key(&r[i])).collect();
+                if self.part.as_ref().is_some_and(|(_, last)| last.as_ref().is_some_and(|l| *l != k))
+                    && self.part_held >= self.part_least
+                {
+                    out.extend(self.part_ended(p, frame)?);
+                }
+                if self.met_cut() {
+                    break;
+                }
+                if let Some((_, last)) = &mut self.part {
+                    *last = Some(k);
+                }
+                if self.sorter.is_none() {
+                    self.sorter = Some(sorted::Sorter::new(p, casings)?);
+                }
+                self.sorter.as_mut().expect("just made").push(r)?;
+                self.part_held += 1;
+            }
+            return Ok(out);
+        }
         if self.sorter.is_none() {
             let mut s = sorted::Sorter::new(p, casings)?;
             s.rows_to_come = self.rows_to_come;
@@ -10774,6 +11825,24 @@ impl Going {
         }
         Ok(Vec::new())
     }
+
+    /// The rows of the run of its ORDER BY's first items it holds, sorted, as its LIMIT keeps them.
+    fn part_ended(&mut self, p: &Prepared, frame: &Frame) -> Result<Vec<Vec<Value>>> {
+        self.part_held = 0;
+        let Some(s) = self.sorter.take() else {
+            return Ok(Vec::new());
+        };
+        let (mut rows, mut keys) = (Vec::new(), Vec::new());
+        s.finish(&mut |r, k| {
+            rows.extend(r);
+            keys.extend(k);
+            Ok(())
+        })?;
+        if let (None, Some(l)) = (&self.cut, &p.limit) {
+            self.cut = Some(sorted::Cut::of(l, &self.around, frame)?);
+        }
+        p.after_sort(rows, &keys, self.cut.as_mut(), frame)
+    }
 }
 
 /// One SELECT read over rows given a chunk at a time, in the order: its windows' running folds and
@@ -10781,6 +11850,8 @@ impl Going {
 pub(super) struct StepRun<'q> {
     p: Prepared<'q>,
     running: Running,
+    /// Each partition whose window's run has ended, and the rows the window still reads past it.
+    runs_ended: HashMap<Vec<Key>, usize>,
     /// Its groups, of each grouping set.
     groups: Vec<Groups>,
     going: Going,
@@ -10788,11 +11859,13 @@ pub(super) struct StepRun<'q> {
     /// holding the table's order among them.
     held: parted::Parted,
     /// Where its rows come in the order of its windows' PARTITION BY and ORDER BY: the partition
-    /// coming, its rows held in the round's room, and the rows the partitions before it returned.
+    /// coming, its rows held in the round's room or, past it, on a tape, and the rows the partitions
+    /// before it returned.
     along_partitions: bool,
     partition: Option<Vec<Key>>,
     partition_rows: Vec<Vec<Value>>,
     partition_held: crate::room::Holding,
+    partition_tape: Option<super::spill::Tape>,
     partitions_out: Vec<Vec<Value>>,
     /// Whether its rows come in the order of its GROUP BY, each group ended as its key changes.
     along_groups: bool,
@@ -10824,6 +11897,13 @@ impl<'q> StepRun<'q> {
             seen_past: None,
             run: None,
             run_key: None,
+            run_rows: None,
+            run_first: None,
+            run_unmet: false,
+            part: None,
+            part_batches: false,
+            part_least: 0,
+            part_held: 0,
             pass: (0, 0),
             queue: Default::default(),
             range: (0, u64::MAX),
@@ -10843,6 +11923,7 @@ impl<'q> StepRun<'q> {
         StepRun {
             p,
             running: HashMap::new(),
+            runs_ended: HashMap::new(),
             groups,
             going,
             held: parted::Parted::new(),
@@ -10850,6 +11931,7 @@ impl<'q> StepRun<'q> {
             partition: None,
             partition_rows: Vec::new(),
             partition_held: crate::room::holding(0),
+            partition_tape: None,
             partitions_out: Vec::new(),
             along_groups: false,
             hands_on: false,
@@ -10879,6 +11961,13 @@ impl<'q> StepRun<'q> {
         self.going.rows_to_come = Some(n);
     }
 
+    /// Where it folds no aggregate and makes no set, each group handed on at its first row.
+    fn first_handed(&mut self) {
+        if self.p.calls.aggregates.is_empty() && self.p.sets.is_none() && self.groups.len() == 1 {
+            self.groups[0].first_handed = Some(None);
+        }
+    }
+
     /// Reads its rows as coming in the order a strand gives it: its windows' partitions each folded
     /// once its rows have come, its ORDER BY holding none, its groups ending as their keys change.
     pub(super) fn along(&mut self, led: super::strands::Led) {
@@ -10886,15 +11975,88 @@ impl<'q> StepRun<'q> {
         match led {
             Led::Partitions => self.along_partitions = true,
             Led::Ordered => self.going.sorts = false,
-            Led::Groups => self.along_groups = true,
-            Led::Runs(items) => self.going.run = Some(items),
+            // Groups along an order read backward come in its ORDER BY's order.
+            Led::GroupsBack(_) => {
+                self.along_groups = true;
+                self.going.sorts = false;
+                self.first_handed();
+            }
+            // Groups whose ORDER BY's first items come in their order are sorted a run of those
+            // items' values at a time, none past the run its LIMIT ends in.
+            Led::GroupsPart(given, _, _) => {
+                self.along_groups = true;
+                let plain = !self.p.distinct && self.p.distinct_on.is_none();
+                if plain && self.p.calls.windows.is_empty() {
+                    self.going.part = Some((given, None));
+                }
+            }
+            // Rows whose ORDER BY's first items come in their order are sorted a run of those
+            // items' values at a time.
+            Led::Part(given, _) => {
+                let plain = !self.p.distinct && self.p.distinct_on.is_none();
+                if plain && self.p.calls.windows.is_empty() && !self.p.grouped {
+                    self.going.part = Some((given, None));
+                }
+            }
+            // Groups whose rows come in runs of their ORDER BY's first items are ended a batch of
+            // runs at a time, each batch sorted a run at a time as it ends.
+            Led::GroupsIn(given, _) => {
+                let plain = !self.p.distinct && self.p.distinct_on.is_none();
+                let places: Option<Vec<usize>> =
+                    self.p.sorted_grouped.iter().take(given).copied().collect();
+                match places {
+                    Some(places)
+                        if places.len() == given
+                            && plain
+                            && self.p.calls.windows.is_empty()
+                            && self.p.sets.is_none() =>
+                    {
+                        self.along_groups = true;
+                        self.going.part = Some((given, None));
+                        self.going.part_batches = true;
+                        self.groups[0].batch = Some(Batch {
+                            places,
+                            ..Default::default()
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Led::Groups(given) => {
+                self.along_groups = true;
+                self.first_handed();
+                // Groups that come in its ORDER BY's order are sorted by nothing more.
+                if given {
+                    self.going.sorts = false;
+                }
+            }
+            Led::Runs(items) => {
+                self.going.run = Some(items);
+                // Ordered by the one column its runs come by, ascending, each run sorted as it
+                // ends comes in that order.
+                let ascending = match self.p.order_by.map(|o| &o.kind) {
+                    Some(OrderByKind::Expressions(e)) => {
+                        e.len() == 1 && super::ordering::ascending(&e[0].options)
+                    }
+                    _ => false,
+                };
+                if ascending
+                    && self.p.distinct_on.is_none()
+                    && self.p.sorted.len() == 1
+                    && self.p.sorted[0] < 64
+                    && items == 1 << self.p.sorted[0]
+                {
+                    self.going.sorts = false;
+                }
+            }
         }
     }
 
     /// Reads its rows as 18.6 reads an order of its table backward under its LIMIT: its WHERE and
     /// every item its ORDER BY does not sort by read after the sort, for the rows the cut reaches
-    /// alone. Not where it groups, returns each row once, or makes a window or a set.
-    pub(super) fn backward(&mut self) {
+    /// alone. Not where it groups, returns each row once, or makes a window or a set: whether it
+    /// reads them so.
+    pub(super) fn backward(&mut self) -> bool {
         let p = &mut self.p;
         if p.limit.is_none()
             || p.grouped
@@ -10904,10 +12066,34 @@ impl<'q> StepRun<'q> {
             || !p.calls.sets.is_empty()
             || !p.below_exprs.is_empty()
         {
-            return;
+            return false;
         }
         p.drawn = (0..p.items.len()).filter(|i| !p.sorted.contains(i)).collect();
         p.late_where = p.selection.is_some();
+        true
+    }
+
+    /// Its sort a run at a time ends a batch only once it holds `UNBOUNDED_BATCH` rows, as 18.6's
+    /// Incremental Sort where nothing above it hands it a bound.
+    pub(super) fn unbounded(&mut self) {
+        self.going.part_least = UNBOUNDED_BATCH;
+    }
+
+    /// Reads its rows in the order its ORDER BY gives, nothing cutting them: each item made as its
+    /// row comes, as 18.6's index scan makes its target list. Not where it groups, returns each row
+    /// once, or makes a window or a set.
+    pub(super) fn made_as_read(&mut self) {
+        let p = &mut self.p;
+        if p.limit.is_none()
+            && !p.grouped
+            && !p.distinct
+            && p.distinct_on.is_none()
+            && p.calls.windows.is_empty()
+            && p.calls.sets.is_empty()
+            && p.below_exprs.is_empty()
+        {
+            p.drawn.clear();
+        }
     }
 
     fn names(&self) -> Vec<String> {
@@ -11012,7 +12198,16 @@ impl<'q> StepRun<'q> {
     /// Whether it makes no row more: its LIMIT keeps none past those it has, its rows coming in
     /// their order, or its reader reads none.
     pub(super) fn ended(&self) -> bool {
-        self.stopped() || self.going.cut.as_ref().is_some_and(sorted::Cut::ended) && !self.going.sorts
+        self.stopped() || self.going.met_cut() && (!self.going.sorts || self.going.part.is_some())
+    }
+
+    /// Whether it reads its FROM's rows given in pieces, down to a row each, as it reads them given
+    /// whole: it neither groups, returns each row once nor makes windows.
+    pub(super) fn takes_pieces(&self) -> bool {
+        !self.p.distinct
+            && self.p.distinct_on.is_none()
+            && !self.p.grouped
+            && self.p.calls.windows.is_empty()
     }
 
     /// Reads one chunk of the rows its FROM gives: the rows the step returns for it, unless the step
@@ -11027,6 +12222,7 @@ impl<'q> StepRun<'q> {
         casings: &Casings,
         mut each: Option<&mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>>,
     ) -> Result<Option<Relation>> {
+        let _domains = super::typed::domains_held(self.p.domains.clone());
         // Windows that take their rows as the cut asks for them hold the rows whole, their WHERE
         // read only on the rows the cut reaches.
         let pulled = self.pulls();
@@ -11050,11 +12246,13 @@ impl<'q> StepRun<'q> {
         // read, as PostgreSQL's scan reads its condition and then makes the row; where nothing
         // sorts between, each row is handed on as it is made, and none is read past the last the
         // LIMIT keeps. So is any WHERE under a LIMIT where nothing sorts between, and any WHERE of a
-        // step whose reader reads each row as it comes.
+        // step whose reader reads each row as it comes. A DISTINCT goes so where its rows come in
+        // runs, each run handed on once the first row past it is made; so do groups sorted a run at
+        // a time.
         let cut = (self.p.limit.is_some() || self.one_at_a_time)
-            && !self.p.distinct
+            && (!self.p.distinct || self.going.run.is_some())
             && self.p.distinct_on.is_none()
-            && !self.going.sorts
+            && (!self.going.sorts || self.going.part.is_some())
             && self.p.below_exprs.is_empty();
         let by_row = self.p.selection.filter(|w| {
             !self.p.late_where
@@ -11062,7 +12260,16 @@ impl<'q> StepRun<'q> {
                 && !self.p.grouped
                 && self.p.calls.windows.is_empty()
         });
-        if self.p.selection.is_some() && by_row.is_none() && !self.p.late_where && !pulled {
+        // Groups that come in their order under its cut are made as their rows come, its WHERE read
+        // on each row as it comes and none read past the last group the cut keeps, as 18.6's Limit
+        // stops the Group beneath it.
+        let cut_groups = cut && self.p.limit.is_some() && self.p.grouped && self.along_groups && self.p.calls.windows.is_empty();
+        if !self.p.wheres.is_empty()
+            && by_row.is_none()
+            && !self.p.late_where
+            && !pulled
+            && !cut_groups
+        {
             let mut kept = Vec::with_capacity(rel.rows.len());
             for row in std::mem::take(&mut rel.rows) {
                 if self.p.kept(&row, &frame, &none)? {
@@ -11079,6 +12286,40 @@ impl<'q> StepRun<'q> {
             }
             rel.rows = made;
         }
+        if cut_groups {
+            let (p, going, stop) = (&self.p, &mut self.going, &self.stop);
+            let done = std::cell::Cell::new(going.met_cut());
+            let mut handed = Vec::new();
+            let mut end = |rows: Vec<Vec<Value>>| -> Result<()> {
+                handed.extend(going.take(p, &frame, rows)?);
+                if going.part_batches {
+                    handed.extend(going.part_ended(p, &frame)?);
+                }
+                done.set(going.met_cut());
+                Ok(())
+            };
+            let mut keep = |row: &[Value]| -> Result<Option<bool>> {
+                if done.get() || stop.as_ref().is_some_and(|s| s.get()) {
+                    return Ok(None);
+                }
+                match !p.wheres.is_empty() && !p.late_where {
+                    true => p.kept(row, &frame, &none).map(Some),
+                    false => Ok(Some(true)),
+                }
+            };
+            fold_rows(&mut self.groups, p, rel.rows, &frame, Some(&mut end), Some(&mut keep))?;
+            let names = self.names();
+            self.columns = frame.columns;
+            if self.hands_on && !handed.is_empty() {
+                return Ok(Some(Relation {
+                    names,
+                    rows: truncated(handed, self.p.items.len()),
+                    order: None,
+                }));
+            }
+            self.partitions_out.extend(handed);
+            return Ok(None);
+        }
         if self.p.grouped {
             let mut ended = Vec::new();
             let mut end = |rows: Vec<Vec<Value>>| -> Result<()> {
@@ -11088,7 +12329,7 @@ impl<'q> StepRun<'q> {
             // Windows read every group, so none is ended before all have come.
             let along: Option<&mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>> =
                 (self.along_groups && self.p.calls.windows.is_empty()).then_some(&mut end);
-            fold_rows(&mut self.groups, &self.p, rel.rows, &frame, along)?;
+            fold_rows(&mut self.groups, &self.p, rel.rows, &frame, along, None)?;
             let names = self.names();
             let handed = self.going.take(&self.p, &frame, ended)?;
             self.columns = frame.columns;
@@ -11108,14 +12349,27 @@ impl<'q> StepRun<'q> {
             let mut made = Vec::new();
             for row in rel.rows {
                 let k = partition_key(by, &row, &frame)?;
-                if self.partition.as_ref() != Some(&k) && !self.partition_rows.is_empty() {
+                if self.partition.as_ref() != Some(&k) {
                     let rows = std::mem::take(&mut self.partition_rows);
-                    fold_partition(&self.p, rows, &frame, &mut made)?;
+                    let tape = self.partition_tape.take();
+                    fold_partition_past(&self.p, rows, tape, &frame, &mut made)?;
                     self.partition_held = crate::room::holding(0);
                 }
                 self.partition = Some(k);
-                self.partition_held.more(super::spill::row_width(&row));
-                self.partition_rows.push(row);
+                // A partition past the room goes to a tape, its rows held so far and each after.
+                if let Some(tape) = &mut self.partition_tape {
+                    tape.push(row)?;
+                } else if self.partition_held.fits(super::spill::row_width(&row)) {
+                    self.partition_rows.push(row);
+                } else {
+                    let mut tape = super::spill::Tape::new();
+                    for r in std::mem::take(&mut self.partition_rows) {
+                        tape.push(r)?;
+                    }
+                    tape.push(row)?;
+                    self.partition_held = crate::room::holding(0);
+                    self.partition_tape = Some(tape);
+                }
             }
             let handed = self.going.take(&self.p, &frame, made)?;
             let names = self.names();
@@ -11130,10 +12384,13 @@ impl<'q> StepRun<'q> {
             self.partitions_out.extend(handed);
             return Ok(None);
         }
-        // A window on another order than the one the rows come in reads them whole.
+        // A window on another order than the one the rows come in reads them whole; so does a
+        // partitioned one beside an item made in its order (`beside`).
         if !self.p.whole_windows
             && self.running.is_empty()
-            && !windows::along(&self.p.calls.windows, &rel, &frame)
+            && (!windows::along(&self.p.calls.windows, &rel, &frame)
+                || self.p.beside.is_some()
+                    && !windows::shared_partition(&self.p.calls.windows).is_empty())
         {
             self.p.whole_windows = true;
         }
@@ -11147,13 +12404,16 @@ impl<'q> StepRun<'q> {
             self.columns = frame.columns;
             return Ok(None);
         }
-        let per_row = windows(&self.p.calls.windows, &rel, &frame, &mut self.running)?;
+        let mut per_row = windows(&self.p.calls.windows, &rel, &frame, &mut self.running)?;
+        self.p.ran_along(&rel, &mut per_row, &frame, &mut self.runs_ended)?;
         // Rows its LIMIT cuts, coming in their order with nothing sorting between, are made one
         // at a time and none past the last it keeps, as PostgreSQL's Limit asks the node beneath
         // it for no row more; and where whoever reads them takes them as they come, each is handed
         // on as it is made, a set's rows among them, a chunk at a time, or one at a time where its
         // reader reads each as it comes.
-        let handed = (by_row.is_some() || cut || each.is_some()) && !self.going.sorts;
+        // So too rows sorted a run at a time, each run handed on as the next begins.
+        let parted = self.going.part.is_some();
+        let handed = (by_row.is_some() || cut || each.is_some()) && (!self.going.sorts || parted);
         // Its LIMIT and OFFSET are read as it starts, before any row comes.
         if handed {
             self.going.ended(&self.p, &frame)?;
@@ -11186,7 +12446,7 @@ impl<'q> StepRun<'q> {
                             each(truncated(std::mem::take(&mut chunk), width))?;
                             bytes = 0;
                         }
-                        let cut = going.cut.as_ref().is_some_and(sorted::Cut::ended);
+                        let cut = going.met_cut();
                         Ok(!cut && !stop.as_ref().is_some_and(|s| s.get()))
                     })?;
                     if !chunk.is_empty() {
@@ -11215,7 +12475,7 @@ impl<'q> StepRun<'q> {
             false => self.going.take(&self.p, &frame, rows)?,
         };
         self.columns = frame.columns;
-        if self.going.sorts {
+        if self.going.sorts && !parted {
             return Ok(None);
         }
         if (self.p.distinct || self.p.limit.is_some() || self.p.order_by.is_some()) && !self.hands_on {
@@ -11265,6 +12525,7 @@ impl<'q> StepRun<'q> {
         casings: &Casings,
         each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
     ) -> Result<(Vec<String>, Option<usize>)> {
+        let _domains = super::typed::domains_held(self.p.domains.clone());
         let names = self.names();
         let width = self.p.items.len();
         let mut order_out = None;
@@ -11287,6 +12548,10 @@ impl<'q> StepRun<'q> {
                 width,
             ))?;
         }
+        let last = self.going.run_ended(&self.p, &frame)?;
+        if !last.is_empty() {
+            each(truncated(last, width))?;
+        }
         let p = &self.p;
         let going = &mut self.going;
         let stop = &self.stop;
@@ -11308,8 +12573,8 @@ impl<'q> StepRun<'q> {
                 .empty_row
                 .take()
                 .unwrap_or_else(|| vec![Value::Null; frame.columns.len()]);
-            // Where windows read the groups, every group's row is held for them.
-            let mut windowed = Vec::new();
+            // Where windows read the groups, every group's row is held for them, by their partitions.
+            let mut windowed = parted::Parted::new();
             // Groups held whole, made in the ORDER BY's order, come to it as sorted.
             let ordered = p.groups_ordered.is_some()
                 && !self.along_groups
@@ -11318,17 +12583,17 @@ impl<'q> StepRun<'q> {
                 going.sorts = false;
             }
             for groups in &mut self.groups {
-                let cut = going.cut.as_ref().is_some_and(sorted::Cut::ended);
+                let cut = going.met_cut();
                 if cut || stop.as_ref().is_some_and(|s| s.get()) {
                     break;
                 }
-                if groups.accs.is_empty() && groups.set.is_empty() {
+                if groups.states.is_empty() && groups.set.is_empty() {
                     let mut row = empty.clone();
                     if p.sets.is_some() {
                         row.extend((0..p.grouping.len()).map(|_| Value::Null));
                     }
                     groups.firsts.push(row);
-                    groups.accs.push(Groups::fresh(p)?);
+                    groups.states.push(Groups::fresh(p)?);
                 }
                 loop {
                     // Its groups made one at a time, none past the last its LIMIT keeps or its
@@ -11337,16 +12602,16 @@ impl<'q> StepRun<'q> {
                         match p.calls.windows.is_empty() {
                             true => {
                                 emit(p.group_rows(&row, calls, &frame)?, going)?;
-                                let cut = going.cut.as_ref().is_some_and(sorted::Cut::ended);
+                                let cut = going.met_cut();
                                 Ok(!cut && !stop.as_ref().is_some_and(|s| s.get()))
                             }
                             false => {
-                                windowed.push((row, calls));
+                                p.hold_windowed(&mut windowed, row, calls, &frame)?;
                                 Ok(true)
                             }
                         }
                     })?;
-                    let cut = going.cut.as_ref().is_some_and(sorted::Cut::ended);
+                    let cut = going.met_cut();
                     if cut || stop.as_ref().is_some_and(|s| s.get()) {
                         break;
                     }
@@ -11362,19 +12627,19 @@ impl<'q> StepRun<'q> {
                     groups.rows_to_come = Some(rows);
                     for run in runs {
                         run.each_chunk(&mut |c| {
-                            fold_rows(std::slice::from_mut(groups), p, c, &frame, None)
+                            fold_rows(std::slice::from_mut(groups), p, c, &frame, None, None)
                         })?;
                     }
                 }
             }
-            if !windowed.is_empty() {
-                emit(p.windowed_groups(windowed, &frame)?, going)?;
+            if !p.calls.windows.is_empty() {
+                p.windowed_groups(windowed, &frame, &mut |rows| emit(rows, going))?;
             }
         }
         if self.along_partitions && !pulled {
             let rows = std::mem::take(&mut self.partition_rows);
             let mut made = Vec::new();
-            fold_partition(p, rows, &frame, &mut made)?;
+            fold_partition_past(p, rows, self.partition_tape.take(), &frame, &mut made)?;
             self.partition_held = crate::room::holding(0);
             emit(made, going)?;
         } else if let Some(items) = window_order.filter(|_| p.whole_windows) {
@@ -11392,7 +12657,50 @@ impl<'q> StepRun<'q> {
             };
             let none = computed_none();
             let (one_at_a_time, stop) = (self.one_at_a_time, self.stop.clone());
-            held.finish(&|r| parted::partition_hash(by, r, &frame), &mut |rel| {
+            held.finish(&|r| parted::partition_hash(by, r, &frame), false, &mut |part| {
+                let rel = match part {
+                    parted::Windowed::Held(rel) => rel,
+                    parted::Windowed::Within(_) => unreachable!(),
+                    parted::Windowed::Past(tape) => {
+                        // Past the room by itself: sorted on a tape, the rows the WHERE keeps
+                        // taken up to those the LIMIT reaches, and the windows made over a tape.
+                        let sorted = windows::tape_sorted_on(tape, &items, &frame)?;
+                        let read = match pulled {
+                            true => {
+                                let mut kept = super::spill::Tape::new();
+                                for i in 0..sorted.len() {
+                                    if reach.is_some_and(|n| kept.len() as u64 >= n) {
+                                        break;
+                                    }
+                                    let row = sorted.row(i)?;
+                                    if p.kept(&row, &frame, &none)? {
+                                        kept.push(row)?;
+                                    }
+                                }
+                                kept.seal()?;
+                                kept
+                            }
+                            false => sorted,
+                        };
+                        let mut n = 0;
+                        return windows::values_past(
+                            &p.calls.windows,
+                            read,
+                            &frame,
+                            &|r| (r, computed_none()),
+                            &mut |row, computed| {
+                                if reach.is_some_and(|r| n >= r)
+                                    || one_at_a_time && stop.as_ref().is_some_and(|s| s.get())
+                                {
+                                    return Ok(false);
+                                }
+                                n += 1;
+                                emit(p.project(&row, &frame, computed)?, going)?;
+                                Ok(true)
+                            },
+                        );
+                    }
+                };
                 let rows = windows::sorted_on(rel.rows, &items, &frame)?;
                 let rows = match pulled {
                     true => {
@@ -11414,7 +12722,8 @@ impl<'q> StepRun<'q> {
                     rows,
                     order: None,
                 };
-                let per_row = windows::values(&p.calls.windows, &rel, &frame, None)?;
+                let mut per_row = windows::values(&p.calls.windows, &rel, &frame, None)?;
+                p.ran(&rel, &mut per_row, &frame, None)?;
                 for (n, (row, w)) in rel.rows.iter().zip(per_row).enumerate() {
                     if reach.is_some_and(|r| n as u64 >= r)
                         || one_at_a_time && stop.as_ref().is_some_and(|s| s.get())
@@ -11453,8 +12762,106 @@ impl<'q> StepRun<'q> {
                 self.one_at_a_time && !going.sorts && !p.distinct,
                 self.stop.clone(),
             );
-            held.finish(&|r| parted::partition_hash(by, r, &frame), &mut |rel| {
-                let per_row = windows::values(&p.calls.windows, &rel, &frame, None)?;
+            held.finish(&|r| parted::partition_hash(by, r, &frame), true, &mut |part| {
+                let rel = match part {
+                    parted::Windowed::Held(rel) => rel,
+                    parted::Windowed::Within(columns) => {
+                        // A pass as it holds its rows: each row made whole only as it is read, and
+                        // handed on with its windows' values as they are made, a row at a time;
+                        // with several windows, a partition of their PARTITION BY at a time.
+                        let parts = match p.calls.windows.len() > 1 {
+                            true => parted::partitions_of(columns, &|r| {
+                                parted::partition_hash(by, r, &frame)
+                            })?,
+                            false => vec![(0..columns.len() as u32).collect()],
+                        };
+                        let _index = crate::room::holding(columns.len() as u64 * 4);
+                        let (mut rows, mut bytes) = (Vec::new(), 0);
+                        for at in &parts {
+                            let row = |r: usize| std::borrow::Cow::Owned(columns.row(at[r] as usize));
+                            let whole = windows::values_each(
+                                &p.calls.windows,
+                                at.len(),
+                                &row,
+                                &frame,
+                                &mut |r, w| {
+                                    if cut && going.ended(p, frame_ref)?
+                                        || one_at_a_time && stop.as_ref().is_some_and(|s| s.get())
+                                    {
+                                        return Ok(false);
+                                    }
+                                    let computed = Computed {
+                                        calls: w,
+                                        bound: None,
+                                        _q: std::marker::PhantomData,
+                                    };
+                                    let made =
+                                        p.project(&columns.row(at[r] as usize), &frame, computed)?;
+                                    match cut || one_at_a_time {
+                                        true => emit(made, going)?,
+                                        false => {
+                                            bytes += super::spill::rows_width(&made);
+                                            rows.extend(made);
+                                            if bytes >= super::spill::CHUNK {
+                                                emit(std::mem::take(&mut rows), going)?;
+                                                bytes = 0;
+                                            }
+                                        }
+                                    }
+                                    Ok(true)
+                                },
+                            )?;
+                            if !whole {
+                                break;
+                            }
+                        }
+                        order = None;
+                        return emit(rows, going);
+                    }
+                    parted::Windowed::Past(tape) => {
+                        let (mut rows, mut bytes) = (Vec::new(), 0);
+                        windows::values_past(
+                            &p.calls.windows,
+                            tape,
+                            &frame,
+                            &|r| (r, computed_none()),
+                            &mut |row, computed| {
+                                if cut && going.ended(p, frame_ref)?
+                                    || one_at_a_time && stop.as_ref().is_some_and(|s| s.get())
+                                {
+                                    return Ok(false);
+                                }
+                                let made = p.project(&row, &frame, computed)?;
+                                match cut || one_at_a_time {
+                                    true => emit(made, going)?,
+                                    false => {
+                                        bytes += super::spill::rows_width(&made);
+                                        rows.extend(made);
+                                        if bytes >= super::spill::CHUNK {
+                                            emit(std::mem::take(&mut rows), going)?;
+                                            bytes = 0;
+                                        }
+                                    }
+                                }
+                                Ok(true)
+                            },
+                        )?;
+                        order = None;
+                        return emit(rows, going);
+                    }
+                };
+                // Items beside the windows calling what may be volatile are made in the order the
+                // last window's sort gives the rows.
+                let rel = match &p.beside {
+                    Some(items) => Relation {
+                        names: rel.names,
+                        rows: windows::sorted_on(rel.rows, items, &frame)?,
+                        order: None,
+                    },
+                    None => rel,
+                };
+                let mut per_row = windows::values(&p.calls.windows, &rel, &frame, None)?;
+                p.ran(&rel, &mut per_row, &frame, None)?;
                 let mut rows = Vec::with_capacity(rel.rows.len());
                 for (row, w) in rel.rows.iter().zip(per_row) {
                     if cut && going.ended(p, frame_ref)?
@@ -11511,6 +12918,14 @@ impl<'q> StepRun<'q> {
             for run in runs {
                 run.each_chunk(&mut |c| emit(c, going))?;
             }
+        }
+        // The last run of its ORDER BY's first items, sorted as the others were.
+        if going.part.is_some() {
+            let rows = going.part_ended(p, frame_ref)?;
+            if !rows.is_empty() {
+                each(truncated(rows, width))?;
+            }
+            going.sorts = false;
         }
         if going.sorts {
             let sorter = match going.sorter.take() {
@@ -11805,7 +13220,8 @@ pub struct Stream<'q> {
 impl<'q> Stream<'q> {
     /// `names` are the table's columns, `types` their types, `order` the one holding its order's
     /// key, where the windows can read along it, `primary` its primary key's columns and `leading`
-    /// the column each of its B-tree indexes leads with.
+    /// the column each of its B-tree indexes leads with; `whole` every column of the table, where
+    /// `names` are those alone the question names, among which a missing column's HINT is chosen.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         q: &'q Query,
@@ -11818,7 +13234,9 @@ impl<'q> Stream<'q> {
         params: &[Option<String>],
         release: u8,
         casings: Casings,
+        whole: Option<&[String]>,
     ) -> Result<Stream<'q>> {
+        let whole = whole.map_or_else(|| names.clone(), <[String]>::to_vec);
         let mut s = Stream {
             table: Table {
                 name: table.to_string(),
@@ -11938,9 +13356,10 @@ impl<'q> Stream<'q> {
                 Default::default(),
                 &[],
                 None,
+                Some(&s.casings),
             )?;
             if let SetExpr::Select(sel) = query.body.as_ref() {
-                step_names(&p, &columns, &sel.from, &typed, &s.table.name)?;
+                step_names(&p, &columns, &sel.from, &typed, &s.table.name, &whole)?;
             }
             // Its windows fold as the rows come only along the order of the one relation it reads.
             let input = match (streamed.as_slice(), query.body.as_ref()) {
@@ -12061,11 +13480,27 @@ impl<'q> Stream<'q> {
         }
     }
 
-    /// Its question's own step reads its rows as an order of its table read backward
-    /// (`StepRun::backward`).
-    pub(super) fn backward(&mut self) {
+    /// Its question's own step sorts a run at a time unbounded (`StepRun::unbounded`).
+    pub(super) fn batches_unbounded(&mut self) {
         if let Some(Some(r)) = self.runs.last_mut() {
-            r.backward();
+            r.unbounded();
+        }
+    }
+
+    /// Its question's own step reads its rows in its ORDER BY's order, nothing cutting them
+    /// (`StepRun::made_as_read`).
+    pub(super) fn made_as_read(&mut self) {
+        if let Some(Some(r)) = self.runs.last_mut() {
+            r.made_as_read();
+        }
+    }
+
+    /// Its question's own step reads its rows as an order of its table read backward
+    /// (`StepRun::backward`): whether it reads them so.
+    pub(super) fn backward(&mut self) -> bool {
+        match self.runs.last_mut() {
+            Some(Some(r)) => r.backward(),
+            _ => false,
         }
     }
 
@@ -12158,7 +13593,7 @@ impl<'q> Stream<'q> {
     ) -> Result<Vec<(Value, Vec<Value>)>> {
         let frame = self.own_frame()?;
         let none = computed_none();
-        let step = self.own_step().filter(|r| r.p.selection.is_some());
+        let step = self.own_step().filter(|r| !r.p.wheres.is_empty());
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             if let Some(r) = step {
@@ -12227,7 +13662,7 @@ impl<'q> Stream<'q> {
                 .iter()
                 .flatten()
                 .map(|r| {
-                    r.groups.iter().map(|g| g.accs.len()).sum::<usize>()
+                    r.groups.iter().map(|g| g.states.len()).sum::<usize>()
                         + r.going.sorter.as_ref().map_or(0, |s| s.held())
                         + r.partitions_out.len()
                         + r.running.values().map(HashMap::len).sum::<usize>()
@@ -12362,6 +13797,7 @@ pub fn run(q: &Query, table: &Table, params: &[Option<String>]) -> Result<Relati
         params,
         crate::regs::LATEST,
         Casings::default(),
+        None,
     )?;
     s.feed(table.relation.clone())?;
     s.finish()
@@ -12748,6 +14184,46 @@ fn compares_no_constant(e: &Expr) -> bool {
         | Expr::IsJson { expr: x, .. } => compares_no_constant(x),
         _ => false,
     }
+}
+
+/// The names a question's expressions read, each part of a qualified one; none where a star reads
+/// a row's every column.
+pub(super) fn named_words(q: &Query) -> Option<std::collections::HashSet<String>> {
+    fn starred(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(s) => s.projection.iter().any(|i| {
+                matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))
+            }),
+            SetExpr::SetOperation { left, right, .. } => starred(left) || starred(right),
+            SetExpr::Query(q) => starred(&q.body),
+            SetExpr::Table(_) => true,
+            _ => false,
+        }
+    }
+    struct Words(std::collections::HashSet<String>, bool);
+    impl sqlparser::ast::Visitor for Words {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, q: &Query) -> std::ops::ControlFlow<()> {
+            self.1 |= starred(&q.body);
+            std::ops::ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<()> {
+            match e {
+                Expr::Identifier(i) => {
+                    self.0.insert(ident(i));
+                }
+                Expr::CompoundIdentifier(parts) => self.0.extend(parts.iter().map(ident)),
+                Expr::Wildcard(_) | Expr::QualifiedWildcard(..) => self.1 = true,
+                _ => {}
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut words = Words(Default::default(), false);
+    let _ = sqlparser::ast::Visit::visit(q, &mut words);
+    (!words.1).then_some(words.0)
 }
 
 /// Whether a question over the snail's tables reads one's whole row, which only the pipeline reads:
@@ -13588,6 +15064,7 @@ mod tests {
                 &[],
                 crate::regs::LATEST,
                 Casings::default(),
+                None,
             )
             .unwrap();
             for part in [&t.relation.rows[..2], &t.relation.rows[2..]] {
@@ -14370,8 +15847,8 @@ pub(super) fn compared_each(
 }
 
 /// Whether a question tests for NULL what is not a column's own NULLs: an expression other than a
-/// column, or a composite column, which PostgreSQL answers by its fields: a pipeline reads it, a
-/// row at a time.
+/// column or one an index keeps, or a composite column, which PostgreSQL answers by its fields: a
+/// pipeline reads it, a row at a time.
 pub fn tests_null_by_rows(catalog: &crate::catalog::Catalog, q: &Query) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else {
         return false;
@@ -14379,24 +15856,33 @@ pub fn tests_null_by_rows(catalog: &crate::catalog::Catalog, q: &Query) -> bool 
     let Some(w) = &s.selection else {
         return false;
     };
-    let tables: Vec<&crate::catalog::Table> = s
+    let tables: Vec<(&crate::catalog::Table, Option<String>)> = s
         .from
         .iter()
         .filter_map(|f| match &f.relation {
-            sqlparser::ast::TableFactor::Table { name, .. } => {
+            sqlparser::ast::TableFactor::Table { name, alias, .. } => {
                 let n = crate::catalog::object_name(name);
-                catalog.table_named(&n)
+                let t = catalog.table_named(&n)?;
+                Some((t, alias.as_ref().map(|a| ident(&a.name))))
             }
             _ => None,
         })
         .collect();
+    let record = |ty: ColumnType| {
+        matches!(ty, ColumnType::Composed(r) if matches!(r.def(), crate::composed::Composed::Record { .. }))
+    };
     let composite = |e: &Expr| {
         column_of(e).is_some_and(|(_, n)| {
-            tables.iter().any(|t| {
-                t.column(&n).is_some_and(|c| {
-                    matches!(t.columns[c].ty, ColumnType::Composed(r) if matches!(r.def(), crate::composed::Composed::Record { .. }))
-                })
-            })
+            tables
+                .iter()
+                .any(|(t, _)| t.column(&n).is_some_and(|c| record(t.columns[c].ty)))
+        })
+    };
+    // An expression an index keeps in a column of its table is tested as that column.
+    let kept = |e: &Expr| {
+        tables.iter().any(|(t, alias)| {
+            crate::catalog::keyed_column(e, &t.name, alias.as_deref(), &t.columns)
+                .is_some_and(|c| !record(t.columns[c].ty))
         })
     };
     let mut found = false;
@@ -14408,7 +15894,7 @@ pub fn tests_null_by_rows(catalog: &crate::catalog::Catalog, q: &Query) -> bool 
                 while let Expr::Nested(inner) = bare {
                     bare = inner;
                 }
-                found |= composite(bare) || column_of(bare).is_none()
+                found |= composite(bare) || (column_of(bare).is_none() && !kept(bare))
             }
             Expr::BinaryOp { left, right, .. } => {
                 stack.push(left);

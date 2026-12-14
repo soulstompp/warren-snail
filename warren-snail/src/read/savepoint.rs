@@ -106,11 +106,18 @@ impl Snail {
         self.begun.is_some() && !self.savepoints.is_empty()
     }
 
+    /// Where the pages staged stood at the newest savepoint, which names those before it.
+    pub(super) fn savepoint_staged(&self) -> u64 {
+        self.savepoints.last().map_or(0, |s| s.staged)
+    }
+
     /// A statement failed: in a savepoint, what it and the statements since the newest savepoint
     /// did is let go at once, as PostgreSQL aborts a subtransaction, and the transaction takes only
     /// ROLLBACK TO or its end; otherwise everything the statement or the transaction staged is
     /// dropped, and a transaction takes only its end.
     pub(super) fn failed(&mut self) -> Result<()> {
+        // The custom settings the statement met stand for the session, as 18.6 keeps a placeholder.
+        self.met_kept(super::settings::met_so_far());
         if self.in_savepoint() {
             self.back_to_savepoint(self.savepoints.len() - 1)?;
             self.aborted = true;
@@ -134,7 +141,15 @@ impl Snail {
         self.reader.staged_drop_since(s.staged);
         self.root = s.root.clone();
         self.catalog = s.catalog.clone();
-        self.declared = s.declared.clone();
+        let back =
+            super::change::Declared::renamed_back(self.declared.as_ref(), s.declared.as_ref());
+        super::change::held_as(&mut self.handed, back);
+        let (declared, let_go) =
+            super::change::Declared::back_to(self.declared.as_ref(), s.declared.clone());
+        self.declared = declared;
+        for n in let_go {
+            self.handed.remove(&n);
+        }
         if let Some((_, wrote)) = self.begun.as_mut() {
             *wrote = s.wrote;
         }

@@ -444,10 +444,10 @@ fn an_aclitem_is_three_leaves_its_roles_their_oids_and_names_no_role() {
     w.execute("INSERT INTO s.t (id, v) VALUES (1, '3373=r*w/6171'), (2, ' =arwdDxtm/ 10 ')")
         .unwrap();
     let e = w
-        .execute("INSERT INTO s.t (id, v) VALUES (3, 'pg_monitor=r/10')")
+        .execute("INSERT INTO s.t (id, v) VALUES (3, 'nobody=r/10')")
         .unwrap_err()
         .to_string();
-    assert!(e.contains("role \"pg_monitor\""), "{e}");
+    assert!(e.contains("role \"nobody\" does not exist"), "{e}");
     let mut snail = Snail::open(&path).unwrap();
     let (b, _) = snail
         .ask(
@@ -458,7 +458,7 @@ fn an_aclitem_is_three_leaves_its_roles_their_oids_and_names_no_role() {
     assert_eq!(
         texts(b.column(1).as_ref()),
         [
-            Some("3373=r*w/6171".to_string()),
+            Some("pg_monitor=r*w/pg_database_owner".to_string()),
             Some("=arwdDxtm/10".to_string())
         ]
     );

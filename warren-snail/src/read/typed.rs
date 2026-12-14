@@ -36,6 +36,11 @@ pub(super) fn domains_held(domains: Vec<Option<String>>) -> Domains {
     Domains(DOMAINS.with(|d| d.replace(domains)))
 }
 
+/// The domains of the columns of the step under way.
+pub(super) fn domains_now() -> Vec<Option<String>> {
+    DOMAINS.with(|d| d.borrow().clone())
+}
+
 impl Drop for Domains {
     fn drop(&mut self) {
         let before = std::mem::take(&mut self.0);
@@ -43,32 +48,291 @@ impl Drop for Domains {
     }
 }
 
-/// The domain the value of an expression over a step's columns is of: a column's of a domain, or a
-/// cast to one; none for anything else.
+/// A column by its qualifier and name, and the domain it is of.
+pub(super) type NamedDomain = (Option<String>, String, Option<String>);
+
+thread_local! {
+    /// The domain each column of the query whose subqueries and LATERAL subqueries are being made
+    /// is of, by its name as that query names it.
+    static AROUND: std::cell::RefCell<Vec<NamedDomain>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The query a LATERAL subquery is made over, by its place, and the domains its question's
+    /// columns come to once made.
+    static QUESTION: std::cell::RefCell<Option<(usize, Option<Vec<Option<String>>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The domains of the columns of a query around the subqueries being made, held while they are.
+pub(super) struct Around(Vec<NamedDomain>);
+
+/// Holds the domain of each column of the query whose subqueries are about to be made.
+pub(super) fn around_held(columns: Vec<NamedDomain>) -> Around {
+    Around(AROUND.with(|a| a.replace(columns)))
+}
+
+impl Drop for Around {
+    fn drop(&mut self) {
+        let before = std::mem::take(&mut self.0);
+        AROUND.with(|a| *a.borrow_mut() = before);
+    }
+}
+
+/// The domain of a column of the query around, named as a subquery names it, its qualifier marked
+/// once more than that query's.
+pub(super) fn around_domain(qualifier: Option<&str>, name: &str) -> Option<String> {
+    let q = qualifier?.strip_prefix(super::pipeline::OUTER)?;
+    let q = (!q.is_empty()).then_some(q);
+    AROUND.with(|a| {
+        let a = a.borrow();
+        let mut found = a
+            .iter()
+            .filter(|(cq, cn, _)| cn == name && cq.as_deref().filter(|c| !c.is_empty()) == q);
+        match (found.next(), found.next()) {
+            (Some((_, _, d)), None) => d.clone(),
+            _ => None,
+        }
+    })
+}
+
+/// The LATERAL subquery made over `outer` while the guard stands, whose question's domains it keeps.
+pub(super) struct Question(Option<(usize, Option<Vec<Option<String>>>)>);
+
+pub(super) fn question_over(outer: &super::relations::Outer) -> Question {
+    let at = outer as *const _ as usize;
+    Question(QUESTION.with(|q| q.replace(Some((at, None)))))
+}
+
+impl Question {
+    /// The domain each column of the question made over it is of, where one was made.
+    pub(super) fn made(&self) -> Option<Vec<Option<String>>> {
+        QUESTION.with(|q| q.borrow().as_ref().and_then(|(_, d)| d.clone()))
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        QUESTION.with(|q| *q.borrow_mut() = before);
+    }
+}
+
+/// What a guard over no query around names until a question made over none takes it (`ALONE`),
+/// and once one has (`TAKEN`): no `Outer` lies at either.
+const ALONE: usize = 1;
+const TAKEN: usize = 2;
+
+/// The subquery made over no query around it while the guard stands, whose question's domains it
+/// keeps: the first question made over none takes it, those made inside that one keeping none.
+pub(super) fn question_alone() -> Question {
+    Question(QUESTION.with(|q| q.replace(Some((ALONE, None)))))
+}
+
+/// Held while a question is made over `outer`: a question over none takes a guard `question_alone`
+/// holds, and one made inside a question that took it sees no guard until it is made.
+pub(super) struct Inside(Option<Option<(usize, Option<Vec<Option<String>>>)>>);
+
+pub(super) fn question_inside(outer: Option<&super::relations::Outer>) -> Inside {
+    if outer.is_some() {
+        return Inside(None);
+    }
+    QUESTION.with(|q| {
+        let mut q = q.borrow_mut();
+        match q.as_mut() {
+            Some(held) if held.0 == ALONE => {
+                held.0 = TAKEN;
+                Inside(None)
+            }
+            Some(held) if held.0 == TAKEN => Inside(Some(q.take())),
+            _ => Inside(None),
+        }
+    })
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            QUESTION.with(|q| *q.borrow_mut() = before);
+        }
+    }
+}
+
+/// Keeps the domains of a question's columns where it is made over the query a guard names, or
+/// over none where a guard over none was taken.
+pub(super) fn question_made(outer: Option<&super::relations::Outer>, domains: &[Option<String>]) {
+    let at = outer.map_or(TAKEN, |o| o as *const _ as usize);
+    QUESTION.with(|q| {
+        if let Some((_, d)) = q.borrow_mut().as_mut().filter(|(held, _)| *held == at) {
+            *d = Some(domains.to_vec());
+        }
+    });
+}
+
+thread_local! {
+    /// The domain each scalar subquery of the steps being made returns, by its place in its query,
+    /// while its plan stands.
+    static RETURNED: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps the domain a scalar subquery returns while its plan stands.
+pub(super) fn returned_held(e: &Expr, domain: String) {
+    RETURNED.with(|r| r.borrow_mut().push((e as *const Expr as usize, domain)));
+}
+
+/// Lets go the domain a scalar subquery returns, its plan let go.
+pub(super) fn returned_let_go(e: *const Expr) {
+    let at = e as usize;
+    RETURNED.with(|r| {
+        let mut r = r.borrow_mut();
+        if let Some(k) = r.iter().rposition(|(p, _)| *p == at) {
+            r.remove(k);
+        }
+    });
+}
+
+/// The domain a scalar subquery returns, where its plan stands and it returns one.
+fn returned_domain(e: &Expr) -> Option<String> {
+    let at = e as *const Expr as usize;
+    RETURNED.with(|r| r.borrow().iter().rev().find(|(p, _)| *p == at).map(|(_, d)| d.clone()))
+}
+
+/// The domain the value of an expression over a step's columns is of: a column's of a domain, a
+/// cast to one, a call of the file's function returning one, a scalar subquery returning one, or
+/// an element of an array of one; none for anything else.
 pub(super) fn domain_in(e: &Expr, columns: &[TypedColumn]) -> Option<String> {
+    domain_among(e, columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str())), columns.len())
+        .or_else(|| element_domain(e, &|x| array_domain_in(x, columns)))
+}
+
+/// The domain an element read out of an array of a domain is of: a subscript with no slice, or
+/// unnest of one array; `array` the domain of the array it reads, where it is of one.
+pub(super) fn element_domain(e: &Expr, array: &dyn Fn(&Expr) -> Option<String>) -> Option<String> {
+    use sqlparser::ast::{AccessExpr, Subscript};
     match e {
-        Expr::Nested(x) => return domain_in(x, columns),
-        Expr::Cast { data_type, .. } => {
-            return super::handed::domain_named(data_type).map(|(d, _)| d.name)
+        Expr::Nested(x) => element_domain(x, array),
+        Expr::CompoundFieldAccess { root, access_chain }
+            if access_chain.iter().all(|a| matches!(a, AccessExpr::Subscript(Subscript::Index { .. }))) =>
+        {
+            array(root)
+        }
+        Expr::Function(f) if super::pipeline::function_name(f) == "unnest" => match call_args(f)?.as_slice() {
+            [x] => array(x),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The domain an array type is an array of.
+pub(super) fn array_domain(t: Option<ColumnType>) -> Option<String> {
+    match t? {
+        ColumnType::Composed(r) => match r.def() {
+            crate::composed::Composed::Array { domain, .. } => domain.clone(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The domain an array over a step's columns is an array of, read off its words: a column of an
+/// array of a domain, or ARRAY[…] of one domain's values.
+fn array_domain_in(e: &Expr, columns: &[TypedColumn]) -> Option<String> {
+    let named = || columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str()));
+    match e {
+        Expr::Nested(x) => array_domain_in(x, columns),
+        Expr::Array(a) => one_domain(a.elem.iter(), named(), columns.len()),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type:
+                sqlparser::ast::DataType::Array(sqlparser::ast::ArrayElemTypeDef::SquareBracket(element, _)),
+            ..
+        } => super::handed::domain_named(element).map(|(d, _)| d.name),
+        _ => {
+            let (q, n) = super::pipeline::column_of(e)?;
+            match super::pipeline::naming(named(), q.as_deref(), &n).as_slice() {
+                [i] => array_domain(columns[*i].2),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// `domain_in` over columns by their qualifiers and names, `n` of them.
+pub(super) fn domain_among<'a>(
+    e: &Expr,
+    columns: impl Iterator<Item = (Option<&'a str>, &'a str)> + Clone,
+    n_columns: usize,
+) -> Option<String> {
+    match e {
+        Expr::Nested(x) => return domain_among(x, columns, n_columns),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            ..
+        } => return super::handed::domain_named(data_type).map(|(d, _)| d.name),
+        // A common type of values all of one domain is that domain, as 18.6's select_common_type
+        // keeps a type every input shares: COALESCE, GREATEST and LEAST, and a CASE's results with
+        // its ELSE.
+        Expr::Function(f) if common_of_args(f) => {
+            let args = call_args(f)?;
+            return one_domain(args.into_iter(), columns, n_columns);
+        }
+        Expr::Function(f) => return super::own::result_domain(f),
+        Expr::Subquery(_) => return returned_domain(e),
+        Expr::Case {
+            conditions,
+            else_result: Some(x),
+            ..
+        } => {
+            let results = conditions.iter().map(|c| &c.result).chain(std::iter::once(&**x));
+            return one_domain(results, columns, n_columns);
         }
         _ => {}
     }
     let (q, n) = super::pipeline::column_of(e)?;
-    let found = super::pipeline::naming(
-        columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str())),
-        q.as_deref(),
-        &n,
-    );
+    let found = super::pipeline::naming(columns, q.as_deref(), &n);
     let [i] = found.as_slice() else {
         return None;
     };
     DOMAINS.with(|d| {
         let d = d.borrow();
-        match d.len() == columns.len() {
+        match d.len() == n_columns {
             true => d[*i].clone(),
             false => None,
         }
     })
+}
+
+/// Whether a call's result takes its arguments' common type: COALESCE, GREATEST, LEAST.
+fn common_of_args(f: &sqlparser::ast::Function) -> bool {
+    let n = crate::catalog::object_name(&f.name);
+    matches!(
+        n.strip_prefix("pg_catalog.").unwrap_or(&n),
+        "coalesce" | "greatest" | "least"
+    ) && f.over.is_none()
+}
+
+/// The domain every one of some values is of, where they are all of one.
+fn one_domain<'a, 'e>(
+    mut es: impl Iterator<Item = &'e Expr>,
+    columns: impl Iterator<Item = (Option<&'a str>, &'a str)> + Clone,
+    n_columns: usize,
+) -> Option<String> {
+    let first = domain_among(es.next()?, columns.clone(), n_columns)?;
+    es.all(|e| domain_among(e, columns.clone(), n_columns).as_deref() == Some(first.as_str()))
+        .then_some(first)
+}
+
+/// The domain each column of a VALUES list is of: the one every row's value is of.
+pub(super) fn values_domains(rows: &[sqlparser::ast::Parens<Vec<Expr>>]) -> Vec<Option<String>> {
+    rows_domains(&rows.iter().map(|r| &r.content).collect::<Vec<_>>())
+}
+
+/// `values_domains` of a VALUES list's rows as its step reads them.
+pub(super) fn rows_domains(rows: &[&Vec<Expr>]) -> Vec<Option<String>> {
+    let width = rows.first().map_or(0, |r| r.len());
+    let none = std::iter::empty::<(Option<&str>, &str)>;
+    (0..width)
+        .map(|i| one_domain(rows.iter().filter_map(|r| r.get(i)), none(), 0))
+        .collect()
 }
 
 /// What the typing of a step reads: its columns, and the release whose functions it resolves.
@@ -104,6 +368,12 @@ pub(super) fn arg_name(t: Option<ColumnType>) -> String {
     match t {
         None => "unknown".into(),
         Some(ColumnType::NumericText(_) | ColumnType::Numeric { .. }) => "numeric".into(),
+        // A table's, a view's or a composite's row type, as the search path finds it.
+        Some(t @ ColumnType::Composed(r))
+            if matches!(r.def(), crate::composed::Composed::Record { name, .. } if name != "record") =>
+        {
+            crate::regs::type_shown(t)
+        }
         Some(t) => t
             .pg_name()
             .split('(')
@@ -126,6 +396,37 @@ pub(super) fn no_form(name: &str, args: &[Option<ColumnType>]) -> Error {
             .collect::<Vec<_>>()
             .join(", ")
     ))
+}
+
+/// Whether pg_catalog holds an operator of the symbol of the kind (`b` between two operands, `l`
+/// before one) in the release.
+fn catalog_holds(symbol: &str, kind: char, release: u8) -> bool {
+    crate::pgcatalog::built_in("pg_operator", release).iter().any(|r| {
+        r.get("oprname").cloned().flatten().as_deref() == Some(symbol)
+            && r.get("oprkind").cloned().flatten().as_deref() == Some(&kind.to_string()[..])
+    })
+}
+
+/// Whether a type is of PostgreSQL's numeric category that a number written as one takes: an
+/// integer, a numeric or a float.
+fn numeric(t: ColumnType) -> bool {
+    t.is_integer() || t.is_numeric() || t.is_float()
+}
+
+/// Whether pg_catalog holds an infix operator `symbol` whose operands are both of the numeric
+/// category, the only types a number casts to without being told.
+fn numeric_operator(symbol: &str, release: u8) -> bool {
+    let of_numbers = |oid: Option<String>| {
+        oid.and_then(|o| o.parse().ok())
+            .and_then(|o| crate::pgcatalog::built_in_by("pg_type", "oid", o, release))
+            .is_some_and(|t| t.get("typcategory").cloned().flatten().as_deref() == Some("N"))
+    };
+    crate::pgcatalog::built_in("pg_operator", release).iter().any(|r| {
+        r.get("oprname").cloned().flatten().as_deref() == Some(symbol)
+            && r.get("oprkind").cloned().flatten().as_deref() == Some("b")
+            && of_numbers(r.get("oprleft").cloned().flatten())
+            && of_numbers(r.get("oprright").cloned().flatten())
+    })
 }
 
 /// PostgreSQL's refusal of an operator no form of it takes, each side by its type's name.
@@ -173,6 +474,36 @@ fn number_type(s: &str) -> ColumnType {
         }
     }
     NUMERIC
+}
+
+/// The type an instant's, a date's, a clock's or an interval's sum or difference returns, as
+/// pg_operator gives it; an untyped literal added to an instant read as an interval.
+fn clock_arithmetic(
+    op: &BinaryOperator,
+    a: Option<ColumnType>,
+    b: Option<ColumnType>,
+) -> Option<ColumnType> {
+    use ColumnType as C;
+    let plus = *op == BinaryOperator::Plus;
+    let interval = |t: &C| matches!(t, C::Interval { .. });
+    let instant = |t: &C| matches!(t, C::Timestamptz | C::Timestamp(_));
+    Some(match (a.map(super::clock::base), b.map(super::clock::base)) {
+        (Some(t), Some(i)) if instant(&t) && interval(&i) => t,
+        (Some(t), None) if plus && instant(&t) => t,
+        (Some(i), Some(t)) if plus && instant(&t) && interval(&i) => t,
+        (Some(C::Date), Some(i)) if interval(&i) => C::Timestamp(None),
+        (Some(i), Some(C::Date)) if plus && interval(&i) => C::Timestamp(None),
+        (Some(C::Date), Some(n)) if n.is_integer() => C::Date,
+        (Some(n), Some(C::Date)) if plus && n.is_integer() => C::Date,
+        (Some(C::Date), Some(C::Date)) if !plus => C::Int4,
+        (Some(t), Some(u)) if !plus && instant(&t) && t == u => C::Interval {
+            range: crate::times::INTERVAL_FULL_RANGE,
+            precision: None,
+        },
+        (Some(i), Some(j)) if interval(&i) && interval(&j) => i,
+        (Some(t @ (C::Time(_) | C::Timetz(_))), Some(i)) if interval(&i) => t,
+        _ => return None,
+    })
 }
 
 /// The type an arithmetic operator returns over two numbers, where both are resolved.
@@ -252,6 +583,12 @@ pub(super) fn common_type(ts: &[Option<ColumnType>], context: &str) -> Result<Co
         if crate::composed::array_type(t) == p {
             continue;
         }
+        // Arrays of one element, of a domain or of none, meet as the first: each casts to the other
+        // unasked.
+        let vector = crate::composed::is_vector;
+        if element_of(p).zip(element_of(t)).is_some_and(|(x, y)| x == y) && !vector(p) && !vector(t) {
+            continue;
+        }
         match (place(p), place(t)) {
             (Some((a, x)), Some((b, y))) if a == b && y > x => out = Some(unmodified(t)),
             (Some((a, x)), Some((b, y))) if a == b && (y < x || a == 1) => {
@@ -259,15 +596,66 @@ pub(super) fn common_type(ts: &[Option<ColumnType>], context: &str) -> Result<Co
             }
             _ if unmodified(p) == unmodified(t) => out = Some(unmodified(p)),
             _ => {
+                // A composite of the file's named as the search path finds it.
+                let named = |t: ColumnType| match t {
+                    C::Composed(r) => match r.def() {
+                        crate::composed::Composed::Record { name, .. } if name != "record" => {
+                            crate::regs::file_type_shown(name)
+                        }
+                        _ => t.pg_name(),
+                    },
+                    _ => t.pg_name(),
+                };
                 return Err(Error::new(format!(
                     "{context} types {} and {} cannot be matched",
-                    p.pg_name(),
-                    t.pg_name()
+                    named(p),
+                    named(t)
                 )))
             }
         }
     }
     Ok(out.unwrap_or(C::Text(None)))
+}
+
+/// What names a row constructor whose fields are named by the columns its values read: a
+/// relation's whole row read from a query inside the step that reads the relation.
+pub(super) const WHOLE: &str = "\u{3}whole";
+
+/// A relation's whole row read from a query inside its step: a row of its columns, each field
+/// named by its column.
+pub(super) fn whole_row(columns: Vec<Expr>) -> Expr {
+    let name = sqlparser::ast::Ident::with_quote('"', WHOLE);
+    let args = columns
+        .into_iter()
+        .map(|c| sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(c)))
+        .collect();
+    super::relations::called_with(&vec![name].into(), args)
+}
+
+/// A record of no declared type, each field named by the column its value reads.
+fn fields_named(t: ColumnType, parts: &[&Expr]) -> ColumnType {
+    use crate::composed::Composed;
+    let ColumnType::Composed(r) = t else {
+        return t;
+    };
+    let Composed::Record { fields, .. } = r.def() else {
+        return t;
+    };
+    let fields = fields
+        .iter()
+        .zip(parts)
+        .map(|(f, x)| {
+            let mut f = f.clone();
+            if let Some((_, n)) = super::pipeline::column_of(x) {
+                f.name = n;
+            }
+            f
+        })
+        .collect();
+    crate::composed::type_of(Composed::Record {
+        name: "record".into(),
+        fields,
+    })
 }
 
 /// An array of a type.
@@ -345,10 +733,88 @@ impl Typing<'_> {
     /// An expression's type, where the snail resolves it, each sub-expression's recorded.
     pub fn type_of(&mut self, e: &Expr) -> Result<Option<ColumnType>> {
         let t = self.resolve(e)?;
+        let t = self.of_domain(e, t);
         if let Some(t) = t {
             self.types.insert(e as *const Expr, t);
         }
         Ok(t)
+    }
+
+    /// An array a call or `||` makes, of a domain as 18.6's resolution of polymorphic types keeps
+    /// it: array_agg's and array_fill's of a value of a domain; `||`'s, array_append's,
+    /// array_prepend's, array_cat's, array_remove's and array_replace's where every argument is of
+    /// the one domain, an array of it or a value of it, else of the base type; a slice's of an
+    /// array of a domain.
+    fn of_domain(&self, e: &Expr, t: Option<ColumnType>) -> Option<ColumnType> {
+        use sqlparser::ast::AccessExpr;
+        let Some(element) = t.filter(|t| !crate::composed::is_vector(*t)).and_then(element_of) else {
+            return t;
+        };
+        let typed = |x: &Expr| self.types.get(&(x as *const Expr)).copied();
+        let of = |x: &Expr| array_domain(typed(x)).or_else(|| self.domain(x));
+        let made = |d: Option<String>| match d {
+            Some(d) => crate::composed::type_of(crate::composed::Composed::Array {
+                element,
+                domain: Some(d),
+            }),
+            None => array_of(element),
+        };
+        let shared = |xs: &[&Expr]| {
+            let first = of(xs.first()?)?;
+            xs.iter().all(|x| of(x).as_deref() == Some(first.as_str())).then_some(first)
+        };
+        match e {
+            // ARRAY(SELECT c FROM t): of the domain t's column c is of.
+            Expr::Function(f) if matches!(f.args, FunctionArguments::Subquery(_)) => {
+                use sqlparser::ast::{SelectItem, SetExpr, TableFactor};
+                let FunctionArguments::Subquery(q) = &f.args else {
+                    return t;
+                };
+                let SetExpr::Select(s) = q.body.as_ref() else {
+                    return t;
+                };
+                let column = match s.projection.as_slice() {
+                    [SelectItem::UnnamedExpr(c) | SelectItem::ExprWithAlias { expr: c, .. }] => {
+                        super::pipeline::column_of(c).map(|(_, n)| n)
+                    }
+                    _ => None,
+                };
+                match (s.from.as_slice(), column) {
+                    ([one], Some(c)) if one.joins.is_empty() => match &one.relation {
+                        TableFactor::Table { name, args: None, .. } => {
+                            let table = crate::catalog::object_name(name);
+                            super::handed::column_domain(&table, &c).map_or(t, |d| Some(made(Some(d))))
+                        }
+                        _ => t,
+                    },
+                    _ => t,
+                }
+            }
+            Expr::Function(f) => {
+                let args = call_args(f).unwrap_or_default();
+                match (super::pipeline::function_name(f).as_str(), args.as_slice()) {
+                    ("array_agg" | "array_fill", [x, ..]) if typed(x).and_then(element_of).is_none() => {
+                        self.domain(x).map_or(t, |d| Some(made(Some(d))))
+                    }
+                    (
+                        "array_append" | "array_prepend" | "array_cat" | "array_remove" | "array_replace",
+                        [_, _, ..],
+                    ) => Some(made(shared(&args))),
+                    _ => t,
+                }
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::StringConcat,
+                right,
+            } => Some(made(shared(&[left.as_ref(), right.as_ref()]))),
+            Expr::CompoundFieldAccess { root, access_chain }
+                if access_chain.iter().all(|a| matches!(a, AccessExpr::Subscript(_))) =>
+            {
+                array_domain(typed(root)).and(typed(root)).or(t)
+            }
+            _ => t,
+        }
     }
 
     /// An expression standing where a truth stands, typed as PostgreSQL's coerce_to_boolean types
@@ -484,7 +950,6 @@ impl Typing<'_> {
                     super::ops::like_form(name, a, element, left, array)?;
                     return Ok(Some(ColumnType::Boolean));
                 }
-                super::image::ordered(name)?;
                 let (a, b) = (self.type_of(left)?, self.type_of(array)?);
                 super::image::over_array_operands(name, a, b, left, array)?;
                 Some(ColumnType::Boolean)
@@ -493,6 +958,10 @@ impl Typing<'_> {
                 if matches!(right.as_ref(), Expr::Subquery(_)) =>
             {
                 self.type_of(left)?;
+                Some(ColumnType::Boolean)
+            }
+            _ if super::pipeline::row_against_subquery(e) => {
+                self.type_of(super::pipeline::row_and_subquery(e).unwrap().0)?;
                 Some(ColumnType::Boolean)
             }
             Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
@@ -549,22 +1018,42 @@ impl Typing<'_> {
                 else {
                     unreachable!()
                 };
+                // A record no type names, of a call of a set of records of no OUT parameters or of
+                // a subquery, has no field 18.6's parser knows.
+                let mut bare = root.as_ref();
+                while let Expr::Nested(x) = bare {
+                    bare = x;
+                }
+                let unknown = match bare {
+                    Expr::Function(f) => super::own::selected::records_of_none(f),
+                    Expr::Subquery(_) => true,
+                    _ => false,
+                };
                 match t {
                     Some(ColumnType::Composed(r)) => match r.def() {
                         crate::composed::Composed::Record { name, fields } => {
                             let n = crate::catalog::ident(i);
-                            match fields.iter().find(|f| f.name == n) {
+                            let anonymous = name == "record";
+                            match fields.iter().find(|f| f.name == n).filter(|_| !(anonymous && unknown)) {
                                 Some(f) => Some(f.ty),
+                                None if anonymous => {
+                                    return Err(Error::coded(
+                                        "42703",
+                                        format!("could not identify column \"{n}\" in record data type"),
+                                    ))
+                                }
                                 None => {
                                     return Err(Error::new(format!(
-                                        "column \"{n}\" not found in data type {name}"
+                                        "column \"{n}\" not found in data type {}",
+                                        crate::regs::file_type_shown(name)
                                     )))
                                 }
                             }
                         }
-                        _ => None,
+                        _ => return Err(not_composite(i, self.domain(root), t)),
                     },
-                    _ => None,
+                    Some(_) => return Err(not_composite(i, self.domain(root), t)),
+                    None => None,
                 }
             }
             // An element of an array by its subscripts; a slice among them, the array.
@@ -608,9 +1097,16 @@ impl Typing<'_> {
                     None
                 } else {
                     let t = common_type(&ts, "ARRAY")?;
-                    // A vector among them is an element, as PostgreSQL's parser takes it.
+                    let columns = self.columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str()));
+                    // A vector among them is an element, as PostgreSQL's parser takes it; values
+                    // all of one domain make an array of the domain.
                     Some(if element_of(t).is_some() && !crate::composed::is_vector(t) {
                         t
+                    } else if let Some(d) = one_domain(a.elem.iter(), columns, self.columns.len()) {
+                        crate::composed::type_of(crate::composed::Composed::Array {
+                            element: t,
+                            domain: Some(d),
+                        })
                     } else {
                         array_of(t)
                     })
@@ -710,7 +1206,7 @@ impl Typing<'_> {
                 self.condition(x, clause)?;
                 Some(ColumnType::Boolean)
             }
-            Expr::InList { expr, list, .. } => {
+            Expr::InList { expr, list, negated } => {
                 let t = self.type_of(expr)?;
                 // A row IN a list as PostgreSQL's parser refuses it, where it is not written as the
                 // OR of its rows' comparisons (`spelled::rows_in`).
@@ -733,8 +1229,15 @@ impl Typing<'_> {
                         }
                     })?;
                 }
+                let row = super::pipeline::row_parts(expr).is_some();
                 for x in list {
                     let u = self.type_of(x)?;
+                    // Each member compared as `=` is, or `<>` under NOT IN, as 18.6 reads a list of
+                    // no common type.
+                    if !row {
+                        compared(if *negated { "<>" } else { "=" }, (t, expr), (u, x))?;
+                    }
+                    arrays_met("=", t, u)?;
                     statistics_operator("=", t, u)?;
                 }
                 Some(ColumnType::Boolean)
@@ -783,6 +1286,7 @@ impl Typing<'_> {
             }
             Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
                 let (t, u) = (self.type_of(a)?, self.type_of(b)?);
+                arrays_met("=", t, u)?;
                 // Two rows of one length are compared column by column, as the statement is
                 // written before it is typed (`spelled::between_written`); of two lengths, refused
                 // as make_row_distinct_op refuses them.
@@ -829,7 +1333,6 @@ impl Typing<'_> {
             }
             Expr::BinaryOp { left, op, right } if super::image::operator(op).is_some() => {
                 let name = super::image::operator(op).unwrap_or_default();
-                super::image::ordered(name)?;
                 if let (Some(l), Some(r)) = (
                     super::pipeline::row_parts(left),
                     super::pipeline::row_parts(right),
@@ -874,6 +1377,7 @@ impl Typing<'_> {
             }
             Expr::BinaryOp { left, op, right } => {
                 let (a, b) = (self.type_of(left)?, self.type_of(right)?);
+                arrays_met(&op.to_string(), a, b)?;
                 if let Some(t) = statistics_operator(&op.to_string(), a, b)? {
                     return Ok(Some(t));
                 }
@@ -891,7 +1395,25 @@ impl Typing<'_> {
                     | BinaryOperator::Minus
                     | BinaryOperator::Multiply
                     | BinaryOperator::Divide
-                    | BinaryOperator::Modulo => arithmetic(a, b),
+                    | BinaryOperator::Modulo => {
+                        // A string and a number, which no operator of these takes.
+                        let number = |t: ColumnType| t.is_integer() || t.is_numeric() || t.is_float();
+                        if let (Some(x), Some(y)) = (a, b) {
+                            if x.is_string() && number(y) || number(x) && y.is_string() {
+                                return Err(Error::new(format!(
+                                    "operator does not exist: {} {op} {}{NO_OPERATOR}",
+                                    type_name(x),
+                                    type_name(y)
+                                )));
+                            }
+                        }
+                        match op {
+                            BinaryOperator::Plus | BinaryOperator::Minus => {
+                                clock_arithmetic(op, a, b).or_else(|| arithmetic(a, b))
+                            }
+                            _ => arithmetic(a, b),
+                        }
+                    }
                     BinaryOperator::Eq
                     | BinaryOperator::NotEq
                     | BinaryOperator::Lt
@@ -923,8 +1445,29 @@ impl Typing<'_> {
                     | BinaryOperator::PGRegexIMatch
                     | BinaryOperator::PGRegexNotMatch
                     | BinaryOperator::PGRegexNotIMatch => Some(ColumnType::Boolean),
+                    BinaryOperator::Custom(name) if !catalog_holds(name, 'b', self.release) => {
+                        // A bit string written as one is a bit.
+                        let bit = |t: Option<ColumnType>, e: &Expr| {
+                            t.or_else(|| super::question::bit_literal(e).map(|_| ColumnType::Bit(0)))
+                        };
+                        return Err(no_operator(&arg_name(bit(a, left)), name, &arg_name(bit(b, right))));
+                    }
+                    _ if [a, b].iter().all(|t| t.is_some_and(numeric))
+                        && op.to_string().chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c))
+                        && !numeric_operator(&op.to_string(), self.release) =>
+                    {
+                        return Err(no_operator(&arg_name(a), &op.to_string(), &arg_name(b)));
+                    }
                     _ => None,
                 }
+            }
+            // A prefix operator of a symbol pg_catalog holds no prefix operator of.
+            Expr::Prefixed { prefix, value }
+                if prefix.value.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c))
+                    && !catalog_holds(&prefix.value, 'l', self.release) =>
+            {
+                let t = self.type_of(value)?;
+                return Err(crate::error::no_operator(None, &prefix.value, &arg_name(t)));
             }
             Expr::Case {
                 operand,
@@ -957,6 +1500,22 @@ impl Typing<'_> {
                 self.type_of(expr)?;
                 Some(NUMERIC)
             }
+            // TRIM, SUBSTRING and OVERLAY give a bytea of a bytea and a text of a string,
+            // POSITION an integer; a bit string's, none.
+            Expr::Position { expr, r#in } => {
+                self.type_of(expr)?;
+                self.type_of(r#in)?;
+                Some(ColumnType::Int4)
+            }
+            Expr::Trim { expr, .. } | Expr::Substring { expr, .. } | Expr::Overlay { expr, .. } => {
+                match self.type_of(expr)? {
+                    Some(ColumnType::Bytes) => Some(ColumnType::Bytes),
+                    None | Some(ColumnType::Text(_) | ColumnType::Bpchar(_) | ColumnType::Name) => {
+                        Some(ColumnType::Text(None))
+                    }
+                    _ => None,
+                }
+            }
             Expr::Ceil {
                 expr,
                 field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
@@ -984,8 +1543,14 @@ impl Typing<'_> {
                     return Ok(Some(t));
                 }
                 let domains: Vec<Option<String>> = parts.iter().map(|x| self.domain(x)).collect();
-                super::image::field_types(&parts, &types)
-                    .map(|f| super::image::anonymous_of(&f, &domains))
+                let ty = super::image::field_types(&parts, &types)
+                    .map(|f| super::image::anonymous_of(&f, &domains));
+                match (e, ty) {
+                    (Expr::Function(f), Some(t)) if super::pipeline::function_name(f) == WHOLE => {
+                        Some(fields_named(t, &parts))
+                    }
+                    (_, ty) => ty,
+                }
             }
             Expr::Function(f) if super::pipeline::function_name(f) == super::image::ASSIGNED => {
                 self.assigned(super::pipeline::parts_of(e))?
@@ -996,6 +1561,14 @@ impl Typing<'_> {
                     self.type_of(x)?;
                 }
                 return Err(super::image::expansion_refused());
+            }
+            // An argument written VARIADIC: its value.
+            Expr::Function(_) if super::image::variadic_of(e).is_some() => {
+                return self.type_of(super::image::variadic_of(e).unwrap());
+            }
+            // A form read in FROM as a function: its value.
+            Expr::Function(f) if super::image::valued_of(f).is_some() => {
+                return self.type_of(super::image::valued_of(f).unwrap());
             }
             Expr::Function(f) => {
                 let name = super::pipeline::function_name(f);
@@ -1026,7 +1599,8 @@ impl Typing<'_> {
                     return Ok(Some(ColumnType::Int8));
                 }
                 // A function of the file's, its arguments by place or by name.
-                if let Some(t) = super::own::typed(f, &mut |x| self.type_of(x))? {
+                let columns = self.columns;
+                if let Some(t) = super::own::typed(f, &mut |x| self.type_of(x), &|x| domain_in(x, columns))? {
                     return Ok(Some(t));
                 }
                 // A built-in called by its parameters' names: its arguments in their places, or
@@ -1044,9 +1618,20 @@ impl Typing<'_> {
                     },
                     false => None,
                 };
-                let Some(args) = placed.or_else(|| call_args(f)) else {
+                let by_place = placed.is_none();
+                // A plain function's call written with an aggregate's or a window's clauses: looked
+                // up without them, a star as no argument and WITHIN GROUP's after the call's own,
+                // then refused.
+                let plain = super::own::plain_called(f, &name, self.release);
+                let Some(mut args) = placed
+                    .or_else(|| call_args(f))
+                    .or_else(|| (plain && f.args_star()).then(Vec::new))
+                else {
                     return Ok(None);
                 };
+                if plain {
+                    args.extend(f.within_group.iter().map(|o| &o.expr));
+                }
                 // NORMALIZE(…)'s form is a keyword, a literal of no type.
                 let mut types = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
@@ -1062,6 +1647,29 @@ impl Typing<'_> {
                     true => "pg_catalog.normalize".to_string(),
                     false => crate::catalog::object_name(&f.name),
                 };
+                // A variadic built-in's last argument written VARIADIC: its array's elements its
+                // arguments, the array by place after the others.
+                if super::image::marked_variadic(f) {
+                    if let Some(at) = super::calls::variadic_place(&name) {
+                        if args.len() != at + 1 {
+                            return Err(no_form(&as_written, &types));
+                        }
+                        let element = types[at].and_then(element_of);
+                        let casts = |t, e| super::handed::implicit(Some(t), e).is_some();
+                        types[at] = match super::calls::variadic_element(&name) {
+                            None if element.is_none() => {
+                                return Err(Error::coded("42804", "VARIADIC argument must be an array"))
+                            }
+                            None => element,
+                            // jsonb_delete's VARIADIC of no array: its form of one key or index.
+                            Some(_) if name == "jsonb_delete" && element.is_none() => types[at],
+                            // A literal of no type yet, an array of the element.
+                            Some(e) if element == Some(e) || types[at].is_none() => Some(e),
+                            Some(e) if element.is_some_and(|t| casts(t, e)) => Some(e),
+                            Some(_) => return Err(no_form(&as_written, &types)),
+                        };
+                    }
+                }
                 if let [sqlparser::ast::ObjectNamePart::Identifier(s), _] = f.name.0.as_slice() {
                     let built_in = match crate::catalog::ident(s).as_str() {
                         "pg_catalog" => super::own::built_in_name(&name),
@@ -1085,6 +1693,23 @@ impl Typing<'_> {
                         return Err(no_form(&as_written, &types));
                     }
                 }
+                // A built-in no form of which takes as many arguments by place, a type's name of
+                // one its cast.
+                if by_place
+                    && f.within_group.is_empty()
+                    && !super::handed::is_handed(f)
+                    && !(args.len() == 1 && super::pipeline::cast_named(f).is_some())
+                    && super::own::takes_arguments(&name, args.len(), self.release) == Some(false)
+                {
+                    return Err(no_form(&as_written, &types));
+                }
+                // count's form of no argument called without its star.
+                if by_place && args.is_empty() && name == "count" && !super::handed::is_handed(f) {
+                    return Err(Error::coded(
+                        "42809",
+                        format!("{as_written}(*) must be used to call a parameterless aggregate function"),
+                    ));
+                }
                 // Its refusals of no form name the function as the call writes it.
                 let typed = (|| -> Result<Option<ColumnType>> {
                     if let Some(t) = super::sqljson::typed(f, &name, &types)? {
@@ -1103,23 +1728,40 @@ impl Typing<'_> {
                     if let Some(t) = super::populate::typed(&name, &types, self.release)? {
                         return Ok(t);
                     }
-                    if f.name.0.len() == 1 && f.over.is_none() {
+                    if f.name.0.len() == 1 && (f.over.is_none() || plain) {
                         if let Some(t) = chosen(&name, &args, &types)? {
                             return Ok(Some(t));
                         }
                     }
-                    if f.over.is_none() && !f.within_group.is_empty() {
+                    if f.over.is_none() && !f.within_group.is_empty() && !plain {
                         let mut within = Vec::with_capacity(f.within_group.len());
                         for o in &f.within_group {
                             within.push(self.type_of(&o.expr)?);
                         }
                         return ordered_set(&name, &types, &within);
                     }
+                    // A name both a window function's and a hypothetical-set aggregate's, with no
+                    // OVER: of no argument the window function, else the aggregate, which takes
+                    // WITHIN GROUP; refused as 18.6's parser refuses each.
+                    let hypothetical = matches!(name.as_str(), "rank" | "dense_rank" | "percent_rank" | "cume_dist");
+                    if f.over.is_none() && hypothetical {
+                        return Err(Error::coded("42809", match args.is_empty() {
+                            true => format!("window function {as_written} requires an OVER clause"),
+                            false => format!("WITHIN GROUP is required for ordered-set aggregate {as_written}"),
+                        }));
+                    }
                     if f.over.is_none() && super::pipeline::is_aggregate(&name) {
                         return aggregate(&name, &types, f.args_star());
                     }
-                    if f.over.is_some() {
+                    if f.over.is_some() && !plain {
                         return window(&name, &types, f.args_star());
+                    }
+                    // A window function called with no OVER, refused as 18.6's parser refuses it.
+                    if f.over.is_none() && super::own::window_only(&name, self.release) {
+                        return Err(Error::coded(
+                            "42809",
+                            format!("window function {name} requires an OVER clause"),
+                        ));
                     }
                     if let Some(t) = super::rest::typed(&name, &types)? {
                         return Ok(t);
@@ -1204,12 +1846,36 @@ impl Typing<'_> {
                     }
                     // A call of one argument by a type's name, a cast to it.
                     if let Some(to) = super::pipeline::cast_named(f) {
-                        return Ok(crate::catalog::held_type(&to).ok());
+                        let to = crate::catalog::held_type(&to).ok();
+                        // A row to a string type is no cast by a type's name.
+                        let row = matches!(types.first(), Some(Some(ColumnType::Composed(c)))
+                            if matches!(c.def(), crate::composed::Composed::Record { .. }));
+                        let string = matches!(
+                            to,
+                            Some(ColumnType::Text(_) | ColumnType::Bpchar(_) | ColumnType::Name)
+                        );
+                        if row && string {
+                            return Err(no_form(&name, &types));
+                        }
+                        return Ok(to);
+                    }
+                    if name == "pg_listening_channels" && types.is_empty() {
+                        return Ok(Some(ColumnType::Text(None)));
+                    }
+                    if name == super::published::NAME || name == super::published::BY_OID {
+                        return Ok(Some(super::published::record(self.release)));
+                    }
+                    if name == super::image::SYSTEM_USER && types.is_empty() {
+                        return Ok(Some(ColumnType::Text(None)));
                     }
                     crate::functions::refuse_server(&name, self.release)?;
                     Ok(None)
                 })();
-                typed.map_err(|e| named_as_written(e, &name, &as_written))?
+                let typed = typed.map_err(|e| named_as_written(e, &name, &as_written))?;
+                if plain {
+                    return Err(super::own::plain_refused(f, &as_written));
+                }
+                typed
             }
             _ => None,
         })
@@ -2195,7 +2861,7 @@ const TYPE_KEYWORDS: [&str; 26] = [
 
 /// The refusal of a call named by a type's keyword written unquoted (`timestamp(d, t)`), which
 /// PostgreSQL's grammar takes for no function; quoted (`"timestamp"(d, t)`) it is one.
-fn type_keyword(f: &sqlparser::ast::Function) -> Option<Error> {
+pub(super) fn type_keyword(f: &sqlparser::ast::Function) -> Option<Error> {
     let [sqlparser::ast::ObjectNamePart::Identifier(i)] = f.name.0.as_slice() else {
         return None;
     };
@@ -2208,22 +2874,63 @@ fn type_keyword(f: &sqlparser::ast::Function) -> Option<Error> {
     })
 }
 
+/// The refusal of a field read of a value of no composite type, `domain` the domain it is of where
+/// it is of one, as 18.6's parser refuses it before any row.
+fn not_composite(field: &sqlparser::ast::Ident, domain: Option<String>, t: Option<ColumnType>) -> Error {
+    let named = domain
+        .map(|d| crate::regs::file_type_shown(&d))
+        .or_else(|| t.map(type_name))
+        .unwrap_or_default();
+    Error::coded(
+        "42809",
+        format!(
+            "column notation .{} applied to type {named}, which is not a composite type",
+            crate::catalog::ident(field)
+        ),
+    )
+}
+
 /// A type's name as PostgreSQL's format_type_be writes it in an error: without its modifier.
 pub(crate) fn type_name(t: ColumnType) -> String {
-    let element = match t {
+    // An array of a domain is named by the domain as the search path finds it.
+    let (element, domain) = match t {
         ColumnType::Composed(r) => match r.def() {
             crate::composed::Composed::Array {
                 element,
                 domain: None,
-            } => Some(*element),
+            } => (Some(*element), None),
+            crate::composed::Composed::Array { domain: Some(d), .. } => (None, Some(d.clone())),
+            _ => (None, None),
+        },
+        _ => (None, None),
+    };
+    match (t, element, domain) {
+        (ColumnType::Bit(_), _, _) => "bit".into(),
+        (_, Some(e), _) => format!("{}[]", type_name(e)),
+        (_, _, Some(d)) => format!("{}[]", crate::regs::file_type_shown(&d)),
+        _ => unmodified(t).pg_name(),
+    }
+}
+
+/// Two arrays of one element type met by an operator over any array, one of a domain and the other
+/// of another domain or of none: refused in 18.6's words, as its operator over any array takes two
+/// of one array type.
+fn arrays_met(op: &str, a: Option<ColumnType>, b: Option<ColumnType>) -> Result<()> {
+    let array = |t: Option<ColumnType>| match t? {
+        ColumnType::Composed(r) => match r.def() {
+            crate::composed::Composed::Array { element, domain } => Some((*element, domain.clone())),
             _ => None,
         },
         _ => None,
     };
-    match (t, element) {
-        (ColumnType::Bit(_), _) => "bit".into(),
-        (_, Some(e)) => format!("{}[]", type_name(e)),
-        _ => unmodified(t).pg_name(),
+    let any_array = ["=", "<>", "<", "<=", ">", ">=", "@>", "<@", "&&"].contains(&op);
+    match (a, b, array(a), array(b)) {
+        (Some(a), Some(b), Some((x, d)), Some((y, e))) if any_array && x == y && d != e => Err(Error::new(format!(
+            "operator does not exist: {} {op} {}{NO_OPERATOR}",
+            type_name(a),
+            type_name(b)
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -2307,7 +3014,12 @@ fn case_type(arms: &[(&Expr, Option<ColumnType>)], has_else: bool) -> Result<Opt
     let Some(first) = types.iter().flatten().next().copied() else {
         return Ok(None);
     };
-    let Ok(t) = common_type(&types, "CASE") else {
+    // The ELSE read first, as transformCaseExpr lists it.
+    let mut read = types.clone();
+    if has_else {
+        read.rotate_right(1);
+    }
+    let Ok(t) = common_type(&read, "CASE") else {
         return Ok(Some(first));
     };
     let t = match has_else && types.iter().all(|a| *a == Some(t)) {

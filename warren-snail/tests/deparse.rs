@@ -2,7 +2,7 @@
 //! pg_get_expr over a DEFAULT, a generation, a CHECK and an index's trees, pg_get_constraintdef and
 //! pg_get_indexdef, plain and pretty; pg_get_viewdef by OID and by name, plain, pretty and unwrapped,
 //! a built-in one at any wrap column, a DISTINCT ON or grouping-sets view's, a RANGE frame's offset,
-//! ORDER BY … USING and IS NORMALIZED;
+//! ORDER BY … USING, IS NORMALIZED and IS JSON;
 //! pg_get_ruledef of a view's rule and of a built-in one; the pg_get_function_* functions of the file's
 //! functions, a range's constructors and built-ins; a parse tree's column read only through
 //! pg_get_expr. Every expected string was printed by 18.6 after the same DDL.
@@ -840,5 +840,77 @@ fn a_view_of_a_tables_whole_row_by_its_name_prints_and_stands_as_postgresqls() {
     assert_eq!(
         rows(&mut w, "SELECT pg_get_viewdef('wv2'::regclass)"),
         [s(&[" SELECT id,\n    b,\n    w.*::w AS whole\n   FROM w;"])]
+    );
+}
+/// IS JSON in a CHECK, a view, a generation, a DEFAULT, a domain and a BEGIN
+/// ATOMIC body.
+const JSON_IS: &str = "CREATE SCHEMA dn; \
+     CREATE TABLE dn.j (id int PRIMARY KEY, t text CHECK (t IS JSON), u text, b bytea, v varchar(9), \
+       jb jsonb, CONSTRAINT k1 CHECK (u IS NOT JSON OBJECT), CONSTRAINT k2 CHECK (u IS JSON ARRAY \
+       WITH UNIQUE KEYS), CONSTRAINT k3 CHECK (u IS JSON SCALAR WITHOUT UNIQUE KEYS), CONSTRAINT k4 \
+       CHECK (u IS JSON VALUE WITH UNIQUE), CONSTRAINT k5 CHECK (NOT (b IS JSON OBJECT)), \
+       CONSTRAINT k6 CHECK (v IS JSON), CONSTRAINT k7 CHECK (jb IS NOT JSON SCALAR), CONSTRAINT k8 \
+       CHECK ((u || 'x') IS JSON), CONSTRAINT k9 CHECK (u::json IS JSON OBJECT WITH UNIQUE KEYS)); \
+     CREATE VIEW dn.vj AS SELECT id, t IS JSON a, u IS NOT JSON ARRAY b, u IS JSON OBJECT WITH \
+       UNIQUE KEYS c, t IS JSON SCALAR WITHOUT UNIQUE KEYS d, b IS JSON e, jb IS JSON VALUE f FROM \
+       dn.j WHERE t IS JSON OBJECT; \
+     CREATE TABLE dn.j2 (id int, t text, g boolean GENERATED ALWAYS AS (t IS JSON OBJECT) STORED, \
+       d boolean DEFAULT ('{}' IS JSON)); \
+     CREATE DOMAIN dn.dj AS text CHECK (VALUE IS JSON ARRAY); \
+     CREATE FUNCTION dn.fj(x text) RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT x IS JSON \
+       OBJECT WITH UNIQUE KEYS; END;";
+
+// 18.6 (`p31/c1.out`): VALUE and WITHOUT UNIQUE KEYS printed away, IS NOT JSON as NOT of IS JSON,
+// a varchar read as text, an unknown literal typed text.
+#[test]
+fn is_json_prints_as_postgresql_prints_it() {
+    let path = tmp("dep-is-json.snail");
+    let catalog = Catalog::parse(JSON_IS).unwrap();
+    warren_snail::write::write_released(&path, &catalog, &[], &[], weather::span(), 18).unwrap();
+    let mut snail = Snail::open(&path).unwrap();
+    assert_eq!(
+        rows(
+            &mut snail,
+            "SELECT conname::text, pg_get_constraintdef(oid), pg_get_constraintdef(oid, true) FROM \
+             pg_constraint WHERE conrelid = 'dn.j'::regclass AND contype = 'c' ORDER BY 1",
+        ),
+        vec![
+            s(&["j_t_check", "CHECK ((t IS JSON))", "CHECK (t IS JSON)"]),
+            s(&["k1", "CHECK ((NOT (u IS JSON OBJECT)))", "CHECK (NOT u IS JSON OBJECT)"]),
+            s(&["k2", "CHECK ((u IS JSON ARRAY WITH UNIQUE KEYS))", "CHECK (u IS JSON ARRAY WITH UNIQUE KEYS)"]),
+            s(&["k3", "CHECK ((u IS JSON SCALAR))", "CHECK (u IS JSON SCALAR)"]),
+            s(&["k4", "CHECK ((u IS JSON WITH UNIQUE KEYS))", "CHECK (u IS JSON WITH UNIQUE KEYS)"]),
+            s(&["k5", "CHECK ((NOT (b IS JSON OBJECT)))", "CHECK (NOT b IS JSON OBJECT)"]),
+            s(&["k6", "CHECK (((v)::text IS JSON))", "CHECK (v::text IS JSON)"]),
+            s(&["k7", "CHECK ((NOT (jb IS JSON SCALAR)))", "CHECK (NOT jb IS JSON SCALAR)"]),
+            s(&["k8", "CHECK (((u || 'x'::text) IS JSON))", "CHECK ((u || 'x'::text) IS JSON)"]),
+            s(&["k9", "CHECK (((u)::json IS JSON OBJECT WITH UNIQUE KEYS))", "CHECK (u::json IS JSON OBJECT WITH UNIQUE KEYS)"]),
+        ]
+    );
+    assert_eq!(
+        rows(&mut snail, "SELECT pg_get_viewdef('dn.vj'), pg_get_viewdef('dn.vj', true)"),
+        vec![s(&[
+            " SELECT id,\n    (t IS JSON) AS a,\n    (NOT (u IS JSON ARRAY)) AS b,\n    (u IS JSON OBJECT WITH UNIQUE KEYS) AS c,\n    (t IS JSON SCALAR) AS d,\n    (b IS JSON) AS e,\n    (jb IS JSON) AS f\n   FROM dn.j\n  WHERE (t IS JSON OBJECT);",
+            " SELECT id,\n    t IS JSON AS a,\n    NOT u IS JSON ARRAY AS b,\n    u IS JSON OBJECT WITH UNIQUE KEYS AS c,\n    t IS JSON SCALAR AS d,\n    b IS JSON AS e,\n    jb IS JSON AS f\n   FROM dn.j\n  WHERE t IS JSON OBJECT;",
+        ])]
+    );
+    assert_eq!(
+        rows(
+            &mut snail,
+            "SELECT a.attname::text, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN \
+             pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = \
+             'dn.j2'::regclass ORDER BY 1",
+        ),
+        vec![s(&["d", "('{}'::text IS JSON)"]), s(&["g", "(t IS JSON OBJECT)"])]
+    );
+    assert_eq!(
+        rows(&mut snail, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = 'dn.dj'::regtype"),
+        vec![s(&["CHECK ((VALUE IS JSON ARRAY))"])]
+    );
+    assert_eq!(
+        rows(&mut snail, "SELECT pg_get_functiondef('dn.fj'::regproc)"),
+        vec![s(&[
+            "CREATE OR REPLACE FUNCTION dn.fj(x text)\n RETURNS boolean\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT (x IS JSON OBJECT WITH UNIQUE KEYS);\nEND\n"
+        ])]
     );
 }

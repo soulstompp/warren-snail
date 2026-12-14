@@ -215,44 +215,201 @@ pub(crate) fn clauses(sql: &str) -> Result<Option<Locking>> {
 struct Locked {
     table: usize,
     name: String,
+    /// The name the question reads its rows by.
+    by: String,
     strength: Strength,
     waits: Waits,
     read: Vec<usize>,
     key: Vec<usize>,
+    /// Where the table is one arm of a table's subtree, its place among the arms, read first.
+    arm: Option<i64>,
+}
+
+impl Locked {
+    /// The columns the question reads past those it returns for this table.
+    fn width(&self) -> usize {
+        self.read.len() + usize::from(self.arm.is_some())
+    }
+
+    /// The columns of this table's row among those read past the question's own, from `at`: none
+    /// where the row is another arm's.
+    fn of<'a>(&self, row: &'a [Datum], at: usize) -> Option<&'a [Datum]> {
+        match self.arm {
+            None => Some(&row[at..at + self.read.len()]),
+            Some(m) => (row[at] == Datum::Int(m)).then(|| &row[at + 1..at + 1 + self.read.len()]),
+        }
+    }
+}
+
+/// The tables a derived table reads, an arm apiece, where it is the rows of a table and of every
+/// table under it as a question reads them (`hierarchy::subtree`, each arm giving its `tableoid`).
+fn subtree_arms(q: &sqlparser::ast::Query) -> Option<Vec<sqlparser::ast::ObjectName>> {
+    fn arms(e: &SetExpr, out: &mut Vec<sqlparser::ast::ObjectName>) -> bool {
+        match e {
+            SetExpr::SetOperation {
+                left,
+                op: sqlparser::ast::SetOperator::Union,
+                set_quantifier: sqlparser::ast::SetQuantifier::All,
+                right,
+            } => arms(left, out) && arms(right, out),
+            SetExpr::Select(s) => {
+                let oid = s.projection.iter().any(|p| {
+                    matches!(p, SelectItem::ExprWithAlias { alias, .. } if alias.value == crate::hierarchy::TABLEOID)
+                });
+                match s.from.as_slice() {
+                    [f] if oid && f.joins.is_empty() => match &f.relation {
+                        TableFactor::Table { name, .. } => {
+                            out.push(name.clone());
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    (q.with.is_none() && arms(&q.body, &mut out)).then_some(out)
+}
+
+/// The arms of a table's subtree, in order.
+fn arms_of<'a>(e: &'a mut SetExpr, out: &mut Vec<&'a mut sqlparser::ast::Select>) {
+    match e {
+        SetExpr::SetOperation { left, right, .. } => {
+            arms_of(left, out);
+            arms_of(right, out);
+        }
+        SetExpr::Select(s) => out.push(s),
+        _ => {}
+    }
 }
 
 /// What a locking question asks: the question without its limits, every locked table's key after
-/// the columns it returns; how many columns its answer holds past those it returns, a `*` among
-/// them standing for every column of its relations; its locked tables; and its OFFSET and LIMIT.
+/// the columns it returns, then the key of each table it reads and does not lock; how many columns
+/// its answer holds past those it returns, a `*` among them standing for every column of its
+/// relations; its locked tables; the tables it does not lock, each by the name it reads them by
+/// with its key's columns, where every one has a key and no locked table is one arm of a subtree's;
+/// its OFFSET and LIMIT; and, where it reads one table under a LIMIT, the question kept to the rows
+/// its OFFSET and LIMIT reach.
 struct Plan {
     asked: String,
     appended: usize,
     locked: Vec<Locked>,
+    pinned: Option<Vec<(String, Vec<usize>, usize)>>,
     offset: u64,
     limit: Option<u64>,
+    capped: Option<String>,
+}
+
+impl Plan {
+    /// What tells a row of the answer from every other: the keys of its locked relations, then the
+    /// keys of the rows it joined of the tables it does not lock.
+    fn identity(&self, row: &[Datum]) -> Vec<Datum> {
+        let mut out = self.keys(row);
+        let locked = self.locked.iter().map(Locked::width).sum::<usize>();
+        out.extend(row[locked..].iter().cloned());
+        out
+    }
+
+    /// The question kept to the rows `rows` give: each locked relation's row by its key, each
+    /// relation it does not lock to the row it joined as first read; none where a relation is not
+    /// known by a key.
+    fn narrowed(&self, catalog: &crate::catalog::Catalog, rows: &[&Row]) -> Result<Option<String>> {
+        let Some(pinned) = &self.pinned else {
+            return Ok(None);
+        };
+        let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+        let equal = |by: &str, table: usize, c: usize, d: &Datum| {
+            let column = &catalog.tables[table].columns[c];
+            let named = format!("{}.{}", quoted(by), quoted(&column.name));
+            match d {
+                Datum::Null => format!("{named} IS NULL"),
+                d => format!("{named} = {}", super::foreign::literal(d, column.ty)),
+            }
+        };
+        let mut each = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut parts = Vec::new();
+            let mut at = 0;
+            for t in &self.locked {
+                for &k in &t.key {
+                    parts.push(equal(&t.by, t.table, t.read[k], &row[at + k]));
+                }
+                at += t.width();
+            }
+            for (by, key, table) in pinned {
+                for &c in key {
+                    parts.push(equal(by, *table, c, &row[at]));
+                    at += 1;
+                }
+            }
+            each.push(format!("({})", parts.join(" AND ")));
+        }
+        let condition = super::image::parse_expr(&each.join(" OR "))?;
+        let mut parsed = super::image::parse_sql(&self.asked)?;
+        let [Sql::Query(q)] = parsed.as_mut_slice() else {
+            return Ok(None);
+        };
+        let SetExpr::Select(s) = q.body.as_mut() else {
+            return Ok(None);
+        };
+        s.selection = Some(match s.selection.take() {
+            Some(w) => Expr::BinaryOp {
+                left: Box::new(Expr::Nested(Box::new(w))),
+                op: sqlparser::ast::BinaryOperator::And,
+                right: Box::new(Expr::Nested(Box::new(condition))),
+            },
+            None => condition,
+        });
+        Ok(Some(parsed[0].to_string()))
+    }
+
+    /// The keys of a row's locked relations among the columns read past the question's own, each
+    /// relation's marked present or not.
+    fn keys(&self, row: &[Datum]) -> Vec<Datum> {
+        let mut at = 0;
+        let mut out = Vec::new();
+        for t in &self.locked {
+            let read = t.of(row, at);
+            out.push(Datum::Int(i64::from(read.is_some())));
+            out.extend(read.into_iter().flat_map(|r| t.key.iter().map(|&i| r[i].clone())));
+            at += t.width();
+        }
+        out
+    }
+}
+
+/// The columns of a table's first unique order of plain NOT NULL columns, where it has one.
+fn unique_columns(table: &Table) -> Option<Vec<usize>> {
+    table.orders.iter().filter(|o| o.unique).find_map(|o| {
+        o.levels
+            .iter()
+            .map(|l| match l {
+                crate::catalog::Level::Column(c) if table.columns[*c].not_null => Some(*c),
+                _ => None,
+            })
+            .collect::<Option<Vec<usize>>>()
+    })
 }
 
 /// The columns that know a table's rows: its first unique order of plain NOT NULL columns, or
 /// else every column it stores.
 pub fn key_columns(table: &Table) -> Vec<usize> {
-    table
-        .orders
-        .iter()
-        .filter(|o| o.unique)
-        .find_map(|o| {
-            o.levels
-                .iter()
-                .map(|l| match l {
-                    crate::catalog::Level::Column(c) if table.columns[*c].not_null => Some(*c),
-                    _ => None,
-                })
-                .collect::<Option<Vec<usize>>>()
-        })
-        .unwrap_or_else(|| {
-            (0..table.columns.len())
-                .filter(|&c| !table.columns[c].is_virtual())
-                .collect()
-        })
+    unique_columns(table).unwrap_or_else(|| {
+        (0..table.columns.len())
+            .filter(|&c| !table.columns[c].is_virtual())
+            .collect()
+    })
+}
+
+/// A column's type as a cast names it: its domain, or its type as PostgreSQL names it.
+fn typed(c: &crate::catalog::Column) -> String {
+    match &c.domain {
+        Some(d) => crate::path::spelled(d),
+        None => c.ty.pg_name(),
+    }
 }
 
 /// The bytes a row's key is hashed from, the same in every build of this version.
@@ -400,10 +557,13 @@ impl Snail {
     }
 
     /// The plan of a locking question, refused in PostgreSQL's words where PostgreSQL refuses it.
-    fn lock_plan(&self, l: &Locking, params: &[Option<String>], whole: bool) -> Result<Plan> {
+    fn lock_plan(&self, l: &Locking, params: &[Option<String>]) -> Result<Plan> {
         let first = l.clauses[0].strength.words();
-        let bound = crate::grammar::bound(&l.question);
-        let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&l.question))?;
+        // ONLY before a table, and the grammar's other spellings, read as the question reads them.
+        let spelled = super::spelled::grammar_spelled(&l.question, self.catalog.release)?;
+        let question = spelled.as_deref().unwrap_or(&l.question);
+        let bound = crate::grammar::bound(question);
+        let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(question))?;
         let mut q = match parsed.as_slice() {
             [Sql::Query(q)] => (**q).clone(),
             _ => return Err(Error::new(format!("{first} is read only on a SELECT"))),
@@ -492,9 +652,10 @@ impl Snail {
                 "{first} is not allowed with set-returning functions in the target list"
             )));
         }
-        // The relations of its FROM: each table, the name its rows are read by, and whether an
-        // outer join makes its side nullable.
-        let mut relations: Vec<(usize, String, bool)> = Vec::new();
+        // The relations of its FROM: the tables each reads, the name its rows are read by, and
+        // whether an outer join makes its side nullable. A table read with every table under it
+        // reads each of those, an arm apiece (`hierarchy::subtree`).
+        let mut relations: Vec<(Vec<usize>, String, bool, bool)> = Vec::new();
         for item in &s.from {
             let mut sides = vec![(&item.relation, false)];
             for j in &item.joins {
@@ -512,6 +673,24 @@ impl Snail {
                 sides.push((&j.relation, right_nullable));
             }
             for (f, nullable) in sides {
+                if let TableFactor::Derived {
+                    subquery,
+                    alias: Some(a),
+                    ..
+                } = f
+                {
+                    if let Some(arms) = subtree_arms(subquery) {
+                        let mut tables = Vec::new();
+                        for n in arms {
+                            let n = crate::catalog::object_name(&n);
+                            tables.push(self.catalog.table_place(&n).ok_or_else(|| {
+                                Error::new(format!("relation \"{n}\" does not exist"))
+                            })?);
+                        }
+                        relations.push((tables, crate::catalog::ident(&a.name), nullable, true));
+                        continue;
+                    }
+                }
                 let TableFactor::Table { name, alias, .. } = f else {
                     return Err(Error::new(format!("{first} over {f} is not read")));
                 };
@@ -527,16 +706,17 @@ impl Snail {
                         _ => n.clone(),
                     },
                 };
-                relations.push((ti, by, nullable));
+                relations.push((vec![ti], by, nullable, false));
             }
         }
+        let one_table = matches!(relations.as_slice(), [(tables, _, _, false)] if tables.len() == 1);
         if relations.is_empty() {
             return Err(Error::new(format!("{first} reads the rows of a table")));
         }
         let mut locked: Vec<Locked> = Vec::new();
         for c in &l.clauses {
             for o in &c.of {
-                if !relations.iter().any(|(_, by, _)| by == o) {
+                if !relations.iter().any(|(_, by, _, _)| by == o) {
                     return Err(Error::new(format!(
                         "relation \"{o}\" in {} clause not found in FROM clause",
                         c.strength.words()
@@ -544,53 +724,153 @@ impl Snail {
                 }
             }
         }
-        for (ti, by, nullable) in &relations {
+        // Each arm of a table's subtree: the columns it gives the rows it locks, by name.
+        let mut armed: Vec<(String, Vec<Vec<(String, String)>>)> = Vec::new();
+        // Each table it reads and does not lock, by the name it reads it by, with its key; none
+        // where one has no key, or a locked table is one arm of a subtree's.
+        let mut pinned = Some(Vec::new());
+        for (tables, by, nullable, subtree) in &relations {
             let named: Vec<&Clause> = l
                 .clauses
                 .iter()
                 .filter(|c| c.of.is_empty() || c.of.contains(by))
                 .collect();
             let Some(strength) = named.iter().map(|c| c.strength).max() else {
+                match (*subtree, unique_columns(&self.catalog.tables[tables[0]])) {
+                    (false, Some(key)) => {
+                        if let Some(p) = pinned.as_mut() {
+                            p.push((by.clone(), key, tables[0]));
+                        }
+                    }
+                    _ => pinned = None,
+                }
                 continue;
             };
+            if *subtree {
+                pinned = None;
+            }
             if *nullable {
                 return Err(Error::new(format!(
                     "{} cannot be applied to the nullable side of an outer join",
                     strength.words()
                 )));
             }
-            let table = &self.catalog.tables[*ti];
-            // Each locked relation's key is read after the columns the question returns; at
-            // REPEATABLE READ every column it stores, so that a row changed since is known.
-            let key = key_columns(table);
-            let read: Vec<usize> = match whole {
-                true => (0..table.columns.len())
+            let mut given: Vec<Vec<(String, String)>> = vec![Vec::new(); tables.len()];
+            for (m, ti) in tables.iter().enumerate() {
+                let table = &self.catalog.tables[*ti];
+                // Every column a locked relation stores is read after the columns the question
+                // returns, so that a row changed since is known; its key among them.
+                let key = key_columns(table);
+                let read: Vec<usize> = (0..table.columns.len())
                     .filter(|&c| !table.columns[c].is_virtual())
-                    .collect(),
-                false => key.clone(),
-            };
-            locked.push(Locked {
-                table: *ti,
-                name: table
-                    .name
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(&table.name)
-                    .to_string(),
-                strength,
-                waits: named.iter().map(|c| c.waits).max().unwrap_or(Waits::Wait),
-                key: key
-                    .iter()
-                    .map(|c| read.iter().position(|r| r == c).expect("a key column read"))
-                    .collect(),
-                read,
-            });
-            let k = locked.len() - 1;
-            for (j, &c) in locked[k].read.iter().enumerate() {
+                    .collect();
+                if unique_columns(table).is_none() {
+                    pinned = None;
+                }
+                locked.push(Locked {
+                    table: *ti,
+                    by: by.clone(),
+                    name: table
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&table.name)
+                        .to_string(),
+                    strength,
+                    waits: named.iter().map(|c| c.waits).max().unwrap_or(Waits::Wait),
+                    key: key
+                        .iter()
+                        .map(|c| read.iter().position(|r| r == c).expect("a key column read"))
+                        .collect(),
+                    arm: subtree.then(|| m as i64),
+                    read,
+                });
+                let k = locked.len() - 1;
+                let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+                let mut items = Vec::new();
+                if *subtree {
+                    items.push(format!(
+                        "{}.{} AS {}",
+                        quoted(by),
+                        quoted(crate::hierarchy::LOCKED),
+                        quoted(&format!("?lock{k}"))
+                    ));
+                }
+                for (j, &c) in locked[k].read.iter().enumerate() {
+                    let column = &table.columns[c].name;
+                    let from = match *subtree {
+                        true => {
+                            let given_as = format!("{} {k}.{j}", crate::hierarchy::LOCKED);
+                            // NULL in the other arms, of the column's type, which a UNION's
+                            // arms resolve their columns' types by.
+                            let own = quoted(column);
+                            let null = format!("CAST(NULL AS {})", typed(&table.columns[c]));
+                            for (a, g) in given.iter_mut().enumerate() {
+                                g.push((given_as.clone(), if a == m { own.clone() } else { null.clone() }));
+                            }
+                            given_as
+                        }
+                        false => column.clone(),
+                    };
+                    items.push(format!(
+                        "{}.{} AS {}",
+                        quoted(by),
+                        quoted(&from),
+                        quoted(&format!("?lock{k}.{j}"))
+                    ));
+                }
+                for item in items {
+                    let e = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+                        .try_with_sql(&item)?
+                        .parse_select_item()?;
+                    s.projection.push(e);
+                }
+            }
+            if *subtree {
+                armed.push((by.clone(), given));
+            }
+        }
+        // The arms give those columns: each its own, NULL in every other arm, and its place.
+        for (by, given) in armed {
+            for f in s
+                .from
+                .iter_mut()
+                .flat_map(|i| std::iter::once(&mut i.relation).chain(i.joins.iter_mut().map(|j| &mut j.relation)))
+            {
+                let TableFactor::Derived {
+                    subquery,
+                    alias: Some(a),
+                    ..
+                } = f
+                else {
+                    continue;
+                };
+                if crate::catalog::ident(&a.name) != by {
+                    continue;
+                }
+                let mut arms = Vec::new();
+                arms_of(subquery.body.as_mut(), &mut arms);
+                for (m, (arm, g)) in arms.into_iter().zip(&given).enumerate() {
+                    let mut items = vec![format!("{m} AS \"{}\"", crate::hierarchy::LOCKED)];
+                    items.extend(g.iter().map(|(name, value)| format!("{value} AS \"{name}\"")));
+                    for item in items {
+                        let e = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+                            .try_with_sql(&item)?
+                            .parse_select_item()?;
+                        arm.projection.push(e);
+                    }
+                }
+            }
+        }
+        // The keys of the tables it does not lock, after the locked tables' columns.
+        for (p, (by, key, table)) in pinned.iter().flatten().enumerate() {
+            for (j, &c) in key.iter().enumerate() {
+                let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
                 let item = format!(
-                    "\"{}\".\"{}\" AS \"?lock{k}.{j}\"",
-                    by.replace('"', "\"\""),
-                    table.columns[c].name.replace('"', "\"\"")
+                    "{}.{} AS {}",
+                    quoted(by),
+                    quoted(&self.catalog.tables[*table].columns[c].name),
+                    quoted(&format!("?pin{p}.{j}"))
                 );
                 let e = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
                     .try_with_sql(&item)?
@@ -598,7 +878,8 @@ impl Snail {
                 s.projection.push(e);
             }
         }
-        let appended = locked.iter().map(|t| t.read.len()).sum::<usize>();
+        let appended = locked.iter().map(|t| t.width()).sum::<usize>()
+            + pinned.iter().flatten().map(|(_, key, _)| key.len()).sum::<usize>();
         let (mut offset, mut limit) = (0, None);
         match q.limit_clause.take() {
             None => {}
@@ -621,20 +902,27 @@ impl Snail {
             }
             Some(other) => return Err(Error::new(format!("{other} is not read beside {first}"))),
         }
+        let asked = q.to_string();
+        let capped = limit
+            .filter(|_| one_table)
+            .map(|n| format!("{asked} LIMIT {}", offset.saturating_add(n)));
         Ok(Plan {
-            asked: q.to_string(),
+            asked,
             appended,
             locked,
+            pinned,
             offset,
             limit,
+            capped,
         })
     }
 
     /// Answers a question with locking clauses, as PostgreSQL's READ COMMITTED does: its rows found
     /// as the round began, each locked in the strength its clauses take, waiting for, skipping or
-    /// failing on a row another transaction holds; where a commit landed meanwhile, found again on
-    /// the newest root, kept to the rows first found, in their newest versions. The locks are held
-    /// to the transaction's end, or the statement's where it stands alone.
+    /// failing on a row another transaction holds; where a commit landed meanwhile and changed a row
+    /// it locked, found again on the newest root, kept to the rows first found, in their newest
+    /// versions. The locks are held to the transaction's end, or the statement's where it stands
+    /// alone.
     pub(super) fn ask_locking(
         &mut self,
         l: Locking,
@@ -670,7 +958,7 @@ impl Snail {
         params: &[Option<String>],
     ) -> Result<(RecordBatch, Round)> {
         let repeatable = self.levels.repeatable(self.begun.is_some());
-        let plan = self.lock_plan(l, params, repeatable)?;
+        let plan = self.lock_plan(l, params)?;
         let file = self
             .writer
             .as_ref()
@@ -684,20 +972,46 @@ impl Snail {
             let lockers = lock::lockers_byte(self.lock_key(t.table));
             self.take_bytes(&[(lockers, true)], Waiting::Try)?;
         }
+        // The keys of the rows first found.
         let mut found: Option<HashSet<Vec<Datum>>> = None;
+        // Read again where a row it locked changed: the newest root, as it holds the tables the
+        // question locks, and the tables the statement wrote before it; the generation first read
+        // kept.
+        let mut newest: Option<(crate::file::Root, std::collections::BTreeSet<String>)> = None;
+        let mut _kept = None;
+        // The answer as last read, and the rows of it a commit changed, to be read again.
+        let mut current: Option<RecordBatch> = None;
+        let mut again: Option<Vec<Row>> = None;
+        // Under a LIMIT, one table's rows read no further than its OFFSET and LIMIT reach, its sort
+        // a run at a time unbounded, as 18.6's LockRows hands its sort no bound; read whole again,
+        // on the same root, where a row it locked waits, changed, or the rows locked come short.
+        let mut capped = plan.capped.as_deref();
+        let reach = plan.offset.saturating_add(plan.limit.unwrap_or(0));
         'round: loop {
             let base = self.root.turn;
-            let (batch, round) = self.answer_with(&plan.asked, order, params)?;
+            let read = match (current.as_ref(), again.take()) {
+                (Some(cur), Some(changed)) => self.read_again(&plan, cur, &changed, order, params)?,
+                _ => None,
+            };
+            let (batch, round) = match (read, capped) {
+                (Some(read), _) => read,
+                (None, Some(c)) => {
+                    let _unbounded = super::pipeline::batches_unbounded();
+                    self.answer_with(c, order, params)?
+                }
+                (None, None) => self.answer_with(&plan.asked, order, params)?,
+            };
+            current = Some(batch.clone());
             let width = batch.num_columns() - plan.appended;
             let rows: Vec<Row> =
                 rows_of(&batch.project(&(width..batch.num_columns()).collect::<Vec<_>>())?)?;
             let kept: Vec<usize> = match &found {
                 None => {
-                    found = Some(rows.iter().cloned().collect());
+                    found = Some(rows.iter().map(|r| plan.keys(r)).collect());
                     (0..rows.len()).collect()
                 }
                 Some(first) => (0..rows.len())
-                    .filter(|&r| first.contains(&rows[r]))
+                    .filter(|&r| first.contains(&plan.keys(&rows[r])))
                     .collect(),
             };
             // A table a writer changed rows of without naming them: its rows wait for that writer.
@@ -710,6 +1024,10 @@ impl Snail {
                 match t.waits {
                     Waits::NoWait => return Err(not_obtained(&t.name)),
                     Waits::SkipLocked => skipped[k] = true,
+                    Waits::Wait if capped.take().is_some() => {
+                        (found, current) = (None, None);
+                        continue 'round;
+                    }
                     Waits::Wait => {
                         let own = self.row_locks.get(&unnamed).copied();
                         self.lock_byte_as(unnamed, false, Waiting::Wait)?;
@@ -718,6 +1036,10 @@ impl Snail {
                             self.lock_byte_as(unnamed, true, Waiting::Wait)?;
                         }
                         if !repeatable {
+                            if let Some((root, wrote)) = newest.take() {
+                                self.read_as_written(&root);
+                                self.wrote = wrote;
+                            }
                             self.renew_for_question()?;
                         }
                         continue 'round;
@@ -735,8 +1057,9 @@ impl Snail {
                 }
                 let mut at = 0;
                 for (k, t) in plan.locked.iter().enumerate() {
-                    let read = &rows[r][at..at + t.read.len()];
-                    at += t.read.len();
+                    let read = t.of(&rows[r], at);
+                    at += t.width();
+                    let Some(read) = read else { continue };
                     if skipped[k] {
                         continue 'rows;
                     }
@@ -759,15 +1082,49 @@ impl Snail {
                     chosen.push(r as u32);
                 }
             }
-            // A commit since the round's root: at READ COMMITTED the rows are found again on the
-            // newest root; at REPEATABLE READ a row locked that another transaction changed since
-            // is refused.
-            if self.reader.peek_root()?.turn != base {
+            // A commit since the round's root that changed a row it locked: at READ COMMITTED the
+            // rows are found again on the newest root; at REPEATABLE READ the question is refused.
+            // One that changed none leaves the answer as found.
+            let changed = match self.reader.peek_root()?.turn != base {
+                true => self.locked_changed(&plan, &rows, &locked_rows, repeatable)?,
+                false => Vec::new(),
+            };
+            let short = (locked_rows.len() as u64) < reach && batch.num_rows() as u64 >= reach;
+            if capped.is_some() && (short || !changed.is_empty()) {
+                (capped, found, current) = (None, None, None);
+                continue 'round;
+            }
+            if !changed.is_empty() {
                 if !repeatable {
+                    let first = self.root.clone();
+                    if _kept.is_none() {
+                        _kept = self.reader.generation_kept()?;
+                    }
+                    let wrote = match newest.take() {
+                        Some((_, wrote)) => wrote,
+                        None => self.wrote.clone(),
+                    };
                     self.renew_for_question()?;
+                    // A relation it does not lock is read as it found it, as 18.6 reads the rows
+                    // it joins to a locked row it reads again.
+                    if self.root.catalog_named() == first.catalog_named() {
+                        newest = Some((self.root.clone(), wrote.clone()));
+                        self.wrote = wrote;
+                        for t in &plan.locked {
+                            self.wrote.insert(self.catalog.tables[t.table].name.clone());
+                        }
+                        self.read_as_written(&first);
+                        again = Some(changed.iter().map(|&r| rows[r].clone()).collect());
+                    } else {
+                        self.wrote = wrote;
+                    }
                     continue;
                 }
-                self.unchanged_since(&plan, &rows, &locked_rows)?;
+                return Err(super::beside::concurrent_update());
+            }
+            if let Some((root, wrote)) = newest.take() {
+                self.read_as_written(&root);
+                self.wrote = wrote;
             }
             let picked = arrow::array::UInt32Array::from(chosen);
             let columns = (0..width)
@@ -779,31 +1136,83 @@ impl Snail {
         }
     }
 
-    /// At REPEATABLE READ, refuses the rows a question locked where one of them is not, column for
-    /// column, as the newest root holds it: another transaction changed it since the generation the
-    /// round read. A row the transaction wrote lies only in the version it reads.
-    fn unchanged_since(&mut self, plan: &Plan, rows: &[Row], locked: &[usize]) -> Result<()> {
+    /// The rows of `locked` one of whose locked relations' rows is not, column for column, as the
+    /// newest root holds it: another transaction changed it since the generation the round read;
+    /// only the first where `first` says so. A row the transaction wrote lies only in the version
+    /// it reads.
+    fn locked_changed(
+        &mut self,
+        plan: &Plan,
+        rows: &[Row],
+        locked: &[usize],
+        first: bool,
+    ) -> Result<Vec<usize>> {
+        let mut changed = std::collections::BTreeSet::new();
         let mut at = 0;
         for t in &plan.locked {
             let table = &self.catalog.tables[t.table];
             let own = self.own.get(&table.name);
-            let full: Vec<Row> = widen(
-                table,
-                locked
-                    .iter()
-                    .map(|&r| rows[r][at..at + t.read.len()].to_vec())
-                    .collect(),
-            )
-            .into_iter()
-            .filter(|r| !own.is_some_and(|o| o.holds(r)))
-            .collect();
-            at += t.read.len();
+            let (of, given): (Vec<usize>, Vec<Row>) = locked
+                .iter()
+                .filter_map(|&r| t.of(&rows[r], at).map(|x| (r, x.to_vec())))
+                .unzip();
+            let (of, full): (Vec<usize>, Vec<Row>) = of
+                .into_iter()
+                .zip(widen(table, given))
+                .filter(|(_, r)| !own.is_some_and(|o| o.holds(r)))
+                .unzip();
+            at += t.width();
             let found: Vec<&Row> = full.iter().collect();
-            if self.changed_since(t.table, &found)? != super::beside::Since::Same {
-                return Err(super::beside::concurrent_update());
+            for (i, _) in self.rows_changed_since(t.table, &found, first)? {
+                changed.insert(of[i]);
+                if first {
+                    return Ok(changed.into_iter().collect());
+                }
             }
         }
-        Ok(())
+        Ok(changed.into_iter().collect())
+    }
+
+    /// The answer `current` with each of its rows `changed` gives read again on the root as it
+    /// stands, the question kept to those rows, in its place; none where the question cannot be so
+    /// kept.
+    fn read_again(
+        &mut self,
+        plan: &Plan,
+        current: &RecordBatch,
+        changed: &[Row],
+        order: Option<&str>,
+        params: &[Option<String>],
+    ) -> Result<Option<(RecordBatch, Round)>> {
+        let Some(asked) = plan.narrowed(&self.catalog, &changed.iter().collect::<Vec<_>>())? else {
+            return Ok(None);
+        };
+        let (read, round) = self.answer_with(&asked, order, params)?;
+        let appended = |b: &RecordBatch| -> Result<Vec<Row>> {
+            let width = b.num_columns() - plan.appended;
+            rows_of(&b.project(&(width..b.num_columns()).collect::<Vec<_>>())?)
+        };
+        let Ok(all) = arrow::compute::concat_batches(&current.schema(), [current, &read]) else {
+            return Ok(None);
+        };
+        let n = current.num_rows() as u32;
+        let mut of: std::collections::HashMap<Vec<Datum>, Vec<u32>> =
+            std::collections::HashMap::new();
+        for (i, r) in appended(&read)?.iter().enumerate() {
+            of.entry(plan.identity(r)).or_default().push(n + i as u32);
+        }
+        let changed: HashSet<Vec<Datum>> = changed.iter().map(|r| plan.identity(r)).collect();
+        let mut taken = Vec::with_capacity(current.num_rows());
+        for (i, r) in appended(current)?.iter().enumerate() {
+            let id = plan.identity(r);
+            match changed.contains(&id) {
+                false => taken.push(i as u32),
+                true => taken.extend(of.remove(&id).unwrap_or_default()),
+            }
+        }
+        let picked = arrow::array::UInt32Array::from(taken);
+        let batch = arrow::compute::take_record_batch(&all, &picked)?;
+        Ok(Some((batch, round)))
     }
 
     /// The rows of a parent a foreign key's check found held against a writer that would take their
@@ -920,10 +1329,60 @@ fn not_obtained(relation: &str) -> Error {
 /// columns, which a write that changes them locks as FOR UPDATE does, where any other takes
 /// FOR NO KEY UPDATE.
 pub(crate) fn key_changed(table: &Table, old: &Row, new: &Row) -> bool {
-    table.orders.iter().filter(|o| o.unique).any(|o| {
-        o.levels.iter().any(|l| match l {
-            crate::catalog::Level::Column(c) => old[*c] != new[*c],
+    key_columns_locked(table).iter().any(|&c| old[c] != new[c])
+}
+
+/// The columns of a table's keys as its rows' locks read them: each column of a unique index
+/// that has no predicate and keys no expression.
+fn key_columns_locked(table: &Table) -> HashSet<usize> {
+    use crate::catalog::Level;
+    let plain = |o: &crate::catalog::Order| {
+        o.levels.iter().enumerate().all(|(i, l)| match l {
+            Level::Column(c) => {
+                let col = &table.columns[*c];
+                let written = o.keys.get(i).map(|k| k.trim_matches('"'));
+                !col.is_keyed() && written.is_none_or(|k| k == col.name)
+            }
             _ => false,
         })
-    })
+    };
+    table
+        .orders
+        .iter()
+        .filter(|o| o.unique && o.predicate.is_none() && plain(o))
+        .flat_map(|o| o.levels.iter().map(|l| l.column()))
+        .collect()
+}
+
+/// Whether an UPDATE setting the columns `set` may change a key's column: one it sets, or a
+/// stored generated column reading one it sets.
+pub(crate) fn sets_a_key(table: &Table, set: &[usize]) -> bool {
+    let keys = key_columns_locked(table);
+    let mut touched: HashSet<usize> = set.iter().copied().collect();
+    for (c, col) in table.columns.iter().enumerate() {
+        let Some(g) = col.generated.as_ref().filter(|g| g.stored) else {
+            continue;
+        };
+        let mut read = Vec::new();
+        super::pipeline::columns_read(&g.expr, &mut read);
+        if read
+            .iter()
+            .any(|(_, n)| set.iter().any(|&s| table.columns[s].name == *n))
+        {
+            touched.insert(c);
+        }
+    }
+    touched.iter().any(|c| keys.contains(c))
+}
+
+/// The strength an UPDATE locks each of its rows in where it is decided once for the statement:
+/// where the table holds a BEFORE ROW UPDATE trigger of any state or columns, its rows are locked
+/// before the triggers, as changing a key wherever the statement may (true). None where each
+/// row's lock is decided as it is written, by whether its key changed.
+pub(crate) fn update_lock_fixed(
+    catalog: &crate::catalog::Catalog,
+    table: &Table,
+    set: &[usize],
+) -> Option<bool> {
+    super::fired::before_update_row_stands(catalog, &table.name).then(|| sets_a_key(table, set))
 }

@@ -1004,7 +1004,13 @@ fn a_snail_held_open_reads_again_only_the_root_and_what_did_not_fit() {
 
     let mut snail = Snail::open(&path).unwrap();
     let (a1, r1) = snail.ask(&q, None).unwrap();
-    assert_eq!((snail.pages_held(), r1.column_pages_held), (0, 0), "{r1:?}");
+    // The pages it finds held are its own: the page maps the distinct values' count reads, packed
+    // several to a page, found again for each block it counts.
+    assert_eq!(
+        (snail.pages_held(), r1.directory_pages_held, r1.column_pages_held),
+        (12, 12, 0),
+        "{r1:?}"
+    );
     let read = snail.pages_read();
     let (a2, r2) = snail.ask(&q, None).unwrap();
     assert_eq!(a2, a1);
@@ -1036,7 +1042,8 @@ fn a_snail_held_open_reads_again_only_the_root_and_what_did_not_fit() {
 
     // Holding half of what the first round touched, past the root: the second round reads the rest
     // from the file, and its column pages exactly as predicted.
-    let touched = snail.pages_at_open - 2 + r1.directory_pages + r1.column_pages_predicted;
+    // Its first round a held round of its own, what the open read is not among what it keeps.
+    let touched = r1.directory_pages - r1.directory_pages_held + r1.column_pages_predicted;
     let cap = touched / 2;
     let mut small = Snail::open_holding(&path, cap as usize * warren_snail::cut::PAGE).unwrap();
     small.ask(&q, None).unwrap();
@@ -1068,7 +1075,8 @@ fn a_snail_open_to_write_holds_the_pages_its_rounds_read_up_to_the_bytes_its_hos
     // What one round touches past the root, as a reader holding everything reads it.
     let mut whole = Snail::open(&path).unwrap();
     let (a1, r1) = whole.ask(&q, None).unwrap();
-    let touched = whole.pages_at_open - 2 + r1.directory_pages + r1.column_pages_predicted;
+    // Its first round a held round of its own, what the open read is not among what it keeps.
+    let touched = r1.directory_pages - r1.directory_pages_held + r1.column_pages_predicted;
     drop(whole);
     // A writer given bytes for half of it holds what a reader given as many holds: the second round
     // reads the root and the rest from the file, its column pages as predicted.
@@ -1088,7 +1096,8 @@ fn a_snail_open_to_write_holds_the_pages_its_rounds_read_up_to_the_bytes_its_hos
     assert_eq!(b2, a1);
     assert_eq!((w.pages_read() - read, w.pages_held()), (reread, held), "{s2:?}");
     assert_eq!(reread, 2 + touched - cap, "{s2:?}");
-    assert!(held <= cap, "{held} {cap}");
+    // Within the cap, and the pages each of its two rounds finds again of its own.
+    assert!(held <= cap + 2 * r1.directory_pages_held, "{held} {cap}");
     // Held or not, it writes: a snail opened to read is refused the statement.
     w.execute("DELETE FROM weather.readings WHERE false").unwrap();
     drop(w);
@@ -1104,7 +1113,10 @@ fn a_snail_open_to_write_holds_the_pages_its_rounds_read_up_to_the_bytes_its_hos
     none.ask(&q, None).unwrap();
     let read = none.pages_read();
     none.ask(&q, None).unwrap();
-    assert_eq!((none.pages_read() - read, none.pages_held()), (reread, 0));
+    assert_eq!(
+        (none.pages_read() - read, none.pages_held()),
+        (reread, 2 * r1.directory_pages_held)
+    );
     assert!(reread > 2 + touched - cap, "{reread}");
     drop(none);
     let mut all = Snail::open_writing(&path).unwrap();
@@ -1124,7 +1136,11 @@ fn a_snail_open_to_write_holds_the_pages_its_rounds_read_up_to_the_bytes_its_hos
     both.ask(&q).unwrap();
     both.ask(&q).unwrap();
     let each: Vec<u64> = both.snails().iter().map(|s| s.pages_held()).collect();
-    assert!(each[0] > held / 2 && each[0] <= cap && each[1] <= cap, "{each:?} {held} {cap}");
+    let own = 2 * r1.directory_pages_held;
+    assert!(
+        each[0] > held / 2 && each[0] <= cap + own && each[1] <= cap,
+        "{each:?} {held} {cap}"
+    );
     both.execute("INSERT INTO fo.t VALUES (1)").unwrap();
 }
 

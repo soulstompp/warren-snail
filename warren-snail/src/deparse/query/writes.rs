@@ -2,7 +2,7 @@
 //! transformUpdateStmt and transformDeleteStmt), each clause in its order, each value coerced to
 //! the column it is written to: what types a write's parameters.
 
-use super::{analyze, not_read, Builder, Ns, Query, Rte, RteKind, Target};
+use super::{analyze, not_read, Builder, Ns, Query, Rte, RteKind, Target, Write};
 use crate::deparse::analyze::{folded, Context, Form, Node};
 use crate::deparse::cat;
 use crate::error::NOT_ASSIGNED;
@@ -21,10 +21,12 @@ struct Written {
     ns: Ns,
     cols: Vec<Col>,
     name: String,
+    /// Its range table entry, from 1.
+    rti: usize,
 }
 
 impl Written {
-    fn of(ns: Ns, name: String) -> Written {
+    fn of(ns: Ns, name: String, rti: usize) -> Written {
         let cols = ns
             .names
             .iter()
@@ -35,7 +37,7 @@ impl Written {
                 typmod: c.typmod,
             })
             .collect();
-        Written { ns, cols, name }
+        Written { ns, cols, name, rti }
     }
 
     /// checkInsertTargets and transformUpdateTargetList: the column a name writes.
@@ -81,12 +83,16 @@ impl Builder<'_, '_, '_> {
     }
 
     fn target_named(&self, name: &A::ObjectName, alias: Option<super::Alias>, visible: bool) -> Result<Written> {
-        let (_, ns, _) = self.relation_item(name, alias, false)?;
+        let (jt, ns, _) = self.relation_item(name, alias, false)?;
+        let rti = match jt {
+            super::Jt::Ref(i) => i,
+            _ => 0,
+        };
         let bare = name.0.last().and_then(|p| p.as_ident()).map(folded).unwrap_or_default();
         if visible {
             self.scope.names.borrow_mut().push(ns.clone());
         }
-        Ok(Written::of(ns, bare))
+        Ok(Written::of(ns, bare, rti))
     }
 
     /// transformAssignedExpr: a value coerced to its column as an assignment coerces it.
@@ -104,20 +110,18 @@ impl Builder<'_, '_, '_> {
         a.coerce_to_target(n, c.ty, c.typmod, Context::Assignment, Form::Implicit)
     }
 
-    /// transformInsertRow: a row's values, each to the column it is written to.
-    fn insert_row(&self, row: Vec<Option<Node>>, w: &Written, cols: &[usize], named: bool, out: &mut Vec<Node>) -> Result<()> {
+    /// transformInsertRow: a row's values, each to the column it is written to, DEFAULT as none.
+    fn insert_row(&self, row: Vec<Option<Node>>, w: &Written, cols: &[usize], named: bool) -> Result<Vec<Option<Node>>> {
         if row.len() > cols.len() {
             return Err(Error::new("INSERT has more expressions than target columns"));
         }
         if named && row.len() < cols.len() {
             return Err(Error::new("INSERT has more target columns than expressions"));
         }
-        for (n, &c) in row.into_iter().zip(cols) {
-            if let Some(n) = n {
-                out.push(self.assigned(n, &w.cols[c])?);
-            }
-        }
-        Ok(())
+        row.into_iter()
+            .zip(cols)
+            .map(|(n, &c)| n.map(|n| self.assigned(n, &w.cols[c])).transpose())
+            .collect()
     }
 
     /// transformInsertStmt.
@@ -144,6 +148,12 @@ impl Builder<'_, '_, '_> {
         };
         let named = !i.columns.is_empty();
         let mut assigned = Vec::new();
+        let mut write = Write {
+            command: 'i',
+            result: w.rti,
+            conflict: i.on.is_some(),
+            ..Write::default()
+        };
         if let Some(q) = i.source.as_deref() {
             let plain_values = match q.body.as_ref() {
                 A::SetExpr::Values(v) if q.with.is_none() && q.order_by.is_none() && q.limit_clause.is_none() && q.fetch.is_none() => Some(v),
@@ -162,7 +172,15 @@ impl Builder<'_, '_, '_> {
                                 false => a.expr(e).map(Some),
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        self.insert_row(row, &w, &cols, named, &mut assigned)?;
+                        let row = self.insert_row(row, &w, &cols, named)?;
+                        assigned.extend(row.iter().flatten().cloned());
+                        write.rows.push(row);
+                    }
+                    // One row is the values themselves; several a VALUES list of their own.
+                    let width = write.rows.first().map_or(0, Vec::len);
+                    write.columns = cols.iter().take(width).map(|&c| c as i16 + 1).collect();
+                    if write.rows.len() == 1 {
+                        write.values = write.rows.pop().unwrap_or_default();
                     }
                 }
                 // A SELECT read as a query of its own, its unknown outputs left unknown: a literal
@@ -191,7 +209,10 @@ impl Builder<'_, '_, '_> {
                             })),
                         }
                     }
-                    self.insert_row(row, &w, &cols, named, &mut assigned)?;
+                    let row = self.insert_row(row, &w, &cols, named)?;
+                    write.columns = cols.iter().take(row.len()).map(|&c| c as i16 + 1).collect();
+                    assigned.extend(row.iter().flatten().cloned());
+                    write.values = row;
                     // The parameter is the one node in both places, so the query's is settled too.
                     for (k, n) in copied {
                         sub.targets[k].expr = Node::Param {
@@ -199,13 +220,14 @@ impl Builder<'_, '_, '_> {
                             ty: crate::deparse::params::type_of(n),
                         };
                     }
-                    self.scope.add(Rte {
+                    write.select = Some(self.scope.add(Rte {
                         kind: RteKind::Subquery(Box::new(sub)),
                         alias: None,
                         ename: "*SELECT*".into(),
                         ecols: Vec::new(),
                         in_from: false,
-                    });
+                        lateral: false,
+                    }));
                 }
             }
         }
@@ -223,7 +245,7 @@ impl Builder<'_, '_, '_> {
                     ..w.ns.clone()
                 };
                 *self.scope.names.borrow_mut() = vec![w.ns.clone(), excluded];
-                assigned.extend(self.set_list(&d.assignments, &w)?);
+                assigned.extend(self.set_list(&d.assignments, &w)?.into_iter().filter_map(|(_, n)| n));
                 if let Some(e) = &d.selection {
                     let a = self.analyzer();
                     assigned.push(a.boolean(a.expr(e)?)?);
@@ -231,11 +253,12 @@ impl Builder<'_, '_, '_> {
             }
         }
         *self.scope.names.borrow_mut() = vec![w.ns.clone()];
-        let targets = self.returning(i.returning.as_deref(), &w)?;
+        let targets = self.returning(i.returning.as_deref(), &w, true)?;
         Ok(Query {
             rtable: self.scope.rtable.borrow().clone(),
             targets,
             assigned,
+            write: Some(write),
             ..Query::default()
         })
     }
@@ -259,14 +282,24 @@ impl Builder<'_, '_, '_> {
         *self.scope.names.borrow_mut() = names;
         let a = self.analyzer();
         let quals = u.selection.as_ref().map(|e| a.boolean(a.expr(e)?)).transpose()?;
-        let targets = self.returning(u.returning.as_deref(), &w)?;
-        let assigned = self.set_list(&u.assignments, &w)?;
+        let targets = self.returning(u.returning.as_deref(), &w, false)?;
+        let set = self.set_list(&u.assignments, &w)?;
+        let assigned = set.iter().filter_map(|(_, n)| n.clone()).collect();
+        let (columns, values) = set.into_iter().unzip();
+        let write = Write {
+            command: 'u',
+            result: w.rti,
+            columns,
+            values,
+            ..Write::default()
+        };
         Ok(Query {
             rtable: self.scope.rtable.borrow().clone(),
             from,
             quals,
             targets,
             assigned,
+            write: Some(write),
             ..Query::default()
         })
     }
@@ -294,19 +327,25 @@ impl Builder<'_, '_, '_> {
         *self.scope.names.borrow_mut() = names;
         let a = self.analyzer();
         let quals = d.selection.as_ref().map(|e| a.boolean(a.expr(e)?)).transpose()?;
-        let targets = self.returning(d.returning.as_deref(), &w)?;
+        let targets = self.returning(d.returning.as_deref(), &w, false)?;
+        let write = Write {
+            command: 'd',
+            result: w.rti,
+            ..Write::default()
+        };
         Ok(Query {
             rtable: self.scope.rtable.borrow().clone(),
             from,
             quals,
             targets,
+            write: Some(write),
             ..Query::default()
         })
     }
 
-    /// transformUpdateTargetList: each value set coerced to its column; a list of columns set
-    /// from a row's values, each read before any is written.
-    fn set_list(&self, sets: &[A::Assignment], w: &Written) -> Result<Vec<Node>> {
+    /// transformUpdateTargetList: each value set coerced to its column, beside the column's number,
+    /// DEFAULT as none; a list of columns set from a row's values, each read before any is written.
+    fn set_list(&self, sets: &[A::Assignment], w: &Written) -> Result<Vec<(i16, Option<Node>)>> {
         let a = self.analyzer();
         let mut out = Vec::new();
         for s in sets {
@@ -314,10 +353,11 @@ impl Builder<'_, '_, '_> {
                 A::AssignmentTarget::ColumnName(c) => {
                     let col = w.column(&column_name(c)?)?;
                     if is_default(&s.value) {
+                        out.push((col as i16 + 1, None));
                         continue;
                     }
                     let n = a.expr(&s.value)?;
-                    out.push(self.assigned(n, &w.cols[col])?);
+                    out.push((col as i16 + 1, Some(self.assigned(n, &w.cols[col])?)));
                 }
                 A::AssignmentTarget::Tuple(cols) => {
                     let mut inner = &s.value;
@@ -344,9 +384,8 @@ impl Builder<'_, '_, '_> {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     for (n, c) in row.into_iter().zip(cols) {
-                        if let Some(n) = n {
-                            out.push(self.assigned(n, &w.cols[c])?);
-                        }
+                        let n = n.map(|n| self.assigned(n, &w.cols[c])).transpose()?;
+                        out.push((c as i16 + 1, n));
                     }
                 }
             }
@@ -355,15 +394,54 @@ impl Builder<'_, '_, '_> {
     }
 
     /// transformReturningClause: read as a select list over the namespace the write left, the
-    /// rows before and after named `old` and `new`, each output still unknown read as text.
-    fn returning(&self, items: Option<&[A::SelectItem]>, w: &Written) -> Result<Vec<Target>> {
+    /// rows before and after named `old` and `new`, each output still unknown read as text. Inside
+    /// a rule's action they are the rule's, save in an INSERT's, whose namespace holds its target
+    /// alone: there they are its own, and the rule's are out of reach.
+    fn returning(&self, items: Option<&[A::SelectItem]>, w: &Written, insert: bool) -> Result<Vec<Target>> {
         let Some(items) = items else {
             return Ok(Vec::new());
         };
+        let ruled = |side: &str| {
+            self.scope
+                .parent
+                .and_then(|p| p.names.borrow().iter().find(|n| n.refname == side).cloned())
+        };
+        for item in items {
+            let (A::SelectItem::UnnamedExpr(e) | A::SelectItem::ExprWithAlias { expr: e, .. }) = item else {
+                continue;
+            };
+            let mut missing = None;
+            let _ = A::visit_expressions(e, |x| {
+                if let A::Expr::CompoundIdentifier(p) = x {
+                    if let [q, c] = p.as_slice() {
+                        let (side, c) = (folded(q), folded(c));
+                        if let Some(r) = ruled(&side).filter(|_| q.quote_style.is_none()) {
+                            let own = if insert { &w.ns } else { &r };
+                            if !own.names.contains(&c) {
+                                let out_of_reach = insert && r.names.contains(&c);
+                                missing = Some((side, c, out_of_reach));
+                                return std::ops::ControlFlow::Break(());
+                            }
+                        }
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            if let Some((side, c, out_of_reach)) = missing {
+                let detail = match out_of_reach {
+                    true => format!(
+                        "\nDETAIL:  There is a column named \"{c}\" in table \"{side}\", but it cannot be \
+                         referenced from this part of the query."
+                    ),
+                    false => String::new(),
+                };
+                return Err(Error::coded("42703", format!("column {side}.{c} does not exist{detail}")));
+            }
+        }
         {
             let mut names = self.scope.names.borrow_mut();
             for side in ["old", "new"] {
-                if w.ns.refname != side {
+                if w.ns.refname != side && (insert || ruled(side).is_none()) {
                     names.push(Ns {
                         refname: side.into(),
                         schema: None,

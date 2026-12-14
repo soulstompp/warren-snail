@@ -1,15 +1,18 @@
 //! A partial index's predicate: read as a question's WHERE on its table alone, it says which rows the
 //! strand holds, routed there at the write, and whether a question's conditions imply it, so that the
-//! strand serves the question.
+//! strand serves the question. And an index's key on an expression, read as the column its strand
+//! keeps it in.
 
 use super::question::{self, Cond, Side, TextCond};
 use super::statement::{Datum, Row};
-use crate::catalog::{Catalog, ColumnType, Order, Shape, Table};
+use crate::catalog::{Catalog, Column, ColumnType, Generated, Order, Shape, Table};
 use crate::places::month_of;
 use crate::values::Values;
 use crate::write::Rows;
 use crate::{Error, Result};
+use sqlparser::ast::Expr;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::ops::ControlFlow;
 
 /// The rows a partial strand holds, as conditions on its table's columns.
 #[derive(Clone, Debug)]
@@ -109,6 +112,11 @@ impl Predicate {
             .map(|(col, d)| one_value(col.ty, d))
             .collect();
         self.admits_by(table, &|c| (&one[c], 0))
+    }
+
+    /// Whether every row it keeps, `p` keeps.
+    pub(crate) fn implies(&self, p: &Predicate) -> bool {
+        p.implied_by(&self.side)
     }
 
     /// Whether every row a question's conditions keep passes it: each of its conditions is implied
@@ -222,6 +230,230 @@ fn folded(catalog: &Catalog, predicate: &str) -> Result<Option<String>> {
         return Err(why);
     }
     Ok(folding.moved.then(|| e.to_string()))
+}
+
+/// An index's key that is an expression of its table's columns, or one its predicate compares
+/// where `in_predicate`, read as 18.6's DefineIndex reads it: no subquery, aggregate, window or
+/// set-returning call, each refused in its words; typed over the table's own columns; nothing
+/// called but what is immutable. The column named `name` a strand keeps it in, past the table's
+/// own, its value computed at each write as a stored generation's is, under the collation the
+/// expression takes.
+pub(crate) fn keyed(
+    catalog: &Catalog,
+    table: &str,
+    e: &Expr,
+    name: &str,
+    in_predicate: bool,
+) -> Result<Column> {
+    let words = match in_predicate {
+        true => ("index predicate", "index predicates"),
+        false => ("index expression", "index expressions"),
+    };
+    keyed_as(catalog, table, e, name, words)
+}
+
+/// `keyed`, its refusals naming what it is in `words`: one, then many. Typed over the catalog's
+/// own functions and row types, as they stand where the expression is declared.
+pub(crate) fn keyed_as(
+    catalog: &Catalog,
+    table: &str,
+    e: &Expr,
+    name: &str,
+    (one, many): (&str, &str),
+) -> Result<Column> {
+    use super::collate::{collatable, Carried, Deriving, DEFAULT};
+    let _functions = super::own::holding(catalog);
+    let _rows = super::handed::rows_of(catalog);
+    let table = catalog
+        .table(table)
+        .ok_or_else(|| Error::new(format!("relation \"{table}\" does not exist")))?;
+    let mut why = None;
+    let _ = sqlparser::ast::visit_expressions(e, |x| {
+        let found = match x {
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                Some(("0A000", format!("cannot use subquery in {one}")))
+            }
+            Expr::Function(g) if g.over.is_some() => {
+                Some(("42P20", format!("window functions are not allowed in {many}")))
+            }
+            Expr::Function(g) => {
+                let n = crate::catalog::object_name(&g.name);
+                let n = n.strip_prefix("pg_catalog.").unwrap_or(&n);
+                if super::pipeline::is_aggregate(n) {
+                    Some(("42803", format!("aggregate functions are not allowed in {many}")))
+                } else if super::pipeline::is_set_returning(n)
+                    || super::own::returns_set(n, catalog.release)
+                {
+                    Some(("0A000", format!("set-returning functions are not allowed in {many}")))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match found {
+            Some(w) => {
+                why = Some(w);
+                ControlFlow::Break(())
+            }
+            None => ControlFlow::Continue(()),
+        }
+    });
+    if let Some((code, w)) = why {
+        return Err(Error::coded(code, w));
+    }
+    // Its columns, calls, operators, casts and literals read as PostgreSQL's parse analysis reads
+    // them, each refusal in its words, and the type it gives.
+    let analyzed = {
+        let _named = crate::oids::named(catalog.oids.clone());
+        let cat = crate::deparse::cat::Cat::of(catalog);
+        let a = crate::deparse::analyze::Analyzer {
+            cat: &cat,
+            columns: crate::deparse::columns_of(&cat, table),
+            value: None,
+            scope: None,
+        };
+        let node = a.expr(e).map_err(|why| {
+            let w = why.to_string();
+            let column = w
+                .strip_prefix("column \"")
+                .and_then(|rest| rest.split_once("\" does not exist"))
+                .map(|(c, _)| c.to_string());
+            match column {
+                Some(c) => Error::coded("42703", format!("column \"{c}\" does not exist")),
+                None if w.starts_with("function ") && w.ends_with(" does not exist") => {
+                    Error::coded("42883", format!("{w}{}", crate::error::NO_FUNCTION))
+                }
+                None => why,
+            }
+        })?;
+        crate::deparse::params::type_names(catalog, &[node.ty()]).pop()
+    };
+    let _own = super::own::holding(catalog);
+    let own = table.own_columns();
+    let columns: Vec<(Option<String>, String, Option<ColumnType>)> =
+        own.iter().map(|c| (None, c.name.clone(), Some(c.ty))).collect();
+    let types = super::pipeline::typed_on(e, &columns, catalog.release)?;
+    let type_of = |x: &Expr| types.get(&(x as *const Expr)).copied();
+    let ty = match (type_of(e), analyzed) {
+        (Some(t), _) => t,
+        (None, Some(n)) => super::handed::type_named(&n)?,
+        (None, None) => return Err(Error::new(format!("{e}: no type is read for it"))),
+    };
+    if !super::own::immutable(e, &type_of, catalog.release) {
+        return Err(Error::coded(
+            "42P17",
+            format!("functions in {one} must be marked IMMUTABLE"),
+        ));
+    }
+    let carried: Vec<(Option<String>, String, Carried)> = own
+        .iter()
+        .map(|c| {
+            let held = match (&c.collation, c.ty) {
+                (Some(n), t) if collatable(t) => Carried::Named(super::collate::named(n)),
+                (_, ColumnType::Name) => Carried::Named("C".into()),
+                (_, t) if collatable(t) => Carried::Named(DEFAULT.into()),
+                _ => Carried::None,
+            };
+            (None, c.name.clone(), held)
+        })
+        .collect();
+    let mut deriving = Deriving {
+        columns: &carried,
+        types: &types,
+        nodes: Default::default(),
+    };
+    let collation = match deriving.derive(e)?.carried(collatable(ty)) {
+        Carried::Named(c) if c != DEFAULT => Some(c),
+        Carried::Unsettled => {
+            return Err(Error::coded(
+                "42P22",
+                "could not determine which collation to use for index expression",
+            ))
+        }
+        _ => None,
+    };
+    let library = collation
+        .as_deref()
+        .and_then(|c| crate::catalog::library_spec(c, &catalog.collations));
+    Ok(Column {
+        name: name.to_string(),
+        ty,
+        not_null: false,
+        default: None,
+        generated: Some(Generated {
+            expr: e.clone(),
+            stored: true,
+        }),
+        identity: None,
+        collation,
+        domain: None,
+        library,
+        dims: 0,
+    })
+}
+
+/// The expressions of its table's columns a partial index's predicate compares, each once: a side
+/// of a comparison, of IS [NOT] NULL or a truth test, of BETWEEN, of IN or of LIKE, that is no
+/// column alone and reads one, and an IS JSON whole, read as its truth, under AND, OR and NOT.
+pub(crate) fn compared(predicate: &Expr) -> Vec<Expr> {
+    use sqlparser::ast::{BinaryOperator as B, UnaryOperator};
+    fn side(e: &Expr, out: &mut Vec<Expr>) {
+        let mut e = e;
+        while let Expr::Nested(x) = e {
+            e = x;
+        }
+        if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            return;
+        }
+        let mut read = Vec::new();
+        super::pipeline::columns_read(e, &mut read);
+        if !read.is_empty() && !out.contains(e) {
+            out.push(e.clone());
+        }
+    }
+    fn walk(p: &Expr, out: &mut Vec<Expr>) {
+        match p {
+            Expr::Nested(x)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr: x,
+            } => walk(x, out),
+            Expr::BinaryOp {
+                left,
+                op: B::And | B::Or,
+                right,
+            } => {
+                walk(left, out);
+                walk(right, out);
+            }
+            Expr::BinaryOp {
+                left,
+                op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq,
+                right,
+            } => {
+                side(left, out);
+                side(right, out);
+            }
+            Expr::IsNull(x)
+            | Expr::IsNotNull(x)
+            | Expr::IsTrue(x)
+            | Expr::IsNotTrue(x)
+            | Expr::IsFalse(x)
+            | Expr::IsNotFalse(x)
+            | Expr::IsUnknown(x)
+            | Expr::IsNotUnknown(x)
+            | Expr::Between { expr: x, .. }
+            | Expr::InList { expr: x, .. }
+            | Expr::Like { expr: x, .. }
+            | Expr::ILike { expr: x, .. } => side(x, out),
+            Expr::IsJson { .. } => side(p, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(predicate, &mut out);
+    out
 }
 
 fn one_value(ty: ColumnType, d: &Datum) -> Values {

@@ -255,7 +255,7 @@ impl Printer<'_, '_> {
             N::Domain { arg, .. } | N::Relabel { arg, .. } | N::Io { arg, .. } | N::ArrayCoerce { arg, .. } => {
                 self.simple(arg, n)
             }
-            N::Op { .. } | N::NullTest { .. } | N::BoolTest { .. } | N::Distinct { .. } | N::SubLink { .. } => {
+            N::Op { .. } | N::NullTest { .. } | N::BoolTest { .. } | N::JsonIs { .. } | N::Distinct { .. } | N::SubLink { .. } => {
                 if let (N::Op { .. }, true, N::Op { args: pargs, .. }) = (n, self.paren, parent) {
                     let Some(op) = self.binary_op_name(n) else {
                         return false;
@@ -355,8 +355,12 @@ impl Printer<'_, '_> {
     pub(crate) fn expr(&mut self, n: &Node, implicit: bool) -> Result<()> {
         use Node as N;
         match n {
-            N::Var { attno, .. } => {
-                if self.q.ns.is_empty() {
+            N::Var { attno, ty, .. } => {
+                if self.q.ns.is_empty() && *attno == 0 {
+                    // A lone relation's whole row, by its name and its star.
+                    let name = self.cat.ty(*ty).map(|t| t.name.clone()).unwrap_or_default();
+                    self.push(&format!("{}.*", quote(&name)));
+                } else if self.q.ns.is_empty() {
                     self.var(*attno, 0)
                 } else {
                     self.variable(n, 0, false);
@@ -576,6 +580,12 @@ impl Printer<'_, '_> {
             N::BoolTest { arg, test } => {
                 self.open();
                 self.paren_expr(arg, false, n)?;
+                self.push(test);
+                self.close();
+            }
+            N::JsonIs { arg, test } => {
+                self.open();
+                self.paren_expr(arg, true, n)?;
                 self.push(test);
                 self.close();
             }

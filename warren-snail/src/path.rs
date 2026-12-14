@@ -73,6 +73,16 @@ pub(crate) fn value() -> Option<Rc<str>> {
 /// any other folded to lower case; each cut to the 63 bytes a name holds. None where the list is
 /// not one.
 pub(crate) fn listed(value: &str) -> Option<Vec<String>> {
+    split(value, true)
+}
+
+/// A list setting's values as PostgreSQL's SplitGUCList reads one kept on a routine: as
+/// SplitIdentifierString does, but each name kept as written, uncut. None where the list is not one.
+pub(crate) fn values_listed(value: &str) -> Option<Vec<String>> {
+    split(value, false)
+}
+
+fn split(value: &str, names: bool) -> Option<Vec<String>> {
     let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c');
     let mut out = Vec::new();
     let mut rest = value.trim_start_matches(space);
@@ -102,11 +112,14 @@ pub(crate) fn listed(value: &str) -> Option<Vec<String>> {
             if end == 0 {
                 return None;
             }
-            let name = rest[..end].to_ascii_lowercase();
+            let name = match names {
+                true => rest[..end].to_ascii_lowercase(),
+                false => rest[..end].to_string(),
+            };
             rest = &rest[end..];
             name
         };
-        out.push(truncated(name));
+        out.push(if names { truncated(name) } else { name });
         rest = rest.trim_start_matches(space);
         match rest.strip_prefix(',') {
             Some(more) => rest = more.trim_start_matches(space),

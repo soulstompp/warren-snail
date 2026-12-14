@@ -467,7 +467,7 @@ fn star_of(
             _ => return None,
         };
         let merged: Vec<String> = match constraint {
-            JoinConstraint::Using(names) => names.iter().map(crate::catalog::object_name).collect(),
+            JoinConstraint::Using(names) => super::spelled::using_list(names).0,
             JoinConstraint::Natural => left
                 .iter()
                 .map(|(_, n, ..)| n.clone())
@@ -502,6 +502,11 @@ fn star_of(
                 (false, false) => cast(&l.2, lt)?,
             };
             joined.push((None, m.clone(), e, Some(ty)));
+        }
+        if let JoinConstraint::Using(names) = constraint {
+            if let Some(alias) = super::spelled::using_list(names).1 {
+                by_relation.push((alias, joined.iter().map(|(_, n, e, _)| (n.clone(), e.clone())).collect()));
+            }
         }
         joined.extend(left.into_iter().filter(|(_, n, ..)| !merged.contains(n)));
         joined.extend(right.into_iter().filter(|(_, n, ..)| !merged.contains(n)));
@@ -1679,11 +1684,7 @@ impl Visitor for Reads {
                 match constraint {
                     Some(JoinConstraint::Natural) => self.natural = true,
                     Some(JoinConstraint::Using(names)) => {
-                        for n in names {
-                            if let Some(last) = n.0.last().and_then(|p| p.as_ident()) {
-                                self.bare.insert(ident(last));
-                            }
-                        }
+                        self.bare.extend(super::spelled::using_list(names).0);
                     }
                     _ => {}
                 }

@@ -313,13 +313,27 @@ fn answer_lying(snails: &[&Snail], sql: &str, lying: &mut Lying) -> Result<Round
         || pipeline::tests_null_by_rows(&catalog, asked)
         || pipeline::reads_per_row(&catalog, asked)
         || relations::names_a_view(&catalog, asked);
+    // A grouping expected to make more groups than the room holds goes to the pipeline before it
+    // reads; one that makes more than expected writes those past the room and goes on.
+    let mut estimated = 0;
     if let (false, Ok(q)) = (by_pipeline, question::parse(&catalog, sql)) {
         let grouped = matches!(q.select, question::Select::Groups { .. });
         if grouped || (q.order.is_empty() && q.sides.len() > 1) {
             let at: Vec<(usize, usize)> = q.sides.iter().map(|s| tables_at[s.table]).collect();
-            match read_lying(snails, &at, q, grouped, lying) {
-                Err(e) if join::past_the_room(&e) => {}
-                done => return done,
+            let past = match &q.select {
+                question::Select::Groups { keys, items } => {
+                    let (groups, pages) = expected_groups(snails, &at, &q)?;
+                    estimated = pages;
+                    let width = 32 * (keys.len() + items.len()) as u64;
+                    lying.room.answer_past(groups.saturating_mul(width))
+                }
+                question::Select::Rows(_) => false,
+            };
+            if !past {
+                match read_lying(snails, &at, q, grouped, lying) {
+                    Err(e) if join::past_the_room(&e) => {}
+                    done => return done.map(|r| with_directory_pages(r, estimated)),
+                }
             }
         }
     }
@@ -334,9 +348,52 @@ fn answer_lying(snails: &[&Snail], sql: &str, lying: &mut Lying) -> Result<Round
     let (rows, names, round) = relations::answer_rows(&across, &written, &[])?;
     lying.rows = Some(rows);
     lying.names = names;
-    Ok(round)
+    Ok(with_directory_pages(round, estimated))
 }
 
+/// A round with `pages` more directory pages read, those its grouping's estimate read.
+fn with_directory_pages(mut round: Round, pages: u64) -> Round {
+    round.directory_pages += pages;
+    round.directory_pages_predicted += pages;
+    round
+}
+
+/// The distinct values PostgreSQL's planner takes for a column it holds no statistics of
+/// (`selfuncs.h`, `DEFAULT_NUM_DISTINCT`).
+pub(super) const DEFAULT_DISTINCT: u64 = 200;
+
+/// The groups a grouping is expected to make before it reads, as PostgreSQL's planner estimates
+/// them (`estimate_num_groups`): the product over its tables of its keys' distinct values among
+/// each table's rows (`distinct_of`); and the directory pages read for it, each such table's top.
+fn expected_groups(
+    snails: &[&Snail],
+    at: &[(usize, usize)],
+    q: &question::Question,
+) -> Result<(u64, u64)> {
+    let question::Select::Groups { keys, .. } = &q.select else {
+        return Ok((1, 0));
+    };
+    let (mut groups, mut pages) = (1u64, 0u64);
+    for (side, &(s, t)) in at.iter().enumerate() {
+        let mine: Vec<&question::Key> = keys.iter().filter(|k| k.col().side == side).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let table = &snails[s].catalog.tables[t];
+        let o = table.orders.iter().position(|o| o.table_order).unwrap_or(0);
+        let (_, entries, read) = snails[s].top(table, o)?;
+        pages += read;
+        let rows: u64 = entries.iter().map(|e| e.rows as u64).sum();
+        let keys: Vec<(usize, bool)> = mine
+            .iter()
+            .map(|k| (k.col().column, matches!(k, question::Key::Month(_))))
+            .collect();
+        let (distinct, counted) = distinct_of(snails[s], table, &keys, rows, rows, DEFAULT_DISTINCT)?;
+        pages += counted;
+        groups = groups.saturating_mul(distinct.max(1));
+    }
+    Ok((groups, pages))
+}
 /// A grouping, or a join's rows, read along its tables' orders: a join's rows laid out as they are
 /// made, a grouping's one batch once its groups are made.
 fn read_lying(
@@ -653,4 +710,71 @@ pub fn price_stopped(snails: &[&Snail], sql: &str, priced: &Priced, room: u64) -
         column_pages_most: most.max(high),
         directory_pages,
     })
+}
+
+/// The directory pages an estimate of a column's distinct values reads at most of the order that
+/// leads with it.
+const DISTINCT_PAGES: u64 = 16;
+
+/// The distinct values of `columns` of a table of `table_rows` rows among `rows` of them, as
+/// PostgreSQL's planner estimates them (`estimate_num_groups`): `table_rows` where they hold a
+/// unique order's columns; else the product of each column's (a month's twelve, a boolean's two, a
+/// column an order leads with the places its directory counts, where it counts every one within
+/// `DISTINCT_PAGES`, any other `unknown`), at most `table_rows`, then taken to `rows` as
+/// `estimate_num_groups` takes a relation's to its rows, at most `rows`. Each column is
+/// `(column, month)`. And the directory pages read.
+pub(super) fn distinct_of(
+    snail: &Snail,
+    table: &Table,
+    columns: &[(usize, bool)],
+    rows: u64,
+    table_rows: u64,
+    unknown: u64,
+) -> Result<(u64, u64)> {
+    let plain: Vec<usize> = columns.iter().filter(|c| !c.1).map(|c| c.0).collect();
+    let unique = table.orders.iter().any(|o| {
+        o.unique
+            && o.predicate.is_none()
+            && !o.levels.is_empty()
+            && o.levels
+                .iter()
+                .all(|l| matches!(l, crate::catalog::Level::Column(c) if plain.contains(c)))
+    });
+    let mut pages = 0;
+    let mut d = 1u64;
+    for &(c, month) in columns {
+        let one = match month {
+            true => 12,
+            false if unique => 1,
+            false if table.column_at(c).ty == crate::catalog::ColumnType::Boolean => 2,
+            false if crate::catalog::is_system(c) => unknown,
+            false => {
+                let name = &table.columns[c].name;
+                match snail.level_counts(&table.name, name, DISTINCT_PAGES)? {
+                    Some(l) => {
+                        pages += l.directory_pages;
+                        match l.places {
+                            Some(p) if !l.unique && l.whole => (p.len() as u64).max(1),
+                            _ => unknown,
+                        }
+                    }
+                    None => unknown,
+                }
+            }
+        };
+        d = d.saturating_mul(one);
+    }
+    let d = match unique {
+        true => table_rows,
+        false => d.min(table_rows),
+    };
+    // A relation's distinct values among the rows its conditions leave (`selfuncs.c`).
+    let d = match (rows < table_rows, d) {
+        (true, d) if d > 0 => {
+            let (t, r, d) = (table_rows as f64, rows as f64, d as f64);
+            (d * (1.0 - ((t - r) / t).powf(t / d))).ceil() as u64
+        }
+        (_, d) => d,
+    };
+    Ok((d.clamp(1, rows.max(1)), pages))
 }

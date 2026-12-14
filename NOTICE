@@ -1,9 +1,9 @@
 warren-snail
 Copyright (C) Kenneth Allen Flegal
 
-warren-snail is licensed under the GNU General Public License, version 3 or (at your option) any
-later version: see LICENSE. Portions of it are translated from other people's code and stay under
-the notices below, each given whole.
+warren-snail is licensed under the MIT License or the Apache License, version 2.0, at your option:
+see LICENSE-MIT and LICENSE-APACHE. Portions of it are translated from other people's code and stay
+under the notices below, each given whole.
 
 
 WHAT IS TRANSLATED, AND WHAT WAS DONE TO IT
@@ -93,7 +93,7 @@ Under the regular expression package's notices (src/regex/, all of it translated
 backend/regex/ of PostgreSQL 19 RC1, function by function, the same steps in the same order; a color
 map, an NFA and the DFA's memory are Rust's vectors, and the pg_wc_* class functions are `locale.rs`,
 read from PostgreSQL's own tables, the C library or ICU; these translations are under
-GPL-3.0-or-later):
+MIT OR Apache-2.0):
 
   regex/comp.rs                     regcomp.c
   regex/lex.rs                      regc_lex.c

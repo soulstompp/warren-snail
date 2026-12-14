@@ -571,6 +571,110 @@ mod written {
         assert_eq!(shown, "1|0", "{q}");
     }
 
+    /// A VALUES list's record named inside a query over a table of either snail is the record's,
+    /// its field refused, as a question, a cursor and a prepared statement across them; a table of
+    /// a column `x` beside it hides the record: each as PostgreSQL 18.6 answered over the same
+    /// tables in one database (2026-12-13, `tmp/wrong34y/w399w.probe`).
+    #[test]
+    fn a_values_list_s_record_is_refused_through_a_query_over_either_snail_s_table() {
+        let first = tmp("across-values-record-a.snail");
+        let second = tmp("across-values-record-b.snail");
+        for (path, ddl) in [
+            (
+                &first,
+                "CREATE SCHEMA s; CREATE TYPE s.pr AS (f1 integer, f2 integer);
+                 CREATE TABLE s.u (id integer PRIMARY KEY, w text, n integer);
+                 CREATE TABLE s.hx (k integer PRIMARY KEY, x s.pr);",
+            ),
+            (&second, "CREATE SCHEMA t; CREATE TABLE t.z (k integer PRIMARY KEY, y integer)"),
+        ] {
+            write(path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+        }
+        let mut w = Snails::open_writing(&[first.as_path(), second.as_path()]).unwrap();
+        for st in [
+            "INSERT INTO s.u VALUES (1, 'q', 1)",
+            "INSERT INTO s.hx VALUES (1, ROW(7, 8))",
+            "INSERT INTO t.z VALUES (1, 5)",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        let v = "FROM (VALUES (ROW(1, 2))) v(x)";
+        let q = format!("SELECT (SELECT (x).f1 FROM s.hx, t.z LIMIT 1) {v}");
+        let (b, _) = w.ask(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let shown = arrow::util::display::array_value_to_string(b.column(0), 0).unwrap();
+        assert_eq!(shown, "7", "{q}");
+        for (sql, after) in [
+            (format!("SELECT (SELECT (x).f1 FROM t.z LIMIT 1) {v}"), None),
+            (format!("SELECT (SELECT (x).f1 FROM s.u LIMIT 1) {v}"), None),
+            (format!("SELECT (SELECT (x).f1 FROM s.u, t.z LIMIT 1) {v}"), None),
+            (format!("PREPARE p AS SELECT (SELECT (x).f1 FROM t.z LIMIT 1) {v}"), None),
+            (format!("DECLARE c CURSOR FOR SELECT (SELECT (x).f1 FROM t.z LIMIT 1) {v}"), Some("ROLLBACK")),
+        ] {
+            if after.is_some() {
+                w.execute("BEGIN").unwrap();
+            }
+            let e = w.execute(&sql).err().unwrap_or_else(|| panic!("{sql} was taken"));
+            assert_eq!(
+                (e.sqlstate(), e.to_string()),
+                (Some("42809"), "record type has not been registered".to_string()),
+                "{sql}"
+            );
+            if let Some(a) = after {
+                w.execute(a).unwrap();
+            }
+        }
+    }
+    /// An UPDATE or a DELETE reading another snail's table, by its FROM or USING, a subquery of its
+    /// WHERE or its SET, a WITH or its RETURNING, refused by name as an INSERT … SELECT is: a
+    /// statement across snails reads only the snail it writes, where 18.6, the tables in one
+    /// database, takes each (2026-12-13, `tmp/wrong34z/o272.probe`). Nothing is written.
+    #[test]
+    fn an_update_or_a_delete_reading_another_snail_s_table_is_refused_by_name() {
+        let first = tmp("across-write-reads-a.snail");
+        let second = tmp("across-write-reads-b.snail");
+        for (path, ddl) in [
+            (&first, "CREATE SCHEMA s; CREATE TABLE s.u (id integer PRIMARY KEY, w text, n integer);"),
+            (&second, "CREATE SCHEMA t; CREATE TABLE t.z (k integer PRIMARY KEY, y integer)"),
+        ] {
+            write(path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+        }
+        let mut w = Snails::open_writing(&[first.as_path(), second.as_path()]).unwrap();
+        for st in ["INSERT INTO s.u VALUES (1, 'q', 1), (2, 'r', 2), (3, 's', 3)", "INSERT INTO t.z VALUES (1, 4)"] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        let refused = |table: &str, path: &PathBuf, what: &str| {
+            format!(
+                "a statement across snails reads only the snail it writes: {table} lies in {}, and \
+                 {what} reads another snail's table",
+                path.display()
+            )
+        };
+        for (sql, words) in [
+            ("INSERT INTO t.z SELECT id + 5, 1 FROM s.u", refused("t.z", &second, "its SELECT")),
+            ("UPDATE t.z SET y = 2 FROM s.u WHERE k = 1 AND id = 1", refused("t.z", &second, "it")),
+            ("UPDATE t.z SET y = s.u.n FROM s.u WHERE s.u.id = t.z.k", refused("t.z", &second, "it")),
+            ("UPDATE t.z SET y = (SELECT max(id) FROM s.u)", refused("t.z", &second, "it")),
+            ("UPDATE t.z SET y = 2 WHERE EXISTS (SELECT 1 FROM s.u)", refused("t.z", &second, "it")),
+            ("UPDATE t.z SET y = 3 FROM (SELECT id FROM s.u) q WHERE q.id = k", refused("t.z", &second, "it")),
+            ("UPDATE t.z SET y = 2 WHERE k = 1 RETURNING (SELECT count(*) FROM s.u)", refused("t.z", &second, "it")),
+            ("DELETE FROM t.z WHERE k IN (SELECT id FROM s.u)", refused("t.z", &second, "it")),
+            ("DELETE FROM t.z USING s.u WHERE k = id", refused("t.z", &second, "it")),
+            ("DELETE FROM t.z WHERE k = 1 RETURNING (SELECT max(id) FROM s.u)", refused("t.z", &second, "it")),
+            ("WITH q AS (SELECT id FROM s.u) DELETE FROM t.z WHERE k IN (SELECT id FROM q)", refused("t.z", &second, "it")),
+            ("UPDATE s.u SET n = 5 FROM t.z WHERE id = k", refused("s.u", &first, "it")),
+            ("DELETE FROM s.u WHERE id IN (SELECT k FROM t.z)", refused("s.u", &first, "it")),
+        ] {
+            let e = w.execute(sql).err().unwrap_or_else(|| panic!("{sql} was taken"));
+            assert_eq!(e.to_string(), words, "{sql}");
+        }
+        let (b, _) = w.ask("SELECT k, y FROM t.z").unwrap();
+        let shown = |c: usize| arrow::util::display::array_value_to_string(b.column(c), 0).unwrap();
+        assert_eq!((b.num_rows(), shown(0), shown(1)), (1, "1".to_string(), "4".to_string()));
+        let (b, _) = w.ask("SELECT sum(n) FROM s.u").unwrap();
+        assert_eq!(arrow::util::display::array_value_to_string(b.column(0), 0).unwrap(), "6");
+        w.execute("UPDATE t.z SET y = 2 WHERE k = 1").unwrap();
+        w.execute("DELETE FROM s.u WHERE id = 3").unwrap();
+    }
     /// The snails of schemas `x` and `s` of the tests of one snail's objects naming another's: `x.t`
     /// holding two rows, `x.dbl`, and `s.a` holding three; written at 18, opened together to write.
     fn schemas_x_and_s(name: &str) -> (Vec<PathBuf>, Snails) {
@@ -699,7 +803,7 @@ mod written {
         let refused = |w: &mut Snails, st: &str| w.execute(st).err().unwrap_or_else(|| panic!("{st}")).to_string();
         assert_eq!(
             refused(&mut w, "INSERT INTO s.c VALUES (2, 9)"),
-            "insert or update on table \"c\" violates foreign key constraint \"c_p_fkey\": Key \
+            "insert or update on table \"c\" violates foreign key constraint \"c_p_fkey\"\nDETAIL:  Key \
              (p)=(9) is not present in table \"t\"."
         );
         // TRUNCATE of the parent alone refused; with CASCADE, or beside its child, both emptied.
@@ -733,14 +837,14 @@ mod written {
         assert_eq!(
             refused(&mut w, "DROP TABLE x.t"),
             format!(
-                "cannot drop table x.t because other objects depend on it: constraint c_p_fkey on \
+                "cannot drop table x.t because other objects depend on it\nDETAIL:  constraint c_p_fkey on \
                  table s.c depends on table x.t{hint}"
             )
         );
         assert_eq!(
             refused(&mut w, "ALTER TABLE x.t DROP COLUMN id"),
             format!(
-                "cannot drop column id of table x.t because other objects depend on it: constraint \
+                "cannot drop column id of table x.t because other objects depend on it\nDETAIL:  constraint \
                  c_p_fkey on table s.c depends on column id of table x.t{hint}"
             )
         );
@@ -852,7 +956,7 @@ mod written {
             (
                 "DROP TABLE x.t",
                 format!(
-                    "cannot drop table x.t because other objects depend on it: view s.v depends on \
+                    "cannot drop table x.t because other objects depend on it\nDETAIL:  view s.v depends on \
                      table x.t\nfunction s.cr() depends on table x.t\nfunction s.cb() depends on \
                      table x.t\nconstraint c_p_fkey on table s.c depends on table x.t{hint}"
                 ),
@@ -860,7 +964,7 @@ mod written {
             (
                 "DROP FUNCTION x.dbl(int)",
                 format!(
-                    "cannot drop function x.dbl(integer) because other objects depend on it: view \
+                    "cannot drop function x.dbl(integer) because other objects depend on it\nDETAIL:  view \
                      s.v depends on function x.dbl(integer)\nfunction s.cd(integer) depends on \
                      function x.dbl(integer){hint}"
                 ),
@@ -887,9 +991,60 @@ mod written {
             );
         }
         // A quoted body is read under its caller's path where it is called, as 18.6 reads it.
+        let e = alone.ask("SELECT s.cq()", None).unwrap_err().to_string();
         assert_eq!(
-            alone.ask("SELECT s.cq()", None).unwrap_err().to_string(),
-            "relation \"x.t\" does not exist"
+            e,
+            "relation \"x.t\" does not exist\nLINE 1: SELECT count(*) FROM x.t\n                             ^\nQUERY:  SELECT count(*) FROM x.t\n\
+             CONTEXT:  SQL function \"cq\" during inlining"
+        );
+    }
+
+    /// A body writing another snail's relation, called in a round holding both, runs its
+    /// statements across them, each snail it writes taking its own writer; where its snail is
+    /// read alone, a body in SQL's own words is refused by name (one whose statement before the
+    /// last writes the other's), and a quoted one is read under the caller's path, as 18.6 reads
+    /// it. Each answer PostgreSQL 18.6's over the same schemas (2026-12-03, `tmp/wrong30b/xw.probe`).
+    #[test]
+    fn a_body_writing_another_snails_relation_is_called_only_across_them() {
+        let (paths, mut w) = schemas_x_and_s("across-writing");
+        for st in [
+            "CREATE FUNCTION s.xw(i int) RETURNS bigint LANGUAGE sql AS 'INSERT INTO x.t VALUES (i, i); SELECT count(*) FROM x.t'",
+            "CREATE FUNCTION s.xa(i int) RETURNS bigint LANGUAGE sql BEGIN ATOMIC INSERT INTO x.t VALUES (i, i); SELECT count(*) FROM s.a; END",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        let answered = |w: &mut Snails, q: &str| -> Vec<String> {
+            let done = w.execute(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+            w.text_of(&done.answer.expect("an answer"))
+                .unwrap()
+                .into_iter()
+                .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+                .collect()
+        };
+        assert_eq!(answered(&mut w, "SELECT s.xw(5)"), ["3"]);
+        assert_eq!(
+            answered(&mut w, "SELECT a.id, s.xw(a.id + 10) FROM s.a a ORDER BY a.id"),
+            ["1|4", "2|5", "3|6"]
+        );
+        assert_eq!(asked_rows(&mut w, "SELECT count(*) FROM x.t"), ["6"]);
+        w.execute("BEGIN").unwrap();
+        assert_eq!(answered(&mut w, "SELECT s.xw(30)"), ["7"]);
+        w.execute("ROLLBACK").unwrap();
+        assert_eq!(asked_rows(&mut w, "SELECT count(*) FROM x.t"), ["6"]);
+        assert_eq!(w.execute("SELECT s.xw(1)").unwrap_err().sqlstate(), Some("23505"));
+        assert_eq!(asked_rows(&mut w, "SELECT count(*) FROM x.t"), ["6"]);
+        assert_eq!(answered(&mut w, "SELECT s.xa(40)"), ["3"]);
+        assert_eq!(asked_rows(&mut w, "SELECT count(*) FROM x.t"), ["7"]);
+        drop(w);
+        let mut alone = Snail::open_writing(&paths[1]).unwrap();
+        let e = alone.execute("SELECT s.xa(41)").unwrap_err().to_string();
+        assert!(e.starts_with("s.xa: it names what another snail holds"), "{e}");
+        // As 18.6 refused it (2026-12-13, `line7/tmp/p35j/xw.sql`).
+        assert_eq!(
+            alone.execute("SELECT s.xw(41)").unwrap_err().to_string(),
+            "relation \"x.t\" does not exist\nLINE 1: INSERT INTO x.t VALUES (i, i); SELECT count(*) FROM x.t\n\
+             \x20                   ^\nQUERY:  INSERT INTO x.t VALUES (i, i); SELECT count(*) FROM x.t\n\
+             CONTEXT:  SQL function \"xw\" statement 1"
         );
     }
 
@@ -1618,5 +1773,133 @@ mod written {
             ],
             [4, 2, 2, 3]
         );
+    }
+
+    /// A question across two snails calling a body that writes, a call on each of its 100 rows: read
+    /// once, each call run on the writers lent to the reading as it reaches it, as one snail runs it.
+    /// Each answer PostgreSQL 18.6's over the same schemas (2026-12-13).
+    #[test]
+    fn a_question_across_snails_calling_a_body_that_writes_is_read_once() {
+        let paths = weather::released_apart(
+            "across-calling-writes",
+            &[
+                "CREATE SCHEMA sq; CREATE TABLE sq.t (id int PRIMARY KEY, v int);
+                 CREATE TABLE sq.w (id int PRIMARY KEY, v int);",
+                "CREATE SCHEMA notes; CREATE TABLE notes.k (id int PRIMARY KEY, note text);",
+            ],
+            18,
+        );
+        let mut w = Snails::open_writing(&[paths[0].as_path(), paths[1].as_path()]).unwrap();
+        for st in [
+            "CREATE FUNCTION sq.sevw(a integer) RETURNS bigint LANGUAGE sql \
+             AS 'INSERT INTO sq.w VALUES (a, a); SELECT count(*) FROM sq.w'",
+            "INSERT INTO sq.t SELECT g, g FROM generate_series(1, 300) g",
+            "INSERT INTO notes.k SELECT g, 'k ' || g FROM generate_series(1, 300, 3) g",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        let q = "SELECT t.id, sq.sevw(t.id + 100000) AS n FROM sq.t t \
+                 JOIN notes.k k ON k.id = t.id ORDER BY t.id";
+        let d = w.execute(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let rows: Vec<String> = w
+            .text_of(d.answer.as_ref().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        // 18.6's: each row's call counts the rows the calls before it wrote.
+        let want: Vec<String> = (0..100).map(|i| format!("{}|{}", 3 * i + 1, i + 1)).collect();
+        assert_eq!(rows, want);
+        assert_eq!(asked_rows(&mut w, "SELECT count(*), sum(v) FROM sq.w"), ["100|10014950"]);
+        eprintln!("a question across two snails calling a body that writes: {} pages read", d.pages_read);
+        // Read again at each call, 2,648; once, the question's 18 and its 200 statements' 1,418
+        // (`ledgers/costs.md`, Y24, R564).
+        assert_eq!(d.pages_read, 1_436);
+    }
+
+    /// What set_config sets in a question across two snails, and what a call it reaches sets, handed
+    /// between the reading and its calls as one snail's round hands them, and standing for the
+    /// session once answered. Each answer PostgreSQL 18.6's over the same schemas (2026-12-13).
+    #[test]
+    fn set_config_across_snails_is_handed_between_the_reading_and_its_calls() {
+        let paths = weather::released_apart(
+            "across-set-config",
+            &[
+                "CREATE SCHEMA sq; CREATE TABLE sq.t (id int PRIMARY KEY, v int);
+                 CREATE TABLE sq.w (id int PRIMARY KEY, v int);",
+                "CREATE SCHEMA notes; CREATE TABLE notes.k (id int PRIMARY KEY, note text);",
+            ],
+            18,
+        );
+        let mut w = Snails::open_writing(&[paths[0].as_path(), paths[1].as_path()]).unwrap();
+        for st in [
+            "CREATE FUNCTION sq.readw(a integer) RETURNS text LANGUAGE sql AS \
+             'INSERT INTO sq.w VALUES (a, a); SELECT coalesce(current_setting(''my.x'', true), ''-'')'",
+            "CREATE FUNCTION sq.setw(a integer) RETURNS text LANGUAGE sql AS \
+             'INSERT INTO sq.w VALUES (a, a); SELECT set_config(''my.y'', ''c'' || a, false)'",
+            "CREATE FUNCTION sq.setlw(a integer) RETURNS text LANGUAGE sql AS \
+             'INSERT INTO sq.w VALUES (a, a); SELECT set_config(''my.z'', ''l'' || a, true)'",
+            "INSERT INTO sq.t SELECT g, g FROM generate_series(1, 300) g",
+            "INSERT INTO notes.k SELECT g, 'k ' || g FROM generate_series(1, 300, 3) g",
+        ] {
+            w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        }
+        let joined = |cols: &str, more: &str| {
+            format!("SELECT t.id, {cols} FROM sq.t t JOIN notes.k k ON k.id = t.id WHERE {more}")
+        };
+        let tens = |f: &dyn Fn(usize) -> String| (0..10).map(|i| f(3 * i + 1)).collect::<Vec<_>>();
+        let cases: Vec<(String, Vec<String>)> = vec![
+            (
+                joined("set_config('my.x', 'r' || t.id, false), sq.readw(t.id + 1000)", "t.id = 4"),
+                vec!["4|r4|r4".into()],
+            ),
+            ("SELECT current_setting('my.x')".into(), vec!["r4".into()]),
+            (
+                joined("sq.setw(t.id + 2000), current_setting('my.y')", "t.id = 7"),
+                vec!["7|c2007|c2007".into()],
+            ),
+            ("SELECT current_setting('my.y')".into(), vec!["c2007".into()]),
+            (
+                joined(
+                    "set_config('my.x', 'q' || t.id, false), sq.readw(t.id + 3000)",
+                    "t.id <= 30 ORDER BY t.id",
+                ),
+                tens(&|i| format!("{i}|q{i}|q{i}")),
+            ),
+            (
+                joined("sq.setw(t.id + 4000), current_setting('my.y')", "t.id <= 30 ORDER BY t.id"),
+                tens(&|i| format!("{i}|c{}|c2007", 4000 + i)),
+            ),
+            ("BEGIN".into(), vec![]),
+            (
+                joined("set_config('my.x', 'b' || t.id, true), sq.readw(t.id + 5000)", "t.id = 10"),
+                vec!["10|b10|b10".into()],
+            ),
+            ("SELECT current_setting('my.x')".into(), vec!["b10".into()]),
+            (
+                joined("sq.setlw(t.id + 6000), current_setting('my.z')", "t.id = 13"),
+                vec!["13|l6013|l6013".into()],
+            ),
+            ("SELECT current_setting('my.z')".into(), vec!["l6013".into()]),
+            ("COMMIT".into(), vec![]),
+            (
+                "SELECT current_setting('my.x'), current_setting('my.z', true)".into(),
+                vec!["q28|".into()],
+            ),
+            ("SELECT count(*), sum(v) FROM sq.w".into(), vec!["24|84324".into()]),
+        ];
+        for (q, want) in cases {
+            let d = w.execute(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+            let rows: Vec<String> = match d.answer.as_ref() {
+                Some(a) => w
+                    .text_of(a)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+                    .collect(),
+                None => Vec::new(),
+            };
+            assert_eq!(rows, want, "{q}");
+        }
     }
 }

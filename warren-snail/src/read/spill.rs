@@ -657,18 +657,53 @@ impl Run {
     /// Writes `rows`, a place every row of which is written, and where they begin: read back whole
     /// from there by `read_at`.
     pub(super) fn write_at(&self, rows: &[Vec<Value>]) -> Result<u64> {
-        let at = {
-            let s = self.stored.borrow();
-            s.pages.len() as u64 * PAGE as u64 + s.tail.len() as u64
-        };
+        let at = self.written_to();
         for r in rows {
             self.push(r.clone())?;
         }
         Ok(at)
     }
 
+    /// Where the next row written begins.
+    fn written_to(&self) -> u64 {
+        let s = self.stored.borrow();
+        s.pages.len() as u64 * PAGE as u64 + s.tail.len() as u64
+    }
+
     /// The `n` rows `write_at` wrote from `at`.
     pub(super) fn read_at(&self, at: u64, n: u32) -> Result<Vec<Vec<Value>>> {
+        let mut out = Vec::with_capacity(n as usize);
+        self.read_back(at, n, &mut |row| out.push(row))?;
+        Ok(out)
+    }
+
+    /// The bytes of the `n` rows written from `at`, as the spill wrote them, and where each begins
+    /// among them: read a row at a time by `row_in`.
+    fn bytes_at(&self, at: u64, n: u32) -> Result<(Vec<u8>, Vec<u32>)> {
+        let (mut bytes, mut starts) = self.read_back(at, n, &mut |_| ())?;
+        let first = starts.first().map_or(0, |&s| s);
+        bytes.drain(..first as usize);
+        bytes.shrink_to_fit();
+        for s in &mut starts {
+            *s -= first;
+        }
+        Ok((bytes, starts))
+    }
+
+    /// The row whose bytes begin at `at` among `bytes`.
+    fn row_in(&self, bytes: &[u8], at: u32) -> Result<Vec<Value>> {
+        let s = self.stored.borrow();
+        decode_row(&mut Bytes { b: bytes, at: at as usize }, self.width.get(), &s.named)
+    }
+
+    /// Reads back the `n` rows written from `at`, each handed to `row`: the bytes read, cut after
+    /// the last, and where each row begins among them.
+    fn read_back(
+        &self,
+        at: u64,
+        n: u32,
+        each: &mut dyn FnMut(Vec<Value>),
+    ) -> Result<(Vec<u8>, Vec<u32>)> {
         let s = self.stored.borrow();
         let room = self.room.as_ref().expect("a run that writes has a room");
         let width = self.width.get();
@@ -676,8 +711,9 @@ impl Run {
         let mut next = (at / PAGE as u64) as usize;
         let mut from = (at % PAGE as u64) as usize;
         let mut page = vec![0u8; PAGE];
-        let mut out = Vec::with_capacity(n as usize);
+        let mut starts = Vec::with_capacity(n as usize);
         for _ in 0..n {
+            starts.push(from as u32);
             let row = loop {
                 let mut b = Bytes {
                     b: &bytes,
@@ -701,9 +737,10 @@ impl Run {
                     }
                 }
             };
-            out.push(row);
+            each(row);
         }
-        Ok(out)
+        bytes.truncate(from);
+        Ok((bytes, starts))
     }
 }
 
@@ -711,6 +748,96 @@ impl Drop for Run {
     fn drop(&mut self) {
         if let Some(r) = &self.room {
             r.let_go(self.stored.borrow().bytes);
+        }
+    }
+}
+
+/// How many of a tape's read-back pieces it holds at once.
+const TAPE_HELD: usize = 2;
+
+/// Rows written in order, every one, as they come, and read back by their places, a piece of a
+/// chunk's bytes at a time and a few pieces held as the spill wrote them: a partition past the room
+/// as its windows read it.
+pub(super) struct Tape {
+    run: Run,
+    /// Where each piece begins on the run, and its first row.
+    starts: Vec<(u64, usize)>,
+    len: usize,
+    /// The bytes of the piece being written.
+    piece_bytes: u64,
+    /// The pieces read back, the latest first: their bytes, where each row begins among them, and
+    /// the bytes they hold.
+    held: RefCell<std::collections::VecDeque<(usize, (Vec<u8>, Vec<u32>), u64)>>,
+}
+
+impl Tape {
+    pub(super) fn new() -> Tape {
+        Tape {
+            run: Run::past(),
+            starts: Vec::new(),
+            len: 0,
+            piece_bytes: 0,
+            held: RefCell::default(),
+        }
+    }
+
+    /// One row more, as wide as every row before it.
+    pub(super) fn push(&mut self, row: Vec<Value>) -> Result<()> {
+        if self.piece_bytes == 0 {
+            self.starts.push((self.run.written_to(), self.len));
+        }
+        self.piece_bytes += row_file_width(&row);
+        if self.piece_bytes >= CHUNK {
+            self.piece_bytes = 0;
+        }
+        self.len += 1;
+        self.run.push(row)
+    }
+
+    /// Every row written, so that each can be read back.
+    pub(super) fn seal(&mut self) -> Result<()> {
+        self.run.seal()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The row at `at`, read back with its piece where the piece is not held.
+    pub(super) fn row(&self, at: usize) -> Result<Vec<Value>> {
+        let piece = self.starts.partition_point(|s| s.1 <= at) - 1;
+        let first = self.starts[piece].1;
+        let mut held = self.held.borrow_mut();
+        if let Some(i) = held.iter().position(|(p, _, _)| *p == piece) {
+            let h = held.remove(i).expect("a piece is held");
+            let row = self.run.row_in(&h.1 .0, h.1 .1[at - first]);
+            held.push_front(h);
+            return row;
+        }
+        // The piece held longest let go before the next is read back, so that no more are held.
+        let room = current();
+        if held.len() == TAPE_HELD {
+            let (_, _, b) = held.pop_back().expect("a piece is held");
+            if let Some(r) = &room {
+                r.let_go(b);
+            }
+        }
+        let end = self.starts.get(piece + 1).map_or(self.len, |s| s.1);
+        let (bytes, starts) = self.run.bytes_at(self.starts[piece].0, (end - first) as u32)?;
+        let held_bytes = (bytes.capacity() + starts.capacity() * 4) as u64;
+        if let Some(r) = &room {
+            r.hold_anyway(held_bytes);
+        }
+        let row = self.run.row_in(&bytes, starts[at - first]);
+        held.push_front((piece, (bytes, starts), held_bytes));
+        row
+    }
+}
+
+impl Drop for Tape {
+    fn drop(&mut self) {
+        if let Some(r) = current() {
+            r.let_go(self.held.borrow().iter().map(|(_, _, b)| b).sum());
         }
     }
 }
@@ -917,7 +1044,8 @@ impl Queue {
     }
 }
 
-/// Rows gathered into chunks and handed on as each fills, what one holds counted while it is handed.
+/// Rows gathered into chunks and handed on as each fills, on the spill or as held, what one holds
+/// counted while it is handed.
 pub(super) struct Chunk<'e> {
     rows: Vec<Vec<Value>>,
     /// The bytes its rows take on the spill, and as they are held.
@@ -940,7 +1068,7 @@ impl<'e> Chunk<'e> {
         self.bytes += row_file_width(&row);
         self.held += row_width(&row);
         self.rows.push(row);
-        if self.bytes >= CHUNK {
+        if self.bytes >= CHUNK || self.held >= CHUNK {
             self.hand()?;
         }
         Ok(())

@@ -218,6 +218,8 @@ struct Block {
     /// For each of its sorted rows, whether its key differs from the one before it there: where a
     /// run of one key begins.
     starts: Vec<bool>,
+    /// How many rows each of its rows stands for, where they were given held as one; else one each.
+    weights: Option<Vec<u64>>,
     _held: crate::room::Holding,
 }
 
@@ -255,12 +257,14 @@ impl Sink for Taking {
     }
 }
 
-/// A table's rows a join's round already holds, read with its own conditions, each standing for
-/// itself: their cells, how many, and the columns they are of.
+/// A table's rows a join's round already holds, read with its own conditions: their cells, how
+/// many, the columns they are of, and where its alike rows are held as one, how many rows each
+/// stands for.
 pub(super) struct Given {
     pub(super) cells: Cells,
     pub(super) rows: u32,
     pub(super) columns: Vec<(usize, bool)>,
+    pub(super) weights: Option<Vec<u64>>,
 }
 
 /// One table read along its order a block at a time, the blocks a run still needs held; or the rows
@@ -312,6 +316,19 @@ impl Stream<'_> {
         self.blocks[b - self.front].cells.cell(r as usize, i)
     }
 
+    /// How many rows a row stands for.
+    fn weight(&self, (b, r): Row) -> u64 {
+        self.blocks[b - self.front]
+            .weights
+            .as_ref()
+            .map_or(1, |w| w[r as usize])
+    }
+
+    /// How many rows the rows `rows` stand for.
+    fn weights(&self, rows: &[Row]) -> u64 {
+        rows.iter().map(|&r| self.weight(r)).sum()
+    }
+
     fn ty(&self, i: usize) -> ColumnType {
         self.want.table.column_at(self.columns[i].0).ty
     }
@@ -337,7 +354,7 @@ impl Stream<'_> {
     /// its one block: whether there was one.
     fn pull(&mut self) -> Result<bool> {
         if let Some(given) = self.given.take() {
-            self.place(given.cells, given.rows)?;
+            self.place(given.cells, given.rows, given.weights)?;
             return Ok(true);
         }
         let Some(part) = self.part.as_ref().filter(|_| !self.done && self.next < self.blocks())
@@ -359,12 +376,12 @@ impl Stream<'_> {
         // The block's pages are read into its cells: the room has them back for rows.
         self.snail.reader.read_done();
         self.next += 1;
-        self.place(taking.cells, taking.rows)?;
+        self.place(taking.cells, taking.rows, None)?;
         Ok(true)
     }
 
     /// Lays one block's rows out in the key's order, after the blocks it holds.
-    fn place(&mut self, mut cells: Cells, rows: u32) -> Result<()> {
+    fn place(&mut self, mut cells: Cells, rows: u32, weights: Option<Vec<u64>>) -> Result<()> {
         cells.shut();
         let id = self.front + self.blocks.len();
         let held = crate::room::holding(cells.bytes() + 4 * u64::from(rows));
@@ -372,6 +389,7 @@ impl Stream<'_> {
             cells,
             sorted: Vec::new(),
             starts: Vec::new(),
+            weights,
             _held: held,
         });
         let mut sorted = Vec::with_capacity(rows as usize);
@@ -627,7 +645,8 @@ impl Out<'_, '_> {
         if !q.after.iter().all(|t| holds(s, rows, first, t)) {
             return;
         }
-        self.add_times(s, rows, 1);
+        let n = (0..2).filter_map(|i| rows[i].map(|r| s[i].weight(r))).product();
+        self.add_times(s, rows, n);
     }
 
     /// `n` rows of the answer alike: a pair's, or a row of the first alone, given `n` times over.
@@ -646,17 +665,17 @@ impl Out<'_, '_> {
     /// `|xs| × |ys|` times over; beyond the key of one table only, each of that table's rows the
     /// other's count times. False where it reads beyond the key of both, nothing added.
     fn add_runs(&mut self, s: [&Stream; 2], xs: &[Row], ys: &[Row]) -> bool {
-        let (nx, ny) = (xs.len() as u64, ys.len() as u64);
+        let (nx, ny) = (s[0].weights(xs), s[1].weights(ys));
         match self.by_runs {
             Some([false, false]) => self.add_times(s, [Some(xs[0]), Some(ys[0])], nx * ny),
             Some([true, false]) => {
                 for &x in xs {
-                    self.add_times(s, [Some(x), Some(ys[0])], ny);
+                    self.add_times(s, [Some(x), Some(ys[0])], s[0].weight(x) * ny);
                 }
             }
             Some([false, true]) => {
                 for &y in ys {
-                    self.add_times(s, [Some(xs[0]), Some(y)], nx);
+                    self.add_times(s, [Some(xs[0]), Some(y)], nx * s[1].weight(y));
                 }
             }
             _ => return false,
@@ -709,7 +728,7 @@ fn meet_rows(
                     (false, _) => {}
                     // The run's rows meet none: kept alike, the second's columns NULL in each.
                     (true, Some([false, _])) => {
-                        out.add_times([&*a, &*b], [Some(xs[0]), None], xs.len() as u64)
+                        out.add_times([&*a, &*b], [Some(xs[0]), None], a.weights(&xs))
                     }
                     (true, _) => {
                         for &x in &xs {

@@ -834,3 +834,18 @@ fn a_relation_nothing_names_gives_its_rows_all_the_same() {
         same(&path, q, &[want]);
     }
 }
+
+#[test]
+fn a_relation_read_for_its_rows_alone_reads_none_of_its_columns() {
+    let path = snail("rows-alone");
+    // `b` read for its 16,384 rows alone, beside `a`'s two: `a.id`'s page, and none of `b`'s.
+    for q in [
+        "SELECT count(*) FROM s.a a, s.b x WHERE a.id < 2",
+        "SELECT count(*) FROM s.a a CROSS JOIN s.b x WHERE a.id < 2",
+        "SELECT count(*) FROM s.b x, s.a a WHERE a.id < 2",
+    ] {
+        read(&path, q, &["32768"], 1);
+    }
+    // Read alone for its rows, a table reads no column page.
+    read(&path, "SELECT count(*) FROM s.b x", &["16384"], 0);
+}

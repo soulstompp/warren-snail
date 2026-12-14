@@ -116,8 +116,52 @@ const TAKEN: [&str; 16] = [
     "log_parameter_max_length_on_error",
 ];
 
+/// The settings 18.6 takes a list of values for in a SET: any other is given one.
+const LISTS: [&str; 18] = [
+    "datestyle",
+    "temp_tablespaces",
+    "createrole_self_grant",
+    "session_preload_libraries",
+    "shared_preload_libraries",
+    "local_preload_libraries",
+    "search_path",
+    "log_destination",
+    "unix_socket_directories",
+    "listen_addresses",
+    "synchronous_standby_names",
+    "wal_consistency_checking",
+    "debug_io_direct",
+    "synchronized_standby_slots",
+    "restrict_nonsystem_relation_kind",
+    "oauth_validator_libraries",
+    "output_plugin_libraries",
+    "log_connections",
+];
+
+/// Whether a SET of the setting of that name, in any case, takes a list of values.
+pub(crate) fn takes_a_list(name: &str) -> bool {
+    LISTS.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
+
+/// The settings whose list 18.6 keeps each value of as a name, quoted where it needs quoting.
+const QUOTED: [&str; 8] = [
+    "temp_tablespaces",
+    "session_preload_libraries",
+    "shared_preload_libraries",
+    "local_preload_libraries",
+    "search_path",
+    "unix_socket_directories",
+    "oauth_validator_libraries",
+    "output_plugin_libraries",
+];
+
+/// Whether a SET of the setting of that name, in any case, keeps each value as a name.
+pub(crate) fn quotes_a_list(name: &str) -> bool {
+    QUOTED.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
+
 /// The settings the snail answers under one value of, and why.
-const OWN: [(&str, &str); 16] = [
+const OWN:[(&str, &str); 16] = [
     (
         "idle_in_transaction_session_timeout",
         "the snail ends no session",
@@ -156,7 +200,7 @@ const OWN: [(&str, &str); 16] = [
 
 /// How the snail takes the setting of that name, lower case.
 pub(crate) fn kind(release: u8, name: &str) -> Option<Kind> {
-    const FIXED: [&str; 9] = [
+    const FIXED: [&str; 8] = [
         "datestyle",
         "intervalstyle",
         "extra_float_digits",
@@ -165,7 +209,6 @@ pub(crate) fn kind(release: u8, name: &str) -> Option<Kind> {
         "lc_monetary",
         "lc_numeric",
         "lc_time",
-        "default_text_search_config",
     ];
     if FIXED.contains(&name) {
         return Some(Kind::Fixed);
@@ -182,7 +225,7 @@ pub(crate) fn kind(release: u8, name: &str) -> Option<Kind> {
         | "default_transaction_read_only"
         | "default_transaction_deferrable" => Kind::Mode,
         "search_path" => Kind::Path,
-        "session_replication_role" | "timezone" => Kind::Read,
+        "session_replication_role" | "timezone" | "default_text_search_config" => Kind::Read,
         "client_encoding" => Kind::Own("UTF8", "the snail answers in UTF8"),
         // Its boot value is none: PostgreSQL's Default set is put in place as a server starts.
         "timezone_abbreviations" => Kind::Own(
@@ -253,6 +296,27 @@ pub(crate) enum Taken {
     Mode(String),
 }
 
+/// A custom setting's name, refused in 18.6's words where it is not two or more simple
+/// identifiers a period apart: each of letters, `_` and bytes past ASCII, digits and `$` after the
+/// first.
+pub(crate) fn custom_named(name: &str) -> Result<()> {
+    let simple = |p: &str| {
+        let mut b = p.bytes();
+        b.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_' || c >= 0x80)
+            && b.all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80)
+    };
+    match name.contains('.') && name.split('.').all(simple) {
+        true => Ok(()),
+        false => Err(Error::coded(
+            "42602",
+            format!(
+                "invalid configuration parameter name \"{name}\"\nDETAIL:  Custom parameter names \
+                 must be two or more simple identifiers separated by dots."
+            ),
+        )),
+    }
+}
+
 /// A SET of `name` to `value`, or to its default where none, as its kind takes it: what it comes
 /// to, or its refusal in PostgreSQL's words or the snail's.
 pub(crate) fn taken(
@@ -275,11 +339,17 @@ pub(crate) fn taken(
             Some(v) => Some(timezone(g.expect("a setting of the release"), v)?),
             None => None,
         }),
+        Kind::Read if name == "default_text_search_config" => Taken::Stored(
+            value.map(crate::tsearch::setting_of).transpose()?,
+        ),
         Kind::Taken | Kind::Read => Taken::Stored(match value {
             Some(v) => Some(normalized(g.expect("a setting of the release"), v)?),
             None => None,
         }),
-        Kind::Custom => Taken::Stored(value.map(str::to_string)),
+        Kind::Custom => {
+            custom_named(name)?;
+            Taken::Stored(value.map(str::to_string))
+        }
         Kind::Own(own, why) => {
             let shown = match value {
                 None => None,
@@ -355,6 +425,42 @@ pub(crate) struct View {
     pub(crate) values: std::collections::BTreeMap<String, String>,
     pub(crate) modes: std::collections::BTreeMap<&'static str, &'static str>,
     pub(crate) changed: Vec<(String, Taken, bool)>,
+    /// The custom settings the session has met, by their names in lower case, each spelled as it
+    /// was first met: PostgreSQL's placeholders, which stand for the session's life.
+    pub(crate) met: std::collections::BTreeMap<String, String>,
+}
+
+/// The value SET … FROM CURRENT takes for the setting `name`, as written: SHOW's, refused where
+/// SHOW knows no such setting, by the name as written.
+pub(crate) fn current_shown(view: &View, name: &str) -> Result<String> {
+    let lower = name.to_lowercase();
+    match kind(view.release, &lower) {
+        None if lower == "seed" => shown(view, &lower).map(|(_, v)| v),
+        None => Err(Error::new(format!("unrecognized configuration parameter \"{name}\""))),
+        Some(Kind::Custom) if !view.met.contains_key(&lower) && !view.values.contains_key(&lower) => {
+            Err(Error::new(format!("unrecognized configuration parameter \"{name}\"")))
+        }
+        Some(_) => shown(view, &lower).map(|(_, v)| v),
+    }
+}
+
+/// The value SET … FROM CURRENT takes for the setting `name` in a DDL given whole, as a new session
+/// reading it holds it: under the release the round holds, the custom settings and the search path
+/// the statements before it left, the lc_monetary and default_text_search_config `write`'s flags
+/// give, every other setting as a session begins.
+pub(crate) fn current_begun(
+    name: &str,
+    before: &crate::ddl::Before,
+    monetary: crate::monetary::Monetary,
+    text_search: crate::tsearch::TextSearch,
+) -> Result<String> {
+    let release = super::handed::release_held();
+    let mut view = View::at_start(release, monetary, text_search);
+    view.met = before.met.clone();
+    if let Some(Some(path)) = &before.path {
+        view.values.insert("search_path".into(), path.clone());
+    }
+    current_shown(&view, name)
 }
 
 /// SHOW of a setting: its name as PostgreSQL's SHOW names its column, and its value.
@@ -366,18 +472,25 @@ pub(crate) fn shown(view: &View, name: &str) -> Result<(String, String)> {
     let release = view.release;
     let unknown = || Error::new(format!("unrecognized configuration parameter \"{name}\""));
     let k = kind(release, name).ok_or_else(unknown)?;
-    let column = find(release, name).map_or(name.to_string(), |g| g.name.to_string());
+    let column = match k {
+        Kind::Custom => view.met.get(name).cloned().unwrap_or_else(|| name.to_string()),
+        _ => find(release, name).map_or(name.to_string(), |g| g.name.to_string()),
+    };
     let value = match k {
         Kind::Fixed => match name {
             "lc_monetary" => view.monetary.clone(),
-            "default_text_search_config" => view.text_search.name().to_string(),
             _ => super::statement::SETTINGS
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, v)| v.to_string())
                 .expect("a fixed setting"),
         },
-        Kind::Custom => view.values.get(name).cloned().ok_or_else(unknown)?,
+        // A placeholder the session met stands empty where nothing sets it now.
+        Kind::Custom => match view.values.get(name) {
+            Some(v) => v.clone(),
+            None if view.met.contains_key(name) => String::new(),
+            None => return Err(unknown()),
+        },
         Kind::Taken | Kind::Read | Kind::Own(..) | Kind::Path => match view.values.get(name) {
             Some(v) => v.clone(),
             None => match k {
@@ -389,6 +502,7 @@ pub(crate) fn shown(view: &View, name: &str) -> Result<(String, String)> {
                 }
                 // A session begins in UTC, as PostgreSQL's side of a certificate does.
                 _ if name == "timezone" => "UTC".to_string(),
+                _ if name == "default_text_search_config" => view.text_search.name().to_string(),
                 _ => default_shown(find(release, name).expect("a setting of the release")),
             },
         },
@@ -426,7 +540,22 @@ impl View {
                 .map(|n| (n, find(release, n).expect("a mode's setting").boot))
                 .collect(),
             changed: Vec::new(),
+            met: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// A custom setting met under the name `spelled`, standing for the session from now on as the
+    /// spelling it was first met under.
+    pub(crate) fn meets(&mut self, spelled: &str) {
+        meets(&mut self.met, spelled);
+    }
+}
+
+/// A custom setting met under the name `spelled`, kept among `met` where none of its name in any
+/// case is; any other setting passed over.
+pub(crate) fn meets(met: &mut std::collections::BTreeMap<String, String>, spelled: &str) {
+    if spelled.contains('.') {
+        met.entry(spelled.to_lowercase()).or_insert_with(|| spelled.to_string());
     }
 }
 
@@ -437,6 +566,10 @@ pub(crate) const ROWS: &str = "\u{1}pg_settings";
 /// What each value of a row of pg_settings is read through: the value, or its refusal where the
 /// setting is the server's own.
 pub(crate) const VALUE: &str = "\u{1}pg_settings_value";
+
+/// What a value of a row of pg_settings is carried through by a step whose reader reads it through
+/// `VALUE` where it uses it: the value, beside its row's name.
+pub(crate) const CARRY: &str = "\u{1}pg_settings_carried";
 
 /// pg_settings' columns that hold a setting's value, which a server's own setting refuses.
 pub(crate) const VALUES: [&str; 6] = [
@@ -593,38 +726,72 @@ pub(crate) fn viewing(view: View) -> Viewing {
     Viewing
 }
 
+/// The settings handed to the statement under way, taken from it while a call it reaches runs.
+pub(crate) fn view_taken() -> Option<View> {
+    VIEW.with(|v| v.borrow_mut().take())
+}
+
+/// Hands the statement under way the settings as a call it reached left them.
+pub(crate) fn view_handed(view: View) {
+    VIEW.with(|v| *v.borrow_mut() = Some(view));
+}
+
 /// The settings a function's SET clauses hold through its call, as current_setting and set_config
-/// read them; the statement's as they stood put back as it ends, what set_config set inside among
-/// them.
-pub(crate) struct Lent(Option<(std::collections::BTreeMap<String, String>, usize)>);
+/// read them; as it ends each put back as it stood before, but one set_config set inside other than
+/// LOCAL, which stands, and what set_config set inside of any other setting kept, as 18.6 keeps it.
+pub(crate) struct Lent(Option<(Vec<(String, Option<String>)>, usize)>);
 
 pub(crate) fn lent(config: &[(String, String)]) -> Lent {
     VIEW.with(|v| {
         let mut v = v.borrow_mut();
         Lent(v.as_mut().map(|view| {
-            let before = (view.values.clone(), view.changed.len());
+            let mut before = Vec::new();
             for (name, value) in config {
-                view.values.insert(name.to_lowercase(), value.clone());
+                view.meets(name);
+                let name = name.to_lowercase();
+                before.push((name.clone(), view.values.get(&name).cloned()));
+                view.values.insert(name, value.clone());
             }
-            before
+            (before, view.changed.len())
         }))
     })
 }
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        if let Some((values, changed)) = self.0.take() {
+        if let Some((before, changed)) = self.0.take() {
             VIEW.with(|v| {
                 if let Some(view) = v.borrow_mut().as_mut() {
-                    view.values = values;
-                    view.changed.truncate(changed);
+                    let inside = view.changed.split_off(changed);
+                    for (name, value) in &before {
+                        if !inside.iter().any(|(n, _, local)| n == name && !local) {
+                            match value {
+                                Some(v) => view.values.insert(name.clone(), v.clone()),
+                                None => view.values.remove(name),
+                            };
+                        }
+                        read_at_once(view, name);
+                    }
+                    let held = |n: &String| before.iter().any(|(b, _)| b == n);
+                    view.changed.extend(inside.into_iter().filter(|(n, _, local)| !(*local && held(n))));
                 }
             });
         }
     }
 }
 
+/// The custom settings met so far by the statement under way, those the session met before among
+/// them; none outside one.
+pub(crate) fn met_so_far() -> std::collections::BTreeMap<String, String> {
+    VIEW.with_borrow(|v| v.as_ref().map(|view| view.met.clone()).unwrap_or_default())
+}
+
 impl Viewing {
+    /// The custom settings met by the statement's end, those the session met before among them.
+    pub(crate) fn met(&self) -> std::collections::BTreeMap<String, String> {
+        met_so_far()
+    }
+
     /// What set_config set while the statement ran.
     pub(crate) fn changed(self) -> Vec<(String, Taken, bool)> {
         VIEW.with(|v| v.borrow_mut().take())
@@ -637,6 +804,12 @@ impl Drop for Viewing {
     fn drop(&mut self) {
         VIEW.with(|v| v.borrow_mut().take());
     }
+}
+
+/// The value the session set the setting `name` to, lower case, where its settings are handed to
+/// the statement: none where it set none; where none are handed, `None`.
+pub(crate) fn handed(name: &str) -> Option<Option<String>> {
+    VIEW.with_borrow(|v| v.as_ref().map(|view| view.values.get(name).cloned()))
 }
 
 /// current_setting(name, missing_ok), where a session's settings are handed to the statement: its
@@ -671,6 +844,10 @@ pub(crate) fn set_config(name: &str, value: Option<&str>, local: bool) -> Option
                 super::prng::seed_lent(seed_value(value)?);
                 return Ok("unavailable".to_string());
             }
+            // A custom name refused as it is written, before its case is folded.
+            if name.contains('.') {
+                custom_named(name)?;
+            }
             let t = taken(view.release, view.lc_monetary, view.text_search, &lower, value)?;
             match &t {
                 Taken::Stored(Some(s)) => {
@@ -682,7 +859,9 @@ pub(crate) fn set_config(name: &str, value: Option<&str>, local: bool) -> Option
                 _ => {}
             }
             let mode = matches!(t, Taken::Mode(_));
+            view.meets(name);
             view.changed.push((lower.clone(), t, local));
+            read_at_once(view, &lower);
             match (mode, value, find(view.release, &lower)) {
                 (true, Some(v), Some(g)) => normalized(g, v),
                 (true, None, Some(g)) => Ok(g.boot.to_string()),
@@ -690,6 +869,39 @@ pub(crate) fn set_config(name: &str, value: Option<&str>, local: bool) -> Option
             }
         })())
     })
+}
+
+/// What the statement's later steps read of a setting set_config set or a call's SET clauses put
+/// back, read by them from now on: the zone its TimeZone names, and its text search configuration;
+/// the statement's own hold puts back the session's as it ends.
+fn read_at_once(view: &View, name: &str) {
+    match name {
+        "timezone" => {
+            std::mem::forget(crate::zones::in_zone(view.values.get(name).map(String::as_str)));
+        }
+        "default_text_search_config" => {
+            std::mem::forget(crate::tsearch::set_held(view.values.get(name).map(String::as_str)));
+        }
+        _ => {}
+    }
+}
+
+/// A routine's settings, refused where they hold seed, which a routine's call cannot set, or a
+/// text search configuration none holds, or an lc_monetary other than the one the snail answers
+/// under, as they are applied where it runs.
+pub(crate) fn held_locally(config: &[(String, String)]) -> Result<()> {
+    if config.iter().any(|(n, _)| n.eq_ignore_ascii_case("seed")) {
+        return Err(Error::coded("0A000", "parameter \"seed\" cannot be set locally in functions"));
+    }
+    if let Some((_, v)) = config.iter().find(|(n, _)| n == "lc_monetary") {
+        if let Some(under) = VIEW.with(|w| w.borrow().as_ref().map(|w| w.lc_monetary)) {
+            super::statement::fixed_setting("lc_monetary", &[v.clone()], under, Default::default())?;
+        }
+    }
+    match config.iter().find(|(n, _)| n == "default_text_search_config") {
+        Some((_, v)) => crate::tsearch::setting_of(v).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 /// The value SET gives seed, a real from -1 to 1 as PostgreSQL's `parse_real` reads it; refused

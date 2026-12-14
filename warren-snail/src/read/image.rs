@@ -1,8 +1,9 @@
 //! The record image operators: `*=` and `*<>`, each record's fields compared by their own bytes, as
-//! `record_image_eq` and `record_image_ne` compare them; and `*<`, `*<=`, `*>` and `*>=`, refused by
-//! name. sqlparser reads each of them as `*` and a comparison, so a statement's tokens are joined here
-//! before it parses them; and it reads no operator of its own before ANY, SOME or ALL, so an array
-//! there is handed to `=` inside a call whose name carries the operator.
+//! `record_image_eq` and `record_image_ne` compare them; and `*<`, `*<=`, `*>` and `*>=`, each field
+//! ordered by its image as `record_image_cmp` orders it, a type whose image is PostgreSQL's layout
+//! refused by name. sqlparser reads each of them as `*` and a comparison, so a statement's tokens
+//! are joined here before it parses them; and it reads no operator of its own before ANY, SOME or
+//! ALL, so an array there is handed to `=` inside a call whose name carries the operator.
 
 use super::pipeline::{kind_name, quoted, row_parts, Value};
 use super::statement::Datum;
@@ -40,12 +41,15 @@ fn written_bang(sql: &str, t: &TokenWithSpan) -> bool {
 }
 
 /// A statement's tokens, `*` and the comparison written against it one operator, as PostgreSQL's
-/// lexer reads them. sqlparser reads `!=` as `<>`, and `*!=` is no operator: it stays two tokens.
+/// lexer reads them, every run of operator characters among them (`operators_joined`).
 /// `:=`, which PostgreSQL's grammar reads only between an argument's name and its value, is read
 /// as `=>`, the spelling sqlparser reads there. A relation's star cast, or an operator follows, is
 /// read as its whole row (`star_cast`, `star_operated`).
 pub(crate) fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, TokenizerError> {
-    let mut tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location()?;
+    let mut tokens = read_tokens(sql)?;
+    if sql.as_bytes().windows(2).any(|w| w.iter().all(|&c| OPERATOR_CHARS.contains(c as char))) {
+        tokens = operators_joined(sql, tokens);
+    }
     if sql.len() > 5 && sql.to_ascii_lowercase().contains("table") {
         tokens = table_queries(tokens);
     }
@@ -75,6 +79,9 @@ pub(crate) fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, Token
             }
         }
     }
+    if sql.contains('\'') {
+        tokens = typed_strings(tokens);
+    }
     if lower.contains("preceding") || lower.contains("following") {
         tokens = frame_strings(tokens);
     }
@@ -86,6 +93,15 @@ pub(crate) fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, Token
     }
     if lower.contains("values") {
         tokens = values_sublinks(tokens);
+    }
+    if lower.contains("variadic") {
+        tokens = variadic_marked(tokens);
+    }
+    if lower.contains("system_user") || lower.contains("collation") {
+        tokens = words_called(tokens);
+    }
+    if lower.contains("from") || lower.contains("join") {
+        tokens = values_in_from(tokens);
     }
     if !names_an_operator(sql) {
         return Ok(tokens);
@@ -108,6 +124,149 @@ pub(crate) fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, Token
         }
     }
     Ok(over_arrays(out))
+}
+
+/// sqlparser's tokens of `sql`, each where it lies, and `@-` among them as the one operator
+/// PostgreSQL's lexer reads where sqlparser refuses it, before a character no operator holds.
+pub(crate) fn read_tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, TokenizerError> {
+    use sqlparser::tokenizer::Location;
+    let mut text = std::borrow::Cow::Borrowed(sql);
+    let mut read: Vec<Location> = Vec::new();
+    loop {
+        let e = match Tokenizer::new(&PostgreSqlDialect {}, &text).tokenize_with_location() {
+            Ok(mut tokens) => {
+                for t in tokens.iter_mut().filter(|t| read.contains(&t.span.start)) {
+                    t.token = Token::CustomBinaryOperator("@-".into());
+                }
+                return Ok(tokens);
+            }
+            Err(e) => e,
+        };
+        let (line, column) = (e.location.line, e.location.column);
+        let at = match e.message == "Expected a valid binary operator after '@-'" && column > 2 {
+            true => byte_at(&text, line, column - 2).filter(|&b| text[b..].starts_with("@-")),
+            false => None,
+        };
+        let Some(at) = at else {
+            return Err(e);
+        };
+        // Read as `@>`, one token of the same width, then named again.
+        text.to_mut().replace_range(at + 1..at + 2, ">");
+        read.push(Location::new(line, column - 2));
+    }
+}
+
+/// `read_tokens`'s tokens alone.
+pub(crate) fn read_plain(sql: &str) -> std::result::Result<Vec<Token>, TokenizerError> {
+    Ok(read_tokens(sql)?.into_iter().map(|t| t.token).collect())
+}
+
+/// The byte of `text` at a line and a column, each counted from 1, the column in characters.
+fn byte_at(text: &str, line: u64, column: u64) -> Option<usize> {
+    if line == 0 || column == 0 {
+        return None;
+    }
+    let start: usize = text.split_inclusive('\n').take(line as usize - 1).map(str::len).sum();
+    let l = text[start..].split('\n').next()?;
+    l.char_indices().nth(column as usize - 1).map(|(b, _)| start + b)
+}
+
+/// The characters PostgreSQL's lexer reads an operator in.
+const OPERATOR_CHARS: &str = "+-*/<>=~!@#%^&|`?";
+
+/// Every run of operator characters, its tokens touching, read as PostgreSQL's lexer reads it: one
+/// operator, a trailing `+` or `-` let go where the run holds none of `~!@#%^&|`?`, what is let go
+/// read again the same way (`=-=`, `*!=`, `||-`, `@>-`; `>=-` is `>=` and `-`). A part that is one
+/// of sqlparser's tokens stays it; any other is one operator. Where the parts fall on the tokens'
+/// own ends, they stay as sqlparser read them, and so does a run a comment begins inside, and
+/// `@@@`, read as the one operator it is from sqlparser's `@@` and a prefix `@` touching.
+fn operators_joined(sql: &str, tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let lines: Vec<Vec<char>> = sql.lines().map(|l| l.chars().collect()).collect();
+    let text = |t: &TokenWithSpan| -> Option<String> {
+        let (s, e) = (t.span.start, t.span.end);
+        if s.line != e.line || s.line == 0 || s.column == 0 || e.column <= s.column {
+            return None;
+        }
+        let line = lines.get(s.line as usize - 1)?;
+        let read: String = line.get(s.column as usize - 1..e.column as usize - 1)?.iter().collect();
+        read.chars().all(|c| OPERATOR_CHARS.contains(c)).then_some(read)
+    };
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let Some(first) = text(&tokens[i]) else {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        };
+        let mut run: Vec<char> = first.chars().collect();
+        let mut ends = vec![run.len()];
+        let mut j = i + 1;
+        while let Some(t) = tokens.get(j).filter(|t| t.span.start == tokens[j - 1].span.end) {
+            let Some(s) = text(t) else { break };
+            run.extend(s.chars());
+            ends.push(run.len());
+            j += 1;
+        }
+        let parts = lexed(&run);
+        let at = |n: usize| ends.contains(&n);
+        let mut cut = 0;
+        let matched = run == ['@', '@', '@'];
+        if parts.is_empty()
+            || matched
+            || (parts.len() == j - i && parts.iter().all(|&n| { cut += n; at(cut) }))
+        {
+            out.extend(tokens[i..j].iter().cloned());
+            i = j;
+            continue;
+        }
+        let start = tokens[i].span.start;
+        let mut from = 0;
+        for n in parts {
+            let s: String = run[from..from + n].iter().collect();
+            let span = sqlparser::tokenizer::Span::new(
+                sqlparser::tokenizer::Location::new(start.line, start.column + from as u64),
+                sqlparser::tokenizer::Location::new(start.line, start.column + (from + n) as u64),
+            );
+            out.push(TokenWithSpan::new(operator_token(&s), span));
+            from += n;
+        }
+        i = j;
+    }
+    out
+}
+
+/// A run of operator characters cut into the operators PostgreSQL's lexer reads in it, each by its
+/// length; none where a comment begins inside it, which sqlparser has read already.
+fn lexed(run: &[char]) -> Vec<usize> {
+    if run.windows(2).any(|w| w == ['/', '*'] || w == ['-', '-']) {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while at < run.len() {
+        let rest = &run[at..];
+        let mut n = rest.len();
+        if n > 1 && matches!(rest[n - 1], '+' | '-') && !rest[..n - 1].iter().any(|c| "~!@#^&|`?%".contains(*c)) {
+            n -= 1;
+            while n > 1 && matches!(rest[n - 1], '+' | '-') {
+                n -= 1;
+            }
+        }
+        parts.push(n);
+        at += n;
+    }
+    parts
+}
+
+/// The token an operator of PostgreSQL's lexer is: sqlparser's own where it reads the text as one
+/// token, otherwise one operator of that name.
+fn operator_token(s: &str) -> Token {
+    let read = Tokenizer::new(&PostgreSqlDialect {}, s).tokenize();
+    match read.as_deref() {
+        Ok([t]) => t.clone(),
+        _ => Token::CustomBinaryOperator(s.into()),
+    }
 }
 
 /// Each `CURRENT_SCHEMA` and `CURRENT_ROLE` written without parentheses read as PostgreSQL's
@@ -145,6 +304,111 @@ fn schema_calls(t: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             out.push(TokenWithSpan::new(Token::RParen, span));
         }
     }
+    out
+}
+
+/// A string after a type's name where an expression begins, a literal of that type as PostgreSQL's
+/// grammar reads it (`func_name Sconst`), written as the string cast to the name: sqlparser reads a
+/// name it holds no type of as a column, the string after it as the column's alias, and stops at
+/// an alias after that. A name sqlparser reads as a type is left to it; so are a COPY's options, an
+/// OPTIONS list and the arguments of an XML or JSON call, whose words stand before their strings.
+fn typed_strings(t: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let solid: Vec<usize> = (0..t.len())
+        .filter(|&i| !matches!(t[i].token, Token::Whitespace(_)))
+        .collect();
+    let word = |j: usize| match &t[solid[j]].token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w),
+        _ => None,
+    };
+    if solid.is_empty() || word(0).is_some_and(|w| w.keyword == Keyword::COPY) {
+        return t;
+    }
+    // A name a type may have: a word PostgreSQL's grammar reserves for nothing else there.
+    let named = |j: usize| match &t[solid[j]].token {
+        Token::Word(w) if w.quote_style == Some('"') => true,
+        Token::Word(w) if w.quote_style.is_none() => {
+            super::spelled::keyword(&w.value, crate::regs::LATEST).is_none_or(|(c, _)| matches!(c, 'U' | 'T'))
+        }
+        _ => false,
+    };
+    // Where an expression begins, after a token.
+    let begins = |j: usize| match &t[solid[j]].token {
+        Token::LParen | Token::Comma | Token::LBracket => true,
+        Token::Eq | Token::DoubleEq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
+        | Token::Plus | Token::Minus | Token::Mul | Token::Div | Token::Mod | Token::StringConcat
+        | Token::CustomBinaryOperator(_) => true,
+        Token::Word(w) if w.quote_style.is_none() => matches!(
+            w.keyword,
+            Keyword::SELECT | Keyword::DISTINCT | Keyword::WHERE | Keyword::AND | Keyword::OR
+                | Keyword::NOT | Keyword::WHEN | Keyword::THEN | Keyword::ELSE | Keyword::ON
+                | Keyword::HAVING | Keyword::RETURNING | Keyword::BY | Keyword::DEFAULT
+                | Keyword::RETURN | Keyword::BETWEEN
+        ),
+        _ => false,
+    };
+    // The parentheses whose words stand before their strings, by the place of each one's opening.
+    let mut apart: Vec<(usize, usize)> = Vec::new();
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    for j in 0..solid.len() {
+        match t[solid[j]].token {
+            Token::LParen => {
+                let kept = j > 0
+                    && word(j - 1).is_some_and(|w| {
+                        let v = w.value.to_ascii_lowercase();
+                        w.keyword == Keyword::OPTIONS || v.starts_with("xml") || v.starts_with("json")
+                    });
+                open.push((j, kept));
+            }
+            Token::RParen => {
+                if let Some((o, true)) = open.pop() {
+                    apart.push((o, j));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut swaps: Vec<(usize, usize, usize)> = Vec::new();
+    for j in 1..solid.len() {
+        if !matches!(t[solid[j]].token, Token::SingleQuotedString(_)) || !named(j - 1) {
+            continue;
+        }
+        let mut s = j - 1;
+        while s >= 2 && t[solid[s - 1]].token == Token::Period && named(s - 2) {
+            s -= 2;
+        }
+        if s == 0 || !begins(s - 1) || apart.iter().any(|&(o, c)| o < s && s < c) {
+            continue;
+        }
+        // NOT before LIKE, ILIKE or SIMILAR is the operator's, as PostgreSQL's lexer reads it
+        // (`NOT_LA`), and begins no expression.
+        let negating = word(s - 1).is_some_and(|w| w.keyword == Keyword::NOT)
+            && word(s).is_some_and(|w| matches!(w.keyword, Keyword::LIKE | Keyword::ILIKE | Keyword::SIMILAR));
+        if negating {
+            continue;
+        }
+        let name: String = (s..j).map(|k| t[solid[k]].token.to_string()).collect();
+        let custom = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(&name)
+            .and_then(|mut p| p.parse_data_type())
+            .is_ok_and(|d| matches!(d, sqlparser::ast::DataType::Custom(..)));
+        if custom {
+            swaps.push((solid[s], solid[j - 1], solid[j]));
+        }
+    }
+    if swaps.is_empty() {
+        return t;
+    }
+    let mut out = Vec::with_capacity(t.len() + swaps.len());
+    let mut i = 0;
+    for (first, last, string) in swaps {
+        out.extend_from_slice(&t[i..first]);
+        let span = t[string].span;
+        out.push(t[string].clone());
+        out.push(TokenWithSpan::new(Token::DoubleColon, span));
+        out.extend(t[first..=last].iter().filter(|x| !matches!(x.token, Token::Whitespace(_))).cloned());
+        i = string + 1;
+    }
+    out.extend_from_slice(&t[i..]);
     out
 }
 
@@ -558,8 +822,7 @@ fn tuples_assigned(t: Vec<TokenWithSpan>) -> std::result::Result<Vec<TokenWithSp
     let mut t = t;
     for (from, to, with) in swaps {
         let span = t[from].span;
-        let made: Vec<TokenWithSpan> = Tokenizer::new(&PostgreSqlDialect {}, &with)
-            .tokenize()?
+        let made: Vec<TokenWithSpan> = read_plain(&with)?
             .into_iter()
             .map(|token| TokenWithSpan::new(token, span))
             .collect();
@@ -807,8 +1070,7 @@ fn subscripts_assigned(t: Vec<TokenWithSpan>) -> std::result::Result<Vec<TokenWi
     let mut t = t;
     for (from, to, with) in swaps {
         let span = t[from].span;
-        let made: Vec<TokenWithSpan> = Tokenizer::new(&PostgreSqlDialect {}, &with)
-            .tokenize()?
+        let made: Vec<TokenWithSpan> = read_plain(&with)?
             .into_iter()
             .map(|token| TokenWithSpan::new(token, span))
             .collect();
@@ -907,6 +1169,14 @@ pub(super) fn expansion_refused() -> Error {
 /// `(x).f`, with its name; refused where the type is no composite, or a field is a literal of no
 /// type, as PostgreSQL refuses them; none where the type is not known.
 pub(super) fn fields_written(x: &Expr, ty: Option<ColumnType>) -> Result<Option<Vec<(Expr, String)>>> {
+    // A call of a set of records of no OUT parameters gives a record no type names.
+    let mut bare = x;
+    while let Expr::Nested(inner) = bare {
+        bare = inner;
+    }
+    if matches!(bare, Expr::Function(f) if super::own::selected::records_of_none(f)) {
+        return Err(Error::coded("42809", "record type has not been registered"));
+    }
     let Some(ty) = ty else {
         return Ok(None);
     };
@@ -1426,36 +1696,85 @@ fn ties_counted(statement: &mut Statement) {
     let _ = statement.visit(&mut Ties);
 }
 
-/// The arms a run of UNION ALL, OR or AND holds past which it is held balanced.
-const RUN: usize = 64;
+/// The arms a run of UNION ALL, OR or AND holds past which it is held balanced: any run of more
+/// than two, so that no walk of it goes a level an arm.
+const RUN: usize = 2;
 
 /// The stack a level of a statement's tree is given, and what is kept below the deepest: a
 /// statement whose tree would reach past them is refused, as PostgreSQL's `check_stack_depth`
-/// refuses one, before any walk of it begins.
-const LEVEL_BYTES: usize = 8 * 1024;
+/// refuses one, before any walk of it begins. A build with debug assertions walks a level in
+/// several times a release build's frames, so a level is given that build's (on a thread of 2 MiB
+/// it ended a nesting of 22 levels, about 86 KiB a level, and a sum of 52 terms).
+const LEVEL_BYTES: usize = if cfg!(debug_assertions) {
+    80 * 1024
+} else {
+    8 * 1024
+};
 const STACK_SLOP: usize = 512 * 1024;
 
-/// How deep a statement's tree goes, read from its tokens alone: the parentheses it nests, and the
-/// longest run of operators one level of them holds between commas, a run of UNION ALL, OR or AND
-/// counted as the balanced tree it is held as.
-fn depth_of(tokens: &[TokenWithSpan]) -> usize {
-    // Each level's runs: operators no run is balanced for, then OR, AND and UNION ALL apart.
-    const PLAIN: usize = 0;
-    const OR: usize = 1;
-    const AND: usize = 2;
-    const UNION_ALL: usize = 3;
-    let (mut level, mut deepest) = (0usize, 0usize);
-    let mut runs: Vec<[usize; 4]> = vec![[0; 4]];
-    let mut longest = 0usize;
-    let held = |n: usize| match n > RUN {
+/// The levels a run of `n` operators is held at: as written, or past `run` balanced.
+fn held(n: usize, run: usize) -> usize {
+    match n > run {
         true => (usize::BITS - n.leading_zeros()) as usize,
         false => n,
-    };
+    }
+}
+
+/// The levels a run of `n` UNION ALLs is held at: every arm but the last balanced, then the last.
+fn held_to_last(n: usize) -> usize {
+    match n {
+        0 => 0,
+        n => (usize::BITS - (n - 1).leading_zeros()) as usize + 1,
+    }
+}
+
+/// One level's runs, as the grammar binds them: the operators an AND's arm holds, the ANDs an OR's
+/// arm holds, the ORs a UNION ALL's arm holds, and the UNION ALLs; each run as deep as it is held,
+/// beside its deepest arm, the arms of one run lying beside one another.
+#[derive(Clone, Copy, Default)]
+struct Runs {
+    plain: usize,
+    and: usize,
+    and_arm: usize,
+    or: usize,
+    or_arm: usize,
+    union_all: usize,
+    union_arm: usize,
+}
+
+impl Runs {
+    fn and_deep(&self) -> usize {
+        held(self.and, RUN) + self.and_arm.max(self.plain)
+    }
+
+    fn or_deep(&self) -> usize {
+        held(self.or, RUN) + self.or_arm.max(self.and_deep())
+    }
+
+    fn deep(&self) -> usize {
+        held_to_last(self.union_all) + self.union_arm.max(self.or_deep())
+    }
+}
+
+/// How deep a statement's tree goes, read from its tokens alone: the parentheses it nests, and the
+/// deepest one level of them holds between commas (`Runs`), a run of UNION ALL, OR or AND counted as
+/// the balanced tree it is held as.
+fn depth_of(tokens: &[TokenWithSpan]) -> usize {
+    let (mut level, mut deepest) = (0usize, 0usize);
+    let mut runs: Vec<Runs> = vec![Runs::default()];
+    let mut longest = 0usize;
     let words: Vec<&Token> = tokens
         .iter()
         .map(|t| &t.token)
         .filter(|t| !matches!(t, Token::Whitespace(_)))
         .collect();
+    // What a token is to its level's runs.
+    enum Counted {
+        Plain,
+        And,
+        Or,
+        UnionAll,
+    }
     for (i, t) in words.iter().enumerate() {
         let all_follows =
             matches!(words.get(i + 1), Some(Token::Word(w)) if w.keyword == Keyword::ALL);
@@ -1463,27 +1782,31 @@ fn depth_of(tokens: &[TokenWithSpan]) -> usize {
             Token::LParen => {
                 level += 1;
                 deepest = deepest.max(level);
-                runs.push([0; 4]);
+                runs.push(Runs::default());
                 None
             }
+            // A level's runs are priced once they end, a run's depth known only from its arms
+            // all: at its parenthesis, a comma, the statement's end.
             Token::RParen => {
                 level = level.saturating_sub(1);
                 if runs.len() > 1 {
-                    runs.pop();
+                    let r = runs.pop().expect("a level is open");
+                    longest = longest.max(r.deep());
                 }
                 None
             }
             Token::Comma | Token::SemiColon => {
                 if let Some(r) = runs.last_mut() {
-                    *r = [0; 4];
+                    longest = longest.max(r.deep());
+                    *r = Runs::default();
                 }
                 None
             }
             Token::Word(w) => match w.keyword {
-                Keyword::OR => Some(OR),
-                Keyword::AND => Some(AND),
-                Keyword::UNION if all_follows => Some(UNION_ALL),
-                Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT => Some(PLAIN),
+                Keyword::OR => Some(Counted::Or),
+                Keyword::AND => Some(Counted::And),
+                Keyword::UNION if all_follows => Some(Counted::UnionAll),
+                Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT => Some(Counted::Plain),
                 _ => None,
             },
             Token::Plus
@@ -1498,15 +1821,32 @@ fn depth_of(tokens: &[TokenWithSpan]) -> usize {
             | Token::Lt
             | Token::Gt
             | Token::LtEq
-            | Token::GtEq => Some(PLAIN),
+            | Token::GtEq => Some(Counted::Plain),
             _ => None,
         };
         if let (Some(k), Some(r)) = (counted, runs.last_mut()) {
-            r[k] += 1;
+            match k {
+                Counted::Plain => r.plain += 1,
+                Counted::And => {
+                    r.and_arm = r.and_arm.max(r.plain);
+                    r.plain = 0;
+                    r.and += 1;
+                }
+                Counted::Or => {
+                    r.or_arm = r.or_arm.max(r.and_deep());
+                    (r.plain, r.and, r.and_arm) = (0, 0, 0);
+                    r.or += 1;
+                }
+                Counted::UnionAll => {
+                    r.union_arm = r.union_arm.max(r.or_deep());
+                    (r.plain, r.and, r.and_arm, r.or, r.or_arm) = (0, 0, 0, 0, 0);
+                    r.union_all += 1;
+                }
+            }
         }
-        if let Some(r) = runs.last() {
-            longest = longest.max(r[PLAIN] + held(r[OR]) + held(r[AND]) + held(r[UNION_ALL]));
-        }
+    }
+    for r in &runs {
+        longest = longest.max(r.deep());
     }
     deepest + longest
 }
@@ -1520,9 +1860,19 @@ fn too_deep() -> Error {
     )
 }
 
+/// A tree sqlparser read elsewhere than `parse_sql` (the DDL's own reading, a stored expression's)
+/// held as `parse_sql` holds one, its runs balanced (`Balanced`), so that no walk of it goes a level an
+/// arm.
+pub(crate) fn balanced<T: sqlparser::ast::VisitMut>(mut tree: T) -> T {
+    let _ = tree.visit(&mut Balanced);
+    tree
+}
+
 /// A run of one UNION ALL, OR or AND past `RUN` arms held as a balanced tree of the same arms in the
 /// same order, before anything walks it: its depth the log of its arms, where sqlparser leaves it as
-/// deep as its arms.
+/// deep as its arms. A balanced run's right arm may be a bare one of its kind, which sqlparser never
+/// writes (`a OR (b OR c)` is nested, `a UNION ALL (b UNION ALL c)` a query of its own), so it is
+/// read as the same run. A run of UNION ALL keeps the arm written last on its top's right.
 struct Balanced;
 
 impl sqlparser::ast::VisitorMut for Balanced {
@@ -1556,6 +1906,19 @@ fn pairs<T>(mut items: Vec<T>, join: impl Fn(T, T) -> T) -> T {
     items.pop().expect("a run holds an arm")
 }
 
+/// Items joined as `pairs` joins them, all but the last, then the last: the top keeps the item
+/// written last on its right, as a run of UNION ALL written keeps it (a recursive query's term).
+pub(crate) fn pairs_to_last<T>(mut items: Vec<T>, join: impl Fn(T, T) -> T) -> T {
+    let last = items.pop().expect("a run holds an arm");
+    match items.is_empty() {
+        true => last,
+        false => {
+            let rest = pairs(items, &join);
+            join(rest, last)
+        }
+    }
+}
+
 fn balance_union_all(body: &mut sqlparser::ast::SetExpr) {
     use sqlparser::ast::{SetExpr, SetOperator, SetQuantifier, Values};
     let union_all = |s: &SetExpr| {
@@ -1568,14 +1931,17 @@ fn balance_union_all(body: &mut sqlparser::ast::SetExpr) {
             }
         )
     };
-    let mut n = 1;
-    let mut at = &*body;
-    while let SetExpr::SetOperation { left, .. } = at {
-        if !union_all(at) {
-            break;
+    // The run's arms over every bare UNION ALL on either side, without a level an arm.
+    let mut n = 0;
+    let mut next: Vec<&SetExpr> = vec![body];
+    while let Some(x) = next.pop() {
+        match x {
+            SetExpr::SetOperation { left, right, .. } if union_all(x) => {
+                next.push(right);
+                next.push(left);
+            }
+            _ => n += 1,
         }
-        n += 1;
-        at = left.as_ref();
     }
     if n <= RUN {
         return;
@@ -1586,26 +1952,22 @@ fn balance_union_all(body: &mut sqlparser::ast::SetExpr) {
         rows: Vec::new(),
     });
     let mut arms = Vec::with_capacity(n);
-    let mut at = std::mem::replace(body, empty);
-    loop {
-        match at {
+    let mut next = vec![std::mem::replace(body, empty)];
+    while let Some(x) = next.pop() {
+        match x {
             SetExpr::SetOperation {
                 op: SetOperator::Union,
                 set_quantifier: SetQuantifier::All,
                 left,
                 right,
             } => {
-                arms.push(*right);
-                at = *left;
+                next.push(*right);
+                next.push(*left);
             }
-            other => {
-                arms.push(other);
-                break;
-            }
+            other => arms.push(other),
         }
     }
-    arms.reverse();
-    *body = pairs(arms, |l, r| SetExpr::SetOperation {
+    *body = pairs_to_last(arms, |l, r| SetExpr::SetOperation {
         op: SetOperator::Union,
         set_quantifier: SetQuantifier::All,
         left: Box::new(l),
@@ -1617,42 +1979,482 @@ fn balance_boolean(e: &mut Expr) {
     let op = match e {
         Expr::BinaryOp {
             op: op @ (BinaryOperator::Or | BinaryOperator::And),
+            right,
             ..
-        } => op.clone(),
+        } => {
+            // Held balanced already: its right arm a bare run of its kind, which sqlparser never
+            // writes.
+            if matches!(right.as_ref(), Expr::BinaryOp { op: o, .. } if o == op) {
+                return;
+            }
+            op.clone()
+        }
         _ => return,
     };
-    let mut n = 1;
-    let mut at = &*e;
-    while let Expr::BinaryOp { left, op: o, .. } = at {
-        if *o != op {
-            break;
+    // The run's arms over every bare OR or AND of its kind on either side, without a level an arm.
+    let mut n = 0;
+    let mut next: Vec<&Expr> = vec![e];
+    while let Some(x) = next.pop() {
+        match x {
+            Expr::BinaryOp { left, op: o, right } if *o == op => {
+                next.push(right);
+                next.push(left);
+            }
+            _ => n += 1,
         }
-        n += 1;
-        at = left.as_ref();
     }
     if n <= RUN {
         return;
     }
     let mut arms = Vec::with_capacity(n);
-    let mut at = std::mem::replace(e, Expr::Identifier(sqlparser::ast::Ident::new("")));
-    loop {
-        match at {
+    let mut next = vec![std::mem::replace(e, Expr::Identifier(sqlparser::ast::Ident::new("")))];
+    while let Some(x) = next.pop() {
+        match x {
             Expr::BinaryOp { left, op: o, right } if o == op => {
-                arms.push(*right);
-                at = *left;
+                next.push(*right);
+                next.push(*left);
             }
-            other => {
-                arms.push(other);
-                break;
-            }
+            other => arms.push(other),
         }
     }
-    arms.reverse();
     *e = pairs(arms, |l, r| Expr::BinaryOp {
         left: Box::new(l),
         op: op.clone(),
         right: Box::new(r),
     });
+}
+
+
+
+/// The name of the call a call's argument written VARIADIC is read as, its argument the one
+/// argument: sqlparser reads VARIADIC only among a routine's parameters.
+pub(crate) const VARIADIC: &str = "\u{3}variadic";
+
+/// The argument a call's last argument written VARIADIC holds; none where it is written otherwise.
+pub(crate) fn variadic_of(e: &Expr) -> Option<&Expr> {
+    let Expr::Function(f) = e else {
+        return None;
+    };
+    if super::pipeline::function_name(f) != VARIADIC {
+        return None;
+    }
+    match &f.args {
+        FunctionArguments::List(l) => match l.args.as_slice() {
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(x))] => Some(x),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a call's last argument is written VARIADIC.
+pub(crate) fn marked_variadic(f: &sqlparser::ast::Function) -> bool {
+    match &f.args {
+        FunctionArguments::List(l) => l.args.last().is_some_and(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(x))
+            | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(x), .. }
+            | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. } => variadic_of(x).is_some(),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Where a call's argument written VARIADIC at `k` (of `solid`) lies: its name's place where it is
+/// given one (`VARIADIC a => …`), its value's first place and the place after its last; `Err` with
+/// the place of a `,` after it, which PostgreSQL's grammar refuses. None where the word stands among
+/// a routine's parameters, after its name and FUNCTION, PROCEDURE, ROUTINE, AGGREGATE or IF EXISTS.
+fn variadic_at(t: &[TokenWithSpan], solid: &[usize], k: usize) -> Option<std::result::Result<(Option<usize>, usize, usize), usize>> {
+    let word = |j: usize, v: &str| {
+        matches!(&t[solid[j]].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(v))
+    };
+    if !word(k, "variadic") || k == 0 || !matches!(t[solid[k - 1]].token, Token::LParen | Token::Comma) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let open = (0..k).rev().find(|&j| {
+        match t[solid[j]].token {
+            Token::RParen | Token::RBracket => depth += 1,
+            Token::LParen | Token::LBracket => depth -= 1,
+            _ => {}
+        }
+        depth < 0
+    })?;
+    if t[solid[open]].token != Token::LParen {
+        return None;
+    }
+    // A routine's parameters: its name, by its schema or not, after the word naming its kind.
+    let mut j = open;
+    while j > 0 && matches!(t[solid[j - 1]].token, Token::Word(_)) {
+        j -= 1;
+        if j > 0 && t[solid[j - 1]].token == Token::Period {
+            j -= 1;
+            continue;
+        }
+        break;
+    }
+    if j < open && j > 0 && ["function", "procedure", "routine", "aggregate", "exists"].iter().any(|v| word(j - 1, v)) {
+        return None;
+    }
+    let named = (matches!(t.get(solid.get(k + 1).copied()?)?.token, Token::Word(_))
+        && solid.get(k + 2).is_some_and(|&i| t[i].token == Token::RArrow))
+    .then_some(k + 1);
+    let start = named.map_or(k + 1, |n| n + 2);
+    let mut depth = 0i32;
+    for j in start..solid.len() {
+        match t[solid[j]].token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen if depth == 0 => return Some(Ok((named, start, j))),
+            Token::RParen | Token::RBracket => depth -= 1,
+            Token::Comma if depth == 0 => return Some(Err(j)),
+            _ if depth == 0 && word(j, "order") => return Some(Ok((named, start, j))),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Each call's argument written VARIADIC read as a call of `VARIADIC` on its value, after its name
+/// where it is given one. One a `,` follows is left, for the parser's refusal (`variadic_refused`).
+fn variadic_marked(mut t: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut from = 0;
+    loop {
+        let solid: Vec<usize> = (0..t.len())
+            .filter(|&i| !matches!(t[i].token, Token::Whitespace(_)))
+            .collect();
+        let found = (from..solid.len()).find_map(|k| match variadic_at(&t, &solid, k)? {
+            Ok(at) => Some((k, at)),
+            Err(_) => None,
+        });
+        let Some((k, (named, start, end))) = found else {
+            return t;
+        };
+        let span = t[solid[k]].span;
+        let close = solid.get(end).copied().unwrap_or(t.len());
+        let value: Vec<TokenWithSpan> = t[solid[start]..close].to_vec();
+        let mut made: Vec<TokenWithSpan> = Vec::with_capacity(value.len() + 6);
+        if let Some(n) = named {
+            made.extend(t[solid[n]..solid[start]].iter().cloned());
+        }
+        let name = Token::Word(Word {
+            value: VARIADIC.into(),
+            quote_style: Some('"'),
+            keyword: Keyword::NoKeyword,
+        });
+        made.push(TokenWithSpan::new(name, span));
+        made.push(TokenWithSpan::new(Token::LParen, span));
+        made.extend(value);
+        made.push(TokenWithSpan::new(Token::RParen, span));
+        t.splice(solid[k]..close, made);
+        from = k + 1;
+    }
+}
+
+/// A call's argument written VARIADIC with another after it, refused as PostgreSQL's grammar
+/// refuses it.
+fn variadic_refused(sql: &str) -> Option<Error> {
+    let t = read_tokens(sql).ok()?;
+    let solid: Vec<usize> = (0..t.len())
+        .filter(|&i| !matches!(t[i].token, Token::Whitespace(_)))
+        .collect();
+    (0..solid.len()).find_map(|k| match variadic_at(&t, &solid, k)? {
+        Err(_) => Some(Error::coded("42601", "syntax error at or near \",\"")),
+        Ok(_) => None,
+    })
+}
+
+/// The name of the call a FROM item written as an SQL value function or a special form (CAST,
+/// EXTRACT, TRIM, SUBSTRING, POSITION, OVERLAY) is read as, the form its one argument: sqlparser
+/// reads none of them in FROM.
+pub(crate) const VALUED: &str = "\u{3}valued";
+
+/// The form a FROM item written as one of those holds; none where it is written otherwise.
+pub(crate) fn valued_of(f: &sqlparser::ast::Function) -> Option<&Expr> {
+    if super::pipeline::function_name(f) != VALUED {
+        return None;
+    }
+    match &f.args {
+        FunctionArguments::List(l) => match l.args.as_slice() {
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(x))] => Some(x),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The SQL value functions, which PostgreSQL's grammar reads in FROM as a function returning
+/// their value.
+const VALUE_WORDS: [&str; 12] = [
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+    "current_catalog",
+    "current_schema",
+    "current_role",
+    "current_user",
+    "session_user",
+    "user",
+    "system_user",
+];
+
+/// The special forms written with parentheses after their word.
+const FORM_WORDS: [&str; 6] = ["cast", "extract", "trim", "substring", "position", "overlay"];
+
+/// Whether the place `k` of `solid` begins a FROM item: after JOIN, LATERAL, a clause's FROM or a
+/// `,` of a FROM list (ROWS FROM's are read as `spelled::rows_from` writes them).
+fn from_item_at(t: &[TokenWithSpan], solid: &[usize], k: usize) -> bool {
+    let word = |j: usize, v: &str| {
+        matches!(&t[solid[j]].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(v))
+    };
+    // The `(` that opens the group around a place, none at the top.
+    let opener = |j: usize| {
+        let mut depth = 0i32;
+        (0..j).rev().find(|&i| {
+            match t[solid[i]].token {
+                Token::RParen | Token::RBracket => depth += 1,
+                Token::LParen | Token::LBracket => depth -= 1,
+                _ => {}
+            }
+            depth < 0
+        })
+    };
+    // A FROM that begins a clause: not IS DISTINCT FROM's, nor one inside a special form's
+    // parentheses.
+    let clause_from = |j: usize| {
+        word(j, "from")
+            && !(j > 0 && word(j - 1, "distinct"))
+            && !opener(j).is_some_and(|o| {
+                o > 0 && ["extract", "substring", "trim", "overlay", "position"].iter().any(|v| word(o - 1, v))
+            })
+    };
+    let Some(before) = k.checked_sub(1) else {
+        return false;
+    };
+    match &t[solid[before]].token {
+        Token::Comma => {
+            let mut depth = 0i32;
+            for j in (0..before).rev() {
+                match t[solid[j]].token {
+                    Token::RParen | Token::RBracket => depth += 1,
+                    Token::LParen | Token::LBracket if depth == 0 => return false,
+                    Token::LParen | Token::LBracket => depth -= 1,
+                    _ if depth > 0 => {}
+                    _ if clause_from(j) => return true,
+                    _ if [
+                        "select", "where", "group", "having", "window", "order", "limit", "offset",
+                        "fetch", "values", "set", "returning", "into", "union", "intersect", "except",
+                        "from", "using",
+                    ]
+                    .iter()
+                    .any(|v| word(j, v)) =>
+                    {
+                        return false
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => word(before, "join") || word(before, "lateral") || clause_from(before),
+    }
+}
+
+/// Each FROM item written as an SQL value function or a special form read as a call of `VALUED`
+/// on it.
+fn values_in_from(mut t: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut from = 0;
+    loop {
+        let solid: Vec<usize> = (0..t.len())
+            .filter(|&i| !matches!(t[i].token, Token::Whitespace(_)))
+            .collect();
+        let word = |j: usize, v: &str| {
+            matches!(t.get(solid.get(j).copied().unwrap_or(usize::MAX)).map(|x| &x.token),
+                Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(v))
+        };
+        let open = |j: usize| solid.get(j).is_some_and(|&i| t[i].token == Token::LParen);
+        // The place after a group opened at `j`.
+        let closed = |j: usize| {
+            let mut depth = 0i32;
+            (j..solid.len()).find(|&i| {
+                match t[solid[i]].token {
+                    Token::LParen | Token::LBracket => depth += 1,
+                    Token::RParen | Token::RBracket => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })
+            .map(|i| i + 1)
+        };
+        let found = (from..solid.len()).find_map(|k| {
+            let end = if VALUE_WORDS.iter().any(|v| word(k, v)) {
+                if solid.get(k + 1).is_some_and(|&i| t[i].token == Token::Period) {
+                    return None;
+                }
+                match open(k + 1) {
+                    true => closed(k + 1)?,
+                    false => k + 1,
+                }
+            } else if FORM_WORDS.iter().any(|v| word(k, v)) && open(k + 1) {
+                closed(k + 1)?
+            } else {
+                return None;
+            };
+            from_item_at(&t, &solid, k).then_some((k, end))
+        });
+        let Some((k, end)) = found else {
+            return t;
+        };
+        let span = t[solid[k]].span;
+        let last = solid[end - 1] + 1;
+        let mut made: Vec<TokenWithSpan> = Vec::with_capacity(last - solid[k] + 3);
+        made.push(TokenWithSpan::new(
+            Token::Word(Word {
+                value: VALUED.into(),
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            }),
+            span,
+        ));
+        made.push(TokenWithSpan::new(Token::LParen, span));
+        made.extend(t[solid[k]..last].iter().cloned());
+        made.push(TokenWithSpan::new(Token::RParen, span));
+        t.splice(solid[k]..last, made);
+        from = k + 1;
+    }
+}
+
+/// The function SYSTEM_USER is read as, by its schema: sqlparser reads the word as a column.
+pub(crate) const SYSTEM_USER: &str = "system_user";
+
+/// Whether `k` of `t` is COLLATION FOR's first word: COLLATION, then FOR, not a name's part.
+fn collation_for_at(t: &[TokenWithSpan], solid: &[usize], k: usize) -> bool {
+    let word = |j: usize, v: &str| {
+        solid.get(j).is_some_and(|&i| {
+            matches!(&t[i].token, Token::Word(w)
+                if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(v))
+        })
+    };
+    word(k, "collation") && word(k + 1, "for") && !(k > 0 && t[solid[k - 1]].token == Token::Period)
+}
+
+/// SYSTEM_USER read as `pg_catalog.system_user()` but as a label, and COLLATION FOR (…) as a
+/// call of `pg_collation_for` on its one expression, as PostgreSQL's grammar reads them; a
+/// COLLATION FOR written otherwise is left for `values_called`'s refusal.
+fn words_called(mut t: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let solid_of = |t: &[TokenWithSpan]| -> Vec<usize> {
+        (0..t.len())
+            .filter(|&i| !matches!(t[i].token, Token::Whitespace(_)))
+            .collect()
+    };
+    let word = |value: &str| {
+        Token::Word(Word {
+            value: value.into(),
+            quote_style: None,
+            keyword: Keyword::NoKeyword,
+        })
+    };
+    let mut solid = solid_of(&t);
+    let mut k = 0;
+    while let Some(&at) = solid.get(k) {
+        let after = |j: usize| solid.get(j).map(|&i| &t[i].token);
+        let user = matches!(&t[at].token, Token::Word(w) if w.quote_style.is_none()
+            && w.value.eq_ignore_ascii_case(SYSTEM_USER))
+            && !(k > 0 && after(k - 1) == Some(&Token::Period))
+            && !(k > 0 && matches!(after(k - 1), Some(Token::Word(w)) if w.keyword == Keyword::AS))
+            && !matches!(after(k + 1), Some(Token::LParen | Token::Period));
+        let collation = !user
+            && collation_for_at(&t, &solid, k)
+            && after(k + 2) == Some(&Token::LParen)
+            && collation_for_one(&t, &solid, k + 2);
+        let span = t[at].span;
+        if user {
+            let placed = |x: Token| TokenWithSpan::new(x, span);
+            t.splice(at + 1..at + 1, [Token::LParen, Token::RParen].map(placed));
+            t.splice(at..at, [word("pg_catalog"), Token::Period].map(placed));
+            solid = solid_of(&t);
+        } else if collation {
+            t.splice(at..solid[k + 1] + 1, [TokenWithSpan::new(word("pg_collation_for"), span)]);
+            solid = solid_of(&t);
+        }
+        k += 1;
+    }
+    t
+}
+
+/// Whether the group opened at `open` of `solid` holds one expression: no `,` at its own depth.
+fn collation_for_one(t: &[TokenWithSpan], solid: &[usize], open: usize) -> bool {
+    let mut depth = 0i32;
+    for &i in &solid[open..] {
+        match t[i].token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => {
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+            }
+            Token::Comma if depth == 1 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// An SQL value function written with parentheses its word does not take, refused as PostgreSQL's
+/// grammar refuses it: CURRENT_TIME, CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP take only a
+/// precision written as an integer, the others none; COLLATION FOR only one expression in
+/// parentheses.
+fn values_called(sql: &str) -> Option<Error> {
+    let lower = sql.to_ascii_lowercase();
+    if !["current_", "localtime", "user", "collation"].iter().any(|w| lower.contains(w)) {
+        return None;
+    }
+    let spanned = read_tokens(sql).ok()?;
+    let solid: Vec<usize> = (0..spanned.len())
+        .filter(|&i| !matches!(spanned[i].token, Token::Whitespace(_)))
+        .collect();
+    let t: Vec<Token> = solid.iter().map(|&i| spanned[i].token.clone()).collect();
+    let near = |t: &Token| Error::coded("42601", format!("syntax error at or near \"{t}\""));
+    (0..t.len()).find_map(|k| {
+        let Token::Word(w) = &t[k] else {
+            return None;
+        };
+        if collation_for_at(&spanned, &solid, k) {
+            let open = t.get(k + 2)?;
+            if *open != Token::LParen {
+                return Some(near(open));
+            }
+            let mut depth = 0i32;
+            return t[k + 2..].iter().find_map(|x| {
+                match x {
+                    Token::LParen | Token::LBracket => depth += 1,
+                    Token::RParen | Token::RBracket => depth -= 1,
+                    Token::Comma if depth == 1 => return Some(Some(near(x))),
+                    _ => {}
+                }
+                (depth == 0).then_some(None)
+            })?;
+        }
+        let named = k > 0 && t[k - 1] == Token::Period;
+        if w.quote_style.is_some() || named || t.get(k + 1) != Some(&Token::LParen) {
+            return None;
+        }
+        let word = w.value.to_ascii_lowercase();
+        let precise = ["current_time", "current_timestamp", "localtime", "localtimestamp"];
+        if precise.contains(&word.as_str()) {
+            let at = t.get(k + 2)?;
+            return match at {
+                Token::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit() || b == b'_') => {
+                    t.get(k + 3).filter(|&n| *n != Token::RParen).map(near)
+                }
+                _ => Some(near(at)),
+            };
+        }
+        let bare = VALUE_WORDS.contains(&word.as_str()) && word != "current_schema";
+        bare.then(|| near(&t[k + 1]))
+    })
 }
 
 /// The statements of `sql`, as sqlparser's PostgreSQL dialect reads them, these operators among them,
@@ -1661,15 +2463,29 @@ fn balance_boolean(e: &mut Expr) {
 pub(crate) fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     use sqlparser::ast::VisitMut;
     let tokens = tokens(sql).map_err(ParserError::from)?;
+    if let Some(e) = values_called(sql) {
+        return Err(e);
+    }
     if let Some(left) = crate::sys::stack::left() {
         if depth_of(&tokens) * LEVEL_BYTES + STACK_SLOP > left {
             return Err(too_deep());
         }
     }
+    // An ON CONFLICT's inference target sqlparser reads only as names, wherever it stands.
+    if sql.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"conflict")) {
+        let plain: Vec<_> = tokens.iter().map(|t| t.token.clone()).collect();
+        if let Some(text) = super::statement::conflict_named(&plain) {
+            return parse_sql(&text);
+        }
+    }
     let mut statements = Parser::new(&crate::grammar::POSTGRES)
         .with_tokens_with_locations(tokens)
         .parse_statements()
-        .map_err(|e| super::unread::query_in_normalize(sql).unwrap_or_else(|| e.into()))?;
+        .map_err(|e| {
+            super::unread::query_in_normalize(sql)
+                .or_else(|| variadic_refused(sql))
+                .unwrap_or_else(|| e.into())
+        })?;
     for s in statements.iter_mut() {
         let _ = s.visit(&mut Balanced);
     }
@@ -1677,6 +2493,10 @@ pub(crate) fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
         statements.iter_mut().for_each(ties_counted);
     }
     super::unread::checked(sql, &mut statements)?;
+    statements.iter_mut().try_for_each(|s| super::registered::noted(sql, s))?;
+    if sql.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"values")) {
+        statements.iter().try_for_each(|s| super::registered::checked(sql, s))?;
+    }
     if path_first() {
         statements.iter_mut().for_each(path_typed);
     }
@@ -1846,17 +2666,6 @@ fn is_record(ty: ColumnType) -> bool {
     matches!(ty, ColumnType::Composed(r) if matches!(r.def(), Composed::Record { .. }))
 }
 
-/// The refusal of those that order records.
-pub(super) fn ordered(name: &str) -> Result<()> {
-    match name {
-        "*=" | "*<>" => Ok(()),
-        _ => Err(Error::new(format!(
-            "the operator {name} is not read: it orders records by PostgreSQL's in-memory layout of \
-             each type, which the snail does not keep"
-        ))),
-    }
-}
-
 /// Whether a literal stands for a value of no type: a quoted string, or a NULL.
 pub(super) fn unknown(e: &Expr) -> bool {
     match e {
@@ -1925,12 +2734,23 @@ pub(super) fn answer(
     right: &Expr,
     ev: &dyn Fn(&Expr) -> Result<Value>,
 ) -> Result<Value> {
-    ordered(name)?;
     let (Some(l), Some(r)) = (row_parts(left), row_parts(right)) else {
         return pair(name, left, right, ev);
     };
     let (l, r) = (l?, r?);
     rows_agree(l.len(), r.len())?;
+    // An order's pairs read as a row comparison reads them: the first pair not the same decides.
+    if !matches!(name, "*=" | "*<>") {
+        for (x, y) in l.iter().zip(&r) {
+            let o = pair(name, x, y, ev)?;
+            match pair("*=", x, y, ev)? {
+                Value::Bool(true) => continue,
+                Value::Bool(false) => return Ok(o),
+                _ => return Ok(Value::Null),
+            }
+        }
+        return Ok(Value::Bool(matches!(name, "*<=" | "*>=")));
+    }
     let stops = name == "*<>";
     let mut none = false;
     for (x, y) in l.iter().zip(&r) {
@@ -1968,8 +2788,7 @@ fn pair(
     let (Value::Composed(a, p), Value::Composed(b, q)) = (&x, &y) else {
         unreachable!("two records")
     };
-    let same = records_same(*a, &p.item, *b, &q.item)?;
-    Ok(Value::Bool(same == (name == "*=")))
+    Ok(Value::Bool(image_holds(name, *a, &p.item, *b, &q.item)?))
 }
 
 /// record_image_eq and record_image_ne: two records compared by their images, a NULL field the same
@@ -2032,7 +2851,6 @@ pub(super) fn over_array(
     right: &Expr,
     any: bool,
 ) -> Result<Value> {
-    ordered(name)?;
     if quoted(left) {
         literal_refused(left, right)?;
     }
@@ -2070,7 +2888,7 @@ pub(super) fn over_array(
             none = true;
             continue;
         }
-        let answer = records_same(*a, &p.item, element, e)? == (name == "*=");
+        let answer = image_holds(name, *a, &p.item, element, e)?;
         if answer == any {
             return Ok(Value::Bool(any));
         }
@@ -2094,6 +2912,247 @@ fn field_type(f: &Field) -> String {
     f.domain.clone().unwrap_or_else(|| bare_name(f.ty))
 }
 
+/// A field's image as `record_image_cmp` compares it: a value held in the tuple's own word as that
+/// word, unsigned, a narrower one widened by its sign; any other by its bytes, the shorter first
+/// where one begins the other.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Image {
+    Word(u64),
+    Bytes(Vec<u8>),
+}
+
+/// The refusal of a record a field of which is ordered by PostgreSQL's in-memory layout of its type,
+/// which the snail does not keep.
+fn image_refused(name: &str, ty: ColumnType) -> Error {
+    Error::new(format!(
+        "the operator {name} is not read over a record holding a field of type {}: it orders the \
+         field by PostgreSQL's in-memory layout of the type, which the snail does not keep",
+        bare_name(ty)
+    ))
+}
+
+/// Whether `record_image_cmp` orders a field of this type by what the snail holds of it.
+pub(crate) fn imaged(ty: ColumnType) -> bool {
+    use crate::textual::Textual as T;
+    use crate::geo::GeoKind as G;
+    if matches!(ty, ColumnType::Composed(r) if matches!(r.def(), Composed::Enum { .. })) {
+        return true;
+    }
+    matches!(
+        ty,
+        ColumnType::Boolean
+            | ColumnType::Int2
+            | ColumnType::Int4
+            | ColumnType::Int8
+            | ColumnType::Oid
+            | ColumnType::Reg(..)
+            | ColumnType::Xid
+            | ColumnType::Cid
+            | ColumnType::Xid8
+            | ColumnType::PgLsn
+            | ColumnType::Oid8
+            | ColumnType::Char
+            | ColumnType::Tid
+            | ColumnType::Timetz(_)
+            | ColumnType::Geometric(G::Point | G::Line | G::Lseg | G::Box | G::Circle)
+            | ColumnType::Textual(T::Aclitem)
+            | ColumnType::Float4
+            | ColumnType::Float8
+            | ColumnType::Date
+            | ColumnType::Time(_)
+            | ColumnType::Timestamp(_)
+            | ColumnType::Timestamptz
+            | ColumnType::Money(_)
+            | ColumnType::Uuid
+            | ColumnType::Macaddr
+            | ColumnType::Macaddr8
+            | ColumnType::Interval { .. }
+            | ColumnType::Name
+            | ColumnType::Text(_)
+            | ColumnType::Bpchar(_)
+            | ColumnType::Bytes
+            | ColumnType::Textual(T::Json | T::Xml)
+    )
+}
+
+/// The first field of a record's type `record_image_cmp` would order by PostgreSQL's layout.
+pub(crate) fn unimaged(ty: ColumnType) -> Option<ColumnType> {
+    fields(ty).iter().map(|f| f.ty).find(|t| !imaged(*t))
+}
+
+/// Whether `record_image_ops` keys a value of this type: refused in 18.6's words where the class
+/// takes no such type, and by name where a field's image is PostgreSQL's layout of its type.
+pub(crate) fn image_keyed(ty: ColumnType) -> Result<()> {
+    if !is_record(ty) {
+        return Err(Error::coded(
+            "42804",
+            format!(
+                "operator class \"record_image_ops\" does not accept data type {}",
+                bare_name(ty)
+            ),
+        ));
+    }
+    match unimaged(ty) {
+        Some(t) => Err(Error::new(format!(
+            "the operator class record_image_ops is not read over a record holding a field of type \
+             {}: it orders the field by PostgreSQL's in-memory layout of the type, which the snail \
+             does not keep",
+            bare_name(t)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A field's image: a value held in the tuple's word from the bytes its send function writes,
+/// big-endian as the tuple's are not; a fixed-length one by its fields' bytes as the machine holds
+/// them, least byte first; an enum's by its label's OID.
+fn image(ty: ColumnType, d: &Datum) -> Result<Image> {
+    let le = |parts: &[&[u8]]| Image::Bytes(parts.concat());
+    match (ty, d) {
+        (ColumnType::Timetz(_), Datum::Int(k)) => {
+            let (time, zone) = crate::scalars::timetz_parts(*k);
+            return Ok(le(&[&time.to_le_bytes(), &zone.to_le_bytes()]));
+        }
+        (ColumnType::Tid, Datum::Int(k)) => {
+            let (block, offset) = crate::scalars::tid_parts(*k);
+            let (hi, lo) = ((block >> 16) as u16, block as u16);
+            return Ok(le(&[&hi.to_le_bytes(), &lo.to_le_bytes(), &offset.to_le_bytes()]));
+        }
+        (ColumnType::Geometric(k), Datum::Bytes(b)) => {
+            let g = crate::geo::geo_of_bytes(k, b)?;
+            let floats = crate::geo::geo_leaves(&g);
+            return Ok(Image::Bytes(floats.iter().flat_map(|f| f.to_le_bytes()).collect()));
+        }
+        (ColumnType::Textual(crate::textual::Textual::Aclitem), _) => {
+            let text = crate::composed::scalar_out(ty, d);
+            let (grantee, grantor, privileges) = crate::textual::aclitem_parse(&text)?;
+            return Ok(le(&[&grantee.to_le_bytes(), &grantor.to_le_bytes(), &privileges.to_le_bytes()]));
+        }
+        (ColumnType::Composed(r), Datum::Int(_)) => {
+            if let Composed::Enum { name, .. } = r.def() {
+                let text = crate::composed::scalar_out(ty, d);
+                let label = crate::oids::Object::Label(crate::oids::full(name), text.clone());
+                let oid = crate::oids::held_oid(&label)?.ok_or_else(|| {
+                    Error::new(format!("{text} is no label of the enum {name} the file holds"))
+                })?;
+                return Ok(Image::Word(i64::from(oid as i32) as u64));
+            }
+        }
+        _ => {}
+    }
+    let sent = match ty {
+        ColumnType::Bpchar(_) => crate::composed::scalar_out(ty, d).into_bytes(),
+        // An unsigned number is held as its key, in the signed range of its width.
+        _ if ty.unsigned_bits() > 0 && !matches!(ty, ColumnType::Macaddr | ColumnType::Macaddr8) => {
+            let Datum::Int(k) = d else {
+                return Err(image_refused("*<", ty));
+            };
+            super::binary::send(ty, &Datum::Int(crate::scalars::raw_of_key(ty, *k)))?
+        }
+        _ => super::binary::send(ty, d)?,
+    };
+    let word = |b: &[u8]| {
+        let mut w = [0u8; 8];
+        w[8 - b.len()..].copy_from_slice(b);
+        let v = u64::from_be_bytes(w);
+        let bits = 8 * b.len() as u32;
+        match bits {
+            64 => v,
+            _ => ((v << (64 - bits)) as i64 >> (64 - bits)) as u64,
+        }
+    };
+    Ok(match ty {
+        ColumnType::Uuid | ColumnType::Macaddr | ColumnType::Macaddr8 => Image::Bytes(sent),
+        // Its microseconds, days and months, each as the machine holds it, least byte first.
+        ColumnType::Interval { .. } => {
+            let mut b = sent;
+            b[0..8].reverse();
+            b[8..12].reverse();
+            b[12..16].reverse();
+            Image::Bytes(b)
+        }
+        ColumnType::Name
+        | ColumnType::Text(_)
+        | ColumnType::Bpchar(_)
+        | ColumnType::Bytes
+        | ColumnType::Textual(_) => Image::Bytes(sent),
+        _ => Image::Word(word(&sent)),
+    })
+}
+
+/// Two records ordered as `record_image_cmp` orders them: field by field, two NULLs alike and a
+/// NULL past any value, each pair by its image; two lengths refused only where no pair differs.
+pub(crate) fn records_ordered(
+    name: &str,
+    ta: ColumnType,
+    a: &Item,
+    tb: ColumnType,
+    b: &Item,
+) -> Result<std::cmp::Ordering> {
+    use std::cmp::Ordering::*;
+    if let Some(t) = unimaged(ta).or(unimaged(tb)) {
+        return Err(image_refused(name, t));
+    }
+    let (fa, fb) = (fields(ta), fields(tb));
+    let (Item::Record(va), Item::Record(vb)) = (a, b) else {
+        return Ok(Equal);
+    };
+    for (j, ((f, x), (g, y))) in fa.iter().zip(va).zip(fb.iter().zip(vb)).enumerate() {
+        fields_alike(j, f, g)?;
+        let o = match (x, y) {
+            (Item::Null, Item::Null) => Equal,
+            (Item::Null, _) => Greater,
+            (_, Item::Null) => Less,
+            (Item::Scalar(p), Item::Scalar(q)) => image(f.ty, p)?.cmp(&image(g.ty, q)?),
+            _ => return Err(image_refused(name, f.ty)),
+        };
+        if o != Equal {
+            return Ok(o);
+        }
+    }
+    lengths_alike(fa, fb)?;
+    Ok(Equal)
+}
+
+/// Whether one of the record image operators holds between two records.
+fn image_holds(name: &str, ta: ColumnType, a: &Item, tb: ColumnType, b: &Item) -> Result<bool> {
+    Ok(match name {
+        "*=" => records_same(ta, a, tb, b)?,
+        "*<>" => !records_same(ta, a, tb, b)?,
+        _ => {
+            let o = records_ordered(name, ta, a, tb, b)?;
+            match name {
+                "*<" => o.is_lt(),
+                "*<=" => o.is_le(),
+                "*>" => o.is_gt(),
+                _ => o.is_ge(),
+            }
+        }
+    })
+}
+
+/// The refusal of two fields at one place whose types differ.
+fn fields_alike(j: usize, f: &Field, g: &Field) -> Result<()> {
+    let (s, t) = (field_type(f), field_type(g));
+    if s != t {
+        return Err(Error::new(format!(
+            "cannot compare dissimilar column types {s} and {t} at record column {}",
+            j + 1
+        )));
+    }
+    Ok(())
+}
+
+/// The refusal of two records of different lengths, asked once no pair of fields has differed.
+fn lengths_alike(fa: &[Field], fb: &[Field]) -> Result<()> {
+    if fa.len() != fb.len() {
+        return Err(Error::new(
+            "cannot compare record types with different numbers of columns",
+        ));
+    }
+    Ok(())
+}
+
 /// Two records compared as `record_image_eq` walks them: each pair of fields of one type, two NULLs
 /// the same, stopping at the first that differ; two lengths refused only where no pair differs.
 pub(crate) fn records_same(ta: ColumnType, a: &Item, tb: ColumnType, b: &Item) -> Result<bool> {
@@ -2102,22 +3161,12 @@ pub(crate) fn records_same(ta: ColumnType, a: &Item, tb: ColumnType, b: &Item) -
         return Ok(a == b);
     };
     for (j, ((f, x), (g, y))) in fa.iter().zip(va).zip(fb.iter().zip(vb)).enumerate() {
-        let (s, t) = (field_type(f), field_type(g));
-        if s != t {
-            return Err(Error::new(format!(
-                "cannot compare dissimilar column types {s} and {t} at record column {}",
-                j + 1
-            )));
-        }
+        fields_alike(j, f, g)?;
         if !same(f.ty, x, g.ty, y) {
             return Ok(false);
         }
     }
-    if fa.len() != fb.len() {
-        return Err(Error::new(
-            "cannot compare record types with different numbers of columns",
-        ));
-    }
+    lengths_alike(fa, fb)?;
     Ok(true)
 }
 
@@ -2276,4 +3325,70 @@ pub(super) fn field_types(
             None => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many levels of one operator's runs a condition nests, along any path.
+    fn levels(e: &Expr, op: &BinaryOperator) -> usize {
+        match e {
+            Expr::BinaryOp { left, op: o, right } if o == op => {
+                1 + levels(left, op).max(levels(right, op))
+            }
+            Expr::BinaryOp { left, right, .. } => levels(left, op).max(levels(right, op)),
+            Expr::Nested(x) => levels(x, op),
+            _ => 0,
+        }
+    }
+
+    /// An OR or an AND of any length past two arms is held as deep as the log of its arms, its
+    /// arms in the order written, so that no walk of it goes a level an arm; its text unchanged.
+    #[test]
+    fn a_run_of_or_or_and_is_held_as_deep_as_the_log_of_its_arms() {
+        let or: Vec<String> = (0..47).map(|k| format!("(a = {k} AND b = {})", k * 7)).collect();
+        let and: Vec<String> = (0..47).map(|k| format!("c <> {k}")).collect();
+        let sql = format!("SELECT 1 FROM t WHERE ({}) AND ({})", or.join(" OR "), and.join(" AND "));
+        let statements = parse_sql(&sql).unwrap();
+        let Statement::Query(q) = &statements[0] else {
+            panic!("{sql}")
+        };
+        let sqlparser::ast::SetExpr::Select(s) = q.body.as_ref() else {
+            panic!("{sql}")
+        };
+        let w = s.selection.as_ref().unwrap();
+        assert_eq!(levels(w, &BinaryOperator::Or), 6);
+        assert_eq!(levels(w, &BinaryOperator::And), 7);
+        assert_eq!(w.to_string(), sql.split(" WHERE ").nth(1).unwrap());
+    }
+
+    /// How many levels of set operations a query body nests, along any path.
+    fn set_levels(s: &sqlparser::ast::SetExpr) -> usize {
+        match s {
+            sqlparser::ast::SetExpr::SetOperation { left, right, .. } => {
+                1 + set_levels(left).max(set_levels(right))
+            }
+            _ => 0,
+        }
+    }
+
+    /// A UNION ALL of more than two arms is held as deep as the log of its arms, its arms in the
+    /// order written and the last on its top's right; held so again it is unchanged, its text too.
+    #[test]
+    fn a_run_of_union_all_is_held_balanced_to_its_last_arm() {
+        let arms: Vec<String> = (0..8).map(|k| format!("SELECT {k}")).collect();
+        let sql = arms.join(" UNION ALL ");
+        let statements = parse_sql(&sql).unwrap();
+        let Statement::Query(q) = &statements[0] else {
+            panic!("{sql}")
+        };
+        assert_eq!(set_levels(&q.body), 4);
+        let sqlparser::ast::SetExpr::SetOperation { right, .. } = q.body.as_ref() else {
+            panic!("{sql}")
+        };
+        assert_eq!(right.to_string(), "SELECT 7");
+        assert_eq!(balanced(statements[0].clone()), statements[0]);
+        assert_eq!(q.to_string(), sql);
+    }
 }

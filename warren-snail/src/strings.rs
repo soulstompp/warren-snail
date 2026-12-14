@@ -954,7 +954,7 @@ pub fn like_escape(e: &str) -> Result<Option<char>> {
         (None, _) => Ok(None),
         (Some(c), None) => Ok(Some(c)),
         _ => Err(Error::new(
-            "invalid escape string: Escape string must be empty or one character.",
+            "invalid escape string\nHINT:  Escape string must be empty or one character.",
         )),
     }
 }

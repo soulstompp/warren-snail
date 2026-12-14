@@ -101,13 +101,14 @@ fn four(name: &str, types: &str, ty: &str, key: impl Fn(i64) -> String) {
     // Days no year of which fills a page lie in one block.
     assert!(all >= 4 || ty == "date", "{name}: {all} blocks");
     let found = format!("SELECT t.v FROM s.t t WHERE {FOUND}");
+    // OFFSET 0 keeps each derived table one, as 18.6 keeps it, its rows found before what they meet.
     for (q, want) in [
         (
-            format!("SELECT sum(u.x) FROM ({found}) k JOIN s.t u ON u.v = k.v"),
+            format!("SELECT sum(u.x) FROM ({found} OFFSET 0) k JOIN s.t u ON u.v = k.v"),
             14_001,
         ),
         (
-            format!("SELECT sum(u.x) FROM ({found}) k, s.t u WHERE u.v = k.v"),
+            format!("SELECT sum(u.x) FROM ({found} OFFSET 0) k, s.t u WHERE u.v = k.v"),
             14_001,
         ),
         (

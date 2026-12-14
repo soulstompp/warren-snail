@@ -53,6 +53,12 @@ fn zero() -> Result<Vec<String>, (Option<&'static str>, String)> {
     Err((Some("22012"), "division by zero".into()))
 }
 
+/// Division by zero met in the bodies `within` names, innermost first, each at its stage.
+fn zero_in(within: &[(&str, &str)]) -> Result<Vec<String>, (Option<&'static str>, String)> {
+    let lines: Vec<String> = within.iter().map(|(f, stage)| format!("SQL function \"{f}\" {stage}")).collect();
+    Err((Some("22012"), format!("division by zero\nCONTEXT:  {}", lines.join("\n"))))
+}
+
 fn syntax(ty: &str) -> Result<Vec<String>, (Option<&'static str>, String)> {
     Err((
         Some("22P02"),
@@ -578,17 +584,17 @@ fn a_file_s_function_is_folded_as_postgresql_inlines_or_calls_it() {
     each(
         &mut w,
         &[
-            ("SELECT fo.fv(0) FROM fo.none", zero()),
-            ("SELECT fo.fi(0) FROM fo.none", zero()),
+            ("SELECT fo.fv(0) FROM fo.none", zero_in(&[("fv", "during inlining")])),
+            ("SELECT fo.fi(0) FROM fo.none", zero_in(&[("fi", "statement 1")])),
             ("SELECT fo.fc(1) FROM fo.none", rows(&[])),
-            ("SELECT fo.fc(k) FROM fo.none", zero()),
+            ("SELECT fo.fc(k) FROM fo.none", zero_in(&[("fc", "during inlining")])),
             ("SELECT fo.fcs(k) FROM fo.none", rows(&[])),
             ("SELECT fo.fcs(1) FROM fo.none", rows(&[])),
-            ("SELECT fo.fst(0) FROM fo.none", zero()),
+            ("SELECT fo.fst(0) FROM fo.none", zero_in(&[("fst", "during inlining")])),
             ("SELECT fo.fv(k) FROM fo.none", rows(&[])),
             ("SELECT fo.fi(k) FROM fo.none WHERE false", rows(&[])),
             ("SELECT fo.fss(NULL) FROM fo.none", rows(&[])),
-            ("SELECT fo.fss(0) FROM fo.none", zero()),
+            ("SELECT fo.fss(0) FROM fo.none", zero_in(&[("fss", "during inlining")])),
             ("SELECT fo.fu(1, 1/0) FROM fo.none", zero()),
             ("SELECT fo.fu(k, 1/0) FROM fo.none", zero()),
             ("SELECT fo.ft((SELECT 1/0)) FROM fo.none", zero()),
@@ -604,17 +610,17 @@ fn a_file_s_function_is_folded_as_postgresql_inlines_or_calls_it() {
                 "SELECT fo.ft((SELECT 1/0 FROM fo.none)) FROM fo.none",
                 zero(),
             ),
-            ("SELECT fo.fn(0) FROM fo.none", zero()),
+            ("SELECT fo.fn(0) FROM fo.none", zero_in(&[("fv", "during inlining"), ("fn", "during inlining")])),
             ("SELECT fo.fn(k) FROM fo.none", rows(&[])),
-            ("SELECT fo.fr(0) FROM fo.none", zero()),
-            ("SELECT fo.fm(0) FROM fo.none", zero()),
-            ("SELECT fo.fi(0), 'x'::text::integer FROM fo.none", zero()),
+            ("SELECT fo.fr(0) FROM fo.none", zero_in(&[("fr", "statement 1")])),
+            ("SELECT fo.fm(0) FROM fo.none", zero_in(&[("fm", "statement 1")])),
+            ("SELECT fo.fi(0), 'x'::text::integer FROM fo.none", zero_in(&[("fi", "statement 1")])),
             (
                 "SELECT 'x'::text::integer, fo.fi(0) FROM fo.none",
                 syntax("integer"),
             ),
-            ("SELECT fo.fv(0), 'x'::text::integer FROM fo.none", zero()),
-            ("SELECT fo.fc(k), 'x'::text::integer FROM fo.none", zero()),
+            ("SELECT fo.fv(0), 'x'::text::integer FROM fo.none", zero_in(&[("fv", "during inlining")])),
+            ("SELECT fo.fc(k), 'x'::text::integer FROM fo.none", zero_in(&[("fc", "during inlining")])),
             (
                 "SELECT 'x'::text::integer, fo.fc(k) FROM fo.none",
                 syntax("integer"),

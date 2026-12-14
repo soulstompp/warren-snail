@@ -797,7 +797,7 @@ fn refusals(w: &mut Snail, asked: &[(&str, &str, &str)]) {
 /// its DETAIL.
 fn unreachable_entry(written: &str, entry: &str) -> String {
     format!(
-        "invalid reference to FROM-clause entry for table \"{written}\": There is an entry for \
+        "invalid reference to FROM-clause entry for table \"{written}\"\nDETAIL:  There is an entry for \
          table \"{entry}\", but it cannot be referenced from this part of the query."
     )
 }
@@ -2159,20 +2159,70 @@ fn the_other_sets_in_from() {
             ),
         ],
     );
-    // 18.6 answers both: ts_stat's rows (b|1|1, a|1|1) and no channels. The snail refuses each in
-    // its class's words: a query run by its text, and what only a server has.
-    for (sql, words) in [
+    // A question run by its text, read on the statement's round: ts_stat's rows, greatest word
+    // first, and ts_rewrite over its rows; no channel is listened to. Each as 18.6 answers it.
+    answered(
+        &mut w,
+        &[
+            ("SELECT * FROM ts_stat('SELECT ''a b a''::tsvector')", &["b|1|1", "a|1|1"]),
+            (
+                "SELECT * FROM ts_stat('SELECT to_tsvector(''simple'', name || '' '' || name) \
+                 FROM fr.a WHERE g = 10')",
+                &["two|1|2", "one|1|2"],
+            ),
+            (
+                "SELECT word, ndoc FROM ts_stat('SELECT to_tsvector(''simple'', name) FROM fr.a') \
+                 WHERE nentry > 0 ORDER BY word LIMIT 2",
+                &["four|1", "one|1"],
+            ),
+            ("SELECT ts_stat('SELECT ''x:1A,2B y:3''::tsvector', 'a')", &["(x,1,1)"]),
+            ("SELECT * FROM ts_stat('SELECT NULL::tsvector')", &[]),
+            (
+                "SELECT a.id, s.ndoc FROM fr.a a, \
+                 ts_stat('SELECT to_tsvector(''simple'', name) FROM fr.a') s \
+                 WHERE s.word = a.name ORDER BY a.id",
+                &["1|1", "2|1", "3|1", "4|1"],
+            ),
+            (
+                "SELECT ts_rewrite('one & two'::tsquery, \
+                 'SELECT ''one''::tsquery, ''three''::tsquery')",
+                &["'three' & 'two'"],
+            ),
+            (
+                "SELECT ts_rewrite(to_tsquery('simple', name), \
+                 'SELECT ''one''::tsquery, ''uno''::tsquery') FROM fr.a ORDER BY id",
+                &["'uno'", "'two'", "'three'", "'four'"],
+            ),
+            ("SELECT * FROM pg_listening_channels()", &[]),
+        ],
+    );
+    for (sql, code, words) in [
         (
-            "SELECT * FROM ts_stat('SELECT ''a b a''::tsvector')",
-            "ts_stat runs a query by its text: it is not read",
+            "SELECT * FROM ts_stat('SELECT 1')",
+            "22023",
+            "ts_stat query must return one tsvector column",
         ),
         (
-            "SELECT * FROM pg_listening_channels()",
-            "pg_listening_channels is the server's own (sessions): a snail answers only what its \
-             file holds",
+            "SELECT * FROM ts_stat('INSERT INTO fr.a VALUES (9, 9, ''x'') \
+             RETURNING to_tsvector(name)')",
+            "0A000",
+            "INSERT is not allowed in a non-volatile function",
+        ),
+        (
+            "SELECT ts_rewrite('a'::tsquery, 'SELECT ''a''::tsquery')",
+            "22023",
+            "ts_rewrite query must return two tsquery columns",
+        ),
+        // A text the parser refuses, in 18.6's words (`tmp/wrong30b/o100.probe`).
+        ("SELECT * FROM ts_stat('SELEC 1')", "42601", "syntax error at or near \"SELEC\""),
+        ("SELECT * FROM ts_stat('SELECT 1 +')", "42601", "syntax error at end of input"),
+        (
+            "SELECT ts_rewrite('a & b'::tsquery, 'SELECT ''a''::tsquery, ''c''::tsquery WHERE')",
+            "42601",
+            "syntax error at end of input",
         ),
     ] {
-        assert_eq!(refused(&mut w, sql).1, words, "{sql}");
+        assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
     }
 }
 
@@ -4168,7 +4218,7 @@ fn a_column_is_added_to_a_table_holding_rows() {
         (
             "ALTER TABLE dn.s ADD COLUMN gu int UNIQUE DEFAULT 1",
             "23505",
-            "could not create unique index \"s_gu_key\": Key (gu)=(1) is duplicated.",
+            "could not create unique index \"s_gu_key\"\nDETAIL:  Key (gu)=(1) is duplicated.",
         ),
     ] {
         assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
@@ -4178,7 +4228,7 @@ fn a_column_is_added_to_a_table_holding_rows() {
         refused(&mut w, "ALTER TABLE dn.s ADD COLUMN fk2 int DEFAULT 9 REFERENCES dn.s (id)"),
         (
             Some("23503"),
-            "insert or update on table \"s\" violates foreign key constraint \"s_fk2_fkey\": Key \
+            "insert or update on table \"s\" violates foreign key constraint \"s_fk2_fkey\"\nDETAIL:  Key \
              (fk2)=(9) is not present in table \"s\"."
                 .to_string()
         )
@@ -4241,7 +4291,7 @@ fn a_column_is_added_to_a_table_holding_rows() {
         refused(&mut w, "INSERT INTO dn.s (id, g, fk) VALUES (7, 70, 99)"),
         (
             Some("23503"),
-            "insert or update on table \"s\" violates foreign key constraint \"s_fk_fkey\": Key \
+            "insert or update on table \"s\" violates foreign key constraint \"s_fk_fkey\"\nDETAIL:  Key \
              (fk)=(99) is not present in table \"s\"."
                 .to_string()
         )
@@ -4271,7 +4321,7 @@ fn an_index_is_made_over_the_rows_a_table_holds() {
     let duplicated = |name: &str, key: &str| {
         (
             Some("23505"),
-            format!("could not create unique index \"{name}\": Key (g)=({key}) is duplicated."),
+            format!("could not create unique index \"{name}\"\nDETAIL:  Key (g)=({key}) is duplicated."),
         )
     };
     assert_eq!(
@@ -4310,7 +4360,7 @@ fn an_index_is_made_over_the_rows_a_table_holds() {
         refused(&mut w, "INSERT INTO dn.q VALUES (5, 30, 'v')"),
         (
             Some("23505"),
-            "duplicate key value violates unique constraint \"q_gu\": Key (g)=(30) already exists."
+            "duplicate key value violates unique constraint \"q_gu\"\nDETAIL:  Key (g)=(30) already exists."
                 .to_string()
         )
     );
@@ -4363,7 +4413,7 @@ fn an_index_is_made_over_the_rows_a_table_holds() {
         (
             "INSERT INTO dn.q2 VALUES (3, 2)",
             "23505",
-            "duplicate key value violates unique constraint \"q2_g_key\": Key (g)=(2) already exists.",
+            "duplicate key value violates unique constraint \"q2_g_key\"\nDETAIL:  Key (g)=(2) already exists.",
         ),
         (
             "ALTER TABLE dn.q2 ADD PRIMARY KEY (g)",
@@ -4373,7 +4423,7 @@ fn an_index_is_made_over_the_rows_a_table_holds() {
         (
             "ALTER TABLE dn.k ADD CONSTRAINT k_nn UNIQUE NULLS NOT DISTINCT (b)",
             "23505",
-            "could not create unique index \"k_nn\": Key (b)=(5) is duplicated.",
+            "could not create unique index \"k_nn\"\nDETAIL:  Key (b)=(5) is duplicated.",
         ),
     ] {
         assert_eq!(refused(&mut w, sql), (Some(code), words.to_string()), "{sql}");
@@ -4405,7 +4455,7 @@ fn an_index_is_made_over_the_rows_a_table_holds() {
         refused(&mut w, "INSERT INTO dn.k VALUES (1, 9)"),
         (
             Some("23505"),
-            "duplicate key value violates unique constraint \"k_pkey\": Key (a)=(1) already exists."
+            "duplicate key value violates unique constraint \"k_pkey\"\nDETAIL:  Key (a)=(1) already exists."
                 .to_string()
         )
     );
@@ -4464,7 +4514,7 @@ fn a_table_holding_rows_is_renamed_and_what_reads_it_follows() {
         refused(&mut w, "INSERT INTO dn.ch VALUES (2, 9)"),
         (
             Some("23503"),
-            "insert or update on table \"ch\" violates foreign key constraint \"ch_p_id_fkey\": \
+            "insert or update on table \"ch\" violates foreign key constraint \"ch_p_id_fkey\"\nDETAIL:  \
              Key (p_id)=(9) is not present in table \"pp\"."
                 .to_string()
         )
@@ -4675,7 +4725,7 @@ fn a_column_renamed_is_followed_by_what_reads_it() {
         refused(&mut w, "INSERT INTO dn.p (id, gg) VALUES (4, 0)"),
         (
             Some("23514"),
-            "new row for relation \"p\" violates check constraint \"p_check\": Failing row \
+            "new row for relation \"p\" violates check constraint \"p_check\"\nDETAIL:  Failing row \
              contains (4, 0, n, 0)."
                 .to_string()
         )
@@ -4709,7 +4759,7 @@ fn a_column_renamed_is_followed_by_what_reads_it() {
         refused(&mut w, "INSERT INTO dn.ch VALUES (4, 9, 0)"),
         (
             Some("23503"),
-            "insert or update on table \"ch\" violates foreign key constraint \"ch_p_id_fkey\": \
+            "insert or update on table \"ch\" violates foreign key constraint \"ch_p_id_fkey\"\nDETAIL:  \
              Key (pid)=(9) is not present in table \"p\"."
                 .to_string()
         )
@@ -4801,7 +4851,7 @@ fn a_row_failing_several_checks_is_refused_for_the_first_by_name() {
             (
                 Some("23514"),
                 format!(
-                    "new row for relation \"c\" violates check constraint \"B\": Failing row \
+                    "new row for relation \"c\" violates check constraint \"B\"\nDETAIL:  Failing row \
                      contains {row}."
                 )
             ),
@@ -4899,7 +4949,7 @@ fn a_tables_constraints_and_settings_are_altered_as_postgresql_alters_them() {
                 Refused(
                     "23502",
                     "null value in column \"name\" of relation \"s\" violates not-null \
-                     constraint: Failing row contains (4, 40, null).",
+                     constraint\nDETAIL:  Failing row contains (4, 40, null).",
                 ),
             ),
             ("ALTER TABLE dn.s ALTER COLUMN name DROP NOT NULL", Taken),
@@ -5005,7 +5055,8 @@ fn a_tables_constraints_and_settings_are_altered_as_postgresql_alters_them() {
             ("ALTER TABLE dn.s ENABLE ROW LEVEL SECURITY", Taken),
             ("ALTER TABLE dn.s FORCE ROW LEVEL SECURITY", Taken),
             (security, Rows(&["t|t"])),
-            ("SELECT count(*) FROM dn.s", Rows(&["4"])),
+            // Its owner reads no row where no policy keeps one.
+            ("SELECT count(*) FROM dn.s", Rows(&["0"])),
             ("ALTER TABLE dn.s NO FORCE ROW LEVEL SECURITY", Taken),
             ("ALTER TABLE dn.s DISABLE ROW LEVEL SECURITY", Taken),
             (security, Rows(&["f|f"])),
@@ -5064,7 +5115,7 @@ fn a_tables_constraints_and_settings_are_altered_as_postgresql_alters_them() {
                 "INSERT INTO dn.s VALUES (5, -1, 'w')",
                 Refused(
                     "23514",
-                    "new row for relation \"s\" violates check constraint \"cfk\": Failing row \
+                    "new row for relation \"s\" violates check constraint \"cfk\"\nDETAIL:  Failing row \
                      contains (5, -1, w).",
                 ),
             ),
@@ -5077,7 +5128,7 @@ fn a_tables_constraints_and_settings_are_altered_as_postgresql_alters_them() {
                 Refused(
                     "2BP01",
                     "cannot drop constraint s_pk on table dn.s because other objects depend on \
-                     it: constraint cfk on table dn.sc depends on index dn.s_pk\nHINT:  Use DROP \
+                     it\nDETAIL:  constraint cfk on table dn.sc depends on index dn.s_pk\nHINT:  Use DROP \
                      ... CASCADE to drop the dependent objects too.",
                 ),
             ),
@@ -5097,7 +5148,7 @@ fn a_tables_constraints_and_settings_are_altered_as_postgresql_alters_them() {
                 "INSERT INTO dn.sc VALUES (2, 9)",
                 Refused(
                     "23503",
-                    "insert or update on table \"sc\" violates foreign key constraint \"cfk\": Key \
+                    "insert or update on table \"sc\" violates foreign key constraint \"cfk\"\nDETAIL:  Key \
                      (a_id)=(9) is not present in table \"s\".",
                 ),
             ),
@@ -5131,13 +5182,18 @@ fn a_tables_constraints_and_settings_are_altered_as_postgresql_alters_them() {
             ("ALTER TABLE dn.x ADD CONSTRAINT tx EXCLUDE USING gist (ex WITH &&)", Taken),
             (
                 "INSERT INTO dn.x VALUES (3, '[2,4)')",
-                Refused("23P01", "conflicting key value violates exclusion constraint \"tx\""),
+                Refused(
+                    "23P01",
+                    "conflicting key value violates exclusion constraint \"tx\"\nDETAIL:  Key (ex)=([2,4)) \
+                     conflicts with existing key (ex)=([1,3)).",
+                ),
             ),
             (
                 "INSERT INTO dn.x VALUES (1, '[20,40)')",
                 Refused(
                     "23P01",
-                    "conflicting key value violates exclusion constraint \"x_id_excl\"",
+                    "conflicting key value violates exclusion constraint \"x_id_excl\"\nDETAIL:  Key \
+                     (id)=(1) conflicts with existing key (id)=(1).",
                 ),
             ),
             ("INSERT INTO dn.x VALUES (3, '[20,40)')", Taken),
@@ -5153,7 +5209,11 @@ fn a_tables_constraints_and_settings_are_altered_as_postgresql_alters_them() {
             ("INSERT INTO dn.u VALUES (1, '[1,3)'), (2, '[2,9)')", Taken),
             (
                 "ALTER TABLE dn.u ADD EXCLUDE USING gist (ex WITH &&)",
-                Refused("23P01", "could not create exclusion constraint \"u_ex_excl\""),
+                Refused(
+                    "23P01",
+                    "could not create exclusion constraint \"u_ex_excl\"\nDETAIL:  Key (ex)=([1,3)) \
+                     conflicts with key (ex)=([2,9)).",
+                ),
             ),
             ("SELECT id FROM dn.x ORDER BY id", Rows(&["1", "2", "3"])),
         ],
@@ -5603,7 +5663,7 @@ fn a_table_is_made_like_another_as_postgresql_makes_it() {
                 "INSERT INTO dn.q1 (name, ex) VALUES ('x', '[5,6)')",
                 Refused(
                     "23505",
-                    "duplicate key value violates unique constraint \"q1_name_key\": Key \
+                    "duplicate key value violates unique constraint \"q1_name_key\"\nDETAIL:  Key \
                      (name)=(x) already exists.",
                 ),
             ),
@@ -5611,7 +5671,7 @@ fn a_table_is_made_like_another_as_postgresql_makes_it() {
                 "INSERT INTO dn.q1 (name, ex, g) VALUES ('z', '[7,8)', -1)",
                 Refused(
                     "23514",
-                    "new row for relation \"q1\" violates check constraint \"gpos\": Failing row \
+                    "new row for relation \"q1\" violates check constraint \"gpos\"\nDETAIL:  Failing row \
                      contains (11, -1, z, -2, virtual, 3, null, [7,8), null, null).",
                 ),
             ),
@@ -5892,7 +5952,7 @@ fn a_columns_type_is_changed_over_the_rows_a_table_holds() {
                 "INSERT INTO dn.r (id, d) VALUES (5, 200)",
                 Refused(
                     "23514",
-                    "new row for relation \"r\" violates check constraint \"r_d_check\": Failing \
+                    "new row for relation \"r\" violates check constraint \"r_d_check\"\nDETAIL:  Failing \
                      row contains (5, null, null, 200, null, 7).",
                 ),
             ),
@@ -5954,7 +6014,7 @@ fn a_columns_type_is_changed_over_the_rows_a_table_holds() {
                 Refused(
                     "23503",
                     "insert or update on table \"rc\" violates foreign key constraint \
-                     \"rc_r_id_fkey\": Key (r_id)=(9) is not present in table \"r\".",
+                     \"rc_r_id_fkey\"\nDETAIL:  Key (r_id)=(9) is not present in table \"r\".",
                 ),
             ),
             ("SELECT * FROM dn.rc", Rows(&["1|1"])),
@@ -6041,6 +6101,327 @@ fn a_keys_column_is_dropped_over_rows_and_on_conflict_names_it_no_more() {
     assert_eq!(
         rows(&mut w, "SELECT * FROM dn.t ORDER BY id"),
         ["1|a", "2|b", "3|c", "5|a"]
+    );
+}
+
+// A column a table with no key is ordered on dropped over its rows, then its last column, the
+// table laid out along its arrival, as 18.6 does it (asked 2026-12-04 in
+// `warren_snail_probe_line6`, phase 36's `r37t.probe`), R37.
+#[test]
+fn a_keyless_table_s_columns_are_dropped_over_its_rows_down_to_none() {
+    let mut w = snail("drop-keyless-columns");
+    for sql in [
+        "CREATE TABLE dn.nk (a integer, b text)",
+        "INSERT INTO dn.nk VALUES (2, 'x'), (1, 'y'), (3, NULL)",
+        "ALTER TABLE dn.nk DROP COLUMN a",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(&mut w, &[("SELECT * FROM dn.nk ORDER BY b", &["x", "y", "NULL"])]);
+    for sql in ["INSERT INTO dn.nk VALUES ('z')", "ALTER TABLE dn.nk DROP COLUMN b"] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(&mut w, &[("SELECT count(*) FROM dn.nk", &["4"])]);
+    for sql in [
+        "INSERT INTO dn.nk DEFAULT VALUES",
+        "ALTER TABLE dn.nk ADD COLUMN m integer DEFAULT 3",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(
+        &mut w,
+        &[
+            ("SELECT m, count(*) FROM dn.nk GROUP BY m", &["3|5"]),
+            (
+                "SELECT attnum, attname, attisdropped FROM pg_attribute WHERE attrelid = \
+                 'dn.nk'::regclass AND attnum > 0 ORDER BY attnum",
+                &["1|........pg.dropped.1........|t", "2|........pg.dropped.2........|t", "3|m|f"],
+            ),
+        ],
+    );
+    for sql in [
+        "CREATE TABLE dn.nj (a integer, b text)",
+        "INSERT INTO dn.nj VALUES (2, 'x'), (1, 'y'), (3, NULL)",
+        "ALTER TABLE dn.nj DROP COLUMN b",
+        "UPDATE dn.nj SET a = a * 10 WHERE a > 1",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(&mut w, &[("SELECT * FROM dn.nj ORDER BY a", &["1", "20", "30"])]);
+    // A column left that orders nothing: the rows read in the order they stood, a row arriving
+    // after them last, each one of its own (`r37w.probe`).
+    for sql in [
+        "CREATE TABLE dn.nw (a integer, j json)",
+        "INSERT INTO dn.nw VALUES (0, '\"w\"'), (1, '\"y\"'), (2, '\"x\"'), (3, NULL)",
+        "ALTER TABLE dn.nw DROP COLUMN a",
+        "INSERT INTO dn.nw VALUES ('\"z\"')",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(&mut w, &[("SELECT j FROM dn.nw", &["\"w\"", "\"y\"", "\"x\"", "NULL", "\"z\""])]);
+    for sql in [
+        "UPDATE dn.nw SET j = '\"q\"' WHERE j::text = '\"y\"'",
+        "DELETE FROM dn.nw WHERE j::text = '\"x\"'",
+        "UPDATE dn.nw SET j = '\"n\"' WHERE j IS NULL",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(
+        &mut w,
+        &[
+            ("SELECT j::text FROM dn.nw ORDER BY 1", &["\"n\"", "\"q\"", "\"w\"", "\"z\""]),
+            ("SELECT count(*) FROM dn.nw", &["4"]),
+        ],
+    );
+    // Laid out again along the arrival it holds (`r37x.probe`).
+    w.execute("ALTER TABLE dn.nw ADD COLUMN k integer DEFAULT 7").unwrap();
+    answered(
+        &mut w,
+        &[(
+            "SELECT j::text, k FROM dn.nw ORDER BY 1",
+            &["\"n\"|7", "\"q\"|7", "\"w\"|7", "\"z\"|7"],
+        )],
+    );
+}
+
+// ON CONFLICT naming an index's expression, with its COLLATE, its operator class, or a partial
+// index's WHERE, inferred or refused as 18.6 does (asked 2026-12-04 in `warren_snail_probe_line6`,
+// phase 36's `r264t.probe`), R264.
+#[test]
+fn on_conflict_infers_an_index_on_an_expression_as_postgresql_does() {
+    let mut w = snail("conflict-expression");
+    for sql in [
+        "CREATE TABLE dn.ca (id integer PRIMARY KEY, g integer, name text)",
+        "CREATE UNIQUE INDEX ca_ln ON dn.ca (lower(name))",
+        "INSERT INTO dn.ca VALUES (1, 10, 'Ann'), (2, 20, 'bob')",
+        "CREATE TABLE dn.cb (id integer PRIMARY KEY, w integer, x text)",
+        "INSERT INTO dn.cb VALUES (1, 30, 'p'), (2, 10, 'q'), (3, 20, 'r')",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let none: &[&str] = &[];
+    answered(
+        &mut w,
+        &[
+            ("INSERT INTO dn.ca VALUES (8, 80, 'ann') ON CONFLICT (lower(name)) DO NOTHING RETURNING id", none),
+            (
+                "INSERT INTO dn.ca VALUES (9, 90, 'ANN') ON CONFLICT (lower(name)) DO UPDATE SET g = \
+                 excluded.g RETURNING *",
+                &["1|90|Ann"],
+            ),
+            (
+                "INSERT INTO dn.ca VALUES (10, 1, 'cid') ON CONFLICT (lower(name)) DO UPDATE SET g = \
+                 excluded.g RETURNING *",
+                &["10|1|cid"],
+            ),
+            (
+                "INSERT INTO dn.ca VALUES (12, 50, 'BOB') ON CONFLICT (lower(name)) DO UPDATE SET name = \
+                 excluded.name WHERE ca.g < excluded.g RETURNING *",
+                &["2|20|BOB"],
+            ),
+            (
+                "INSERT INTO dn.ca VALUES (11, 5, 'Cid') ON CONFLICT ((lower(name))) DO UPDATE SET name = \
+                 excluded.name WHERE ca.g < excluded.g RETURNING *",
+                &["10|1|Cid"],
+            ),
+            (
+                "INSERT INTO dn.ca VALUES (8, 80, 'ann') ON CONFLICT (pg_catalog.lower(name)) DO NOTHING \
+                 RETURNING id",
+                none,
+            ),
+            ("INSERT INTO dn.ca VALUES (8, 80, 'ann') ON CONFLICT (lower(ca.name)) DO NOTHING RETURNING id", none),
+            (
+                "INSERT INTO dn.ca VALUES (8, 80, 'ann') ON CONFLICT (lower(name) text_ops) DO NOTHING \
+                 RETURNING id",
+                none,
+            ),
+        ],
+    );
+    for sql in [
+        "INSERT INTO dn.ca VALUES (8, 80, 'ann') ON CONFLICT (lower(name), id) DO NOTHING",
+        "INSERT INTO dn.ca VALUES (8, 80, 'ann') ON CONFLICT (upper(name)) DO NOTHING",
+        "INSERT INTO dn.ca VALUES (8, 80, 'ann') ON CONFLICT (lower(name) COLLATE \"C\") DO NOTHING",
+        "INSERT INTO dn.ca VALUES (8, 80, 'ann') ON CONFLICT (lower(name) text_pattern_ops) DO NOTHING",
+    ] {
+        assert_eq!(
+            refused(&mut w, sql),
+            (
+                Some("42P10"),
+                "there is no unique or exclusion constraint matching the ON CONFLICT specification".into()
+            ),
+            "{sql}"
+        );
+    }
+    answered(
+        &mut w,
+        &[(
+            "INSERT INTO dn.ca AS t VALUES (8, 80, 'ann') ON CONFLICT (lower(t.name)) DO UPDATE SET g = \
+             t.g + 1 RETURNING *",
+            &["1|91|Ann"],
+        )],
+    );
+    assert_eq!(
+        refused(
+            &mut w,
+            "INSERT INTO dn.ca VALUES (13, 1, 'q'), (14, 2, 'Q') ON CONFLICT (lower(name)) DO UPDATE SET \
+             g = excluded.g"
+        )
+        .0,
+        Some("21000")
+    );
+    answered(
+        &mut w,
+        &[
+            ("INSERT INTO dn.ca VALUES (2, 7, 'dee') ON CONFLICT (id) WHERE g > 0 DO NOTHING RETURNING id", none),
+            ("SELECT * FROM dn.ca ORDER BY id", &["1|91|Ann", "2|20|BOB", "10|1|Cid"]),
+        ],
+    );
+    // A partial index inferred only where the WHERE written implies its predicate.
+    w.execute("CREATE UNIQUE INDEX cb_wp ON dn.cb ((w * 2)) WHERE id > 1").unwrap();
+    answered(
+        &mut w,
+        &[
+            (
+                "INSERT INTO dn.cb VALUES (9, 20, 'z') ON CONFLICT ((w * 2)) WHERE id > 1 DO UPDATE SET \
+                 x = excluded.x RETURNING *",
+                &["3|20|z"],
+            ),
+            (
+                "INSERT INTO dn.cb VALUES (11, 30, 'y') ON CONFLICT ((w * 2)) WHERE id > 1 DO NOTHING \
+                 RETURNING *",
+                &["11|30|y"],
+            ),
+            (
+                "INSERT INTO dn.cb VALUES (12, 10, 'k') ON CONFLICT ((w * 2)) WHERE id > 2 DO NOTHING \
+                 RETURNING *",
+                none,
+            ),
+        ],
+    );
+    for sql in [
+        "INSERT INTO dn.cb VALUES (10, 20, 'zz') ON CONFLICT ((w * 2)) DO UPDATE SET x = excluded.x",
+        "INSERT INTO dn.cb VALUES (13, 10, 'k') ON CONFLICT ((w * 2)) WHERE id > 0 DO NOTHING",
+    ] {
+        assert_eq!(refused(&mut w, sql).0, Some("42P10"), "{sql}");
+    }
+    answered(
+        &mut w,
+        &[("SELECT * FROM dn.cb ORDER BY id", &["1|30|p", "2|10|q", "3|20|z", "11|30|y"])],
+    );
+    // A row of a composite type, its operator class named or not (`r321.probe`), R321.
+    for sql in [
+        "CREATE TYPE dn.t3 AS (a integer, b text, c integer)",
+        "CREATE TABLE dn.cr (id integer, a integer, b text, c integer)",
+        "CREATE UNIQUE INDEX cr_i ON dn.cr ((ROW(a, b, c)::dn.t3) record_image_ops)",
+        "INSERT INTO dn.cr VALUES (1, 1, 'x', 1), (2, 2, 'y', NULL)",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    answered(
+        &mut w,
+        &[
+            (
+                "INSERT INTO dn.cr VALUES (3, 1, 'x', 1) ON CONFLICT (((ROW(a, b, c)::dn.t3)) \
+                 record_image_ops) DO NOTHING RETURNING id",
+                none,
+            ),
+            (
+                "INSERT INTO dn.cr VALUES (4, 1, 'x', 1) ON CONFLICT ((ROW(a, b, c)::dn.t3)) DO NOTHING \
+                 RETURNING id",
+                none,
+            ),
+            (
+                "INSERT INTO dn.cr VALUES (5, 2, 'y', NULL) ON CONFLICT ((ROW(a, b, c)::dn.t3)) DO UPDATE \
+                 SET id = excluded.id RETURNING id",
+                &["5"],
+            ),
+            (
+                "INSERT INTO dn.cr VALUES (6, 3, 'z', 3) ON CONFLICT ((ROW(a, b, c)::dn.t3)) DO NOTHING \
+                 RETURNING id",
+                &["6"],
+            ),
+        ],
+    );
+    for sql in [
+        "INSERT INTO dn.cr VALUES (7, 1, 'x', 1) ON CONFLICT (((ROW(a, b, c)::dn.t3)) record_ops) DO NOTHING",
+        "INSERT INTO dn.cr VALUES (8, 1, 'x', 1) ON CONFLICT ((ROW(a, b, c))) DO NOTHING",
+    ] {
+        assert_eq!(refused(&mut w, sql).0, Some("42P10"), "{sql}");
+    }
+    answered(
+        &mut w,
+        &[("SELECT id, a, b, c FROM dn.cr ORDER BY id", &["1|1|x|1", "5|2|y|NULL", "6|3|z|3"])],
+    );
+}
+
+// Every unique index an ON CONFLICT's target infers is an arbiter, two partial ones on one key
+// among them, and every unique index where DO NOTHING names none, partial ones too (asked
+// 2026-12-04 in `warren_snail_probe_line6`, phase 38's `r264at.probe`), R264.
+#[test]
+fn on_conflict_takes_every_unique_index_its_target_infers_as_an_arbiter() {
+    let mut w = snail("conflict-arbiters");
+    for sql in [
+        "CREATE TABLE dn.cc (id integer PRIMARY KEY, k integer, f integer)",
+        "CREATE UNIQUE INDEX cc_p1 ON dn.cc (k) WHERE f > 0",
+        "CREATE UNIQUE INDEX cc_p2 ON dn.cc (k) WHERE id > 100",
+        "INSERT INTO dn.cc VALUES (1, 1, 3), (101, 5, -1), (102, 6, 4)",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let none: &[&str] = &[];
+    answered(
+        &mut w,
+        &[
+            (
+                "INSERT INTO dn.cc VALUES (103, 5, 1) ON CONFLICT (k) WHERE f > 0 AND id > 100 DO NOTHING \
+                 RETURNING id",
+                none,
+            ),
+            (
+                "INSERT INTO dn.cc VALUES (103, 5, 1) ON CONFLICT (k) WHERE f > 0 AND id > 100 DO UPDATE SET \
+                 f = excluded.f + 100 RETURNING *",
+                &["101|5|101"],
+            ),
+            (
+                "INSERT INTO dn.cc VALUES (103, 1, 7) ON CONFLICT (k) WHERE id > 100 AND f > 0 DO UPDATE SET \
+                 f = excluded.f RETURNING *",
+                &["1|1|7"],
+            ),
+            (
+                "INSERT INTO dn.cc VALUES (104, 5, 2), (105, 1, 9) ON CONFLICT (k) WHERE f > 0 AND id > 100 \
+                 DO UPDATE SET f = excluded.f RETURNING *",
+                &["101|5|2", "1|1|9"],
+            ),
+            ("INSERT INTO dn.cc VALUES (103, 5, 1) ON CONFLICT (k) WHERE f > 0 DO NOTHING RETURNING id", none),
+            ("INSERT INTO dn.cc VALUES (103, 5, 1) ON CONFLICT DO NOTHING RETURNING id", none),
+            ("INSERT INTO dn.cc VALUES (104, 1, 2) ON CONFLICT DO NOTHING RETURNING id", none),
+            ("INSERT INTO dn.cc VALUES (105, 1, -2) ON CONFLICT DO NOTHING RETURNING id", &["105"]),
+            (
+                "INSERT INTO dn.cc VALUES (106, 1, 1) ON CONFLICT (k) WHERE f > 0 AND id > 100 DO UPDATE SET \
+                 f = 50 RETURNING *",
+                &["1|1|50"],
+            ),
+        ],
+    );
+    assert_eq!(
+        refused(
+            &mut w,
+            "INSERT INTO dn.cc VALUES (107, 1, 1) ON CONFLICT (k) WHERE id > 100 DO UPDATE SET f = 60 \
+             RETURNING *"
+        )
+        .0,
+        Some("23505")
+    );
+    w.execute("ALTER TABLE dn.cc ADD CONSTRAINT cc_u UNIQUE (id)").unwrap();
+    answered(
+        &mut w,
+        &[
+            (
+                "INSERT INTO dn.cc VALUES (102, 0, 0) ON CONFLICT (id) DO UPDATE SET f = excluded.f RETURNING *",
+                &["102|6|0"],
+            ),
+            ("SELECT * FROM dn.cc ORDER BY id", &["1|1|50", "101|5|2", "102|6|0", "105|1|-2"]),
+        ],
     );
 }
 
@@ -7367,6 +7748,69 @@ fn a_star_of_no_relation_is_refused_as_a_missing_entry() {
 }
 
 #[test]
+fn a_subquery_is_named_by_its_first_column_and_exists_by_its_kind() {
+    // As 18.6 named each on 28818 (2026-11-25, `tmp/wrong28/w130.sql`, `w130b.sql`).
+    let path = tmp("reader-subquery-names.snail");
+    let ddl = "CREATE SCHEMA cn; CREATE TABLE cn.t (a integer, b text); CREATE TABLE cn.u (c integer);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO cn.t VALUES (1, 'x')").unwrap();
+    w.execute("INSERT INTO cn.u VALUES (5)").unwrap();
+    for (sql, names) in [
+        ("SELECT (SELECT 1 AS x)", &["x"][..]),
+        ("SELECT (SELECT a FROM cn.t) FROM cn.t", &["a"]),
+        ("SELECT EXISTS (SELECT 1)", &["exists"]),
+        ("SELECT NOT EXISTS (SELECT 1)", &["?column?"]),
+        ("SELECT ARRAY(SELECT a FROM cn.t)", &["array"]),
+        ("SELECT (SELECT 1)", &["?column?"]),
+        ("SELECT (SELECT 1)::text", &["?column?"]),
+        ("SELECT (SELECT 1 AS x)::text", &["x"]),
+        ("SELECT (SELECT a FROM cn.t UNION SELECT c FROM cn.u LIMIT 1)", &["a"]),
+        ("SELECT (SELECT t.b FROM cn.t t)", &["b"]),
+        ("SELECT (SELECT max(c) FROM cn.u)", &["max"]),
+        ("SELECT ((SELECT 1 AS y))", &["y"]),
+        ("SELECT (SELECT (SELECT 2 AS z))", &["z"]),
+        ("SELECT 1 IN (SELECT c FROM cn.u)", &["?column?"]),
+        ("SELECT (SELECT a FROM cn.t) AS given", &["given"]),
+        ("SELECT * FROM (SELECT (SELECT 1 AS x), EXISTS (SELECT 1)) s", &["x", "exists"]),
+    ] {
+        let b = w.execute(sql).unwrap().answer.unwrap();
+        let schema = b.schema();
+        let got: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(got, names, "{sql}");
+    }
+    assert_eq!(rows(&mut w, "SELECT x FROM (SELECT (SELECT 1 AS x)) s"), ["1"]);
+    assert_eq!(rows(&mut w, "SELECT s.exists FROM (SELECT EXISTS (SELECT 1)) s"), ["t"]);
+    // A view's columns, and its print, and a body's.
+    w.execute(
+        "CREATE VIEW cn.v AS SELECT (SELECT a FROM cn.t), EXISTS (SELECT 1), (SELECT 1 AS x)::text, \
+         ARRAY(SELECT c FROM cn.u)",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT attname FROM pg_attribute WHERE attrelid = 'cn.v'::regclass AND attnum > 0 ORDER BY attnum"),
+        ["a", "exists", "x", "array"]
+    );
+    assert_eq!(
+        rows(&mut w, "SELECT pg_get_viewdef('cn.v'::regclass)"),
+        [" SELECT ( SELECT t.a\n           FROM cn.t) AS a,\n    (EXISTS ( SELECT 1)) AS \"exists\",\n    \
+          (( SELECT 1 AS x))::text AS x,\n    ARRAY( SELECT u.c\n           FROM cn.u) AS \"array\";"]
+    );
+    w.execute("CREATE FUNCTION cn.g() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT (SELECT a FROM cn.t); END")
+        .unwrap();
+    w.execute("CREATE FUNCTION cn.h() RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT EXISTS (SELECT 1 AS w); END")
+        .unwrap();
+    assert_eq!(
+        rows(&mut w, "SELECT pg_get_functiondef('cn.g'::regproc)"),
+        ["CREATE OR REPLACE FUNCTION cn.g()\n RETURNS integer\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT ( SELECT t.a\n            FROM cn.t) AS a;\nEND\n"]
+    );
+    assert_eq!(
+        rows(&mut w, "SELECT pg_get_functiondef('cn.h'::regproc)"),
+        ["CREATE OR REPLACE FUNCTION cn.h()\n RETURNS boolean\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT (EXISTS ( SELECT 1 AS w)) AS \"exists\";\nEND\n"]
+    );
+}
+
+#[test]
 fn a_fixed_length_type_s_subscript_is_its_element() {
     let path = tmp("reader-raw-subscripts.snail");
     let ddl = "CREATE SCHEMA gx;
@@ -8468,6 +8912,93 @@ fn a_list_of_columns_is_set_from_one_sub_select_once_a_row() {
         text.starts_with("column \"a\" is of type integer but expression is of type text"),
         "{text}"
     );
+}
+
+/// A list's sub-SELECT with a star or an expansion among its items, written out as 18.6 writes it;
+/// and a list set by ON CONFLICT DO UPDATE, its sub-SELECT asked once for each row it sets.
+#[test]
+fn a_list_s_sub_select_is_written_out_and_read_in_on_conflict_as_postgresql_reads_it() {
+    // As 18.6 answered each on 28818 (2026-11-25, `tmp/wrong28/r64.sql`).
+    let path = tmp("reader-one-select-rest.snail");
+    let ddl = "CREATE SCHEMA u;
+         CREATE TABLE u.t (id integer PRIMARY KEY, a integer, b text, c numeric);
+         CREATE TABLE u.s (k integer, x integer, y text);
+         CREATE TYPE u.pair AS (p integer, q text);
+         CREATE TABLE u.r (k integer, pr u.pair);
+         CREATE SEQUENCE u.q;";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO u.t VALUES (1, 0, 'o', 1.5), (2, 0, 'o', 2.5), (3, 0, 'o', 3.5)",
+        "INSERT INTO u.s VALUES (1, 10, 'ten'), (2, 20, 'twenty')",
+        "INSERT INTO u.r VALUES (1, ROW(100, 'hundred')), (2, ROW(200, 'two hundred'))",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    let rows = |w: &mut Snail, sql: &str| {
+        let mut r = written_back(w, &[sql]).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        r.sort();
+        r
+    };
+    for (sql, want) in [
+        (
+            "UPDATE u.t SET (id, a, b) = (SELECT * FROM u.s WHERE s.k = t.id) WHERE id < 3 RETURNING *",
+            &["1|10|ten|1.5", "2|20|twenty|2.5"][..],
+        ),
+        (
+            "UPDATE u.t SET (id, a, b) = (SELECT s.* FROM u.s WHERE s.k = t.id) WHERE id < 3 RETURNING *",
+            &["1|10|ten|1.5", "2|20|twenty|2.5"],
+        ),
+        (
+            "UPDATE u.t SET (a, b) = (SELECT (pr).* FROM u.r WHERE r.k = t.id) RETURNING *",
+            &["1|100|hundred|1.5", "2|200|two hundred|2.5", "3|NULL|NULL|3.5"],
+        ),
+        (
+            "INSERT INTO u.t VALUES (1, 5, 'n', 0), (4, 6, 'm', 0) ON CONFLICT (id) DO UPDATE \
+             SET (a, b) = (SELECT x, y FROM u.s WHERE s.k = excluded.id) RETURNING *",
+            &["1|10|ten|1.5", "4|6|m|0"],
+        ),
+        (
+            "INSERT INTO u.t VALUES (2, 5, 'n', 0) ON CONFLICT (id) DO UPDATE \
+             SET (a, b) = (SELECT x + t.a, y || excluded.b FROM u.s WHERE s.k = t.id) RETURNING *",
+            &["2|20|twentyn|2.5"],
+        ),
+        (
+            "INSERT INTO u.t VALUES (2, 5, 'n', 0) ON CONFLICT (id) DO UPDATE \
+             SET (a, c) = (SELECT nextval('u.q'), nextval('u.q')) RETURNING *",
+            &["2|1|o|2"],
+        ),
+        (
+            "INSERT INTO u.t VALUES (2, 5, 'n', 0), (3, 5, 'n', 0) ON CONFLICT (id) DO UPDATE \
+             SET (a, b) = (SELECT x, y FROM u.s WHERE s.k = 99) RETURNING *",
+            &["2|NULL|NULL|2.5", "3|NULL|NULL|3.5"],
+        ),
+    ] {
+        assert_eq!(rows(&mut w, sql), want, "{sql}");
+    }
+    let no = |code: &'static str, text: &str| Err((Some(code), text.to_string()));
+    let mismatch = "number of columns does not match number of values";
+    for (sql, want) in [
+        ("UPDATE u.t SET (a, b) = (SELECT s.x, s.* FROM u.s WHERE s.k = t.id)", no("42601", mismatch)),
+        ("UPDATE u.t SET (a, b) = (SELECT * FROM u.s WHERE s.k = t.id)", no("42601", mismatch)),
+        (
+            "INSERT INTO u.t VALUES (2, 5, 'n', 0) ON CONFLICT (id) DO UPDATE SET (a, b) = (SELECT * FROM u.s WHERE s.k = 1)",
+            no("42601", mismatch),
+        ),
+        (
+            "INSERT INTO u.t VALUES (2, 5, 'n', 0) ON CONFLICT (id) DO UPDATE SET (a, b) = (SELECT x, y FROM u.s)",
+            no("21000", "more than one row returned by a subquery used as an expression"),
+        ),
+    ] {
+        assert_eq!(written_back(&mut w, &[sql]), want, "{sql}");
+    }
+    let (code, text) = written_back(
+        &mut w,
+        &["INSERT INTO u.t VALUES (2, 5, 'n', 0) ON CONFLICT (id) DO UPDATE SET (a, b) = (SELECT y, x FROM u.s WHERE s.k = 1)"],
+    )
+    .unwrap_err();
+    assert_eq!(code, Some("42804"), "{text}");
+    assert!(text.starts_with("column \"a\" is of type integer but expression is of type text"), "{text}");
 }
 
 const CW_DDL: &str = "CREATE SCHEMA cw;

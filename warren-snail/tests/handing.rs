@@ -284,8 +284,8 @@ fn a_join_across_two_snails_keeps_to_its_room() {
     assert!(r.spill_pages_read >= r.spill_pages_written);
 }
 
-/// A grouping of few groups holds them, however many rows it reads; one whose groups pass the room
-/// stops there and goes on past it, its pipeline writing those past it: the same answer.
+/// A grouping of few groups holds them, however many rows it reads; one whose groups are expected
+/// to pass the room goes to the pipeline before it reads, which writes those past it: the same answer.
 #[test]
 fn a_grouping_whose_groups_pass_the_room_goes_on_past_it() {
     let path = one("groups");
@@ -308,7 +308,7 @@ fn a_grouping_whose_groups_pass_the_room_goes_on_past_it() {
     assert_eq!(alike(rows), alike(want));
     assert!(batches > 1, "{batches}");
     let r = a.round();
-    assert_eq!(r.order, "b_a+b_a", "stopped for its groups, then taken up");
+    assert_eq!(r.order, "b_a", "its groups expected past the room: the pipeline, at once");
     assert!(r.spill_pages_written > 0);
     assert_eq!(r.spill_pages_written, r.spill_pages_read);
     // It holds less than a round with room for every group holds: the room and what is handed on
@@ -333,14 +333,12 @@ fn a_grouping_whose_groups_pass_the_room_goes_on_past_it() {
     assert_eq!(alike(rows.clone()), alike(want.clone()));
     let r = a.round();
     assert!(r.spill_pages_written > 0);
-    // Over a join met as its second table is read, `b` kept to `a`'s keys: stopped for its groups
-    // as that table is read, then taken up.
+    // Over the join, expected past the room, the pipeline reads each table once.
     let mut a = begin_together(&refs, joined, Sizes::of(512 << 10)).unwrap();
     let (rows, _, _) = drained(&mut a);
     assert_eq!(alike(rows), alike(want));
     let r = a.round();
-    assert_eq!(r.order, "a_pkey+b_a+a_pkey+b_a", "{r:?}");
-    assert!(r.entries_may > 0, "{r:?}");
+    assert_eq!(r.order, "a_pkey+b_a", "{r:?}");
     assert!(r.spill_pages_written > 0);
 }
 
@@ -710,11 +708,11 @@ fn a_round_stopped_for_its_room_reads_no_more_than_the_most_its_price_gives() {
     let outer = "SELECT a.id AS c1, b.v AS c2 FROM s.a a LEFT JOIN s.b b ON b.a_id = a.id";
     for (q, read_again) in [
         (JOIN, 162),
-        (by_name, 120),
-        (by_group, 157),
+        (by_name, 66),
+        (by_group, 103),
         (outer, 103),
-        ("SELECT id AS c1, count(*) AS c2 FROM s.b GROUP BY id", 79),
-        ("SELECT g AS c1, count(*) AS c2 FROM s.a GROUP BY g", 12),
+        ("SELECT id AS c1, count(*) AS c2 FROM s.b GROUP BY id", 47),
+        ("SELECT g AS c1, count(*) AS c2 FROM s.a GROUP BY g", 10),
     ] {
         let priced = price_together(&refs, q).unwrap();
         let (low, high, _) = priced.column_pages();
@@ -757,7 +755,10 @@ fn a_round_stopped_for_its_room_reads_no_more_than_the_most_its_price_gives() {
             worst = worst.max(r.column_pages_predicted);
         }
         // The most any of these rooms read: past `high` only where a side was read again, a round
-        // stopped for its room and taken up, or its groups past it.
+        // stopped for its room and taken up. A grouping whose groups pass the room reads each table
+        // once: expected so, the pipeline reads it; else the round writes them past it and goes on.
+        // So each grouping's worst is what it reads in the default room: `by_name` 66, `by_group`
+        // 103, `b`'s 47 and `a`'s 10 (its 200 groups expected, 64 bytes each, pass 4 and 8 KiB).
         assert_eq!(worst, read_again, "{q}");
     }
     // A join met as it reads stops before its last side: the one read again is its first, exactly.
@@ -818,34 +819,87 @@ fn a_join_turned_to_its_orders_meets_the_table_it_holds_as_held() {
     }
 }
 
-/// A join no two orders of its tables can meet along, stopped for its room once it has read its
-/// first table, is taken up by the pipeline's own meeting and never asked again: its first table
-/// read once more at most, the same answer.
+/// A join no two orders of its tables can meet along is met by the pipeline's own meeting where its
+/// first table and the meeting's index are priced past the room, before it reads; where they pass
+/// the room once read, the first table's rows go on to the pipeline, written once past the room and
+/// read back once. Each table read once at every room, the same answer.
 #[test]
 fn a_join_no_orders_meet_stopped_for_its_room_is_met_by_the_pipeline_itself() {
     let path = one("unmet");
     let snails = opened(&[&path]);
     let refs: Vec<&Snail> = snails.iter().collect();
     let q = "SELECT a.id AS c1, b.v AS c2 FROM s.a a JOIN s.b b ON b.v = a.id";
-    let want = alike(whole(&snails, q));
-    let mut all = begin_together(&refs, q, Sizes::of(128 << 20)).unwrap();
-    let _ = drained(&mut all);
-    let all = all.round();
-    assert_eq!(all.order, "a_pkey+b_a");
-    // The pages of its first table, `a`, read whole.
-    let priced = price_together(&refs, q).unwrap();
-    assert_eq!(priced.tables[0].order, "a_pkey");
-    let first = priced.tables[0].column_pages_high;
-    for room in [32u64, 64, 128, 192, 256] {
+    let grouped = "SELECT a.g AS c1, count(*) AS c2 FROM s.a a JOIN s.b b ON b.v = a.id GROUP BY a.g";
+    for q in [q, grouped] {
+        let want = alike(whole(&snails, q));
+        let mut all = begin_together(&refs, q, Sizes::of(128 << 20)).unwrap();
+        let _ = drained(&mut all);
+        let all = all.round();
+        assert_eq!(all.order, "a_pkey+b_a");
+        for room in [32u64, 64, 128, 192, 256] {
+            let mut a = begin_together(&refs, q, Sizes::of(room << 10)).unwrap();
+            let (rows, _, _) = drained(&mut a);
+            assert_eq!(alike(rows), want, "{q} in {room} KiB");
+            let r = a.round();
+            assert_eq!(r.order, all.order, "{q} in {room} KiB");
+            assert_eq!(
+                r.column_pages_predicted, all.column_pages_predicted,
+                "{q} in {room} KiB"
+            );
+            assert_eq!(r.spill_pages_read, r.spill_pages_written, "{q} in {room} KiB");
+        }
+    }
+    // At 32 KiB the round, priced past the room, reads none of `a`: what is written is the
+    // pipeline's alone, 133 pages. At 256 KiB the meeting's index passes the room once `a` is read:
+    // its rows go on, 7 pages, and the pipeline, holding the meeting, writes nothing more.
+    for (room, written) in [(32u64, 133), (256, 7)] {
         let mut a = begin_together(&refs, q, Sizes::of(room << 10)).unwrap();
-        let (rows, _, _) = drained(&mut a);
-        assert_eq!(alike(rows), want, "in {room} KiB");
-        let r = a.round();
-        assert_eq!(r.order, "a_pkey+a_pkey+b_a", "in {room} KiB");
-        assert_eq!(
-            r.column_pages_predicted,
-            all.column_pages_predicted + first,
-            "in {room} KiB"
-        );
+        let _ = drained(&mut a);
+        assert_eq!(a.round().spill_pages_written, written, "in {room} KiB");
+    }
+}
+
+/// A grouping chooses from the groups it expects before it reads: one whose groups the room is
+/// expected not to hold goes to the pipeline at once; one expected to fit that makes more writes the
+/// rows of the groups it no longer holds past the room and goes on, grouping them once every row has
+/// come. Either way each table is read once, its pages those of a room that holds every group.
+#[test]
+fn a_grouping_past_the_room_reads_each_table_once() {
+    let path = one("expected");
+    let snails = opened(&[&path]);
+    let refs: Vec<&Snail> = snails.iter().collect();
+    // `b.id` is `b`'s key: 16,384 groups expected. `a.name` is no order's: expected as a column
+    // with no statistics, 200, where it makes 3,000.
+    let expected = "SELECT b.id AS c1, count(*) AS c2 FROM s.a a JOIN s.b b ON b.a_id = a.id \
+                    GROUP BY b.id";
+    let unexpected = "SELECT a.name AS c1, count(*) AS c2, sum(b.v) AS c3 FROM s.a a \
+                      JOIN s.b b ON b.a_id = a.id GROUP BY a.name";
+    let alone = "SELECT name AS c1, count(*) AS c2 FROM s.a GROUP BY name";
+    for (q, groups) in [(expected, B as usize), (unexpected, A as usize), (alone, A as usize)] {
+        let want = alike(whole(&snails, q));
+        assert_eq!(want.len(), groups);
+        let mut all = begin_together(&refs, q, Sizes::of(128 << 20)).unwrap();
+        let _ = drained(&mut all);
+        let all = all.round();
+        assert_eq!(all.spill_pages_written, 0, "{q}");
+        for room in [16u64, 32, 64] {
+            let mut a = begin_together(&refs, q, Sizes::of(room << 10)).unwrap();
+            let (rows, _, _) = drained(&mut a);
+            assert_eq!(alike(rows), want, "{q} in {room} KiB");
+            let r = a.round();
+            assert_eq!(r.order, all.order, "{q} in {room} KiB");
+            assert_eq!(
+                r.column_pages_predicted, all.column_pages_predicted,
+                "{q} in {room} KiB"
+            );
+            assert!(r.spill_pages_written > 0, "{q} in {room} KiB");
+            assert_eq!(r.spill_pages_read, r.spill_pages_written, "{q} in {room} KiB");
+            // Expected past the room, 32 bytes a key and aggregate, the pipeline groups it and holds
+            // rows: `b.id`'s 16,384 groups; `a.name`'s 200 fit 32 KiB and the round groups it,
+            // holding none.
+            if room >= 32 {
+                assert_eq!(r.rows_held > 0, q == expected, "{q} in {room} KiB");
+            }
+        }
     }
 }

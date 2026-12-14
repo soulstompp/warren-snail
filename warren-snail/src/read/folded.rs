@@ -2308,6 +2308,7 @@ impl<'c, 'a> Folding<'c, 'a> {
             }
             // A domain's constraints are checked as the rows come.
             N::Domain { arg, .. } => varies([self.node(arg, at)?]),
+            N::JsonIs { arg, .. } => varies([self.node(arg, at)?]),
             N::Case {
                 arg,
                 whens,
@@ -2489,11 +2490,22 @@ impl<'c, 'a> Folding<'c, 'a> {
             return Ok(null_of(n));
         }
         if p.volatility == 'i' && folded.iter().all(|s| s.constant().is_some()) {
-            if let Shape::Const(c) = self.evaluated(n, &folded)? {
+            if let Some(e) = super::own::planned::evaluated_refused(self.cat, f) {
+                return Err(e);
+            }
+            let evaluated = self.evaluated(n, &folded);
+            if let Shape::Const(c) = super::own::planned::in_statement(evaluated, &f.name, &f.source, f.before.len() + 1)? {
                 return Ok(Shape::Const(c));
             }
         }
+        // Its body read as 18.6 reads it to inline it, refused where that reading refuses it.
+        if !self.inlining.borrow().contains(&oid) {
+            if let Some(e) = super::own::planned::inlining_refused(self.cat, f) {
+                return Err(e);
+            }
+        }
         if variadic
+            || f.over_domains()
             || args.len() != f.args.len()
             || args.iter().any(|a| matches!(a, Node::Named { .. }))
             || self.inlining.borrow().contains(&oid)
@@ -2541,7 +2553,7 @@ impl<'c, 'a> Folding<'c, 'a> {
         self.inlining.borrow_mut().push(oid);
         let shape = self.node(&t.expr, &inside);
         self.inlining.borrow_mut().pop();
-        shape
+        super::own::planned::in_inlining(shape, &f.name, &f.source)
     }
 
     /// AND (`or` false) or OR, flattened: folded left to right, stopping at the first constant
@@ -2758,6 +2770,7 @@ fn union_all(t: &SetOp) -> bool {
             all,
             left,
             right,
+            ..
         } => *op == "UNION" && *all && union_all(left) && union_all(right),
     }
 }
@@ -2796,6 +2809,7 @@ fn children(n: &Node) -> Vec<&Node> {
         | N::Domain { arg, .. }
         | N::NullTest { arg, .. }
         | N::BoolTest { arg, .. }
+        | N::JsonIs { arg, .. }
         | N::Collate { arg, .. }
         | N::Field { arg, .. }
         | N::Named { arg, .. } => vec![&**arg],
@@ -2831,7 +2845,7 @@ fn children(n: &Node) -> Vec<&Node> {
 }
 
 /// Whether an expression or any part of it, its subqueries' insides apart, meets a test.
-fn any_node(n: &Node, test: &mut dyn FnMut(&Node) -> bool) -> bool {
+pub(super) fn any_node(n: &Node, test: &mut dyn FnMut(&Node) -> bool) -> bool {
     test(n) || children(n).into_iter().any(|c| any_node(c, test))
 }
 

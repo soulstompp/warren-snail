@@ -511,7 +511,7 @@ fn set_constraints_finds_a_name_in_its_schema_or_the_first_on_the_search_path_ho
     refused(
         &mut w,
         "SET CONSTRAINTS k_fk IMMEDIATE",
-        "insert or update on table \"child\" violates foreign key constraint \"k_fk\": Key (p)=(9) \
+        "insert or update on table \"child\" violates foreign key constraint \"k_fk\"\nDETAIL:  Key (p)=(9) \
          is not present in table \"parent\".",
     );
     run(&mut w, "ROLLBACK");

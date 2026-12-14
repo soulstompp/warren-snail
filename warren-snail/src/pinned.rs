@@ -392,6 +392,31 @@ impl Renaming<'_> {
         Ident::with_quote('"', self.renamed.to)
     }
 
+    /// A relation's name as text, as a stored expression keeps it written by its schema, written
+    /// by the new name where it names the relation.
+    fn literal(&mut self, e: &mut Expr) {
+        let mut e = e;
+        while let Expr::Nested(x) | Expr::Cast { expr: x, .. } = e {
+            e = x;
+        }
+        let Expr::Value(v) = e else {
+            return;
+        };
+        let Value::SingleQuotedString(text) = &mut v.value else {
+            return;
+        };
+        let Some(parts) = crate::regs::split_name(text) else {
+            return;
+        };
+        if let [s, n] = parts.as_slice() {
+            if s == self.renamed.schema && n == self.renamed.from {
+                let q = crate::read::calls::quote_ident;
+                *text = format!("{}.{}", q(s), q(self.renamed.to));
+                self.changed = true;
+            }
+        }
+    }
+
     /// Whether a query's FROM reads the relation by its own name, so that a column it qualifies by
     /// that name is the relation's (true), or names another so, which hides it (false); none where
     /// it names nothing so.
@@ -471,6 +496,31 @@ impl VisitorMut for Renaming<'_> {
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        // A name read as a regclass: a sequence call's first argument, or text cast to regclass.
+        let regclass = |dt: &DataType| {
+            matches!(dt, DataType::Regclass)
+                || matches!(dt, DataType::Custom(n, _) if crate::catalog::object_name(n) == "regclass")
+        };
+        match e {
+            Expr::Function(f) => {
+                let called = crate::catalog::object_name(&f.name);
+                let sequence = matches!(
+                    called.trim_start_matches("pg_catalog."),
+                    "nextval" | "currval" | "setval"
+                );
+                if let FunctionArguments::List(l) = &mut f.args {
+                    if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(a))) =
+                        l.args.first_mut().filter(|_| sequence)
+                    {
+                        self.literal(a);
+                    }
+                }
+            }
+            Expr::Cast {
+                expr, data_type, ..
+            } if regclass(data_type) => self.literal(expr),
+            _ => {}
+        }
         if !self.scopes.last().copied().unwrap_or(false) {
             return ControlFlow::Continue(());
         }

@@ -2,7 +2,8 @@
 //! computes it: the geometric types' (geo_ops.c), the network addresses' (network.c, mac.c,
 //! mac8.c), the bit strings' (varbit.c), the enums' (enum.c), the uuids' (uuid.c), the settings'
 //! (guc_funcs.c) of the fixed settings the snail answers under, and the rest: a value's type and a
-//! type's name, an aclitem made, a snapshot's and a tid's parts, and the keywords.
+//! type's name, an aclitem made, a role's name read where it may fail (`to_regrole`,
+//! `pg_input_is_valid` of a regrole or an aclitem), a snapshot's and a tid's parts, and the keywords.
 //!
 //! A call is resolved to one of the function's forms as PostgreSQL resolves it: an argument of a
 //! type cast to a parameter's implicitly meets it, a quoted literal or a NULL of no type meets any,
@@ -176,6 +177,7 @@ const FORMS: &[Form] = &[
     ),
     ("error_on_null", &[P::Element], R::First),
     (super::settings::VALUE, &[TEXT, TEXT, P::Element], R::First),
+    (super::settings::CARRY, &[TEXT, TEXT, P::Element], R::First),
     ("format_type", &[OID, I4], R::T(ColumnType::Text(None))),
     ("nameconcatoid", &[P::T(ColumnType::Name), OID], R::T(ColumnType::Name)),
     (
@@ -184,6 +186,8 @@ const FORMS: &[Form] = &[
         R::T(ColumnType::Textual(Textual::Aclitem)),
     ),
     ("pg_basetype", &[REGTYPE], R::T(ty(REGTYPE))),
+    ("to_regrole", &[TEXT], R::T(ColumnType::Reg(RegKind::Role, crate::regs::LATEST))),
+    ("pg_input_is_valid", &[TEXT, TEXT], R::T(ColumnType::Boolean)),
     ("pg_collation_for", &[P::Any], R::T(ColumnType::Text(None))),
     ("pg_get_keywords", &[], R::Rows),
     ("pg_snapshot_xip", &[SNAPSHOT], R::T(ColumnType::Xid8)),
@@ -270,6 +274,7 @@ fn takes_null(name: &str) -> bool {
             | "format_type"
             | "set_config"
             | super::settings::VALUE
+            | super::settings::CARRY
     )
 }
 
@@ -1251,6 +1256,7 @@ fn settings(name: &str, values: &[Value]) -> Result<Option<Value>> {
             }
             return Ok(Some(values[2].clone()));
         }
+        super::settings::CARRY => return Ok(Some(values[2].clone())),
         "current_setting" => {
             let n = text_of(&values[0]).unwrap_or_default();
             let missing_ok = matches!(values.get(1), Some(Value::Bool(true)));
@@ -1313,6 +1319,104 @@ const RELEASE: u8 = crate::regs::LATEST;
 /// The OID of `unknown`, a literal's type before it is resolved.
 const UNKNOWN_OID: u32 = 705;
 
+/// The OIDs of regrole and aclitem, the types holding a role whose input `pg_input_is_valid` reads.
+const REGROLE_OID: u32 = 4096;
+const ACLITEM_OID: u32 = 1033;
+
+/// The OIDs of record, whose input takes no text, and of cstring, void and unknown, whose inputs
+/// take any.
+const RECORD_OID: u32 = 2249;
+const TAKES_ANY: [u32; 3] = [2275, 2278, UNKNOWN_OID];
+
+/// The pseudo-types and internal types whose input refuses every value, by their OIDs: the
+/// polymorphic types, the handlers, `internal`, `trigger`, `event_trigger`, `pg_ddl_command`,
+/// `pg_node_tree` and the planner's statistics types.
+const ACCEPTS_NONE: [u32; 24] = [
+    2276, 2277, 2283, 2776, 3500, 3831, 4537, 5077, 5078, 5079, 5080, 4538, 2279, 3838, 2281, 2280,
+    3115, 325, 3310, 269, 32, 194, 3361, 3402,
+];
+
+/// pg_input_is_valid(text, type): whether the type's input takes the text, false where it refuses
+/// it as 18.6's input refuses one softly (a value's failure, a domain's CHECK, a reg* type's name
+/// found nowhere); any other refusal stays one. `cast` reads the text cast to the type as written,
+/// as `CAST('…' AS type)` reads it.
+pub(super) fn input_is_valid(
+    values: &[Value],
+    cast: &dyn Fn(&str, &str) -> Result<Value>,
+) -> Result<Value> {
+    let (Some(s), Some(ty)) = (text_of(&values[0]), text_of(&values[1])) else {
+        return Ok(Value::Null);
+    };
+    let oid = crate::regs::type_oid(&ty, RELEASE)?;
+    match oid {
+        REGROLE_OID => {
+            return Ok(Value::Bool(crate::regs::reg_parse(RegKind::Role, &s, RELEASE).is_ok()))
+        }
+        ACLITEM_OID => return Ok(Value::Bool(crate::textual::aclitem_parse(&s).is_ok())),
+        RECORD_OID => return Ok(Value::Bool(false)),
+        o if TAKES_ANY.contains(&o) => return Ok(Value::Bool(true)),
+        o if ACCEPTS_NONE.contains(&o) => {
+            return Err(Error::coded(
+                "0A000",
+                format!(
+                    "cannot accept a value of type {}",
+                    crate::regs::reg_text(RegKind::Type, o, RELEASE)
+                ),
+            ))
+        }
+        _ => {}
+    }
+    let held = crate::ddl::parse_type(&ty).ok().and_then(|dt| {
+        crate::catalog::held_type(&dt)
+            .ok()
+            .or_else(|| crate::composed::resolve(&dt))
+    });
+    let element = held.and_then(super::typed::element_of);
+    let named = |t: Option<ColumnType>| matches!(t, Some(ColumnType::Reg(..)));
+    // A built-in type named with its schema is cast by its own name.
+    let written = ty.trim_start();
+    let bare = ["pg_catalog.", "\"pg_catalog\"."]
+        .iter()
+        .find_map(|p| {
+            written
+                .get(..p.len())
+                .filter(|h| h.eq_ignore_ascii_case(p))
+                .map(|_| &written[p.len()..])
+        })
+        .unwrap_or(written);
+    if let Err(e) = cast(&s, bare) {
+        let soft = match e.sqlstate() {
+            Some(code) if code.starts_with("22") || code.starts_with("23") => true,
+            Some(code) if code.starts_with("42") || code.starts_with("3F") => {
+                named(held) || named(element)
+            }
+            _ => false,
+        };
+        return if soft { Ok(Value::Bool(false)) } else { Err(e) };
+    }
+    // A cast cuts a string or a bit string to its length where the type's input refuses it: a
+    // varchar's or a bpchar's excess taken only where it is blanks, a bit string's length kept.
+    let fits = |t: ColumnType, s: &str| match t {
+        ColumnType::Text(n @ Some(_)) | ColumnType::Bpchar(n @ Some(_)) => {
+            Some(crate::strings::bpchar_in(s, n, false).is_ok())
+        }
+        ColumnType::Bit(n) => Some(crate::strings::bits_in(s, Some(n), false).is_ok()),
+        ColumnType::Varbit(n @ Some(_)) => Some(crate::strings::bits_in(s, n, true).is_ok()),
+        _ => None,
+    };
+    Ok(Value::Bool(match (held, element) {
+        (_, Some(e)) if fits(e, "").is_some() => match cast(&s, "text[]")?.elements() {
+            Some(items) => items
+                .iter()
+                .filter_map(text_of)
+                .all(|item| fits(e, &item) != Some(false)),
+            None => true,
+        },
+        (Some(t), None) => fits(t, &s) != Some(false),
+        _ => true,
+    }))
+}
+
 /// A type's name as PostgreSQL's type names read it, its modifiers left off; none for a type the
 /// database made.
 fn type_name_of(t: ColumnType) -> Option<String> {
@@ -1333,7 +1437,9 @@ fn type_name_of(t: ColumnType) -> Option<String> {
                 element,
                 domain: None,
             } => format!("{}[]", type_name_of(*element)?),
-            crate::composed::Composed::Array { .. } => return None,
+            crate::composed::Composed::Array {
+                domain: Some(d), ..
+            } => format!("{d}[]"),
             _ => t.pg_name(),
         },
         t => t.pg_name(),
@@ -1355,6 +1461,12 @@ fn oid_of(v: &Value) -> Option<u32> {
 }
 
 /// A regtype of OID `oid`.
+/// The regtype of a domain of the file's, by its name.
+pub(super) fn domain_type(domain: String) -> Option<Value> {
+    let oid = crate::oids::held_oid(&crate::oids::Object::Type(crate::oids::full(&domain))).ok()??;
+    Some(regtype(oid))
+}
+
 fn regtype(oid: u32) -> Value {
     Value::Scalar(
         ColumnType::Reg(RegKind::Type, RELEASE),
@@ -1584,6 +1696,17 @@ fn the_rest(name: &str, types: &[Option<ColumnType>], values: &[Value]) -> Resul
                 regtype(oid)
             } else {
                 Value::Null
+            }
+        }
+        // A name regrole's input would refuse (no such role, more than one part, bad syntax) is NULL.
+        "to_regrole" => {
+            let s = text_of(&values[0]).unwrap_or_default();
+            match crate::regs::reg_parse(RegKind::Role, &s, RELEASE) {
+                Ok(oid) => Value::Scalar(
+                    ColumnType::Reg(RegKind::Role, RELEASE),
+                    crate::scalars::unsigned_key(u64::from(oid), 32),
+                ),
+                Err(_) => Value::Null,
             }
         }
         "makeaclitem" => {

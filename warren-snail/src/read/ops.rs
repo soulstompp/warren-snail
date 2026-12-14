@@ -560,11 +560,11 @@ pub(super) fn text_matched(
     let (Some(a), false) = (text(x), y.is_null()) else {
         return Ok(Some(Value::Null));
     };
-    let config = casings.text_search()?.config();
-    let vector = crate::tsearch::to_tsvector(config, &a)?;
+    let config = super::tsearch::current(casings)?;
+    let vector = crate::tsearch::to_tsvector(&config, &a)?;
     let query = match y {
         Value::Typed(_, q) => q.clone(),
-        y => crate::tsearch::plainto_tsquery(config, &text(y).unwrap_or_default())?,
+        y => crate::tsearch::plainto_tsquery(&config, &text(y).unwrap_or_default())?,
     };
     Ok(Some(Value::Bool(crate::tsearch::ts_match(&vector, &query))))
 }

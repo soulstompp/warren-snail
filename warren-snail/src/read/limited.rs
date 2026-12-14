@@ -45,15 +45,20 @@ impl VisitorMut for Pushing<'_> {
         }
         // A drawing condition on one table of several read by that table.
         drawn_to_relations(q, self.catalog);
-        if let Some(m) = what_moves(q, self.release) {
+        if cut_in_cut(q, self.release) {
+            // Its cut taken into the cut of the subquery it reads.
+        } else if let Some(m) = what_moves(q, self.release) {
             moved(q, m);
         } else if into_arms(q, self.catalog) {
             // Its WHERE moved into the arms of the set operation it reads.
         } else if let Some(mut inlined) = inlined(q, self.release) {
-            if let Some(m) = what_moves(&inlined, self.release) {
-                moved(&mut inlined, m);
-                *q = inlined;
+            // Read in its place, whether or not anything of its reader's moves into it.
+            if !cut_in_cut(&mut inlined, self.release) {
+                if let Some(m) = what_moves(&inlined, self.release) {
+                    moved(&mut inlined, m);
+                }
             }
+            *q = inlined;
         }
         ControlFlow::Continue(())
     }
@@ -84,6 +89,7 @@ fn inlined(q: &Query, release: u8) -> Option<Query> {
         name,
         alias,
         args: None,
+        sample: None,
         ..
     } = &s.from[0].relation
     else {
@@ -93,12 +99,28 @@ fn inlined(q: &Query, release: u8) -> Option<Query> {
         return None;
     };
     let named = ident(n);
+    // A table read through the step computing its virtual columns stays the table, its whole row
+    // of the table's row type.
+    if named.starts_with(super::COMPUTED) {
+        return None;
+    }
     let at = with
         .cte_tables
         .iter()
         .position(|c| ident(&c.alias.name) == named)?;
     let cte = &with.cte_tables[at];
-    if cte.materialized.is_some() || !matches!(cte.query.body.as_ref(), SetExpr::Select(_)) {
+    let SetExpr::Select(body) = cte.query.body.as_ref() else {
+        return None;
+    };
+    if cte.materialized.is_some() {
+        return None;
+    }
+    // Its column names past the columns it makes are refused in its own words, where it stands.
+    let unnamed = body
+        .projection
+        .iter()
+        .any(|i| !matches!(i, SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }));
+    if !cte.alias.columns.is_empty() && (unnamed || cte.alias.columns.len() > body.projection.len()) {
         return None;
     }
     // Read once in the whole statement.
@@ -111,7 +133,21 @@ fn inlined(q: &Query, release: u8) -> Option<Query> {
         ControlFlow::<()>::Continue(())
     });
     let volatile = outputs::cte_reaches_volatile(&cte.query, release, &with.cte_tables[..at], true);
-    if times != 1 || volatile {
+    // A name it reads that a later WITH query of its list takes is no WITH query where it stands.
+    // Nor is one of a list that names two queries alike, which PostgreSQL refuses.
+    let later = &with.cte_tables[at + 1..];
+    let mut forward = with.cte_tables.iter().enumerate().any(|(i, c)| {
+        with.cte_tables[..i]
+            .iter()
+            .any(|d| ident(&d.alias.name) == ident(&c.alias.name))
+    });
+    let _ = sqlparser::ast::visit_relations(&cte.query, |r| {
+        if let [sqlparser::ast::ObjectNamePart::Identifier(i)] = r.0.as_slice() {
+            forward |= later.iter().any(|c| ident(&c.alias.name) == ident(i));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if times != 1 || volatile || forward {
         return None;
     }
     let mut out = q.clone();
@@ -244,7 +280,9 @@ fn what_moves(q: &Query, release: u8) -> Option<Moves> {
     {
         return None;
     }
-    // Only a subquery that reads a condition or computes a column makes anything its cut saves.
+    // Only a subquery that reads a condition, computes a column or orders its rows makes anything
+    // its cut saves: one ordering its rows reads or sorts them only as far as the cut, as 18.6 plans
+    // it for the rows its reader keeps.
     let computes = match sub.body.as_ref() {
         SetExpr::Select(inner) => {
             inner.selection.is_some()
@@ -263,7 +301,8 @@ fn what_moves(q: &Query, release: u8) -> Option<Moves> {
         .selection
         .as_ref()
         .is_some_and(|w| outputs::calls_volatile(w, release));
-    if !computes && !drawn && (s.selection.is_none() || !cuts) {
+    let ordered = cuts && sub.order_by.is_some();
+    if !computes && !drawn && !ordered && (s.selection.is_none() || !cuts) {
         return None;
     }
     // The subquery's columns, by the names they go by, and what makes each where it is one SELECT.
@@ -652,6 +691,95 @@ fn moved(q: &mut Query, m: Moves) {
     }
 }
 
+/// A query whose cut, a LIMIT and an OFFSET each a number written, stands over the cut of the
+/// subquery it reads alone, naming its columns and nothing more: the two cuts made the subquery's
+/// one, so that it reads only the rows its reader keeps, as 18.6's Limit over a Limit stops the
+/// one beneath at the last row it pulls. False where it stands otherwise.
+fn cut_in_cut(q: &mut Query, release: u8) -> bool {
+    // A LIMIT's or an OFFSET's count where it is a number written.
+    fn count(e: &Expr) -> Option<u64> {
+        match e {
+            Expr::Value(v) => match &v.value {
+                Value::Number(n, _) => n.parse::<u64>().ok().filter(|&n| n <= i64::MAX as u64),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    // A cut's OFFSET and its LIMIT, where it has one; none where it is not a plain cut of numbers.
+    fn cut_of(q: &Query) -> Option<(u64, Option<u64>)> {
+        if q.fetch.is_some() || !q.locks.is_empty() || !q.pipe_operators.is_empty() {
+            return None;
+        }
+        match &q.limit_clause {
+            Some(LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            }) if limit_by.is_empty() => Some((
+                match offset {
+                    Some(o) => count(&o.value)?,
+                    None => 0,
+                },
+                match limit {
+                    Some(l) => Some(count(l)?),
+                    None => None,
+                },
+            )),
+            _ => None,
+        }
+    }
+    let Some((offset, Some(limit))) = cut_of(q) else {
+        return false;
+    };
+    if q.order_by.is_some()
+        || q.for_clause.is_some()
+        || q.settings.is_some()
+        || q.format_clause.is_some()
+    {
+        return false;
+    }
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return false;
+    };
+    let draws = |i: &SelectItem| match i {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            outputs::calls_volatile(e, release)
+        }
+        _ => false,
+    };
+    if s.selection.is_some() || folds(s) || s.projection.iter().any(draws) {
+        return false;
+    }
+    let Some((sub, _, _)) = alone(s) else {
+        return false;
+    };
+    let Some((own_offset, own_limit)) = cut_of(sub) else {
+        return false;
+    };
+    // The rows it keeps: those past both OFFSETs, as many as its LIMIT and the subquery's leave.
+    let kept = own_limit.map_or(limit, |l| l.saturating_sub(offset).min(limit));
+    let number = |n: u64| Expr::Value(Value::Number(n.to_string(), false).into());
+    let SetExpr::Select(s) = q.body.as_mut() else {
+        return false;
+    };
+    let TableFactor::Derived { subquery, .. } = &mut s.from[0].relation else {
+        return false;
+    };
+    subquery.limit_clause = Some(LimitClause::LimitOffset {
+        limit: Some(number(kept)),
+        offset: Some(own_offset.saturating_add(offset))
+            .filter(|&o| o > 0)
+            .map(|o| sqlparser::ast::Offset {
+                value: number(o),
+                rows: sqlparser::ast::OffsetRows::None,
+            }),
+        limit_by: Vec::new(),
+    });
+    q.limit_clause = None;
+    true
+}
+
 /// A WHERE moved into the arms of the set operation a query reads alone, as 18.6 pushes a
 /// condition into each arm where no EXCEPT stands among them: a conjunct that may be volatile and
 /// names no column into every arm, but where an arm returns each row once, makes a window or a
@@ -712,6 +840,17 @@ fn into_arms(q: &mut Query, catalog: &crate::catalog::Catalog) -> bool {
                 _ => true,
             })
     });
+    // A column every arm makes of a literal of no type is the operation's text, as 18.6 types it
+    // before the WHERE: written so in each arm.
+    fn item(a: &Select, c: usize) -> Option<&Expr> {
+        match a.projection.get(c) {
+            Some(SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) => Some(e),
+            _ => None,
+        }
+    }
+    let text: Vec<bool> = (0..names.len())
+        .map(|c| arms.iter().all(|a| item(a, c).is_some_and(untyped_literal)))
+        .collect();
     // Each arm's columns, by the names the set operation gives them, and what makes each.
     let made: Vec<Option<Vec<(String, Expr)>>> = arms
         .iter()
@@ -723,9 +862,17 @@ fn into_arms(q: &mut Query, catalog: &crate::catalog::Catalog) -> bool {
                         .zip(&names)
                         .enumerate()
                         .filter(|(c, _)| !apart.get(*c).copied().unwrap_or(false))
-                        .map(|(_, (i, n))| match i {
+                        .map(|(c, (i, n))| match i {
                             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                                Some((n.clone(), e.clone()))
+                                Some((n.clone(), match text[c] {
+                                    true => Expr::Cast {
+                                        kind: sqlparser::ast::CastKind::DoubleColon,
+                                        expr: Box::new(e.clone()),
+                                        data_type: sqlparser::ast::DataType::Text,
+                                        format: None,
+                                    },
+                                    false => e.clone(),
+                                }))
                             }
                             _ => None,
                         })
@@ -813,6 +960,13 @@ fn into_arms(q: &mut Query, catalog: &crate::catalog::Catalog) -> bool {
         });
     }
     true
+}
+
+/// Whether an item is a literal of no type of its own: a string, or NULL.
+fn untyped_literal(e: &Expr) -> bool {
+    matches!(e, Expr::Value(v) if matches!(v.value,
+        Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_)
+            | Value::DollarQuotedString(_) | Value::Null))
 }
 
 /// The SELECTs a set operation's arms are, in their order; false where one is anything else, an arm

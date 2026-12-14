@@ -40,6 +40,9 @@ pub(super) struct Kept {
     /// Whether a kept table found past the room asks for that: its rows of the keys that hash lowest
     /// are held, so the answers are made now, lowest first.
     pub(super) answers_now: std::cell::Cell<bool>,
+    /// Where the statement's count of lifted relations stood when it was first made for a row, so
+    /// that each row's making names its steps as the first's did.
+    pub(super) lifted_from: std::cell::Cell<Option<usize>>,
 }
 
 /// The snail's tables read through what a subquery keeps: each question from the file once, then
@@ -166,6 +169,11 @@ enum Asks<'q> {
         any: bool,
         negated: bool,
     },
+    /// A row compared by `op` with the subquery's one row, NULL where it returns none.
+    Row {
+        left: &'q Expr,
+        op: BinaryOperator,
+    },
 }
 
 /// The rows a subquery returned: those its place reads, held; past the room, in a place of their own,
@@ -184,7 +192,7 @@ impl Returned {
         let rows = m.into_rows()?;
         let most = match asks {
             Asks::Exists { .. } => Some(1),
-            Asks::Scalar => Some(2),
+            Asks::Scalar | Asks::Row { .. } => Some(2),
             Asks::Array => None,
             Asks::Compared { .. } => None,
         };
@@ -214,19 +222,19 @@ impl Returned {
         self.rows.is_empty() && self.past.is_none()
     }
 
-    /// The keys of its one column, and whether a NULL lies among them; none where they do not fit
-    /// the room.
-    fn keys(&self) -> Option<(&KeySet, bool)> {
+    /// The keys of its first `width` columns, and whether a NULL lies among them; none where they do
+    /// not fit the room.
+    fn keys(&self, width: usize) -> Option<(&KeySet, bool)> {
         let built = self.keys.get_or_init(|| {
             let mut held = crate::room::holding(0);
             let mut keys = KeySet::default();
             let mut nulls = false;
             let mut add = |c: &[Vec<Value>]| -> bool {
                 for r in c {
-                    match r[0].is_null() {
+                    match r[..width].iter().any(Value::is_null) {
                         true => nulls = true,
                         false => {
-                            if keys.ask(&[pipeline::key(&r[0])]).is_some() {
+                            if keys.ask(&keys_of(&r[..width])).is_some() {
                                 continue;
                             }
                             if !held.fits(keys.width()) {
@@ -431,6 +439,13 @@ struct Plan<'q> {
     asks: Asks<'q>,
     /// The type of its first column.
     first: Option<ColumnType>,
+    /// The domain its first column is of, where it is a scalar subquery or ARRAY of one, its
+    /// column of a domain.
+    domain: Option<String>,
+    /// Where it stands, a scalar subquery whose domain is kept while it stands.
+    held: Option<*const Expr>,
+    /// The types of its columns.
+    types: Vec<Option<ColumnType>>,
     /// Where it reads the query around it: the places of that query's columns its words name.
     around: Option<Vec<usize>>,
     /// Of those, the ones it cannot be read without, where it is read on each group or stands in a
@@ -464,6 +479,9 @@ struct Plan<'q> {
     /// Whether an IN's rows, as the directories bound those its one table's conditions leave, fit
     /// the hash memory.
     hash_fits: bool,
+    /// Whether its own conditions shut every row it could give, whatever the row around it holds
+    /// (`shut_alone`): 18.6 plans it as a Result its one-time filter shuts, priced at nothing.
+    shut: bool,
     /// Whether it stands as a conjunct of the step's WHERE, or of the ON it is read in, which each
     /// row the step reads that far asks; any other, under an OR, a CASE or in a select list, is
     /// read at the first row that asks it.
@@ -521,6 +539,11 @@ impl<'q> Plans<'q> {
                 }
             }
             clauses.resize(before.len(), Some("GROUP BY"));
+            // A window's run condition the query around gives it (`pushed::run_of`).
+            if let Some(e) = &s.qualify {
+                pipeline::subqueries_in(e, &mut before);
+            }
+            clauses.resize(before.len(), None);
         }
         if let Some(OrderByKind::Expressions(os)) = q.order_by.as_ref().map(|o| &o.kind) {
             for o in os {
@@ -604,14 +627,26 @@ impl<'q> Plans<'q> {
         made: &Steps,
         casings: &Casings,
     ) -> Result<(Plans<'q>, Types)> {
+        let exprs: Vec<&'q Expr> = rows.iter().flat_map(|r| r.iter()).collect();
+        Plans::of_exprs(asked, &exprs, &[], made, casings)
+    }
+
+    /// Those of expressions read over `columns`, a FROM call's arguments.
+    pub(super) fn of_exprs(
+        asked: Asked,
+        exprs: &[&'q Expr],
+        columns: &[Col],
+        made: &Steps,
+        casings: &Casings,
+    ) -> Result<(Plans<'q>, Types)> {
         let mut found = Vec::new();
-        for e in rows.iter().flat_map(|r| r.iter()) {
+        for &e in exprs {
             pipeline::subqueries_in(e, &mut found);
         }
         let mut plans = Plans::default();
         let mut seeded = Types::default();
         for e in found {
-            let plan = Plan::of(asked, e, &[], made, casings, false, None, None)?;
+            let plan = Plan::of(asked, e, columns, made, casings, false, None, None)?;
             if let Some(t) = plan.typed() {
                 seeded.insert(e as *const Expr, t);
             }
@@ -641,6 +676,11 @@ impl<'q> Plans<'q> {
         self.plans
             .get(&(e as *const Expr))
             .is_some_and(|p| p.around.is_none())
+    }
+
+    /// Whether a subquery's own conditions shut every row it could give (`shut_alone`).
+    pub(super) fn shut(&self, e: &Expr) -> bool {
+        self.plans.get(&(e as *const Expr)).is_some_and(|p| p.shut)
     }
 
     /// Whether a condition is an EXISTS read as the join it is.
@@ -741,7 +781,7 @@ impl<'q> Plan<'q> {
             }
             Asks::Array => Some(crate::composed::type_of(crate::composed::Composed::Array {
                 element: t,
-                domain: None,
+                domain: self.domain.clone(),
             })),
             _ => None,
         }
@@ -812,7 +852,13 @@ impl<'q> Plan<'q> {
                     Some(arity(left)),
                 )
             }
-            _ => unreachable!("a subquery"),
+            _ => {
+                let Some((left, op, Expr::Subquery(q))) = pipeline::row_and_subquery(e) else {
+                    unreachable!("a subquery")
+                };
+                let fields = pipeline::cast_row_parts(left).and_then(|r| r.ok()).map_or(1, |r| r.len());
+                (q, Asks::Row { left, op }, Some(fields))
+            }
         };
         super::question::unlocked(query)?;
         // Read on each group, an aggregate it calls over the step's columns alone is the step's,
@@ -862,7 +908,9 @@ impl<'q> Plan<'q> {
             reads: &empty,
             ..asked
         };
-        // Read with `columns` as the query around it.
+        // Read with `columns` as the query around it, the domains its question's columns come to
+        // kept.
+        let made_domains = RefCell::new(None);
         let asked_over = |query_read: &Query, columns: Vec<Col>| {
             let kept = Kept::default();
             let columns: Vec<Col> = columns.iter().map(relations::marked).collect();
@@ -873,14 +921,17 @@ impl<'q> Plan<'q> {
                 clause,
                 unseen: on.map(<[String]>::to_vec).unwrap_or_default(),
             };
-            relations::made_by(
+            let question = super::typed::question_over(&outer);
+            let m = relations::made_by(
                 probe,
                 query_read,
                 made,
                 casings,
                 Some(&outer),
                 &Accrued::default(),
-            )
+            );
+            *made_domains.borrow_mut() = question.made();
+            m
         };
         // Read with the step's columns as the query around it, all of them, or all but one.
         let asked_around = |query_read: &Query, hidden: Option<usize>| {
@@ -909,11 +960,15 @@ impl<'q> Plan<'q> {
             _ => query,
         };
         let query_read: &Query = &query;
+        let alone = super::typed::question_alone();
         let none = relations::made_by(probe, query_read, made, casings, None, &Accrued::default());
-        let (m, around, reads_around) = match none {
-            Ok((m, _)) => (m, None, Vec::new()),
+        let made_alone = alone.made();
+        drop(alone);
+        let (m, around, reads_around, domains) = match none {
+            Ok((m, _)) => (m, None, Vec::new(), made_alone),
             Err(_) => {
                 let (m, _) = asked_around(query_read, None)?;
+                let domains = made_domains.take();
                 let ws = relations::words(&query_read.to_string());
                 let named: Vec<usize> = (0..columns.len())
                     .filter(|&i| ws.contains(&columns[i].name))
@@ -928,7 +983,7 @@ impl<'q> Plan<'q> {
                         .collect(),
                     false => Vec::new(),
                 };
-                (m, Some(named), reads)
+                (m, Some(named), reads, domains)
             }
         };
         // A LIMIT's or an OFFSET's reads a column of the step's own FROM where it cannot be read
@@ -974,7 +1029,32 @@ impl<'q> Plan<'q> {
             (_, Some(n)) if width < n => return Err(Error::new("subquery has too few columns")),
             _ => {}
         }
-        let first = m.types.first().copied().flatten();
+        // A column of a literal of no type is text.
+        let types: Vec<Option<ColumnType>> = (m.types.iter().enumerate())
+            .map(|(k, t)| t.or_else(|| untyped_output(query_read, k).then_some(ColumnType::Text(None))))
+            .collect();
+        // Each column met by the row's field or the value beside it, by its operator, before any row.
+        let lefts: Option<Vec<&Expr>> = match &asks {
+            Asks::Compared { left: Expr::Tuple(xs), .. } => Some(xs.iter().collect()),
+            Asks::Compared { left, .. } => Some(vec![*left]),
+            Asks::Row { left, .. } => pipeline::cast_row_parts(left).and_then(|r| r.ok()),
+            _ => None,
+        };
+        if let (Some(lefts), Asks::Compared { op, .. } | Asks::Row { op, .. }) = (lefts, &asks) {
+            operators_taken(op, &lefts, &types, &typed, asked.release)?;
+        }
+        let first = types.first().copied().flatten();
+        let domain = match asks {
+            Asks::Scalar | Asks::Array => domains.and_then(|d| d.into_iter().next().flatten()),
+            _ => None,
+        };
+        let held = match (&asks, &domain) {
+            (Asks::Scalar, Some(d)) => {
+                super::typed::returned_held(e, d.clone());
+                Some(e as *const Expr)
+            }
+            _ => None,
+        };
         // One reading the query around it that draws, or a scalar one that reads a sequence as a
         // relation, is made for each row asking it, as PostgreSQL runs its subplan for each, its rows
         // taken only as its place reads them: the sequence read as that row's draws left it.
@@ -1013,6 +1093,7 @@ impl<'q> Plan<'q> {
             _ => true,
         };
         drop(m);
+        let shut = shut_alone(catalog, &query);
         // An EXISTS no row asking it reads into reads its query's rows only until the first, as
         // PostgreSQL's subplan stops at its first row.
         let query = match (&asks, &around) {
@@ -1026,6 +1107,9 @@ impl<'q> Plan<'q> {
             lifted_columns,
             asks,
             first,
+            domain,
+            held,
+            types,
             around,
             reads_around,
             once: RefCell::new(None),
@@ -1044,8 +1128,17 @@ impl<'q> Plan<'q> {
             bare,
             meets,
             hash_fits,
+            shut,
             conjoined: false,
         })
+    }
+}
+
+impl Drop for Plan<'_> {
+    fn drop(&mut self) {
+        if let Some(e) = self.held {
+            super::typed::returned_let_go(e);
+        }
     }
 }
 
@@ -2204,6 +2297,14 @@ impl<'a, 'q> Subs<'a, 'q> {
                     )),
                 }
             }
+            Asks::Row { left, op } => {
+                let mut n = 0;
+                let rows = self.made_for_row(plan, row, computed, &mut |_| {
+                    n += 1;
+                    Ok(n < 2)
+                })?;
+                row_answered(left, op, &rows, row, frame, computed)
+            }
             Asks::Compared {
                 left,
                 op,
@@ -2305,14 +2406,10 @@ impl<'a, 'q> Subs<'a, 'q> {
             answer_kept: true,
             ..self.asked
         };
-        let (m, _) = relations::made_by(
-            asked,
-            &plan.query,
-            self.made,
-            self.casings,
-            Some(&outer),
-            self.accrued,
-        )?;
+        // Its steps named as its first making named them, so what an earlier row kept is found.
+        let (m, _) = relations::named_alike(&plan.kept, || {
+            relations::made_by(asked, &plan.query, self.made, self.casings, Some(&outer), self.accrued)
+        })?;
         Returned::of(&plan.asks, m)
     }
 
@@ -2935,6 +3032,103 @@ fn keyed_alike(a: Option<ColumnType>, b: Option<ColumnType>) -> bool {
     }
 }
 
+/// Whether a query's `k`th column is a literal of no type wherever it is made: a quoted string or
+/// NULL, in each arm of a set operation and each row of a VALUES.
+fn untyped_output(q: &Query, k: usize) -> bool {
+    fn bare(e: &Expr) -> bool {
+        matches!(e, Expr::Value(v) if matches!(
+            v.value,
+            sqlparser::ast::Value::SingleQuotedString(_) | sqlparser::ast::Value::Null
+        ))
+    }
+    fn of(s: &SetExpr, k: usize) -> bool {
+        match s {
+            SetExpr::Select(s) if !s.projection.iter().any(|i| {
+                matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))
+            }) =>
+            {
+                match s.projection.get(k) {
+                    Some(SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) => bare(e),
+                    _ => false,
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => of(left, k) && of(right, k),
+            SetExpr::Values(v) => v.rows.iter().all(|r| r.get(k).is_some_and(bare)),
+            SetExpr::Query(q) => of(&q.body, k),
+            _ => false,
+        }
+    }
+    of(&q.body, k)
+}
+
+/// The operator a value, or each field of a row, meets a subquery's column by, as 18.6's parser
+/// finds it before any row: a form of it taking the two types, yielding a truth; over two fields or
+/// more, one an index's ordering or equality reads. A field the step's columns do not type alone is
+/// left to the rows.
+fn operators_taken(
+    op: &BinaryOperator,
+    lefts: &[&Expr],
+    types: &[Option<ColumnType>],
+    columns: &[super::typed::TypedColumn],
+    release: u8,
+) -> Result<()> {
+    for (k, (left, ty)) in lefts.iter().zip(types).enumerate() {
+        if pipeline::typed_on(left, columns, release).is_err() {
+            continue;
+        }
+        let name = format!("\u{3}{k}");
+        let mut beside = columns.to_vec();
+        beside.push((None, name.clone(), *ty));
+        let (left, right) = (
+            Box::new((*left).clone()),
+            Box::new(Expr::Identifier(sqlparser::ast::Ident::new(name))),
+        );
+        let like = |negated| (left.clone(), negated, right.clone());
+        let met = match op {
+            BinaryOperator::PGLikeMatch | BinaryOperator::PGNotLikeMatch => {
+                let (expr, negated, pattern) = like(*op == BinaryOperator::PGNotLikeMatch);
+                Expr::Like { negated, any: false, expr, pattern, escape_char: None }
+            }
+            BinaryOperator::PGILikeMatch | BinaryOperator::PGNotILikeMatch => {
+                let (expr, negated, pattern) = like(*op == BinaryOperator::PGNotILikeMatch);
+                Expr::ILike { negated, any: false, expr, pattern, escape_char: None }
+            }
+            _ => Expr::BinaryOp { left, op: op.clone(), right },
+        };
+        let yields = pipeline::typed_on(&met, &beside, release)?
+            .get(&(&met as *const Expr))
+            .copied();
+        if let Some(t) = yields.filter(|&t| t != ColumnType::Boolean) {
+            return Err(Error::coded(
+                "42804",
+                format!(
+                    "row comparison operator must yield type boolean, not type {}",
+                    super::typed::type_name(t)
+                ),
+            ));
+        }
+    }
+    let ordered = matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    ) || ["~<~", "~<=~", "~>=~", "~>~"].contains(&op.to_string().as_str());
+    if lefts.len() > 1 && !ordered {
+        return Err(Error::coded(
+            "0A000",
+            format!(
+                "could not determine interpretation of row comparison operator {op}\nHINT:  Row \
+                 comparison operators must be associated with btree operator families."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A row compared with each row a subquery returned, by = or <>, field by field: true where one (or
 /// each) holds, NULL where none (or not every one) holds and one compared NULL.
 fn rows_compared(
@@ -2984,6 +3178,65 @@ fn rows_compared(
     })
 }
 
+/// A row compared by `op` with a subquery's `rows`: NULL where there are none, its one row
+/// compared as 18.6 compares two rows, refused where there are more.
+fn row_answered(
+    left: &Expr,
+    op: &BinaryOperator,
+    rows: &[Vec<Value>],
+    row: &[Value],
+    frame: &Frame,
+    computed: &Computed,
+) -> Result<Value> {
+    let Some(r) = rows.first() else {
+        return Ok(Value::Null);
+    };
+    let lefts = pipeline::cast_row_parts(left).ok_or_else(|| Error::new(format!("{left} is no row")))??;
+    let xs = lefts
+        .iter()
+        .map(|x| pipeline::eval(x, row, frame, computed))
+        .collect::<Result<Vec<_>>>()?;
+    if rows.len() > 1 {
+        return Err(Error::new(
+            "more than one row returned by a subquery used as an expression",
+        ));
+    }
+    let pair = |op: &BinaryOperator, i: usize| {
+        pipeline::compared_each(op, xs[i].clone(), std::iter::once(r[i].clone()), lefts[i], true)
+    };
+    match op {
+        // `=` every pair, `<>` any.
+        BinaryOperator::Eq | BinaryOperator::NotEq => {
+            let all = *op == BinaryOperator::Eq;
+            let mut unknown = false;
+            for i in 0..xs.len() {
+                match pair(op, i)? {
+                    Value::Bool(b) if b != all => return Ok(Value::Bool(b)),
+                    Value::Bool(_) => {}
+                    _ => unknown = true,
+                }
+            }
+            Ok(match unknown {
+                true => Value::Null,
+                false => Value::Bool(all),
+            })
+        }
+        // An ordering by the first pair not equal, NULL at a pair holding a NULL before it.
+        _ => {
+            for i in 0..xs.len() {
+                if xs[i].is_null() || r[i].is_null() {
+                    return Ok(Value::Null);
+                }
+                if i + 1 < xs.len() && matches!(pair(&BinaryOperator::Eq, i)?, Value::Bool(true)) {
+                    continue;
+                }
+                return pair(op, i);
+            }
+            Ok(Value::Null)
+        }
+    }
+}
+
 impl pipeline::Subqueries for Subs<'_, '_> {
     fn value(&self, e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Result<Value> {
         let plan = self
@@ -3020,6 +3273,7 @@ impl pipeline::Subqueries for Subs<'_, '_> {
                 )),
             },
             Asks::Exists { negated } => Ok(Value::Bool(returned.is_empty() == *negated)),
+            Asks::Row { left, op } => row_answered(left, op, rows, row, frame, computed),
             Asks::Compared {
                 left,
                 op,
@@ -3032,7 +3286,23 @@ impl pipeline::Subqueries for Subs<'_, '_> {
                             .iter()
                             .map(|x| pipeline::eval(x, row, frame, computed))
                             .collect::<Result<Vec<_>>>()?;
-                        returned.compared(*any, &mut |c| rows_compared(op, &xs, lefts, c, *any))?
+                        // Its rows' keys where every field keys alike: a row of no NULL found among
+                        // them, or among none where no row holds a NULL; else compared row by row.
+                        let keyed = (*op == BinaryOperator::Eq
+                            && *any
+                            && lefts.len() == plan.types.len()
+                            && lefts.iter().zip(&plan.types).all(|(l, &t)| {
+                                keyed_alike(frame.types.get(&(l as *const Expr)).copied(), t)
+                            })
+                            && !xs.iter().any(Value::is_null))
+                        .then(|| returned.keys(lefts.len()))
+                        .flatten();
+                        match keyed {
+                            Some((keys, _)) if keys.contains(&keys_of(&xs)) => Value::Bool(true),
+                            Some((_, false)) => Value::Bool(false),
+                            _ => returned
+                                .compared(*any, &mut |c| rows_compared(op, &xs, lefts, c, *any))?,
+                        }
                     }
                     _ => {
                         let x = pipeline::eval(left, row, frame, computed)?;
@@ -3040,7 +3310,7 @@ impl pipeline::Subqueries for Subs<'_, '_> {
                         let keyed = (*op == BinaryOperator::Eq
                             && *any
                             && keyed_alike(left_type, plan.first))
-                        .then(|| returned.keys())
+                        .then(|| returned.keys(1))
                         .flatten();
                         if let Some((keys, nulls)) = keyed {
                             match () {
@@ -3159,7 +3429,8 @@ fn on_groups<'q>(e: &'q Expr, after: &mut Vec<&'q Expr>, before: &mut Vec<&'q Ex
         e if pipeline::is_subquery(e) => {
             if let Expr::InSubquery { expr, .. }
             | Expr::AnyOp { left: expr, .. }
-            | Expr::AllOp { left: expr, .. } = e
+            | Expr::AllOp { left: expr, .. }
+            | Expr::BinaryOp { left: expr, .. } = e
             {
                 on_groups(expr, after, before);
             }
@@ -3200,7 +3471,10 @@ pub(super) fn asked_query(e: &Expr) -> Option<&Query> {
             Expr::Subquery(q) => Some(q),
             _ => None,
         },
-        _ => None,
+        _ => match pipeline::row_and_subquery(e) {
+            Some((_, _, Expr::Subquery(q))) => Some(q),
+            _ => None,
+        },
     }
 }
 
@@ -3500,4 +3774,175 @@ impl Plans<'_> {
                     .is_some_and(|p| p.around.is_none())
             })
     }
+}
+
+/// A set operation's arm whose WHERE holds, as one of its conditions, an EXISTS, an IN or an `= ANY`
+/// of a subquery its own conditions shut (`shut_alone`), which 18.6's planner makes a semi-join of
+/// and plans away with the arm: its WHERE written FALSE, so that none of its rows is read and
+/// nothing beside the subquery is called. One the planner does not join so stands as written: a
+/// subquery with a LIMIT, an OFFSET or a WITH, or one calling a function, and an IN whose left side
+/// calls one.
+pub(super) fn arm_planned_away(catalog: &Catalog, mut q: Query) -> Query {
+    let calls = |e: &Expr| {
+        sqlparser::ast::visit_expressions(e, |x| match x {
+            Expr::Function(_) => std::ops::ControlFlow::Break(()),
+            _ => std::ops::ControlFlow::Continue(()),
+        })
+        .is_break()
+    };
+    let joined = |sub: &Query| {
+        sub.limit_clause.is_none()
+            && sub.fetch.is_none()
+            && sub.with.is_none()
+            && !sqlparser::ast::visit_expressions(sub, |x| match x {
+                Expr::Function(_) => std::ops::ControlFlow::Break(()),
+                _ => std::ops::ControlFlow::Continue(()),
+            })
+            .is_break()
+            && shut_alone(catalog, sub)
+    };
+    let SetExpr::Select(s) = q.body.as_mut() else {
+        return q;
+    };
+    let Some(w) = &s.selection else {
+        return q;
+    };
+    let mut conds = Vec::new();
+    relations::conjuncts(w, &mut conds);
+    let shut = conds.iter().any(|c| match c {
+        Expr::Exists {
+            subquery,
+            negated: false,
+        } => joined(subquery),
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated: false,
+        } => !calls(expr) && joined(subquery),
+        Expr::AnyOp {
+            left,
+            compare_op: BinaryOperator::Eq,
+            right,
+            ..
+        } => match right.as_ref() {
+            Expr::Subquery(sub) => !calls(left) && joined(sub),
+            _ => false,
+        },
+        _ => false,
+    });
+    if shut {
+        s.selection = Some(Expr::Value(sqlparser::ast::Value::Boolean(false).into()));
+    }
+    q
+}
+
+/// Whether a subquery's own conditions shut every row it could give, whatever the row around it
+/// holds, as 18.6's planner plans its relations away by rule: one SELECT over the file's tables,
+/// grouping nothing, whose WHERE holds a FALSE or a NULL, `col IS NULL` on a NOT NULL column of one
+/// of them, or `=`s holding one of their columns to two constants, whatever its LIMIT. A LIMIT of
+/// none alone does not: 18.6 prices that subquery as any other.
+fn shut_alone(catalog: &Catalog, q: &Query) -> bool {
+    use sqlparser::ast::Value as V;
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return false;
+    };
+    let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(g, _) if g.is_empty())
+        || s.having.is_some()
+        || s.projection.iter().any(|i| match i {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                sqlparser::ast::visit_expressions(e, |x| match x {
+                    Expr::Function(f) if pipeline::is_aggregate(&pipeline::function_name(f)) => {
+                        std::ops::ControlFlow::Break(())
+                    }
+                    _ => std::ops::ControlFlow::Continue(()),
+                })
+                .is_break()
+            }
+            _ => false,
+        });
+    if grouped || q.with.is_some() || s.from.is_empty() {
+        return false;
+    }
+    let fold = |i: &sqlparser::ast::Ident| match i.quote_style {
+        None => i.value.to_lowercase(),
+        Some(_) => i.value.clone(),
+    };
+    // Each table by the name its columns are named by.
+    let mut tables = Vec::new();
+    for f in &s.from {
+        let TableFactor::Table {
+            name, alias, args: None, ..
+        } = &f.relation
+        else {
+            return false;
+        };
+        if !f.joins.is_empty() {
+            return false;
+        }
+        let Some(t) = catalog.table_named(&crate::catalog::object_name(name)) else {
+            return false;
+        };
+        let written = crate::catalog::object_name(name);
+        let called = match alias {
+            Some(a) => fold(&a.name),
+            None => written.rsplit('.').next().unwrap_or_default().to_string(),
+        };
+        tables.push((called, t));
+    }
+    let column = |e: &Expr| -> Option<(usize, usize)> {
+        let (on, c) = match e {
+            Expr::Identifier(c) => (None, fold(c)),
+            Expr::CompoundIdentifier(p) if p.len() == 2 => (Some(fold(&p[0])), fold(&p[1])),
+            _ => return None,
+        };
+        let mut found = tables
+            .iter()
+            .enumerate()
+            .filter(|(_, (n, _))| on.as_ref().is_none_or(|o| o == n))
+            .filter_map(|(i, (_, t))| {
+                t.columns.iter().position(|col| col.name == c).map(|k| (i, k))
+            });
+        let one = found.next()?;
+        found.next().is_none().then_some(one)
+    };
+    let Some(w) = &s.selection else {
+        return false;
+    };
+    let mut conds = Vec::new();
+    relations::conjuncts(w, &mut conds);
+    let mut held: HashMap<(usize, usize), String> = HashMap::new();
+    for c in conds {
+        match c {
+            Expr::Value(v) if matches!(v.value, V::Boolean(false) | V::Null) => return true,
+            Expr::IsNull(x) => {
+                if column(x).is_some_and(|(i, k)| tables[i].1.columns[k].not_null) {
+                    return true;
+                }
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } => {
+                let constant = |e: &Expr| match e {
+                    Expr::Value(v) => match &v.value {
+                        V::Number(n, _) => n.parse::<f64>().ok().map(|x| x.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let pair = match (column(left), constant(right)) {
+                    (Some(c), Some(v)) => Some((c, v)),
+                    _ => column(right).zip(constant(left)),
+                };
+                if let Some((c, v)) = pair {
+                    if held.insert(c, v.clone()).is_some_and(|was| was != v) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }

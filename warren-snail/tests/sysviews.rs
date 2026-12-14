@@ -794,3 +794,129 @@ fn a_subquery_joining_pg_settings_under_an_aggregate_reads_a_value_only_for_the_
         assert_eq!(rows(&mut snail, &q), want, "{q}");
     }
 }
+
+#[test]
+fn a_server_s_own_value_is_carried_through_the_steps_that_hand_it_on_and_refused_where_used() {
+    let mut snail = written("sv-settings-carried", 18);
+    let kn = "(VALUES ('work_mem')) kn(n)";
+    // Carried through a derived table, a join, a WITH query, a view, a UNION ALL and a derived
+    // table over another, each row of a server's own setting dropped before a use reads it.
+    for (q, want) in [
+        (
+            format!(
+                "SELECT q.name, q.setting FROM (SELECT p.name, p.setting FROM pg_settings p \
+                 LEFT JOIN {kn} ON kn.n = p.name) q JOIN {kn} ON kn.n = q.name"
+            ),
+            vec![s(&["work_mem", "4096"])],
+        ),
+        (
+            format!("SELECT q.setting, q.source FROM (SELECT * FROM pg_settings) q JOIN {kn} ON kn.n = q.name"),
+            vec![s(&["4096", "default"])],
+        ),
+        (
+            format!(
+                "WITH q AS MATERIALIZED (SELECT name, setting, sourceline, pending_restart FROM \
+                 pg_settings) SELECT q.name, q.setting, q.sourceline::text, \
+                 q.pending_restart::text FROM q JOIN {kn} ON kn.n = q.name"
+            ),
+            vec![vec![Some("work_mem".into()), Some("4096".into()), None, Some("false".into())]],
+        ),
+        (
+            format!(
+                "SELECT q.name, q.setting FROM (SELECT name, setting FROM pg_settings UNION ALL \
+                 SELECT 'x', 'y') q JOIN {kn} ON kn.n = q.name"
+            ),
+            vec![s(&["work_mem", "4096"])],
+        ),
+        (
+            format!(
+                "SELECT r.name, r.setting FROM (SELECT * FROM (SELECT name, setting FROM \
+                 pg_settings) r0) r JOIN {kn} ON kn.n = r.name ORDER BY r.setting"
+            ),
+            vec![s(&["work_mem", "4096"])],
+        ),
+        (
+            format!(
+                "SELECT q.name, length(q.setting)::text FROM (SELECT name, setting FROM \
+                 pg_settings) q JOIN {kn} ON kn.n = q.name"
+            ),
+            vec![s(&["work_mem", "4"])],
+        ),
+        (
+            format!("SELECT q.n, q.s FROM (SELECT setting AS s, name AS n FROM pg_settings) q JOIN {kn} ON kn.n = q.n"),
+            vec![s(&["work_mem", "4096"])],
+        ),
+        // A star over a join of it, each relation's columns in their order.
+        (
+            format!("SELECT * FROM (SELECT name, setting FROM pg_settings) q JOIN {kn} ON kn.n = q.name"),
+            vec![s(&["work_mem", "4096", "work_mem"])],
+        ),
+        (
+            format!("SELECT * FROM {kn} JOIN (SELECT name, setting FROM pg_settings) q ON kn.n = q.name"),
+            vec![s(&["work_mem", "work_mem", "4096"])],
+        ),
+        (
+            format!("SELECT * FROM (SELECT name, setting FROM pg_settings) q, {kn} WHERE kn.n = q.name"),
+            vec![s(&["work_mem", "4096", "work_mem"])],
+        ),
+        (
+            "SELECT * FROM (SELECT name, setting FROM pg_settings) q JOIN (VALUES ('work_mem')) kn(name) USING (name)".to_string(),
+            vec![s(&["work_mem", "4096"])],
+        ),
+        (
+            "SELECT * FROM (VALUES ('work_mem')) kn(name) JOIN (SELECT name, setting FROM pg_settings) q USING (name)".to_string(),
+            vec![s(&["work_mem", "4096"])],
+        ),
+        (
+            "SELECT * FROM (SELECT name, setting FROM pg_settings) q NATURAL JOIN (VALUES ('work_mem', '1')) kn(name, k)".to_string(),
+            vec![s(&["work_mem", "4096", "1"])],
+        ),
+        (
+            "SELECT * FROM (VALUES ('work_mem', '1')) kn(name, k) NATURAL JOIN (SELECT name, setting FROM pg_settings) q".to_string(),
+            vec![s(&["work_mem", "1", "4096"])],
+        ),
+        (
+            "SELECT * FROM (SELECT name, setting FROM pg_settings) q RIGHT JOIN (VALUES ('work_mem', '2')) kn(name, k) USING (name)".to_string(),
+            vec![s(&["work_mem", "4096", "2"])],
+        ),
+        (
+            "SELECT * FROM (SELECT name, setting FROM pg_settings) q JOIN (VALUES ('work_mem', '4096')) kn(name, setting) USING (name, setting)".to_string(),
+            vec![s(&["work_mem", "4096"])],
+        ),
+        (
+            "SELECT * FROM (SELECT name, setting FROM pg_settings) q LEFT JOIN (VALUES ('work_mem', '2')) kn(name, k) USING (name) WHERE q.name = 'work_mem'".to_string(),
+            vec![s(&["work_mem", "4096", "2"])],
+        ),
+        (
+            "SELECT * FROM (SELECT name, setting FROM pg_settings) q JOIN (VALUES ('work_mem')) kn(name) USING (name) JOIN (VALUES ('work_mem', '3')) k2(name, z) USING (name)".to_string(),
+            vec![s(&["work_mem", "4096", "3"])],
+        ),
+        (
+            "SELECT * FROM (SELECT name, setting FROM pg_settings) q FULL JOIN (VALUES ('work_mem')) kn(name) USING (name) WHERE kn.name IS NOT NULL".to_string(),
+            vec![s(&["work_mem", "4096"])],
+        ),
+    ] {
+        assert_eq!(rows(&mut snail, &q), want, "{q}");
+    }
+    #[cfg(feature = "standalone")]
+    {
+        snail
+            .execute("CREATE VIEW vs AS SELECT name AS n2, setting AS s2 FROM pg_settings")
+            .unwrap();
+        let q = format!("SELECT vs.s2 FROM vs JOIN {kn} ON kn.n = vs.n2");
+        assert_eq!(rows(&mut snail, &q), [s(&["4096"])], "{q}");
+    }
+    // A use over a server's own row is refused: printed, compared, grouped.
+    for q in [
+        "SELECT q.setting FROM (SELECT name, setting FROM pg_settings) q \
+         WHERE q.name = 'allow_alter_system'"
+            .to_string(),
+        format!("SELECT q.name FROM (SELECT name, setting FROM pg_settings) q JOIN {kn} ON kn.n = q.setting"),
+        "SELECT count(*)::text FROM (SELECT name, setting FROM pg_settings) q WHERE q.setting = 'nope'"
+            .to_string(),
+        format!("SELECT q.name FROM (SELECT DISTINCT name, setting FROM pg_settings) q JOIN {kn} ON kn.n = q.name"),
+    ] {
+        let e = refused(&mut snail, &q);
+        assert!(e.contains("allow_alter_system is the server's own setting"), "{q}: {e}");
+    }
+}

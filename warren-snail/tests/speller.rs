@@ -134,20 +134,20 @@ fn each_refusal_carries_postgresqls_sqlstate_in_its_words() {
         (
             "INSERT INTO s.c VALUES (2, 9, 0)",
             "23503",
-            "insert or update on table \"c\" violates foreign key constraint \"c_p_fkey\": Key \
+            "insert or update on table \"c\" violates foreign key constraint \"c_p_fkey\"\nDETAIL:  Key \
              (p)=(9) is not present in table \"p\".",
         ),
         (
             "INSERT INTO s.c VALUES (3, 1, NULL)",
             "23502",
-            "null value in column \"n\" of relation \"c\" violates not-null constraint: Failing \
+            "null value in column \"n\" of relation \"c\" violates not-null constraint\nDETAIL:  Failing \
              row contains (3, 1, null).",
         ),
         (
             "DELETE FROM s.p WHERE id = 1",
             "23001",
             "update or delete on table \"p\" violates RESTRICT setting of foreign key constraint \
-             \"c_p_fkey\" on table \"c\": Key (id)=(1) is referenced from table \"c\".",
+             \"c_p_fkey\" on table \"c\"\nDETAIL:  Key (id)=(1) is referenced from table \"c\".",
         ),
         (
             "CREATE TABLE s.f (id integer)",
@@ -170,7 +170,7 @@ fn each_refusal_carries_postgresqls_sqlstate_in_its_words() {
         (
             "INSERT INTO s.f (id, j) VALUES (1, 1)",
             "23505",
-            "duplicate key value violates unique constraint \"f_pkey \": Key (id)=(1) already \
+            "duplicate key value violates unique constraint \"f_pkey \"\nDETAIL:  Key (id)=(1) already \
              exists.",
         ),
         (
@@ -222,7 +222,7 @@ fn a_qualifier_an_alias_hides_is_looked_up_as_postgresqls_parser_looks_it_up() {
         // An alias of the table's own name: the entry it finds.
         (
             "SELECT s.base.id FROM s.base base",
-            "invalid reference to FROM-clause entry for table \"base\": There is an entry for \
+            "invalid reference to FROM-clause entry for table \"base\"\nDETAIL:  There is an entry for \
              table \"base\", but it cannot be referenced from this part of the query.",
         ),
         // A WITH query by its name, in a join of steps.
@@ -254,17 +254,17 @@ fn a_check_holding_between_or_an_array_of_literals_is_read_on_every_row() {
     for (sql, words) in [
         (
             "INSERT INTO s.bw (id, a) VALUES (4, 128)",
-            "new row for relation \"bw\" violates check constraint \"bw_a_check\": Failing row \
+            "new row for relation \"bw\" violates check constraint \"bw_a_check\"\nDETAIL:  Failing row \
              contains (4, 128, null, null).",
         ),
         (
             "INSERT INTO s.bw (id, b) VALUES (5, 10)",
-            "new row for relation \"bw\" violates check constraint \"bw_b_check\": Failing row \
+            "new row for relation \"bw\" violates check constraint \"bw_b_check\"\nDETAIL:  Failing row \
              contains (5, null, 10, null).",
         ),
         (
             "INSERT INTO s.bw (id, e) VALUES (6, '1 day')",
-            "new row for relation \"bw\" violates check constraint \"bw_e_check\": Failing row \
+            "new row for relation \"bw\" violates check constraint \"bw_e_check\"\nDETAIL:  Failing row \
              contains (6, null, null, 1 day).",
         ),
     ] {
@@ -280,13 +280,13 @@ fn a_check_holding_between_or_an_array_of_literals_is_read_on_every_row() {
     for (sql, words) in [
         (
             "INSERT INTO s.ar (id, h) VALUES (4, 'a,c')",
-            "new row for relation \"ar\" violates check constraint \"ar_h_check\": Failing row \
+            "new row for relation \"ar\" violates check constraint \"ar_h_check\"\nDETAIL:  Failing row \
              contains (4, a,c, null).",
         ),
         // Named after the one column it reads, inside ANY.
         (
             "INSERT INTO s.ar (id, n) VALUES (5, 4)",
-            "new row for relation \"ar\" violates check constraint \"ar_n_check\": Failing row \
+            "new row for relation \"ar\" violates check constraint \"ar_n_check\"\nDETAIL:  Failing row \
              contains (5, null, 4).",
         ),
     ] {
@@ -756,36 +756,41 @@ fn a_write_through_a_view_reaches_its_table_each_check_option_met() {
         (
             "INSERT INTO s.v (k, m) VALUES (11, 1)",
             "0A000",
-            "cannot insert into column \"m\" of view \"v\": View columns that are not columns of \
+            "cannot insert into column \"m\" of view \"v\"\nDETAIL:  View columns that are not columns of \
              their base relation are not updatable.",
         ),
         (
             "INSERT INTO s.v (k, n) VALUES (1, 2) ON CONFLICT (k) DO UPDATE SET m = 1",
             "0A000",
-            "cannot insert into column \"m\" of view \"v\": View columns that are not columns of \
+            "cannot insert into column \"m\" of view \"v\"\nDETAIL:  View columns that are not columns of \
              their base relation are not updatable.",
         ),
         (
             "UPDATE s.v SET m = 1",
             "0A000",
-            "cannot update column \"m\" of view \"v\": View columns that are not columns of their \
+            "cannot update column \"m\" of view \"v\"\nDETAIL:  View columns that are not columns of their \
              base relation are not updatable.",
         ),
         (
             "INSERT INTO s.e VALUES (1, 2)",
             "55000",
-            "cannot insert into view \"e\": Views that have no updatable columns are not \
-             automatically updatable.",
+            "cannot insert into view \"e\"\nDETAIL:  Views that have no updatable columns are not \
+             automatically updatable.\nHINT:  To enable inserting into the view, provide an INSTEAD \
+             OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.",
         ),
         (
             "UPDATE s.g SET a = 1",
             "55000",
-            "cannot update view \"g\": Views containing GROUP BY are not automatically updatable.",
+            "cannot update view \"g\"\nDETAIL:  Views containing GROUP BY are not automatically \
+             updatable.\nHINT:  To enable updating the view, provide an INSTEAD OF UPDATE trigger \
+             or an unconditional ON UPDATE DO INSTEAD rule.",
         ),
         (
             "DELETE FROM s.og",
             "55000",
-            "cannot delete from view \"g\": Views containing GROUP BY are not automatically updatable.",
+            "cannot delete from view \"g\"\nDETAIL:  Views containing GROUP BY are not automatically \
+             updatable.\nHINT:  To enable deleting from the view, provide an INSTEAD OF DELETE \
+             trigger or an unconditional ON DELETE DO INSTEAD rule.",
         ),
         (
             "INSERT INTO s.v (k, n) VALUES (1, 2) ON CONFLICT (m) DO NOTHING",
@@ -881,12 +886,12 @@ fn the_sequence_functions_answer_as_the_session_holds_its_sequences() {
         (
             "SELECT nextval('s.f')",
             "42809",
-            "cannot open relation \"f\": This operation is not supported for tables.",
+            "cannot open relation \"f\"\nDETAIL:  This operation is not supported for tables.",
         ),
         (
             "SELECT nextval('pg_tables')",
             "42809",
-            "cannot open relation \"pg_tables\": This operation is not supported for views.",
+            "cannot open relation \"pg_tables\"\nDETAIL:  This operation is not supported for views.",
         ),
         (
             "SELECT nextval('a.b.c')",
@@ -1239,7 +1244,7 @@ fn a_function_a_key_and_an_identity_are_dropped_as_postgresql_drops_them() {
         (
             Some("2BP01"),
             format!(
-                "cannot drop function g(integer) because other objects depend on it: constraint \
+                "cannot drop function g(integer) because other objects depend on it\nDETAIL:  constraint \
                  k_k_check on table k depends on function g(integer){CASCADE}"
             )
         )
@@ -1320,7 +1325,7 @@ fn a_type_and_a_domain_are_dropped_as_postgresql_drops_them() {
         run(&mut w, sql);
     }
     let mood = format!(
-        "cannot drop type mood because other objects depend on it: column ms of table u depends \
+        "cannot drop type mood because other objects depend on it\nDETAIL:  column ms of table u depends \
          on type mood[]\ncolumn m of table t depends on type mood\ntype dm depends on type \
          mood\nfunction f(mood) depends on type mood\ncolumn m of composite type pairm depends \
          on type mood\nview v depends on type mood{CASCADE}"
@@ -1375,7 +1380,7 @@ fn a_type_and_a_domain_are_dropped_as_postgresql_drops_them() {
             "DROP TYPE pos",
             "2BP01",
             format!(
-                "cannot drop type pos because other objects depend on it: column p of table u \
+                "cannot drop type pos because other objects depend on it\nDETAIL:  column p of table u \
                  depends on type pos{CASCADE}"
             ),
         ),
@@ -1419,7 +1424,7 @@ fn a_type_and_a_domain_are_dropped_as_postgresql_drops_them() {
         (
             Some("2BP01"),
             format!(
-                "cannot drop type d2 because other objects depend on it: type d3 depends on type \
+                "cannot drop type d2 because other objects depend on it\nDETAIL:  type d3 depends on type \
                  d2{CASCADE}"
             )
         )
@@ -1456,7 +1461,7 @@ fn a_type_and_a_domain_are_dropped_as_postgresql_drops_them() {
             (
                 Some("2BP01"),
                 format!(
-                    "cannot drop type {e} because other objects depend on it: column e of table \
+                    "cannot drop type {e} because other objects depend on it\nDETAIL:  column e of table \
                      {t} depends on type {e}{CASCADE}"
                 )
             )
@@ -1504,7 +1509,7 @@ fn a_collation_is_dropped_as_postgresql_drops_it() {
     // Each refusal as 18.6 gives it: what depends on a collation, what is not there, PostgreSQL's
     // own; a list refused at a name not there drops none of it.
     let c1 = format!(
-        "cannot drop collation c1 because other objects depend on it: column t of table w depends \
+        "cannot drop collation c1 because other objects depend on it\nDETAIL:  column t of table w depends \
          on collation c1{CASCADE}"
     );
     let missing = "collation \"nosuch\" for encoding \"UTF8\" does not exist";
@@ -1754,13 +1759,13 @@ fn a_table_reads_and_writes_its_columns_past_a_dropped_place() {
             (
                 "INSERT INTO sr VALUES (2, 1, 9)",
                 "23503",
-                "insert or update on table \"sr\" violates foreign key constraint \"sr_y_fkey\": \
+                "insert or update on table \"sr\" violates foreign key constraint \"sr_y_fkey\"\nDETAIL:  \
                  Key (y)=(9) is not present in table \"sr\".",
             ),
             (
                 "INSERT INTO ix VALUES (3, 20)",
                 "23505",
-                "duplicate key value violates unique constraint \"ix_b_key\": Key (b)=(20) \
+                "duplicate key value violates unique constraint \"ix_b_key\"\nDETAIL:  Key (b)=(20) \
                  already exists.",
             ),
         ],
@@ -1779,7 +1784,7 @@ fn a_table_reads_and_writes_its_columns_past_a_dropped_place() {
             "DELETE FROM sr WHERE id = 1",
             "23503",
             "update or delete on table \"sr\" violates foreign key constraint \"sr_up_fkey\" on \
-             table \"sr\": Key (id)=(1) is still referenced from table \"sr\".",
+             table \"sr\"\nDETAIL:  Key (id)=(1) is still referenced from table \"sr\".",
         )],
     );
 }
@@ -1805,7 +1810,7 @@ fn a_drop_takes_what_its_column_holds_and_refuses_what_depends_on_it() {
         (
             Some("2BP01"),
             format!(
-                "cannot drop column b of table v1 because other objects depend on it: view vv \
+                "cannot drop column b of table v1 because other objects depend on it\nDETAIL:  view vv \
                  depends on column b of table v1\nview vw depends on view vv{CASCADE}"
             )
         )
@@ -1882,7 +1887,7 @@ fn a_drop_takes_what_its_column_holds_and_refuses_what_depends_on_it() {
         (
             Some("2BP01"),
             format!(
-                "cannot drop column k of table fp because other objects depend on it: constraint \
+                "cannot drop column k of table fp because other objects depend on it\nDETAIL:  constraint \
                  fc_q_fkey on table fc depends on column k of table fp{CASCADE}"
             )
         )
@@ -1928,7 +1933,7 @@ fn a_drop_takes_what_its_column_holds_and_refuses_what_depends_on_it() {
         (
             Some("2BP01"),
             format!(
-                "cannot drop column a of table g because other objects depend on it: column b of \
+                "cannot drop column a of table g because other objects depend on it\nDETAIL:  column b of \
                  table g depends on column a of table g{CASCADE}"
             )
         )
@@ -1957,7 +1962,7 @@ fn a_drop_takes_what_its_column_holds_and_refuses_what_depends_on_it() {
         (
             Some("2BP01"),
             format!(
-                "cannot drop column a of table w because other objects depend on it: view ws \
+                "cannot drop column a of table w because other objects depend on it\nDETAIL:  view ws \
                  depends on column a of table w{CASCADE}"
             )
         )
@@ -2102,7 +2107,7 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
         run(&mut w, sql);
     }
     let g = format!(
-        "cannot drop function g(integer,text) because other objects depend on it: view vf depends \
+        "cannot drop function g(integer,text) because other objects depend on it\nDETAIL:  view vf depends \
          on function g(integer,text){CASCADE}"
     );
     // Each refusal as 18.6 gives it: what is not there, a name several bear, PostgreSQL's own,
@@ -2139,7 +2144,7 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
             "DROP FUNCTION f",
             "2BP01",
             format!(
-                "cannot drop function f(integer) because other objects depend on it: constraint \
+                "cannot drop function f(integer) because other objects depend on it\nDETAIL:  constraint \
                  tf_c_check on table tf depends on function f(integer){CASCADE}"
             ),
         ),
@@ -2147,7 +2152,7 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
             "DROP FUNCTION h()",
             "2BP01",
             format!(
-                "cannot drop function h() because other objects depend on it: default value for \
+                "cannot drop function h() because other objects depend on it\nDETAIL:  default value for \
                  column n of table tf depends on function h(){CASCADE}"
             ),
         ),
@@ -2220,7 +2225,7 @@ fn a_function_is_dropped_as_postgresql_drops_it() {
         (
             Some("2BP01"),
             format!(
-                "cannot drop desired object(s) because other objects depend on them: view vm \
+                "cannot drop desired object(s) because other objects depend on them\nDETAIL:  view vm \
                  depends on function m(integer){CASCADE}"
             )
         )
@@ -2270,7 +2275,7 @@ fn a_cascade_takes_the_parts_of_a_table_it_leaves_in_a_write_beside_it() {
         refused(&mut w, "INSERT INTO c (p) VALUES (9)"),
         (
             Some("23502"),
-            "null value in column \"id\" of relation \"c\" violates not-null constraint: Failing \
+            "null value in column \"id\" of relation \"c\" violates not-null constraint\nDETAIL:  Failing \
              row contains (null, 9)."
                 .into()
         )
@@ -2386,7 +2391,7 @@ fn the_replica_role_neither_checks_nor_acts_on_a_foreign_key() {
         ),
         (
             Some("23503"),
-            "insert or update on table \"t\" violates foreign key constraint \"t_again\": Key \
+            "insert or update on table \"t\" violates foreign key constraint \"t_again\"\nDETAIL:  Key \
              (u)=(1) is not present in table \"u\"."
                 .into()
         )
@@ -2705,7 +2710,7 @@ fn a_parameter_is_typed_where_postgresql_settles_it_and_refused_where_it_cannot_
         (
             "PREPARE a AS SELECT $1 WHERE $1 = 1",
             "42P08",
-            "inconsistent types deduced for parameter $1: integer versus text",
+            "inconsistent types deduced for parameter $1\nDETAIL:  integer versus text",
         ),
         (
             "PREPARE a AS SELECT k FROM s.p WHERE a = $1 AND k = $1",
@@ -2715,7 +2720,7 @@ fn a_parameter_is_typed_where_postgresql_settles_it_and_refused_where_it_cannot_
         (
             "PREPARE a AS INSERT INTO s.p (k, a) VALUES ($1, $1)",
             "42P08",
-            "inconsistent types deduced for parameter $1: integer versus character varying",
+            "inconsistent types deduced for parameter $1\nDETAIL:  integer versus character varying",
         ),
         (
             "PREPARE a AS UPDATE s.p SET k = $1 WHERE $1 IS NULL",
@@ -2753,7 +2758,7 @@ fn a_parameter_is_typed_where_postgresql_settles_it_and_refused_where_it_cannot_
         (
             "EXECUTE t",
             "42601",
-            "wrong number of parameters for prepared statement \"t\": Expected 1 parameters but got 0.",
+            "wrong number of parameters for prepared statement \"t\"\nDETAIL:  Expected 1 parameters but got 0.",
         ),
         (
             "EXECUTE f (1)",

@@ -282,6 +282,31 @@ pub(crate) fn path_set(
     }
 }
 
+/// A statement of a DDL that sets check_function_bodies for its later statements, as a dump
+/// writes it: SET or RESET. Whether it leaves it on; `Ok(None)` inside for SET LOCAL, which lasts
+/// no longer than its statement. None where the statement is another.
+pub(crate) fn bodies_checked_set(
+    tokens: &[sqlparser::tokenizer::Token],
+    release: u8,
+) -> Option<Result<Option<bool>>> {
+    const NAME: &str = "check_function_bodies";
+    match parse_setting(tokens, release)? {
+        Ok(Said::Set { name, values, local }) if name == NAME => Some(match local {
+            true => Ok(None),
+            false => {
+                let value = values.and_then(|v| v.into_iter().next());
+                let (monetary, text_search) = Default::default();
+                super::settings::taken(release, monetary, text_search, NAME, value.as_deref()).map(|t| {
+                    Some(!matches!(t, super::settings::Taken::Stored(Some(v)) if v == "off"))
+                })
+            }
+        }),
+        Ok(Said::Reset { name: Some(name) }) if name == NAME => Some(Ok(Some(true))),
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// SET, SHOW and RESET read off their words; none where the words are no such statement, or one
 /// the snail reads elsewhere: SET TRANSACTION, SET SESSION CHARACTERISTICS and SET CONSTRAINTS.
 fn parse_setting(tokens: &[sqlparser::tokenizer::Token], release: u8) -> Option<Result<Said>> {
@@ -548,6 +573,9 @@ pub(super) struct Session {
     pub(super) cursor_count: u64,
     /// The rows a caller hands COPY … FROM STDIN.
     pub(super) copy_input: Option<Vec<u8>>,
+    /// The custom settings the session has met, as `settings::View` keeps them: no transaction
+    /// takes one back.
+    pub(super) met: BTreeMap<String, String>,
 }
 
 /// What a savepoint keeps of the session: the settings, which cursors were open, and the tables'
@@ -796,13 +824,19 @@ impl super::Snail {
 
     /// The zone the session's TimeZone names, held for a statement: what reads and writes its
     /// instants' text, casts and calendar, and the abbreviations it reads first; and beside it the
-    /// search path its search_path names, which every name the statement reads is found along.
-    pub(super) fn in_zone(&self) -> (crate::zones::InZone, crate::path::Held) {
+    /// search path its search_path names, which every name the statement reads is found along, and
+    /// the text search configuration its default_text_search_config names, where it names one.
+    pub(super) fn in_zone(
+        &self,
+    ) -> (crate::zones::InZone, crate::path::Held, crate::tsearch::Set) {
         let settings = self.session.settings.all();
         (
             crate::zones::in_zone(settings.get("timezone").map(String::as_str))
                 .of_release(self.catalog.release),
             crate::path::held(settings.get("search_path").map(String::as_str)),
+            crate::tsearch::set_held(
+                settings.get("default_text_search_config").map(String::as_str),
+            ),
         )
     }
 
@@ -833,6 +867,14 @@ impl super::Snail {
             })
             .collect(),
             changed: Vec::new(),
+            met: self.session.met.clone(),
+        }
+    }
+
+    /// The custom settings a statement met, standing for the session from now on.
+    pub(super) fn met_kept(&mut self, met: BTreeMap<String, String>) {
+        for (lower, spelled) in met {
+            self.session.met.entry(lower).or_insert(spelled);
         }
     }
 
@@ -850,6 +892,9 @@ impl super::Snail {
                 .seed(super::settings::seed_value(value.as_deref())?);
             return Ok(());
         }
+        // A configuration is found among the file's own along the search path.
+        let _configs = crate::tsearch::holding(&self.catalog.ts_configs);
+        let _zoned = self.in_zone();
         let taken = super::settings::taken(
             self.catalog.release,
             self.catalog.monetary,
@@ -857,7 +902,9 @@ impl super::Snail {
             name,
             value.as_deref(),
         )?;
-        self.take_setting(name, taken, local)
+        // A custom setting is kept by its name in lower case, met under the spelling it was written in.
+        super::settings::meets(&mut self.session.met, name);
+        self.take_setting(&name.to_lowercase(), taken, local)
     }
 
     /// A setting taken: stored for the session or the transaction, or a transaction's mode set.

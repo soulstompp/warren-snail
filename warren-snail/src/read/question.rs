@@ -1248,12 +1248,12 @@ impl From<'_> {
             (Some((Some(q), _)), true) => {
                 let relation = q.rsplit('.').next().unwrap_or(&q);
                 Error::new(format!(
-                    "invalid reference to FROM-clause entry for table \"{relation}\": There is an \
-                     entry for table \"{named}\", {cannot}"
+                    "invalid reference to FROM-clause entry for table \"{relation}\"\nDETAIL:  \
+                     There is an entry for table \"{named}\", {cannot}"
                 ))
             }
             (Some((None, n)), true) => Error::new(format!(
-                "column \"{n}\" does not exist: There is a column named \"{n}\" in table \
+                "column \"{n}\" does not exist\nDETAIL:  There is a column named \"{n}\" in table \
                  \"{named}\", {cannot}"
             )),
             (Some((Some(q), _)), false) => {
@@ -1271,7 +1271,12 @@ impl From<'_> {
 
     /// What an expression reads, and of which table: the one table whose columns it names.
     fn resolve(&self, e: &Expr) -> Result<(usize, Shape)> {
-        if let Some(call) = undeclared(e, &self.catalog.functions) {
+        // An expression an index keeps in a column of its table is read as that column.
+        let keyed = self.tables.iter().any(|(ti, alias)| {
+            let t = &self.catalog.tables[*ti];
+            crate::catalog::keyed_column(e, &t.name, alias.as_deref(), &t.columns).is_some()
+        });
+        if let Some(call) = undeclared(e, &self.catalog.functions).filter(|_| !keyed) {
             return Err(Error::new(format!("{call} is not read")));
         }
         if self.system(e)?.is_some() {
@@ -1294,8 +1299,12 @@ impl From<'_> {
                 &[],
             ) {
                 Ok(s) => found.push((side, s)),
+                // The refusal of the table its qualifier finds comes before another's missing entry.
                 Err(err) => {
-                    first_error.get_or_insert(err);
+                    let missing = |e: &Error| e.to_string().starts_with("missing FROM-clause entry");
+                    if first_error.as_ref().is_none_or(|f| missing(f) && !missing(&err)) {
+                        first_error = Some(err);
+                    }
                 }
             }
         }
@@ -1516,9 +1525,12 @@ impl From<'_> {
         }
     }
 
-    /// The name PostgreSQL gives a column the question leaves unnamed.
-    fn default_name(&self, item: Item) -> String {
+    /// The name PostgreSQL gives a column the question leaves unnamed, `e` the item as written.
+    fn default_name(&self, item: Item, e: &Expr) -> String {
         match item {
+            Item::Key(Key::Column(c)) if self.table(c.side).column_at(c.column).is_keyed() => {
+                super::pipeline::default_name(e)
+            }
             Item::Key(Key::Column(c)) => self.table(c.side).column_at(c.column).name.clone(),
             Item::Key(Key::Month(_)) => "extract".into(),
             Item::Count => "count".into(),
@@ -1588,7 +1600,10 @@ fn using_as_on(
                 | JoinOperator::Right(JoinConstraint::Using(n))
                 | JoinOperator::RightOuter(JoinConstraint::Using(n))
                 | JoinOperator::FullOuter(JoinConstraint::Using(n)) => {
-                    n.iter().map(object_name).collect::<Vec<_>>()
+                    match super::spelled::using_list(n) {
+                        (names, None) => names,
+                        (_, Some(_)) => return Err(unread()),
+                    }
                 }
                 _ => {
                     before.push(right);
@@ -1892,7 +1907,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Question> {
             Some(a) => a,
             None => Item::Key(from.key_of(e)?),
         };
-        listed.push((label.unwrap_or_else(|| from.default_name(it)), it));
+        listed.push((label.unwrap_or_else(|| from.default_name(it, e)), it));
     }
     // An ORDER BY item naming a column of a type with no ordering is refused before GROUP BY is
     // read, as PostgreSQL's parser reads the ORDER BY first.
@@ -2418,9 +2433,10 @@ fn comparable(
     let fb = join_family(b).map_err(|e| Error::new(format!("{p}: {e}")))?;
     match (ca.collated(), cb.collated()) {
         (true, true) if ca.collation != cb.collation => {
-            return Err(Error::new(format!(
-                "{p}: could not determine which collation to use for string comparison"
-            )))
+            return Err(Error::coded(
+                "42P22",
+                "could not determine which collation to use for string comparison",
+            ))
         }
         (true, false) | (false, true) => {
             let named = if ca.collated() {
@@ -3237,10 +3253,12 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
         Expr::Collate { expr, collation } => (expr, Some(collation.clone())),
         _ => (x, None),
     };
-    if !matches!(
-        x.as_ref(),
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_)
-    ) {
+    // An expression an index keeps in a column of its table is matched as that column.
+    let keyed = matches!(
+        from.resolve(x),
+        Ok((side, Shape::Column(c))) if from.table(side).columns[c].is_keyed()
+    );
+    if !keyed && !matches!(x.as_ref(), Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
         return Ok(None);
     }
     let Ok((side, Shape::Column(c))) = from.resolve(x) else {
@@ -3248,6 +3266,18 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
     };
     let table = from.table(side);
     let column = &table.columns[c];
+    // LIKE and a prefix match a column a library collation orders by its bytes: read on the column
+    // a pattern class keeps them in, where one does.
+    let (c, column) = match bytes_kept(table, c) {
+        Some(k)
+            if column.collated()
+                && collate.is_none()
+                && matches!(how, Matched::Like | Matched::Prefix) =>
+        {
+            (k, &table.columns[k])
+        }
+        _ => (c, column),
+    };
     if !(column.ty.is_string() || (column.ty == ColumnType::Bytes && how == Matched::Like)) {
         return Ok(None);
     }
@@ -3278,6 +3308,23 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
             None => column_casing(column, &from.catalog.collations)?,
         })
     };
+    // A LIKE pattern ending in its escape narrows only along an order the column leads, as
+    // PostgreSQL's plan along an index; with none, every row meets the pattern, as its scan's do.
+    let ended = !negated
+        && match how {
+            Matched::Like if column.ty == ColumnType::Bytes => {
+                escape.is_none()
+                    && super::prefix::ends_in_escape(&crate::strings::bytea_in(&text)?, Some(b'\\'))
+            }
+            Matched::Like | Matched::ILike => {
+                let escape = match &escape {
+                    None => Some('\\'),
+                    Some(e) => crate::strings::like_escape(e)?,
+                };
+                super::prefix::ends_in_escape(&text.chars().collect::<Vec<char>>(), escape)
+            }
+            _ => false,
+        };
     let fixed = match how {
         Matched::Regex { icase } => {
             let fixed = super::prefix::regex_fixed_prefix(&text, icase, ctype()?)?;
@@ -3391,6 +3438,13 @@ fn pattern(from: &From, p: &Expr) -> Result<Option<Vec<Conj>>> {
             beside: Vec::new(),
         }),
     )];
+    let led = table
+        .orders
+        .iter()
+        .any(|o| o.levels.first() == Some(&crate::catalog::Level::Column(c)));
+    if ended && !led {
+        return Ok(Some(read));
+    }
     if let Some(t) = super::prefix::narrowing(c, column, fixed)? {
         read.push(Conj::One(side, Piece::Text(t)));
     }
@@ -3625,6 +3679,23 @@ fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
             b: Col { side: b, column: y },
         }));
     }
+    // A column a library collation orders, compared by its bytes, is read as the column a pattern
+    // class keeps its bytes in, where one does: by a pattern comparison, or by `=` where no order
+    // leads with the column itself.
+    let bytes_of = |x: &Expr| -> Option<Expr> {
+        let (side, Shape::Column(c)) = from.resolve(x).ok()? else {
+            return None;
+        };
+        let table = from.table(side);
+        let by_pattern = super::ops::pattern_comparison(&op).is_some();
+        let by_eq = op == BinaryOperator::Eq
+            && !table.orders.iter().any(|o| o.levels.first().map(|l| l.column()) == Some(c));
+        (table.columns[c].collated() && (by_pattern || by_eq) && bytes_kept(table, c).is_some())
+            .then(|| collated_c(x.clone()))
+    };
+    let (left_bytes, right_bytes) = (bytes_of(left), bytes_of(right));
+    let left = left_bytes.as_ref().unwrap_or(left);
+    let right = right_bytes.as_ref().unwrap_or(right);
     // A pattern comparison of text keyed by its bytes is the comparison of its key.
     let op = match super::ops::pattern_comparison(&op) {
         Some(cmp) if pattern_on_key(from, left, right) || pattern_on_key(from, right, left) => cmp,
@@ -3921,6 +3992,22 @@ fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
 
 /// Whether `x` is a column of text or bpchar keyed by its bytes, and `lit` a quoted literal, which
 /// a pattern comparison reads as of its type, or NULL.
+/// An expression under the collation "C".
+fn collated_c(x: Expr) -> Expr {
+    Expr::Collate {
+        expr: Box::new(x),
+        collation: sqlparser::ast::ObjectName(vec![sqlparser::ast::ObjectNamePart::Identifier(
+            sqlparser::ast::Ident::with_quote('"', "C"),
+        )]),
+    }
+}
+
+/// The column a pattern class over column `c` keeps its bytes in, where an index keeps one.
+fn bytes_kept(table: &Table, c: usize) -> Option<usize> {
+    let own = Expr::Identifier(sqlparser::ast::Ident::with_quote('"', table.columns[c].name.clone()));
+    crate::catalog::keyed_column(&collated_c(own), &table.name, None, &table.columns)
+}
+
 fn pattern_on_key(from: &From, x: &Expr, lit: &Expr) -> bool {
     let literal = matches!(lit, Expr::Value(v)
         if matches!(v.value, Value::SingleQuotedString(_) | Value::Null));

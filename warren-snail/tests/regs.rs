@@ -178,8 +178,9 @@ fn a_reg_value_standing_alone_prints_a_built_in_object_s_name_and_any_other_oid_
         s(&["abs(integer)", "xmltext(text)", "-", "now()", ""])
     );
     assert_eq!(c[4], s(&["||/", "0", "99999999", "||/", ""]));
-    // A role, and an object initdb makes from 12000 on, print bare.
-    assert_eq!(c[5], s(&["3373", "-", "99999999", "", ""]));
+    // A built-in role prints by its name (18.6: `3373::regrole` is `pg_monitor`); an object initdb
+    // makes from 12000 on prints bare.
+    assert_eq!(c[5], s(&["pg_monitor", "-", "99999999", "", ""]));
     assert_eq!(c[6], s(&["simple", "13264", "-", "", ""]));
     // Casts as PostgreSQL's: to and from an oid and the integers, a function's two to each other;
     // text to regclass by name alone, a literal by regclass's input.
@@ -203,12 +204,18 @@ fn a_reg_value_standing_alone_prints_a_built_in_object_s_name_and_any_other_oid_
         "WITH t AS (SELECT n, c FROM s.r) SELECT CAST(c AS regtype) AS x FROM t",
         "WITH t AS (SELECT n, c FROM s.r) SELECT c + 1 AS x FROM t",
         "WITH t AS (SELECT n, c FROM s.r) SELECT CAST(CAST(c AS text) AS regclass) AS x FROM t WHERE n = 3",
-        "WITH t AS (SELECT n, c FROM s.r) SELECT CAST('pg_monitor' AS regrole) AS x FROM t",
-        "WITH t AS (SELECT n, c FROM s.r) SELECT CAST('english' AS regconfig) AS x FROM t",
         "WITH t AS (SELECT n, c FROM s.r) SELECT CAST('abs' AS regproc) AS x FROM t",
     ] {
         assert!(snail.ask(q, None).is_err(), "{q}");
     }
+    // A built-in role's and a built-in configuration's name read by their types' input (18.6:
+    // `pg_monitor`, `english`).
+    let c = texts(
+        &mut snail,
+        "WITH t AS (SELECT n FROM s.r) SELECT CAST('pg_monitor' AS regrole)::text AS a, \
+         CAST('english' AS regconfig)::text AS b FROM t WHERE n = 1",
+    );
+    assert_eq!(c, [s(&["pg_monitor"]), s(&["english"])]);
     // A reg* value read back from its own text, a name through text by regclass(text).
     let c = texts(
         &mut snail,

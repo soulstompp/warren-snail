@@ -10,6 +10,8 @@ mod counted;
 mod exists;
 mod kept;
 mod met;
+mod pulled;
+pub(super) mod pushed;
 mod recursive;
 
 pub(super) use exists::Joined;
@@ -94,6 +96,10 @@ pub(super) trait Reads {
     /// catalog whose tables hold none.
     fn holds_rows(&self) -> bool {
         true
+    }
+    /// What a body its statement calls reads its relations with, where not this reader.
+    fn bodies(&self) -> Option<&dyn Reads> {
+        None
     }
     /// A table's rows and its text columns' bytes, as the top of its own order's directory sums
     /// them, no column page read; none where it is not read so.
@@ -388,6 +394,29 @@ fn sequence_steps(catalog: &Catalog, q: &Query, before: &Steps) -> Result<Option
         read.push(crate::catalog::object_name(name));
         std::ops::ControlFlow::<()>::Continue(())
     });
+    // And those the views it reads read, each by the name its view reads it by.
+    let mut at = 0;
+    while at < read.len() && read.len() < 256 {
+        if let Some(v) = catalog.view(&read[at]) {
+            // One its lift reads otherwise is left to its lift.
+            let query = super::spelled::grammar_spelled(&v.query, catalog.release)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| v.query.clone());
+            let bound = crate::grammar::bound(&query);
+            let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&query)).unwrap_or_default();
+            for st in parsed {
+                let _ = sqlparser::ast::visit_relations(&st, |name| {
+                    let n = crate::catalog::object_name(name);
+                    if !read.contains(&n) {
+                        read.push(n);
+                    }
+                    std::ops::ControlFlow::<()>::Continue(())
+                });
+            }
+        }
+        at += 1;
+    }
     let own: Vec<String> = q
         .with
         .iter()
@@ -494,7 +523,7 @@ fn views_read(catalog: &Catalog, q: &Query) -> Vec<Query> {
             continue;
         };
         seen.push(v.name.clone());
-        if let Ok(parsed) = super::image::parse_sql(&v.query) {
+        if let Ok(parsed) = super::image::parse_sql(&crate::ddl::only_read(&v.query).0) {
             if let [sqlparser::ast::Statement::Query(vq)] = parsed.as_slice() {
                 let _ = sqlparser::ast::visit_relations(vq.as_ref(), |name| {
                     names.push(crate::catalog::object_name(name));
@@ -855,7 +884,54 @@ fn steps(catalog: &Catalog, q: &Query, before: &[String]) -> Result<Vec<Step>> {
         with_steps(catalog, &mut out, &mut visible, &with)?;
     }
     lift(catalog, &mut out, &visible, String::new(), q, Vec::new())?;
+    carry(&mut out);
+    // A set operation's column is of the domain all its arms' are; a VALUES list's, all its rows'.
+    for s in &out {
+        match (&s.set, s.query.body.as_ref()) {
+            (Some(arm), _) => super::handed::step_arms(&s.name, step_words_of_arm(arm)),
+            (None, SetExpr::Values(v)) => super::handed::step_made(&s.name, typed::values_domains(&v.rows)),
+            _ => {}
+        }
+    }
     Ok(out)
+}
+
+/// pg_settings' values carried through the steps that hand them on (`carried`).
+fn carry(out: &mut [Step]) {
+    fn leaves(a: &Arm, all: &mut bool, out: &mut Vec<String>) {
+        match a {
+            Arm::Leaf { name, .. } => out.push(name.clone()),
+            Arm::Op {
+                op,
+                all: every,
+                left,
+                right,
+                ..
+            } => {
+                *all &= *every && matches!(op, SetOperator::Union);
+                leaves(left, all, out);
+                leaves(right, all, out);
+            }
+        }
+    }
+    let opaque = out
+        .iter()
+        .any(|s| s.recursion.is_some() || !s.laterals.is_empty());
+    let mut steps: Vec<super::carried::Carrier> = out
+        .iter_mut()
+        .map(|s| super::carried::Carrier {
+            name: &s.name,
+            query: &mut s.query,
+            renames: &s.renames,
+            arms: s.set.as_ref().map(|a| {
+                let (mut all, mut names) = (true, Vec::new());
+                leaves(a, &mut all, &mut names);
+                (all, names)
+            }),
+            beside: !s.calls.is_empty() || !s.inside.hidden.is_empty(),
+        })
+        .collect();
+    super::carried::carried(&mut steps, opaque);
 }
 
 /// A WITH's queries as steps, each visible to the steps lifted after it.
@@ -928,8 +1004,14 @@ fn lift(
         }
     };
     let mut lifted = Lifted::default();
+    // A derived table 18.6 pulls up is read as part of the query around it.
+    pulled::up(&mut query, catalog, visible);
     // pg_settings' values read where a server's own refuses them, before its view is lifted out.
-    super::sysviews::settings_values(&mut query, visible, catalog)?;
+    super::sysviews::settings_values(&mut query, visible, catalog, !name.is_empty())?;
+    // A derived table read alone takes the conditions on its columns into its own SELECTs, those of
+    // the HAVING 18.6 moves into the WHERE among them.
+    pushed::having_into_where(catalog, visible, &mut query);
+    pushed::into_derived(catalog, visible, &mut query);
     match query.body.as_mut() {
         SetExpr::Select(s) => {
             for item in &mut s.from {
@@ -1032,6 +1114,9 @@ struct Lifted {
     laid: Vec<Laid>,
 }
 
+/// The name 18.6 gives a set operation's arm, its place among the arms after it.
+const ARM: &str = "*SELECT* ";
+
 /// A relation of a FROM laid before a subquery lifted out of it: the name it goes by there, the
 /// table it reads, if one, under the names its alias gives the columns, and whether the subquery
 /// could read it, written LATERAL.
@@ -1041,6 +1126,31 @@ struct Laid {
     table: Option<String>,
     renames: Vec<String>,
     lateral: bool,
+    /// In place of one relation, the arms of a set operation laid before the arm it stands in:
+    /// the operation's arms, each by its columns' names, and how many come before it.
+    arms: Option<(Rc<[Option<Vec<String>>]>, usize)>,
+}
+
+/// Each relation laid, the arms of a set operation before one, one by one, under the names 18.6
+/// gives them.
+fn spread(laid: &[Laid]) -> Vec<Laid> {
+    let mut out = Vec::new();
+    for l in laid {
+        let Some((arms, before)) = &l.arms else {
+            out.push(l.clone());
+            continue;
+        };
+        out.extend(arms[..*before].iter().enumerate().filter_map(|(k, names)| {
+            Some(Laid {
+                name: format!("{ARM}{}", k + 1),
+                table: None,
+                renames: names.clone()?,
+                lateral: false,
+                arms: None,
+            })
+        }));
+    }
+    out
 }
 
 fn lift_join(
@@ -1106,6 +1216,7 @@ fn laid_by(t: &TableFactor) -> Vec<Laid> {
                 table,
                 renames: Vec::new(),
                 lateral,
+                arms: None,
             })
             .collect();
     }
@@ -1123,6 +1234,7 @@ fn laid_by(t: &TableFactor) -> Vec<Laid> {
             table,
             renames,
             lateral: true,
+            arms: None,
         })
         .into_iter()
         .collect()
@@ -1131,6 +1243,13 @@ fn laid_by(t: &TableFactor) -> Vec<Laid> {
 thread_local! {
     /// How many relations the statement under way has lifted out of a FROM, at every level.
     static LIFTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The file's view each step lifted from one was lifted from, by the step's name.
+    static VIEWED: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The file's view a step was lifted from, by its key.
+fn viewed(step: &str) -> Option<String> {
+    VIEWED.with(|m| m.borrow().iter().find(|(s, _)| s == step).map(|(_, v)| v.clone()))
 }
 
 /// A name of its own for a relation lifted out of a FROM, given once in the statement: a view
@@ -1139,6 +1258,19 @@ thread_local! {
 fn fresh(what: &str) -> String {
     let n = LIFTED.with(|c| c.replace(c.get() + 1));
     format!("{MERGED}{what}{n}")
+}
+
+/// A subquery made again for each row, its relations lifted under the names its first making gave
+/// them, so that what it keeps by a step's name is found again: those names were given after every
+/// relation the making can see, and the count stands after at the most either reached.
+pub(super) fn named_alike<T>(kept: &super::subqueries::Kept, make: impl FnOnce() -> T) -> T {
+    let now = LIFTED.with(|c| c.get());
+    let from = kept.lifted_from.get().unwrap_or(now);
+    kept.lifted_from.set(Some(from));
+    LIFTED.with(|c| c.set(from));
+    let made = make();
+    LIFTED.with(|c| c.set(c.get().max(now)));
+    made
 }
 
 /// The alias a subquery written without one goes by: a name no other relation of the statement has.
@@ -1252,6 +1384,20 @@ fn rows_from_functions(args: &[FunctionArg]) -> Result<Vec<Called>> {
                 out.push(Called::of(e.clone()));
                 continue;
             }
+            // A special form, read as a function of its value as in FROM (`image::VALUED`).
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                e @ (Expr::Cast { kind: sqlparser::ast::CastKind::Cast, .. }
+                | Expr::Extract { .. }
+                | Expr::Trim { .. }
+                | Expr::Substring { .. }
+                | Expr::Position { .. }
+                | Expr::Overlay { .. }),
+            )) => {
+                let valued = sqlparser::ast::Ident::with_quote('"', super::image::VALUED);
+                let arg = FunctionArg::Unnamed(FunctionArgExpr::Expr(e.clone()));
+                out.push(Called::of(called_with(&vec![valued].into(), vec![arg])));
+                continue;
+            }
             FunctionArg::ExprNamed {
                 name: Expr::Identifier(n),
                 arg: FunctionArgExpr::Expr(arg),
@@ -1335,6 +1481,9 @@ fn lift_factor(
     t: &mut TableFactor,
     lifted: &mut Lifted,
 ) -> Result<()> {
+    if let Some(inlined) = inlined_call(catalog, visible, t, &lifted.laid)? {
+        *t = inlined;
+    }
     let call = |name: &ObjectName, args: Vec<FunctionArg>| -> Result<(Vec<Called>, bool)> {
         if crate::catalog::object_name(name) == super::spelled::ROWS_FROM {
             return Ok((rows_from_functions(&args)?, true));
@@ -1374,12 +1523,17 @@ fn lift_factor(
                 return Ok(());
             }
             if let Some(v) = catalog.view(&n) {
-                let bound = crate::grammar::bound(&v.query);
-                let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&v.query))?;
+                // Each table it reads without ONLY read with every table under it, and ONLY taken
+                // off as the scanner takes it off a statement.
+                let query = crate::hierarchy::through(catalog, &v.query)?.unwrap_or_else(|| v.query.clone());
+                let query = super::spelled::grammar_spelled(&query, catalog.release)?.unwrap_or(query);
+                let bound = crate::grammar::bound(&query);
+                let parsed = super::image::parse_sql(bound.as_deref().unwrap_or(&query))?;
                 let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() else {
                     return Err(Error::new(format!("the view {} is no question", v.name)));
                 };
                 let step = fresh("view");
+                VIEWED.with(|m| m.borrow_mut().push((step.clone(), v.name.clone())));
                 // Its body written as a statement's is.
                 lift(
                     catalog,
@@ -1473,7 +1627,9 @@ fn lift_factor(
             alias,
             sample: None,
         } => {
-            lifted.laterals.push((**subquery).clone());
+            let mut query = (**subquery).clone();
+            pulled::into_lateral(&mut query, catalog, visible);
+            lifted.laterals.push(query);
             let at = lifted.laterals.len() - 1;
             let kept = alias.take().unwrap_or_else(unnamed);
             *t = plain(&format!("{LATERAL}{at}"), Some(kept));
@@ -1537,6 +1693,70 @@ fn lift_factor(
     });
     *t = plain(&format!("{CALLED}{}", lifted.calls.len() - 1), alias);
     Ok(())
+}
+
+/// The LATERAL subquery a FROM's call of the file's set-returning function is read as, where
+/// 18.6's planner inlines the call: its arguments read over the relations laid before it; none
+/// where it stays a call.
+fn inlined_call(
+    catalog: &Catalog,
+    visible: &[String],
+    t: &TableFactor,
+    laid: &[Laid],
+) -> Result<Option<TableFactor>> {
+    let (name, args, alias) = match t {
+        TableFactor::Table {
+            name,
+            alias,
+            args: Some(a),
+            with_ordinality: false,
+            ..
+        } if a.settings.is_none() => (name, &a.args, alias),
+        TableFactor::Function {
+            name,
+            args,
+            with_ordinality: false,
+            alias,
+            ..
+        } => (name, args, alias),
+        _ => return Ok(None),
+    };
+    let called = crate::catalog::object_name(name);
+    if called == super::spelled::ROWS_FROM {
+        return Ok(None);
+    }
+    let Expr::Function(f) = called_with(name, args.clone()) else {
+        return Ok(None);
+    };
+    let before: Vec<super::own::Before> = laid
+        .iter()
+        .filter(|l| l.lateral)
+        .map(|l| super::own::Before {
+            name: &l.name,
+            table: l.table.as_deref().filter(|t| !visible.iter().any(|v| v == t)),
+            renames: &l.renames,
+        })
+        .collect();
+    let inlined = super::own::inlined_rows(catalog, &f, alias.as_ref(), &before)?;
+    let Some((query, names)) = inlined else {
+        return Ok(None);
+    };
+    let mut kept = alias
+        .clone()
+        .unwrap_or_else(|| alias_named(called.rsplit('.').next().unwrap_or(&called)));
+    kept.columns = names
+        .into_iter()
+        .map(|n| sqlparser::ast::TableAliasColumnDef {
+            name: Ident::with_quote('"', n),
+            data_type: None,
+        })
+        .collect();
+    Ok(Some(TableFactor::Derived {
+        lateral: true,
+        subquery: Box::new(query),
+        alias: Some(kept),
+        sample: None,
+    }))
 }
 
 /// `SELECT *` over a join.
@@ -1784,6 +2004,22 @@ impl Node {
             _ => self.lateral(),
         }
     }
+
+    /// Whether a FROM item may read the relations laid before it: a LATERAL subquery, or a function
+    /// whose arguments name a column or hold a subquery.
+    fn reads_before(&self) -> bool {
+        match &self.what {
+            What::Join { left, right, .. } => left.reads_before() || right.reads_before(),
+            What::Lateral { .. } => true,
+            What::Call { call, .. } => call.functions.iter().any(|f| {
+                let (mut read, mut asked) = (Vec::new(), Vec::new());
+                pipeline::columns_read(&f.expr, &mut read);
+                pipeline::subqueries_in(&f.expr, &mut asked);
+                !read.is_empty() || !asked.is_empty()
+            }),
+            _ => false,
+        }
+    }
 }
 
 /// A step's FROM, laid out: its columns in the row it makes, and its relations, each item after
@@ -1802,9 +2038,23 @@ struct From {
     unseen: Vec<String>,
     /// The relations laid before it in each FROM it was lifted out of, which it cannot read.
     laid: Vec<Laid>,
+    /// Each JOIN … USING's alias, a relation of the columns the join merges.
+    aliases: Vec<Node>,
+    /// The domain each of its own columns is of, by its place, where it is of one.
+    domains: Vec<Option<String>>,
 }
 
 impl From {
+    /// Each relation it reads, and each USING alias's, by which a name finds one.
+    fn named_leaves(&self) -> Vec<&Node> {
+        let mut leaves = Vec::new();
+        for n in &self.items {
+            n.leaves(&mut leaves);
+        }
+        leaves.extend(&self.aliases);
+        leaves
+    }
+
     /// The refusal of a qualifier `q` no relation of the FROM answers to, in PostgreSQL's words:
     /// an invalid reference where it names a relation its alias hides (a table by its schema and
     /// name, or by its name alone where the search path finds it; a WITH query by its name), or a
@@ -1824,9 +2074,9 @@ impl From {
         };
         let entry = |name: &str| {
             Error::new(format!(
-                "invalid reference to FROM-clause entry for table \"{relation}\": There is an \
-                 entry for table \"{name}\", but it cannot be referenced from this part of the \
-                 query."
+                "invalid reference to FROM-clause entry for table \"{relation}\"\nDETAIL:  \
+                 There is an entry for table \"{name}\", but it cannot be referenced from this \
+                 part of the query."
             ))
         };
         let unnamed = q == UNNAMED_WRITTEN
@@ -1865,8 +2115,8 @@ impl From {
         let inside = self.hidden.iter().find(|(name, table)| {
             name == q || table.as_deref().is_some_and(finds)
         });
-        let laid = self
-            .laid
+        let spread = spread(&self.laid);
+        let laid = spread
             .iter()
             .find(|l| l.name == q || l.table.as_deref().is_some_and(finds));
         let goes_by = by_schema.is_some()
@@ -1901,11 +2151,14 @@ impl From {
             Some(q) => format!("column {q}.{n} does not exist"),
             None => format!("column \"{n}\" does not exist"),
         };
-        let holding: Vec<&Laid> = self
-            .laid
+        let spread = spread(&self.laid);
+        let holding: Vec<&Laid> = spread
             .iter()
             .filter(|l| q.is_none_or(|q| l.name == q))
             .filter(|l| {
+                if l.table.is_none() && l.name.starts_with(ARM) {
+                    return l.renames.iter().any(|r| r == n);
+                }
                 let Some(t) = l.table.as_deref().and_then(|t| table_of(catalog, t).ok()) else {
                     return false;
                 };
@@ -1921,7 +2174,8 @@ impl From {
                 super::hint::column_hint(&self.in_reach(), q, n).unwrap_or_default()
             )),
             [l] => Error::new(format!(
-                "{missing}: There is a column named \"{n}\" in table \"{}\", but it cannot be \
+                "{missing}\nDETAIL:  \
+                 There is a column named \"{n}\" in table \"{}\", but it cannot be \
                  referenced from this part of the query.{}",
                 l.name,
                 match l.lateral {
@@ -1933,7 +2187,8 @@ impl From {
                 }
             )),
             _ => Error::new(format!(
-                "{missing}: There are columns named \"{n}\", but they are in tables that cannot be \
+                "{missing}\nDETAIL:  \
+                 There are columns named \"{n}\", but they are in tables that cannot be \
                  referenced from this part of the query.{}",
                 match q {
                     Some(_) => "",
@@ -2007,11 +2262,16 @@ struct Laying<'a> {
     under: bool,
     /// The refusal of each column of the FROM a statement may not ask, by its place.
     refused: HashMap<usize, String>,
+    /// Each JOIN … USING's alias, a relation of the columns the join merges.
+    aliases: Vec<Node>,
+    /// The domain each column laid is of, by its place, where it is of one.
+    domains: Vec<Option<String>>,
 }
 
 impl Laying<'_> {
     fn factor(&mut self, t: &TableFactor) -> Result<Node> {
         let mut node = self.factor_of(t)?;
+        self.domains_laid(&node);
         // A derived table's, a function's or a LATERAL subquery's row: a column past its own, true
         // on each of its rows, NULL where an outer join left it NULL.
         let untold = matches!(
@@ -2083,7 +2343,11 @@ impl Laying<'_> {
                 .zip(&m.carried)
                 .map(|((c, t), k)| Col {
                     qualifier: Some(q.clone()),
-                    name: c.clone(),
+                    name: match c.as_str() {
+                        crate::hierarchy::TABLEOID => "tableoid".to_string(),
+                        crate::hierarchy::CTID => "ctid".to_string(),
+                        _ => c.clone(),
+                    },
                     ty: *t,
                     carried: k.clone(),
                 })
@@ -2131,12 +2395,22 @@ impl Laying<'_> {
             )
         };
         let mut cols = cols;
-        // The number a table with no column of a B-tree lies along is past its own, in no star.
+        // The columns its indexes key expressions in and the number a table with no column of a
+        // B-tree lies along are past its own, in no star.
         let starred = match &what {
             What::Table { table, .. } => {
                 let t = &self.catalog.tables[*table];
-                cols.len() - usize::from(t.arrival().is_some())
+                stored(t).filter(|&c| c < t.own_columns().len()).count()
             }
+            // A table's subtree's rows: their `tableoid` and `ctid` past its columns, and what a
+            // locking question reads of them, in no star.
+            What::Made { name, .. } => self.made[name]
+                .rel
+                .names
+                .iter()
+                .filter(|c| ![crate::hierarchy::TABLEOID, crate::hierarchy::CTID].contains(&c.as_str()))
+                .filter(|c| !c.starts_with(crate::hierarchy::LOCKED))
+                .count(),
             _ => cols.len(),
         };
         // JSON_ARRAY's query returns one column.
@@ -2208,15 +2482,28 @@ impl Laying<'_> {
         let typed: Vec<TypedColumn> = self
             .columns
             .iter()
+            .chain(self.outer.iter().flat_map(|o| o.columns.iter()))
             .map(|c| (c.qualifier.clone(), c.name.clone(), c.ty))
             .collect();
+        // Its arguments' scalar subqueries typed by their one column.
+        let seeded = {
+            let cols: Vec<Col> = self
+                .columns
+                .iter()
+                .chain(self.outer.iter().flat_map(|o| o.columns.iter()))
+                .cloned()
+                .collect();
+            let exprs: Vec<&Expr> = call.functions.iter().map(|c| &c.expr).collect();
+            let of = super::subqueries::Plans::of_exprs;
+            of(self.asked, &exprs, &cols, self.made, self.casings)?.1
+        };
         let mut typing = typed::Typing {
             columns: &typed,
             release: self.release,
-            types: typed::Types::default(),
+            types: seeded,
         };
         let first = match call.functions.first().map(|c| &c.expr) {
-            Some(Expr::Function(f)) => pipeline::function_name(f),
+            Some(Expr::Function(f)) => called_name(f),
             _ => unreachable!("a call"),
         };
         let q = alias
@@ -2233,6 +2520,18 @@ impl Laying<'_> {
                 unreachable!("a call")
             };
             let name = pipeline::function_name(f);
+            // ROW, which 18.6's grammar takes for no function in FROM, and a window function, refused
+            // in its words.
+            let row = |i: &Ident| i.quote_style.is_none() && i.value.eq_ignore_ascii_case("row");
+            if matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(i)] if row(i)) {
+                return Err(Error::coded("42601", "syntax error at or near \"(\""));
+            }
+            if super::own::window_only(&name, self.release) && f.within_group.is_empty() {
+                return Err(Error::coded(
+                    "42809",
+                    format!("window function {name} requires an OVER clause"),
+                ));
+            }
             // A function named in its schema is named so in its refusals.
             let ty = typing.type_of(&c.expr).map_err(|e| {
                 let written = crate::catalog::object_name(&f.name);
@@ -2247,6 +2546,13 @@ impl Laying<'_> {
                     _ => e,
                 }
             })?;
+            // An aggregate refused as 18.6's parser refuses one in FROM.
+            if pipeline::is_aggregate(&name) {
+                return Err(Error::coded(
+                    "42803",
+                    "aggregate functions are not allowed in functions in FROM",
+                ));
+            }
             if c.defined.is_some() && call.listed.is_some() {
                 return Err(Error::coded(
                     "42601",
@@ -2281,9 +2587,11 @@ impl Laying<'_> {
             let Expr::Function(f) = &c.expr else {
                 unreachable!("a call")
             };
-            let name = pipeline::function_name(f);
+            let name = called_name(f);
             // A record of no type of its own takes its columns from a list, and only it takes one.
-            let record_of_none = super::populate::RECORDS.contains(&name.as_str());
+            let record_of_none = super::populate::RECORDS.contains(&name.as_str())
+                || ty.is_some_and(super::own::record_of_none)
+                || super::own::selected::records_of_none(f);
             let mut collated = None;
             let ty = match (&c.defined, record_of_none) {
                 (Some(listed), true) => {
@@ -2433,6 +2741,12 @@ impl Laying<'_> {
             reads: &empty,
             ..self.asked
         };
+        // Made over the domains of the columns before it, its question's kept for what reads it.
+        let (columns, domains) = self.typed_around();
+        let _around = typed::around_held(
+            columns.into_iter().zip(domains).map(|((q, n, _), d)| (q, n, d)).collect(),
+        );
+        let question = typed::question_over(&outer);
         let (m, _) = made_by(
             asked,
             &self.laterals[at].0,
@@ -2441,10 +2755,17 @@ impl Laying<'_> {
             Some(&outer),
             &Accrued::default(),
         )?;
+        let made_domains = question.made();
+        drop(question);
         let qualifier = alias
             .as_ref()
             .map(|a| crate::catalog::ident(&a.name))
             .unwrap_or_else(|| format!("{UNNAMED}{at}"));
+        // An inlined call's one column of no field: its name reads it, as its whole row.
+        let marked = match m.rel.names == [pipeline::SCALAR.to_string()] {
+            true => format!("{}{qualifier}", pipeline::SCALAR),
+            false => qualifier.clone(),
+        };
         let mut cols: Vec<Col> = m
             .rel
             .names
@@ -2452,7 +2773,7 @@ impl Laying<'_> {
             .zip(&m.types)
             .zip(&m.carried)
             .map(|((n, t), k)| Col {
-                qualifier: Some(qualifier.clone()),
+                qualifier: Some(marked.clone()),
                 name: n.clone(),
                 ty: *t,
                 carried: k.clone(),
@@ -2474,6 +2795,8 @@ impl Laying<'_> {
         }
         let width = cols.len();
         self.columns.extend(cols);
+        self.domains.resize(place, None);
+        self.domains.extend((0..width).map(|k| made_domains.as_ref().and_then(|d| d.get(k).cloned().flatten())));
         Ok(Node {
             what: What::Lateral { at, qualifier },
             at: place,
@@ -2481,6 +2804,64 @@ impl Laying<'_> {
             star: (place..place + width).collect(),
             told: false,
         })
+    }
+
+    /// The domain each column of a relation just laid is of, beside those laid before it: a
+    /// table's from its DDL, a step's as it was made, a function's where its call gives one (an
+    /// element of an array of a domain, the file's function returning one); a LATERAL
+    /// subquery's are laid with it.
+    fn domains_laid(&mut self, node: &Node) {
+        self.domains.resize(self.columns.len(), None);
+        let set = |domains: &mut Vec<Option<String>>, at: usize, d: Option<String>| {
+            if let Some(slot) = domains.get_mut(at) {
+                *slot = d;
+            }
+        };
+        match &node.what {
+            What::Table { table, .. } => {
+                let t = &self.catalog.tables[*table];
+                for (k, c) in stored(t).enumerate() {
+                    set(&mut self.domains, node.at + k, t.columns[c].domain.clone());
+                }
+            }
+            What::Made { name, .. } => {
+                for (k, d) in super::handed::step_domains(name).into_iter().flatten().enumerate() {
+                    set(&mut self.domains, node.at + k, d);
+                }
+            }
+            What::Call { call, .. } => {
+                let (columns, domains) = self.typed_around();
+                let held = typed::domains_held(domains);
+                let mut at = node.at;
+                let mut found = Vec::new();
+                for c in &call.functions {
+                    if !c.spread {
+                        found.push((at, typed::domain_in(&c.expr, &columns)));
+                    }
+                    at += c.width;
+                }
+                drop(held);
+                for (at, d) in found {
+                    set(&mut self.domains, at, d);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The columns laid so far and those of the query around, with the domain each is of.
+    fn typed_around(&self) -> (Vec<TypedColumn>, Vec<Option<String>>) {
+        let mut typed: Vec<TypedColumn> = Vec::new();
+        let mut domains = Vec::new();
+        for (i, c) in self.columns.iter().enumerate() {
+            typed.push((c.qualifier.clone(), c.name.clone(), c.ty));
+            domains.push(self.domains.get(i).cloned().flatten());
+        }
+        for c in self.outer.iter().flat_map(|o| o.columns.iter()) {
+            typed.push((c.qualifier.clone(), c.name.clone(), c.ty));
+            domains.push(typed::around_domain(c.qualifier.as_deref(), &c.name));
+        }
+        (typed, domains)
     }
 
     /// The relation of a join's left side that a function's rows or a LATERAL subquery on its right
@@ -2591,24 +2972,22 @@ impl Laying<'_> {
                     )))
                 }
             };
-            let (on, using) = match constraint {
-                JoinConstraint::On(e) if kind != Kind::Cross => (Some(e.clone()), Vec::new()),
-                JoinConstraint::None if kind == Kind::Cross => (None, Vec::new()),
-                JoinConstraint::Using(names) => (
-                    None,
-                    names
-                        .iter()
-                        .map(crate::catalog::object_name)
-                        .collect::<Vec<_>>(),
-                ),
+            let on = match constraint {
+                JoinConstraint::On(e) if kind != Kind::Cross => Some(e.clone()),
+                _ => None,
+            };
+            let (using, alias) = match constraint {
+                JoinConstraint::On(_) if kind != Kind::Cross => (Vec::new(), None),
+                JoinConstraint::None if kind == Kind::Cross => (Vec::new(), None),
+                JoinConstraint::Using(names) => super::spelled::using_list(names),
                 JoinConstraint::Natural => {
                     let left = self.visible(&node);
                     let right = self.visible(&right);
                     (
-                        None,
                         left.into_iter()
                             .filter(|n| right.contains(n))
                             .collect::<Vec<_>>(),
+                        None,
                     )
                 }
                 _ => return Err(Error::new("a JOIN is read with its ON, USING or NATURAL")),
@@ -2619,8 +2998,32 @@ impl Laying<'_> {
                 (k, _, _, _) => k,
             };
             node = self.join(node, right, kind, on, &using)?;
+            if let Some(alias) = alias {
+                self.using_alias(&node, alias);
+            }
         }
         Ok(node)
+    }
+
+    /// A JOIN … USING's alias: its merged columns go by it, and it names a relation of them.
+    fn using_alias(&mut self, join: &Node, alias: String) {
+        let What::Join { merged, .. } = &join.what else {
+            return;
+        };
+        let star: Vec<usize> = merged.iter().map(|m| m.at).collect();
+        for &p in &star {
+            self.columns[p].qualifier = Some(alias.clone());
+        }
+        self.aliases.push(Node {
+            what: What::Made {
+                name: String::new(),
+                qualifier: alias,
+            },
+            at: star.first().copied().unwrap_or(join.at),
+            width: star.len(),
+            star,
+            told: false,
+        });
     }
 
     /// The names a bare reference finds in a node's columns, each once, in order.
@@ -2677,8 +3080,8 @@ impl Laying<'_> {
         if matches!(kind, Kind::Right | Kind::Full) {
             if let Some(name) = self.lateral_reads(&left, &right) {
                 return Err(Error::new(format!(
-                    "invalid reference to FROM-clause entry for table \"{name}\": The combining \
-                     JOIN type must be INNER or LEFT for a LATERAL reference."
+                    "invalid reference to FROM-clause entry for table \"{name}\"\nDETAIL:  \
+                     The combining JOIN type must be INNER or LEFT for a LATERAL reference."
                 )));
             }
         }
@@ -3274,8 +3677,9 @@ pub(super) fn parsed(
 }
 
 /// The conjuncts of a step's WHERE a table of its FROM read alone may take: those that name no other
-/// relation's column, nor a column of its own another relation of the step names alike; a name
-/// only the query around a subquery bears read there by the table's own name alone.
+/// relation's column, nor a column of its own another relation of the step names alike unless it
+/// names it by its relation's name; a name only the query around a subquery bears read there by the
+/// table's own name alone.
 fn own_wheres<'w>(from: &From, wheres: &[&'w Expr], node: &Node) -> Vec<&'w Expr> {
     let range = node.at..node.at + node.width;
     let names = |around: bool| -> Vec<&str> {
@@ -3295,16 +3699,19 @@ fn own_wheres<'w>(from: &From, wheres: &[&'w Expr], node: &Node) -> Vec<&'w Expr
         .copied()
         .filter(|w| {
             let ws = words(&w.to_string());
-            if ws
-                .iter()
-                .any(|x| theirs.contains(&x.as_str()) || x.starts_with('$'))
-            {
+            if ws.iter().any(|x| x.starts_with('$')) {
                 return false;
             }
-            if !ws.iter().any(|x| around.contains(&x.as_str())) {
+            if !ws
+                .iter()
+                .any(|x| theirs.contains(&x.as_str()) || around.contains(&x.as_str()))
+            {
                 return true;
             }
             let ws = words(&own_named_out(w, from, &range).to_string());
+            if ws.iter().any(|x| theirs.contains(&x.as_str())) {
+                return false;
+            }
             !ws.iter().any(|x| around.contains(&x.as_str()))
         })
         .collect()
@@ -3433,6 +3840,9 @@ struct Reading<'a> {
     streams: Option<&'a dyn Streaming>,
     /// Set once the step reads no row more.
     halt: Option<&'a Rc<std::cell::Cell<bool>>>,
+    /// Set where the step reads its FROM's rows in pieces as it reads them whole: a block's rows
+    /// then come a piece at a time, its halt stopping them part way.
+    within: Option<&'a std::cell::Cell<bool>>,
     reads: &'a dyn Reads,
     from: &'a From,
     /// What the step writes: a column it cannot mean is not read.
@@ -3474,14 +3884,19 @@ struct Reading<'a> {
     /// How many rows the step's FROM gives, told where it is one relation, and that relation.
     rows_known: &'a std::cell::Cell<Option<u64>>,
     whole_from: Option<*const Node>,
+    /// The FROM's first table where it drives the rest: read no further once the step reads no row
+    /// more.
+    halts: Option<*const Node>,
 }
 
 /// A FROM's first table read along a strand: its node, the strand, the places in its rows of the
-/// columns the strand leads with, and what tells the step its rows come so.
+/// columns the strand leads with, and what tells the step its rows come so; `back` where it is read
+/// backward, its blocks last first and each block's rows last first.
 struct Along {
     node: *const Node,
     strand: String,
     at: Vec<usize>,
+    back: bool,
 }
 
 /// What the rounds a statement reads have read, in all and on each snail.
@@ -3489,6 +3904,8 @@ struct Along {
 pub(super) struct Accrued {
     round: std::cell::RefCell<Round>,
     parts: std::cell::RefCell<Vec<Round>>,
+    /// The rows a join's round read of a table before it stopped for its room, by the table's node.
+    handed: std::cell::RefCell<Option<(*const Node, super::join::Handed)>>,
 }
 
 impl Accrued {
@@ -3513,6 +3930,30 @@ impl Accrued {
             p.rows_walked += s.rows_walked;
             p.rows_taken += s.rows_taken;
         }
+    }
+
+    /// The rows the round of the join `leaves` are of handed on, kept for the leaf they were read of.
+    fn hand(&self, leaves: &[&Node], catalog: &crate::catalog::Catalog) {
+        let Some(h) = super::join::handed_rows() else {
+            return;
+        };
+        let leaf = leaves.iter().find(|l| match &l.what {
+            What::Table { table, qualifier, .. } => {
+                catalog.tables[*table].name == h.table && *qualifier == h.goes_by
+            }
+            _ => false,
+        });
+        if let Some(l) = leaf {
+            *self.handed.borrow_mut() = Some((*l as *const Node, h));
+        }
+    }
+
+    /// Whether rows were handed on for `node`.
+    fn handed_for(&self, node: &Node) -> bool {
+        self.handed
+            .borrow()
+            .as_ref()
+            .is_some_and(|(n, _)| std::ptr::eq(*n, node))
     }
 }
 
@@ -3612,6 +4053,9 @@ impl Reading<'_> {
                 }
                 rows.each_chunk(&mut |c| each(c, None))
             }
+            // Read for its shape alone, a function in a FROM gives no row, as a view's
+            // question is not run as the view is made.
+            What::Call { .. } if !self.reads.holds_rows() => Ok(()),
             What::Call { call, .. } => {
                 self.called(node, call, before, &mut |rows| each(rows, None))
             }
@@ -3704,17 +4148,15 @@ impl Reading<'_> {
         };
         if self.keep_of(node).is_some()
             || self.along.as_ref().is_some_and(|a| std::ptr::eq(a.node, node))
+            || self.accrued.handed_for(node)
         {
             return Ok(None);
         }
         let catalog = self.reads.catalog();
         let t = &catalog.tables[*table];
-        let mut wanted: Vec<usize> = (node.at..node.at + node.width)
+        let wanted: Vec<usize> = (node.at..node.at + node.width)
             .filter(|&p| self.needed(p))
             .collect();
-        if wanted.is_empty() {
-            wanted.push(node.at);
-        }
         let ordered = along(t)
             .and_then(|c| stored(t).position(|x| x == c))
             .is_some_and(|p| wanted.contains(&(node.at + p)));
@@ -3750,7 +4192,8 @@ impl Reading<'_> {
         let places: Vec<usize> = wanted.iter().map(|p| p - node.at).collect();
         let told = std::cell::Cell::new(None);
         let whole_from = self.whole_from.is_some_and(|n| std::ptr::eq(n, node));
-        let stop = self.halt.filter(|_| whole_from).map(|h| &**h);
+        let halts = self.halts.is_some_and(|n| std::ptr::eq(n, node));
+        let stop = self.halt.filter(|_| whole_from || halts).map(|h| &**h);
         let run = Run::new();
         let round = self.reads.read_into(
             &q,
@@ -4042,12 +4485,9 @@ impl Reading<'_> {
             Some(_) => None,
             None => self.keep_of(node).cloned(),
         };
-        let mut wanted: Vec<usize> = (node.at..node.at + node.width)
+        let wanted: Vec<usize> = (node.at..node.at + node.width)
             .filter(|&p| self.needed(p) || keep.as_ref().is_some_and(|k| k.places.contains(&p)))
             .collect();
-        if wanted.is_empty() {
-            wanted.push(node.at);
-        }
         let names: Vec<String> = node_columns(t, node.width)
             .into_iter()
             .map(|c| t.column_at(c).name.clone())
@@ -4092,6 +4532,7 @@ impl Reading<'_> {
             .as_ref()
             .filter(|a| sample.is_none() && std::ptr::eq(a.node, node))
             .map(|a| (a.strand.clone(), a.at.clone()));
+        let back = strand.is_some() && self.along.as_ref().is_some_and(|a| a.back);
         let at = along(t)
             .and_then(|c| stored(t).position(|x| x == c))
             .filter(|p| strand.is_none() && wanted.contains(&(node.at + p)));
@@ -4100,26 +4541,33 @@ impl Reading<'_> {
         let width = node.width;
         let told = std::cell::Cell::new(None);
         let whole_from = self.whole_from.is_some_and(|n| std::ptr::eq(n, node));
-        let rows_known = self.rows_known;
-        // Read as the step's whole FROM, it stops once the step reads no row more.
-        let stop = self.halt.filter(|_| whole_from).map(|h| &**h);
-        let round = self.reads.read_each(
-            &q,
-            strand.as_ref().map(|s| s.0.as_str()),
-            kept.as_ref().and_then(|k| k.set.as_ref()),
-            if whole_from { rows_known } else { &told },
-            stop,
-            &mut |rows| {
-                let mut rows: Vec<Vec<Value>> = rows
+        // Its rows handed on by a join's round that read them before it stopped for its room, where
+        // they hold every column the step reads: read back in place of the table.
+        let handed = match (&sample, &kept, &strand) {
+            (None, None, None) if self.accrued.handed_for(node) => {
+                let (_, h) = self.accrued.handed.borrow_mut().take().expect("rows handed on");
+                let from: Option<Vec<usize>> = wanted
+                    .iter()
+                    .map(|&p| h.columns.iter().position(|c| *c == names[p - node.at]))
+                    .collect();
+                from.map(|from| (h, from))
+            }
+            _ => None,
+        };
+        if let Some((h, from)) = handed {
+            h.rows.seal()?;
+            let mut n = 0;
+            h.rows.each_chunk(&mut |chunk| {
+                n += chunk.len() as u64;
+                let mut rows: Vec<Vec<Value>> = chunk
                     .into_iter()
                     .map(|r| {
                         let mut row = vec![Value::Null; width];
-                        for (v, &p) in r.into_iter().zip(&wanted) {
-                            row[p - node.at] = v;
+                        for (&p, &k) in wanted.iter().zip(&from) {
+                            row[p - node.at] = r[k].clone();
                         }
                         row
                     })
-                    .filter(|row| kept.as_ref().is_none_or(|k| k.admits(row)))
                     .collect();
                 if let Some(p) = at {
                     let mut rel = Relation {
@@ -4130,13 +4578,113 @@ impl Reading<'_> {
                     pipeline::in_order(&mut rel, p)?;
                     rows = rel.rows;
                 }
-                if let Some((_, lead)) = &strand {
-                    pipeline::in_place(&mut rows, lead)?;
-                }
                 let _flying = crate::room::flying(super::spill::rows_width(&rows));
                 each(rows, order)
-            },
-        )?;
+            })?;
+            if whole_from {
+                self.rows_known.set(Some(n));
+            }
+            return Ok(());
+        }
+        let rows_known = self.rows_known;
+        // Read as the step's whole FROM, or as the table that drives it, it stops once the step
+        // reads no row more.
+        let halts = self.halts.is_some_and(|n| std::ptr::eq(n, node));
+        let stop = self.halt.filter(|_| whole_from || halts).map(|h| &**h);
+        let within = self.within;
+        // The rows of a block handed on a piece at a time, the first a row, each after it twice the
+        // last, none more than a chunk's bytes; none once the step reads no row more.
+        let piece = std::cell::Cell::new(1usize);
+        // The place in a row as read of each place in a row as made.
+        let read_at = |p: usize| wanted.iter().position(|&w| w - node.at == p);
+        let by = at.map(read_at);
+        let lead: Option<Vec<usize>> = match &strand {
+            Some((_, lead)) => lead.iter().map(|&p| read_at(p)).collect(),
+            None => Some(Vec::new()),
+        };
+        let in_pieces = within.is_some_and(std::cell::Cell::get)
+            && !matches!(by, Some(None))
+            && lead.is_some();
+        // Read backward, each block's rows in their place are turned last first.
+        let mut handed = |mut rows: Vec<Vec<Value>>| -> Result<()> {
+            if in_pieces {
+                if let Some(Some(c)) = by {
+                    let mut rel = Relation {
+                        names: Vec::new(),
+                        rows,
+                        order: None,
+                    };
+                    pipeline::in_order(&mut rel, c)?;
+                    rows = rel.rows;
+                }
+                if let Some(lead) = lead.as_ref().filter(|l| !l.is_empty()) {
+                    pipeline::in_place(&mut rows, lead)?;
+                }
+                if back {
+                    rows.reverse();
+                }
+                if rows.is_empty() {
+                    return each(Vec::new(), order);
+                }
+                let mut read = rows.into_iter().peekable();
+                while read.peek().is_some() && !stop.is_some_and(std::cell::Cell::get) {
+                    let (mut made, mut bytes, mut taken) = (Vec::new(), 0, 0);
+                    while taken < piece.get() && bytes < super::spill::CHUNK {
+                        let Some(r) = read.next() else {
+                            break;
+                        };
+                        taken += 1;
+                        let mut row = vec![Value::Null; width];
+                        for (v, &p) in r.into_iter().zip(&wanted) {
+                            row[p - node.at] = v;
+                        }
+                        if kept.as_ref().is_none_or(|k| k.admits(&row)) {
+                            bytes += super::spill::row_width(&row);
+                            made.push(row);
+                        }
+                    }
+                    piece.set(piece.get().saturating_mul(2));
+                    let _flying = crate::room::flying(super::spill::rows_width(&made));
+                    each(made, order)?;
+                }
+                return Ok(());
+            }
+            let mut rows: Vec<Vec<Value>> = rows
+                .into_iter()
+                .map(|r| {
+                    let mut row = vec![Value::Null; width];
+                    for (v, &p) in r.into_iter().zip(&wanted) {
+                        row[p - node.at] = v;
+                    }
+                    row
+                })
+                .filter(|row| kept.as_ref().is_none_or(|k| k.admits(row)))
+                .collect();
+            if let Some(p) = at {
+                let mut rel = Relation {
+                    names: Vec::new(),
+                    rows,
+                    order: None,
+                };
+                pipeline::in_order(&mut rel, p)?;
+                rows = rel.rows;
+            }
+            if let Some((_, lead)) = &strand {
+                pipeline::in_place(&mut rows, lead)?;
+            }
+            if back {
+                rows.reverse();
+            }
+            let _flying = crate::room::flying(super::spill::rows_width(&rows));
+            each(rows, order)
+        };
+        let order_of = strand.as_ref().map(|s| s.0.as_str());
+        let kept_set = kept.as_ref().and_then(|k| k.set.as_ref());
+        let most = if whole_from { rows_known } else { &told };
+        let round = match self.reads.snail().filter(|_| back) {
+            Some(snail) => snail.read_blocks_back(&q, order_of, kept_set, most, stop, &mut handed)?,
+            None => self.reads.read_each(&q, order_of, kept_set, most, stop, &mut handed)?,
+        };
         self.accrued.add(&round);
         Ok(())
     }
@@ -4240,6 +4788,7 @@ impl Reading<'_> {
         };
         let tables: Vec<&Table> = q.sides.iter().map(|s| &catalog.tables[s.table]).collect();
         if stopped && !super::along_orders::can_meet(&q, &tables) {
+            self.accrued.hand(&leaves, catalog);
             return Ok(false);
         }
         let read = self.reads.read_join(&q, &mut |rs| {
@@ -4263,6 +4812,7 @@ impl Reading<'_> {
                 if let Some(r) = crate::room::current() {
                     r.take_stop();
                 }
+                self.accrued.hand(&leaves, catalog);
                 Ok(false)
             }
             read => {
@@ -4352,7 +4902,7 @@ impl Reading<'_> {
                 .zip(&wants.items)
                 .filter_map(|(e, &i)| place(e).map(|p| (columns[p], i)))
                 .collect();
-            let Some((o, levels, items)) = super::strands::led_in_runs(t, &mine, &needs) else {
+            let Some((o, levels, items)) = super::strands::led_in_runs(t, &mine, &needs, None) else {
                 return Ok(None);
             };
             let at: Option<Vec<usize>> =
@@ -4367,7 +4917,12 @@ impl Reading<'_> {
             if let Some(led) = self.in_order {
                 led.set(Some(super::strands::Led::Runs(items)));
             }
-            return Ok(Some(Along { node, strand, at }));
+            return Ok(Some(Along {
+                node,
+                strand,
+                at,
+                back: false,
+            }));
         }
         let by: Option<Vec<usize>> = wants.by.iter().map(place).collect();
         let ordered: Option<Vec<usize>> = wants.ordered.iter().map(place).collect();
@@ -4382,9 +4937,64 @@ impl Reading<'_> {
         {
             return Ok(None);
         }
+        use super::strands::Led;
+        // Read backward only by the snail itself.
+        let backward = self.reads.snail().is_some();
+        // A step's groups come along a strand read forward, its ORDER BY sorting them, only where
+        // an aggregate is handed in among its items.
+        let led = match wants.led {
+            Led::GroupsBack(_) | Led::GroupsPart(_, true, _) if backward => wants.led,
+            Led::GroupsBack(true) | Led::GroupsPart(_, true, true) => Led::Groups(false),
+            Led::GroupsBack(false) | Led::GroupsPart(_, true, false) => return Ok(None),
+            Led::Part(_, true) if !backward => return Ok(None),
+            led => led,
+        };
+        // The GROUP BY's columns a unique key among them decides are left out of what it leads with.
+        let by_at = match led {
+            Led::Groups(_) | Led::GroupsBack(_) | Led::GroupsPart(..) => {
+                super::strands::decided(t, &by_at)
+            }
+            _ => by_at,
+        };
+        let by: Vec<usize> = by.into_iter().filter(|&p| by_at.contains(&columns[p])).collect();
         let Some(o) = super::strands::led_by(t, &by_at, &ordered_at, &needs)
         else {
-            return Ok(None);
+            // Groups whose ORDER BY's first items, GROUP BY columns each, an order leads with,
+            // where none leads with all of its GROUP BY: read along it in runs of their values.
+            let back = match led {
+                Led::GroupsBack(_) => true,
+                Led::GroupsPart(_, back, _) => back,
+                _ => return Ok(None),
+            };
+            let firsts: Vec<usize> = (wants.sorted.iter())
+                .map_while(|e| place(&e).map(|p| columns[p]))
+                .take_while(|c| by_at.contains(c))
+                .collect();
+            let Some((k, o)) = (1..=firsts.len())
+                .rev()
+                .find_map(|k| super::strands::led_by(t, &[], &firsts[..k], &needs).map(|o| (k, o)))
+            else {
+                return Ok(None);
+            };
+            let at: Option<Vec<usize>> = t.orders[o].levels[..k]
+                .iter()
+                .map(|l| columns.iter().position(|&c| crate::catalog::Level::Column(c) == *l))
+                .collect();
+            let (Some(at), strand) = (at, t.orders[o].name.clone()) else {
+                return Ok(None);
+            };
+            if !wins(&strand)? {
+                return Ok(None);
+            }
+            if let Some(cell) = self.in_order {
+                cell.set(Some(Led::GroupsIn(k, back)));
+            }
+            return Ok(Some(Along {
+                node,
+                strand,
+                at,
+                back,
+            }));
         };
         let strand = t.orders[o].name.clone();
         let lead = by.len() + ordered.len();
@@ -4398,7 +5008,44 @@ impl Reading<'_> {
         if !wins(&strand)? {
             return Ok(None);
         }
-        Ok(Some(Along { node, strand, at }))
+        // Groups that come in the order its ORDER BY asks, each of its items the strand's level in
+        // turn, are sorted by nothing more; read backward only where that gives it. Those whose
+        // ORDER BY's first items alone are the strand's levels in turn are sorted a run of them at
+        // a time.
+        let in_turn = wants
+            .sorted
+            .iter()
+            .enumerate()
+            .take_while(|(i, e)| {
+                *i < by.len()
+                    && place(e).is_some_and(|p| {
+                        t.orders[o].levels[*i] == crate::catalog::Level::Column(columns[p])
+                    })
+            })
+            .count();
+        let given = !wants.sorted.is_empty() && in_turn == wants.sorted.len().min(by.len());
+        let led = match (wants.led, led) {
+            (Led::Groups(_), _) => Led::Groups(given),
+            (_, Led::GroupsBack(_)) if given => led,
+            (_, Led::GroupsBack(true)) => Led::Groups(false),
+            (_, Led::GroupsBack(false)) => return Ok(None),
+            (_, Led::GroupsPart(_, true, _)) if in_turn >= by.len() => Led::GroupsBack(false),
+            (_, Led::GroupsPart(_, false, _)) if in_turn >= by.len() => Led::Groups(true),
+            (_, Led::GroupsPart(_, back, f)) if in_turn > 0 => Led::GroupsPart(in_turn, back, f),
+            (_, Led::GroupsPart(_, _, true)) => Led::Groups(false),
+            (_, Led::GroupsPart(..)) => return Ok(None),
+            (_, led) => led,
+        };
+        if let Some(cell) = self.in_order {
+            cell.set(Some(led));
+        }
+        let back = matches!(led, Led::GroupsBack(_) | Led::GroupsPart(_, true, _) | Led::Part(_, true));
+        Ok(Some(Along {
+            node,
+            strand,
+            at,
+            back,
+        }))
     }
 
     /// A join of tables as the question path reads it, each USING written as its ON: none where it
@@ -4448,11 +5095,13 @@ impl Reading<'_> {
                 }
                 if let Some(on) = on {
                     // A bare name a USING merged reads the merged column, which the question path
-                    // does not name.
+                    // does not name, nor one named through the USING's alias.
                     let ws = words(&on.to_string());
-                    if self.from.columns[node.at..node.at + node.width]
-                        .iter()
-                        .any(|c| c.qualifier.is_none() && ws.contains(&c.name))
+                    let merged = |p: usize| self.from.aliases.iter().any(|a| a.star.contains(&p));
+                    if (node.at..node.at + node.width).any(|p| {
+                        let c = &self.from.columns[p];
+                        (c.qualifier.is_none() || merged(p)) && ws.contains(&c.name)
+                    })
                     {
                         return Ok(None);
                     }
@@ -4620,14 +5269,9 @@ impl Reading<'_> {
             answer_kept: true,
             ..self.asked
         };
-        let (m, _) = made_by(
-            asked,
-            q,
-            self.made,
-            self.casings,
-            Some(&outer),
-            self.accrued,
-        )?;
+        let (m, _) = named_alike(kept, || {
+            made_by(asked, q, self.made, self.casings, Some(&outer), self.accrued)
+        })?;
         m.into_rows()
     }
 
@@ -4645,11 +5289,31 @@ impl Reading<'_> {
     ) -> Result<()> {
         let (start, row) = before.unwrap_or((node.at, &[]));
         let mut columns = self.from.frame_columns(start, row.len());
+        let mut cols = self.from.columns[start..start + row.len()].to_vec();
         let mut row = row.to_vec();
         if let Some(o) = self.outer {
             let at = self.from.outer_at;
             columns.extend(self.from.frame_columns(at, self.from.columns.len() - at));
+            cols.extend_from_slice(&self.from.columns[at..]);
             row.extend(o.values.iter().cloned());
+        }
+        // Its arguments' scalar subqueries, read over the row before it.
+        let exprs: Vec<&Expr> = call.functions.iter().map(|c| &c.expr).collect();
+        let of = super::subqueries::Plans::of_exprs;
+        let (plans, seeded) = of(self.asked, &exprs, &cols, self.made, self.casings)?;
+        let subs = super::subqueries::Subs::new(
+            &plans,
+            self.asked,
+            self.made,
+            self.casings,
+            &cols,
+            self.accrued,
+        );
+        let mut typed = None;
+        if !seeded.is_empty() {
+            let mut t = self.types.clone();
+            t.extend(seeded);
+            typed = Some(t);
         }
         let frame = pipeline::Frame {
             found: Default::default(),
@@ -4657,9 +5321,9 @@ impl Reading<'_> {
             params: self.params,
             release: self.release,
             casings: self.casings,
-            types: self.types,
+            types: typed.as_ref().unwrap_or(self.types),
             now: self.now,
-            subqueries: None,
+            subqueries: (!plans.is_empty()).then_some(&subs as &dyn pipeline::Subqueries),
             reads: Some(self.reads),
             below: None,
         };
@@ -4774,10 +5438,7 @@ fn whole_rows(
         return Ok(Vec::new());
     };
     let typed = from.typed();
-    let mut leaves = Vec::new();
-    for n in &from.items {
-        n.leaves(&mut leaves);
-    }
+    let leaves = from.named_leaves();
     // A relation an outer join may leave NULL: the place of a table's tableoid, or of the column
     // past any other's own, NULL only where the join left the relation's row NULL.
     let mut nulled = Vec::new();
@@ -4796,6 +5457,13 @@ fn whole_rows(
     };
     // A relation's row, its type, and what tells where an outer join left it NULL.
     let row_of_leaf = |leaf: &Node| -> Option<(Expr, ColumnType, Option<Expr>)> {
+        // A function's of one scalar column, that column.
+        if let [p] = leaf.star.as_slice() {
+            if typed[*p].0.as_deref().is_some_and(|q| q.starts_with(pipeline::SCALAR)) {
+                let column = Expr::Identifier(Ident::with_quote('"', format!("{MERGED}{p}")));
+                return Some((Expr::Nested(Box::new(column)), typed[*p].2?, None));
+            }
+        }
         let fields: Vec<crate::composed::Field> = leaf
             .star
             .iter()
@@ -4817,6 +5485,13 @@ fn whole_rows(
                         name: name.clone(),
                         fields,
                     })
+                })
+            }
+            // A view's, of the view's row type.
+            (What::Made { name, .. }, _) if viewed(name).is_some() => {
+                crate::composed::type_of(crate::composed::Composed::Record {
+                    name: viewed(name).unwrap_or_default(),
+                    fields,
                 })
             }
             _ => crate::composed::type_of(crate::composed::Composed::Record {
@@ -4849,6 +5524,12 @@ fn whole_rows(
     let outer_row = |name: &str| -> Option<Expr> {
         let columns = typed.iter().map(|(q, n, _)| (q.as_deref(), n.as_str()));
         let borne = pipeline::naming(columns, None, name);
+        // A function's of one scalar column, that column.
+        if let [p] = borne.as_slice() {
+            if typed[*p].0.as_deref().and_then(|q| q.strip_prefix(pipeline::SCALAR)) == Some(name) {
+                return Some(Expr::Identifier(Ident::with_quote('"', name)));
+            }
+        }
         if !borne.is_empty() {
             return None;
         }
@@ -4861,7 +5542,7 @@ fn whole_rows(
         };
         let row = Expr::Tuple(leaf.star.iter().map(|&p| column(p)).collect());
         let What::Table { table, .. } = &leaf.what else {
-            let row = Expr::Nested(Box::new(row));
+            let row = super::typed::whole_row(leaf.star.iter().map(|&p| column(p)).collect());
             return Some(match unmatched(leaf) {
                 Some(at) => unless_left_null(row, column(at)),
                 None => row,
@@ -5144,7 +5825,9 @@ fn whole_rows(
                                 let _ = self.unheld(n);
                                 args.push(a)
                             }
-                            _ => args.push(a),
+                            (Some((row, _, _, _)), true) => {
+                                args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(row)))
+                            }
                         }
                     }
                     list.args = args;
@@ -5461,10 +6144,7 @@ fn starred(projection: &mut Vec<SelectItem>, from: &From, catalog: &Catalog) -> 
                 if let Some(e) = pipeline::too_many_names(&q, "*") {
                     return Err(e);
                 }
-                let mut leaves = Vec::new();
-                for n in &from.items {
-                    n.leaves(&mut leaves);
-                }
+                let leaves = from.named_leaves();
                 let found =
                     star_leaf(&leaves, catalog, n).ok_or_else(|| from.no_entry(catalog, &q))?;
                 out.extend(by_place(found.star.clone()));
@@ -5503,10 +6183,7 @@ fn rows_written_out(
     if let Some(o) = outer {
         columns.extend(o.columns.iter().map(|c| (c.qualifier.clone(), c.name.clone(), c.ty)));
     }
-    let mut leaves = Vec::new();
-    for n in &from.items {
-        n.leaves(&mut leaves);
-    }
+    let leaves = from.named_leaves();
     let naming = |q: Option<&str>, n: &str| {
         pipeline::naming(
             columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str())),
@@ -5753,6 +6430,10 @@ fn values_into(
         }
     }
     let (plans, seeded) = super::subqueries::Plans::of_values(asked, &rows, made, casings)?;
+    // A column of a scalar subquery's values of a domain, read once its plans stand.
+    if !plans.is_empty() {
+        super::handed::step_made(&step.name, typed::rows_domains(&rows));
+    }
     let columns: Vec<TypedColumn> = Vec::new();
     let mut typing = typed::Typing {
         columns: &columns,
@@ -5821,11 +6502,14 @@ fn values_into(
 enum Arm {
     /// A step, and what each of its columns is where an untyped literal or parameter makes it.
     Leaf { name: String, untyped: Vec<Untyped> },
+    /// Two arms met, `enclosed` where the operation was written in parentheses of its own: a run of
+    /// UNION ALL meets it as one arm, as 18.6's parser keeps it a node of its own.
     Op {
         op: SetOperator,
         all: bool,
         left: Box<Arm>,
         right: Box<Arm>,
+        enclosed: bool,
     },
 }
 
@@ -6028,12 +6712,39 @@ fn lift_set(
     Ok(())
 }
 
-/// A set operation's arm: an operation met of its own arms, or a step lifted out.
+/// A set operation's arm: an operation met of its own arms, or a step lifted out, which meets the
+/// arms before it, each by its columns' names, as tables it cannot read from, as 18.6 names them.
 fn arm_of(
     catalog: &Catalog,
     out: &mut Vec<Step>,
     visible: &[String],
     body: &SetExpr,
+) -> Result<Arm> {
+    let mut leaves = Vec::new();
+    let arm = arm_within(catalog, out, visible, body, &mut leaves)?;
+    let arms: Rc<[Option<Vec<String>>]> = leaves.iter().map(|(_, names)| names.clone()).collect();
+    for (before, (at, _)) in leaves.iter().enumerate().skip(1) {
+        if let Some(at) = at {
+            out[*at].laid.push(Laid {
+                name: ARM.to_string(),
+                table: None,
+                renames: Vec::new(),
+                lateral: false,
+                arms: Some((arms.clone(), before)),
+            });
+        }
+    }
+    Ok(arm)
+}
+
+/// An arm of the operation `arm_of` reads, each leaf's step and its columns' names kept in
+/// `leaves` in their order.
+fn arm_within(
+    catalog: &Catalog,
+    out: &mut Vec<Step>,
+    visible: &[String],
+    body: &SetExpr,
+    leaves: &mut Vec<(Option<usize>, Option<Vec<String>>)>,
 ) -> Result<Arm> {
     match body {
         SetExpr::SetOperation {
@@ -6050,13 +6761,14 @@ fn arm_of(
             if matches!(op, SetOperator::Minus) {
                 return Err(Error::new("MINUS is not read: write EXCEPT"));
             }
-            let left = arm_of(catalog, out, visible, left)?;
-            let right = arm_of(catalog, out, visible, right)?;
+            let left = arm_within(catalog, out, visible, left, leaves)?;
+            let right = arm_within(catalog, out, visible, right, leaves)?;
             Ok(Arm::Op {
                 op: *op,
                 all,
                 left: Box::new(left),
                 right: Box::new(right),
+                enclosed: false,
             })
         }
         SetExpr::Query(q)
@@ -6066,16 +6778,23 @@ fn arm_of(
                 && q.fetch.is_none()
                 && matches!(q.body.as_ref(), SetExpr::SetOperation { .. }) =>
         {
-            arm_of(catalog, out, visible, &q.body)
+            let mut arm = arm_within(catalog, out, visible, &q.body, leaves)?;
+            if let Arm::Op { enclosed, .. } = &mut arm {
+                *enclosed = true;
+            }
+            Ok(arm)
         }
         _ => {
             let query = match body {
                 SetExpr::Query(q) => (**q).clone(),
                 b => query_of(b.clone()),
             };
+            let query = super::subqueries::arm_planned_away(catalog, query);
             let untyped = untyped_of(&query);
+            let names = result_names(&query.body);
             let name = fresh("arm");
             lift(catalog, out, visible, name.clone(), query, Vec::new())?;
+            leaves.push((out.iter().rposition(|s| s.name == name), names));
             Ok(Arm::Leaf { name, untyped })
         }
     }
@@ -6363,10 +7082,11 @@ fn met_of(arm: &Arm, made: &Steps, casings: &Casings, with_rows: bool) -> Result
             all,
             left,
             right,
+            ..
         } => (*op, *all, left, right),
     };
-    // A run of UNION ALL, however its arms nest, met left to right, as 18.6 meets the left-deep
-    // tree its parser makes: each arm's types and literals against what the arms before it found.
+    // A run of UNION ALL, however it is held, met left to right, as 18.6 meets the left-deep tree
+    // its parser makes: each arm's types and literals against what the arms before it found.
     if op == SetOperator::Union && all {
         let mut arms = Vec::new();
         union_all_arms(arm, &mut arms);
@@ -6384,7 +7104,8 @@ fn met_of(arm: &Arm, made: &Steps, casings: &Casings, with_rows: bool) -> Result
     met_pair(op, all, l, r, casings, with_rows)
 }
 
-/// The arms of a run of UNION ALL, in order, an arm being anything but another UNION ALL.
+/// The arms of a run of UNION ALL, in order, an arm being anything but another UNION ALL, or one
+/// written in parentheses on its right.
 fn union_all_arms<'a>(arm: &'a Arm, out: &mut Vec<&'a Arm>) {
     match arm {
         Arm::Op {
@@ -6392,9 +7113,13 @@ fn union_all_arms<'a>(arm: &'a Arm, out: &mut Vec<&'a Arm>) {
             all: true,
             left,
             right,
+            ..
         } => {
             union_all_arms(left, out);
-            union_all_arms(right, out);
+            match right.as_ref() {
+                r @ Arm::Op { enclosed: true, .. } => out.push(r),
+                r => union_all_arms(r, out),
+            }
         }
         a => out.push(a),
     }
@@ -6567,6 +7292,23 @@ pub(super) fn every_row(reads: &dyn Reads, q: &Query) -> Result<Vec<Vec<Value>>>
     Ok(all)
 }
 
+/// Every row a question makes, in its order, with its columns' types: a question a call runs by its
+/// text takes them.
+#[allow(clippy::type_complexity)]
+pub(super) fn every_row_typed(
+    reads: &dyn Reads,
+    q: &Query,
+) -> Result<(Vec<Option<ColumnType>>, Vec<Vec<Value>>)> {
+    let (last, _, _) = answered(reads, q, &[], false)?;
+    let types = last.types.clone();
+    let mut all = Vec::new();
+    last.into_rows()?.each_chunk(&mut |rows| {
+        all.extend(rows);
+        Ok(())
+    })?;
+    Ok((types, all))
+}
+
 fn answered(
     reads: &dyn Reads,
     q: &Query,
@@ -6617,6 +7359,7 @@ fn answered_into(
                 0
             }
         ]),
+        handed: Default::default(),
     };
     if let Some(r) = super::join::stopped_reads() {
         accrued.add(&r);
@@ -6624,6 +7367,7 @@ fn answered_into(
     let views = super::sysviews::holding();
     if views.outermost() {
         LIFTED.with(|c| c.set(0));
+        VIEWED.with(|m| m.borrow_mut().clear());
     }
     // The steps its statement holds, each read as one, the WITH queries of their names taken out.
     let held = super::pulled::held_in(q);
@@ -6651,6 +7395,8 @@ fn answered_into(
         super::outputs::dropped(&mut q, catalog);
         q
     });
+    // Its copy let go where they changed nothing.
+    let dropped = dropped.filter(|d| d != q);
     let q = dropped.as_ref().unwrap_or(q);
     let (last, held) = made_into(asked, q, &before, &casings, None, &accrued, sink)?;
     Ok((last, held, accrued))
@@ -6695,14 +7441,29 @@ fn made_into(
     accrued: &Accrued,
     sink: Option<&mut dyn Taking>,
 ) -> Result<(Made, usize)> {
+    let _inside = typed::question_inside(outer);
     let catalog = asked.reads.catalog();
     // A question asking only how many pairs a join on no key makes counts each side alone.
     let counted = counted::pairs_counted(q);
     let q = counted.as_ref().unwrap_or(q);
     let sequences = sequence_steps(asked.reads.catalog_rows(), q, before)?;
+    // Each sequence it reads as a relation, made again before each step reading it: where the
+    // draws of the steps made before it left it.
+    let remade: Vec<String> = sequences
+        .iter()
+        .flat_map(|s| s.iter())
+        .filter(|(n, m)| before.get(*n).is_none_or(|b| !Rc::ptr_eq(b, m)))
+        .map(|(n, _)| n.clone())
+        .collect();
     let before = sequences.as_ref().unwrap_or(before);
     let visible: Vec<String> = before.keys().cloned().collect();
     let mut steps = steps(catalog, q, &visible)?;
+    // A set operation question's arms, whose domains its columns are of for what reads it.
+    let question_arms = steps
+        .iter()
+        .find(|s| s.name.is_empty())
+        .and_then(|s| s.set.as_ref())
+        .map(step_words_of_arm);
     let mut arms = HashMap::new();
     for s in &steps {
         if let Some(a) = &s.set {
@@ -6721,6 +7482,7 @@ fn made_into(
         arms,
         joined: joined_sides(&steps),
         sink,
+        by_row: HashSet::new(),
     };
     // A recursion's own steps are made in each of its rounds, by the recursion.
     let theirs: Vec<usize> = steps
@@ -6745,14 +7507,28 @@ fn made_into(
                 .collect()
         })
         .collect();
-    let mut readers: HashMap<String, usize> = HashMap::new();
+    // Each step's readers among the steps after it, counted from the words each step reads.
+    let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, s) in steps.iter().enumerate() {
-        if s.name.is_empty() || theirs.contains(&i) || before.contains_key(&s.name) {
+        if !s.name.is_empty() && !theirs.contains(&i) && !before.contains_key(&s.name) {
+            places.entry(s.name.as_str()).or_default().push(i);
+        }
+    }
+    let mut counts = vec![0usize; steps.len()];
+    for (j, words) in read.iter().enumerate() {
+        if theirs.contains(&j) {
             continue;
         }
-        let n = (i + 1..steps.len())
-            .filter(|j| !theirs.contains(j) && read[*j].contains(&s.name))
-            .count();
+        for w in words {
+            for &i in places.get(w.as_str()).into_iter().flatten() {
+                if i < j {
+                    counts[i] += 1;
+                }
+            }
+        }
+    }
+    let mut readers: HashMap<String, usize> = HashMap::new();
+    for (s, &n) in steps.iter().zip(&counts) {
         if n > 0 {
             readers.insert(s.name.clone(), n);
         }
@@ -6760,36 +7536,47 @@ fn made_into(
     // A step that neither writes nor is read by what the question reads is laid out over tables
     // holding none, never made of the file's rows, as PostgreSQL plans no WITH query nothing reads.
     let mut needed = vec![true; steps.len()];
+    // The words the needed steps after it read.
+    let mut wanted: HashSet<String> = HashSet::new();
     for j in (0..steps.len()).rev() {
         let name = &steps[j].name;
-        let reads_it = |k: usize| {
-            read[k].contains(name)
-                || steps[k]
-                    .recursion
-                    .as_ref()
-                    .is_some_and(|r| step_words_of_arm(&r.left).contains(name))
-        };
-        needed[j] = name.is_empty()
-            || writes(&steps[j].query)
-            || (j + 1..steps.len()).any(|k| needed[k] && !theirs.contains(&k) && reads_it(k));
+        needed[j] = name.is_empty() || writes(&steps[j].query) || wanted.contains(name);
+        if needed[j] && !theirs.contains(&j) {
+            wanted.extend(read[j].iter().cloned());
+            if let Some(r) = &steps[j].recursion {
+                wanted.extend(step_words_of_arm(&r.left));
+            }
+        }
     }
     // A step read by one step alone, once, as its whole FROM or an arm of a UNION ALL so read, is
-    // made as that step reads it, each row handed on as it is made, where the statement may draw
-    // or a step its rows reach cuts them: what a cut never reaches is never made, and the draws
-    // take turns as PostgreSQL's pulled rows take them. Each other step is made whole first. A
+    // made as that step reads it, its rows handed on as they are made, as PostgreSQL's subquery
+    // scan pulls them: what a cut never reaches is never made, and the draws take turns as
+    // PostgreSQL's pulled rows take them. Each other step is made whole first. A
     // subquery's steps wait so only where it draws, the row of the query around it carried into
     // each.
     // A step its statement holds is made as it is read, as a step that draws is.
     let draws = may_draw(q, asked.release) || before.values().any(|m| m.pulled.is_some());
     let mut stream_into: Vec<Option<usize>> = vec![None; steps.len()];
     let mut cuts = vec![false; steps.len()];
+    // The steps reading each step, in their order, and what each set operation's arms are, read
+    // once for every step before them.
+    let names: HashSet<&str> = steps.iter().map(|s| s.name.as_str()).collect();
+    let mut read_by: HashMap<String, Vec<usize>> = HashMap::new();
+    for (j, words) in read.iter().enumerate() {
+        if theirs.contains(&j) {
+            continue;
+        }
+        for w in words.iter().filter(|w| names.contains(w.as_str())) {
+            read_by.entry(w.clone()).or_default().push(j);
+        }
+    }
+    let mut arm_steps = HashMap::new();
     for i in (0..steps.len()).rev() {
         stream_into[i] = streamed_into(
             i,
             &steps,
-            &read,
             &readers,
-            &theirs,
+            (&read_by, &mut arm_steps),
             &stream_into,
             &making.arms,
             draws,
@@ -6800,11 +7587,28 @@ fn made_into(
                 && needed[i]
                 && !theirs.contains(&i)
                 && !before.contains_key(&steps[i].name)
-                && (draws || cuts[j] && hands_on(&steps[i]))
+                // One reading a sequence as a relation reads it where the steps it reads left it.
+                && !remade
+                    .iter()
+                    .any(|n| read[j].contains(n.rsplit('.').next().unwrap_or(n)))
         });
+        // Where the statement draws, or a step its rows reach cuts them and it hands each row on
+        // as its FROM gives it, its rows are handed on a row at a time, before the next is made;
+        // else a chunk at a time.
+        let by_row = stream_into[i].is_some_and(|j| draws || cuts[j] && hands_on(&steps[i]));
+        if by_row {
+            making.by_row.insert(steps[i].name.clone());
+        }
         let own = steps[i].set.is_none()
             && (steps[i].query.limit_clause.is_some() || steps[i].query.fetch.is_some());
-        cuts[i] = own || stream_into[i].is_some_and(|j| cuts[j]);
+        cuts[i] = own || by_row && stream_into[i].is_some_and(|j| cuts[j]);
+    }
+    // The steps made as each step reads them, in their order.
+    let mut into: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (c, j) in stream_into.iter().enumerate() {
+        if let Some(j) = j {
+            into.entry(*j).or_default().push(c);
+        }
     }
     let mut deferred: HashMap<String, Step> = HashMap::new();
     for i in 0..steps.len() {
@@ -6817,13 +7621,33 @@ fn made_into(
             continue;
         }
         // The steps made as this one reads them, each after those it reads, then it.
-        let group = waiting_for(i, &stream_into);
+        let group = waiting_for(i, &into);
         for &k in &group {
             for (n, left) in &readers {
                 if *left == 1 && read[k].contains(n) {
                     if let Some(rows) = making.made.get(n).and_then(|m| m.kept.as_ref()) {
                         rows.last_reader();
                     }
+                }
+            }
+        }
+        for n in &remade {
+            let last = n.rsplit('.').next().unwrap_or(n);
+            if group.iter().any(|&k| read[k].contains(last)) {
+                // The writes it reads beside it made first, the draws they make among them.
+                let held: Vec<_> = making
+                    .made
+                    .iter()
+                    .filter(|(m, _)| group.iter().any(|&k| read[k].contains(*m)))
+                    .filter_map(|(_, m)| m.pulled.clone())
+                    .collect();
+                for p in held {
+                    if let Some(snail) = asked.reads.snail() {
+                        p.finish(snail)?;
+                    }
+                }
+                if let Some(rel) = super::sequences::relation(asked.reads.catalog_rows(), n)? {
+                    making.made.insert(n.clone(), Rc::new(Made::of_catalog(rel)?));
                 }
             }
         }
@@ -6842,8 +7666,10 @@ fn made_into(
                 .iter()
                 .map(|&k| steps[k].name.clone())
                 .collect();
+            let reads: Vec<&HashSet<String>> =
+                group[..group.len() - 1].iter().map(|&k| &read[k]).collect();
             let step = &mut steps[i];
-            making.waiting(&mut deferred, &order, None, &mut |m, streams| {
+            making.waiting(&mut deferred, &order, &reads, &mut |m, streams| {
                 m.make_with(step, Some(streams))
             })
         } else {
@@ -6854,6 +7680,9 @@ fn made_into(
         for &k in &group {
             making.read_by(&mut readers, &steps[k].name, &read[k]);
         }
+    }
+    if let Some(d) = question_arms.as_deref().and_then(super::handed::arms_agreeing) {
+        typed::question_made(outer, &d);
     }
     let last = making
         .made
@@ -6900,16 +7729,18 @@ pub(super) fn may_draw(q: &Query, release: u8) -> bool {
 fn streamed_into(
     i: usize,
     steps: &[Step],
-    read: &[HashSet<String>],
     readers: &HashMap<String, usize>,
-    theirs: &[usize],
+    (read_by, arm_steps): (
+        &HashMap<String, Vec<usize>>,
+        &mut HashMap<usize, (HashSet<String>, HashSet<String>)>,
+    ),
     stream_into: &[Option<usize>],
     arms: &HashMap<String, String>,
     draws: bool,
     release: u8,
 ) -> Option<usize> {
-    // A SELECT, or a UNION ALL whose every arm is one, read by one step alone; where the statement
-    // draws, not a SELECT DISTINCT, whose rows 18.6 makes whole before it hands one on.
+    // A SELECT, or a UNION ALL whose every arm is one, read by one step alone; not a SELECT
+    // DISTINCT, whose rows 18.6 makes whole before it hands one on.
     let alike = |s: &Step| -> bool {
         s.recursion.is_none()
             && !writes(&s.query)
@@ -6920,7 +7751,7 @@ fn streamed_into(
             && match (&s.set, s.query.body.as_ref()) {
                 (Some(_), _) => false,
                 (None, SetExpr::Select(sel)) => {
-                    !(draws && matches!(sel.distinct, Some(sqlparser::ast::Distinct::Distinct)))
+                    !matches!(sel.distinct, Some(sqlparser::ast::Distinct::Distinct))
                 }
                 (None, SetExpr::Values(_)) => true,
                 _ => false,
@@ -6931,13 +7762,17 @@ fn streamed_into(
         Some(arm) => {
             // An arm that is another set operation is made whole at its turn, of steps made before
             // it that draw nothing and of steps that draw, waiting for it.
-            let appended = appended_leaves(arm);
-            let step = |leaf: &String| steps.iter().find(|t| t.name == *leaf);
+            let appended: HashSet<String> = appended_leaves(arm).into_iter().collect();
+            let mut by_name: HashMap<&str, &Step> = HashMap::new();
+            for t in steps {
+                by_name.entry(t.name.as_str()).or_insert(t);
+            }
+            let step = |leaf: &String| by_name.get(leaf.as_str()).copied();
             matches!(arm, Arm::Op { op: SetOperator::Union, all: true, .. })
                 && appended.iter().all(|leaf| step(leaf).is_some_and(&alike))
                 && step_words_of_arm(arm)
                     .iter()
-                    .filter(|leaf| !appended.contains(leaf))
+                    .filter(|leaf| !appended.contains(*leaf))
                     .all(|leaf| {
                         step(leaf).is_some_and(|t| {
                             !writes(&t.query) && (!may_draw(&t.query, release) || alike(t))
@@ -6952,14 +7787,21 @@ fn streamed_into(
     if !kind {
         return None;
     }
-    let j = (i + 1..steps.len()).find(|j| !theirs.contains(j) && read[*j].contains(&s.name))?;
+    let by = read_by.get(&s.name)?;
+    let j = *by.get(by.partition_point(|&j| j <= i))?;
     let r = &steps[j];
     let alone = match (&r.set, r.query.body.as_ref()) {
         // A step of another operation in it waits only where it draws.
         (Some(arm), _) => {
+            let (appended, words) = arm_steps.entry(j).or_insert_with(|| {
+                (
+                    appended_leaves(arm).into_iter().collect(),
+                    step_words_of_arm(arm).into_iter().collect(),
+                )
+            });
             stream_into[j].is_some()
-                && (appended_leaves(arm).contains(&s.name)
-                    || step_words_of_arm(arm).contains(&s.name) && may_draw(&s.query, release))
+                && (appended.contains(&s.name)
+                    || words.contains(&s.name) && may_draw(&s.query, release))
         }
         (None, SetExpr::Select(sel)) => {
             // Read as a relation once in what the step writes, past its WITH, which lifted it.
@@ -6989,15 +7831,18 @@ fn streamed_into(
     alone.then_some(j)
 }
 
-/// Whether a step hands each row on as its FROM gives it: it sorts, groups, folds, returns each row
-/// once or reads its windows in none, so a cut its rows reach stops it at the row it cuts.
+/// Whether a step hands each row on as its FROM gives it, or as its order gives them under a cut of
+/// its own: it groups, folds, returns each row once or reads its windows in none, and sorts only
+/// under its own cut, so a cut its rows reach stops it at the row it cuts.
 fn hands_on(s: &Step) -> bool {
     if s.set.is_some() {
         return true;
     }
     match s.query.body.as_ref() {
         SetExpr::Select(sel) => {
-            s.query.order_by.is_none()
+            (s.query.order_by.is_none()
+                || s.query.limit_clause.is_some()
+                || s.query.fetch.is_some())
                 && sel.distinct.is_none()
                 && sel.having.is_none()
                 && matches!(&sel.group_by, sqlparser::ast::GroupByExpr::Expressions(g, _) if g.is_empty())
@@ -7015,22 +7860,28 @@ fn hands_on(s: &Step) -> bool {
 }
 
 /// The steps made as step `i` reads them, each after the steps made as it reads them, then `i`.
-fn waiting_for(i: usize, stream_into: &[Option<usize>]) -> Vec<usize> {
+fn waiting_for(i: usize, into: &HashMap<usize, Vec<usize>>) -> Vec<usize> {
     let mut out = Vec::new();
-    for c in 0..i {
-        if stream_into[c] == Some(i) {
-            out.extend(waiting_for(c, stream_into));
-        }
+    for &c in into.get(&i).into_iter().flatten() {
+        out.extend(waiting_for(c, into));
     }
     out.push(i);
     out
 }
 
-/// A step moved out of the statement's steps, its name and its query left in its place.
+/// A step moved out of the statement's steps, its name and its query left in its place, the query's
+/// body moved with the step.
 fn taken(step: &mut Step) -> Step {
+    let empty = SetExpr::Table(Box::new(sqlparser::ast::Table {
+        table_name: None,
+        schema_name: None,
+    }));
+    let body = std::mem::replace(&mut step.query.body, Box::new(empty));
+    let query = step.query.clone();
+    step.query.body = body;
     let left = Step {
         name: step.name.clone(),
-        query: step.query.clone(),
+        query,
         renames: Vec::new(),
         origin: Origin::With,
         inside: Inside::default(),
@@ -7057,6 +7908,8 @@ struct Making<'a, 'o, 's> {
     joined: HashSet<String>,
     /// Where the question's rows go as they are made, rather than into its answer.
     sink: Option<&'s mut dyn Taking>,
+    /// The steps made as they are read that hand their rows on a row at a time.
+    by_row: HashSet<String>,
 }
 
 /// What a question's rows go to as it makes them: told its columns' names and types before any
@@ -7156,109 +8009,147 @@ impl Making<'_, '_, '_> {
         &mut self,
         deferred: &mut HashMap<String, Step>,
         order: &[String],
-        below: Option<&Waiting>,
+        reads: &[&HashSet<String>],
         last: &mut dyn FnMut(&mut Self, &dyn Streaming) -> Result<()>,
     ) -> Result<()> {
-        let Some((name, rest)) = order.split_first() else {
-            let waiting = below.ok_or_else(|| Error::new("no step waits"))?;
-            let streams = Streams {
-                asked: self.asked,
-                accrued: self.accrued,
-                outer: self.outer,
-                waiting,
-            };
-            return last(self, &streams);
-        };
-        let mut step = deferred
-            .remove(name)
-            .ok_or_else(|| Error::new(format!("the step {name} is not waiting")))?;
+        // Each step, its FROM and the steps made before it, held here while the steps waiting read
+        // them, however many wait; the steps made before one taken again only where it reads one
+        // laid since they were last taken, so the arms of one UNION ALL share them.
+        let mut steps: Vec<Option<Step>> = Vec::with_capacity(order.len());
+        for name in order {
+            let step = deferred
+                .remove(name)
+                .ok_or_else(|| Error::new(format!("the step {name} is not waiting")))?;
+            steps.push(Some(step));
+        }
+        let mut froms: Vec<Option<From>> = order.iter().map(|_| None).collect();
+        let mut befores: Vec<Option<Rc<Steps>>> = order.iter().map(|_| None).collect();
+        let mut taken: Option<(Rc<Steps>, Rc<Casings>)> = None;
+        let mut since: HashSet<&str> = HashSet::new();
+        let mut waits: Vec<(&str, Box<dyn Waits + '_>)> = Vec::with_capacity(order.len());
         let asked = self.asked;
-        match step.set.clone() {
-            Some(arm) => {
-                let shape = met_shape(&arm, &self.made, &self.casings)?;
-                let set = SetWaits {
-                    arm,
-                    made: self.made.clone(),
-                    casings: self.casings.clone(),
-                };
-                let mut m = Made::of(
-                    Relation {
-                        names: shape.names,
-                        rows: Vec::new(),
-                        order: None,
-                    },
-                    shape.types,
-                    shape.carried,
-                );
-                m.streamed = true;
-                self.keep(&step, m)?;
-                let w = Waiting {
-                    name,
-                    what: &set,
-                    below,
-                };
-                self.waiting(deferred, rest, Some(&w), last)
+        for ((((name, slot), from_slot), before), reads) in order
+            .iter()
+            .zip(steps.iter_mut())
+            .zip(froms.iter_mut())
+            .zip(befores.iter_mut())
+            .zip(reads)
+        {
+            if reads.iter().any(|w| since.contains(w.as_str())) {
+                taken = None;
             }
-            None if matches!(step.query.body.as_ref(), SetExpr::Values(_)) => {
-                // Its columns typed, no row made.
-                let none = Rc::new(std::cell::Cell::new(true));
-                let mut m = values_into(
-                    &step,
-                    asked,
-                    &self.made,
-                    self.accrued,
-                    &self.casings,
-                    Some((&mut |_, _| Ok(()), &none)),
-                )?;
-                m.streamed = true;
-                let (made, casings) = (self.made.clone(), self.casings.clone());
-                self.keep(&step, m)?;
-                let values = ValuesWaits {
-                    step,
-                    made,
-                    casings,
-                };
-                let w = Waiting {
-                    name,
-                    what: &values,
-                    below,
-                };
-                self.waiting(deferred, rest, Some(&w), last)
-            }
-            None => {
-                let made = self.made.clone();
-                let outer = self.outer;
-                let (from, rows_read) = laid(asked, &mut step, &made, &self.casings, outer)?;
-                let ready = Ready::of(
-                    asked,
-                    &step,
-                    &from,
-                    rows_read,
-                    &made,
-                    &mut self.casings,
-                    outer,
-                    self.accrued,
-                    false,
-                )?;
-                let mut m = Made::of(
-                    Relation {
-                        names: ready.p.names(),
-                        rows: Vec::new(),
-                        order: None,
-                    },
-                    ready.p.returns.clone(),
-                    ready.p.carried.clone(),
-                );
-                m.streamed = true;
-                self.keep(&step, m)?;
-                let w = Waiting {
-                    name,
-                    what: &*ready,
-                    below,
-                };
-                self.waiting(deferred, rest, Some(&w), last)
+            let (made_before, casings_before) = taken
+                .get_or_insert_with(|| {
+                    since.clear();
+                    (Rc::new(self.made.clone()), Rc::new(self.casings.clone()))
+                })
+                .clone();
+            since.insert(name);
+            let held = slot.as_ref().expect("each step waiting is held");
+            let values = matches!(held.query.body.as_ref(), SetExpr::Values(_));
+            match held.set.clone() {
+                Some(arm) => {
+                    let step = slot.as_ref().expect("each step waiting is held");
+                    let shape = met_shape(&arm, &self.made, &self.casings)?;
+                    let set = SetWaits {
+                        arm,
+                        made: self.made.clone(),
+                        casings: self.casings.clone(),
+                    };
+                    let mut m = Made::of(
+                        Relation {
+                            names: shape.names,
+                            rows: Vec::new(),
+                            order: None,
+                        },
+                        shape.types,
+                        shape.carried,
+                    );
+                    m.streamed = true;
+                    self.keep(step, m)?;
+                    waits.push((name, Box::new(set)));
+                }
+                None if values => {
+                    let step = slot.take().expect("each step waiting is held");
+                    // Its columns typed, no row made.
+                    let none = Rc::new(std::cell::Cell::new(true));
+                    let mut m = values_into(
+                        &step,
+                        asked,
+                        &self.made,
+                        self.accrued,
+                        &self.casings,
+                        Some((&mut |_, _| Ok(()), &none)),
+                    )?;
+                    m.streamed = true;
+                    self.keep(&step, m)?;
+                    let values = ValuesWaits {
+                        step,
+                        made: made_before,
+                        casings: casings_before,
+                    };
+                    waits.push((name, Box::new(values)));
+                }
+                None => {
+                    let step = slot.as_mut().expect("each step waiting is held");
+                    let made: &Steps = before.insert(made_before);
+                    let outer = self.outer;
+                    let (from, rows_read) = laid(asked, step, made, &self.casings, outer)?;
+                    let step: &Step = step;
+                    let from: &From = from_slot.insert(from);
+                    // Its casings its own, over those of the steps it reads: what it adds to them
+                    // is its own, and only what a step after it reads is taken back.
+                    let mut own = Casings::clone(&casings_before);
+                    let mut ready = Ready::of(
+                        asked,
+                        step,
+                        from,
+                        rows_read,
+                        made,
+                        &mut own,
+                        outer,
+                        self.accrued,
+                        false,
+                    )?;
+                    self.casings.took(&own, &step.name);
+                    ready.by_row = self.by_row.contains(name);
+                    let mut m = Made::of(
+                        Relation {
+                            names: ready.p.names(),
+                            rows: Vec::new(),
+                            order: None,
+                        },
+                        ready.p.returns.clone(),
+                        ready.p.carried.clone(),
+                    );
+                    m.streamed = true;
+                    self.keep(step, m)?;
+                    waits.push((name, ready));
+                }
             }
         }
+        if waits.is_empty() {
+            return Err(Error::new("no step waits"));
+        }
+        let waiting: Vec<Waiting> = waits
+            .iter()
+            .map(|(name, what)| Waiting {
+                name,
+                what: &**what,
+            })
+            .collect();
+        let streams = Streams {
+            asked: self.asked,
+            accrued: self.accrued,
+            outer: self.outer,
+            waiting: &waiting,
+            at: waiting
+                .iter()
+                .enumerate()
+                .map(|(k, w)| (w.name, k))
+                .collect(),
+        };
+        last(self, &streams)
     }
 
     /// One step made and kept, the steps `streams` holds made as it reads them.
@@ -7315,6 +8206,15 @@ impl Making<'_, '_, '_> {
             *n = r.clone();
         }
         self.casings.renamed(&step.name, &step.renames);
+        // A literal of no type it returns is text to the steps after it, as PostgreSQL resolves a
+        // subquery's unknown outputs.
+        if !step.name.is_empty() && step.set.is_none() {
+            for (t, u) in m.types.iter_mut().zip(untyped_of(&step.query)) {
+                if matches!(u, Untyped::Literal(_) | Untyped::Null) {
+                    *t = t.or(Some(ColumnType::Text(None)));
+                }
+            }
+        }
         self.held += m.rel.rows.len() + m.kept.as_ref().map_or(0, Rows::len);
         // A step the steps after it read is kept in the round's room, the rows past it written; the
         // answer is the caller's.
@@ -7333,14 +8233,15 @@ impl Making<'_, '_, '_> {
         name: &str,
         ws: &std::collections::HashSet<String>,
     ) {
-        let done: Vec<String> = readers
-            .iter_mut()
-            .filter(|(n, _)| n.as_str() != name && ws.contains(n.as_str()))
-            .filter_map(|(n, left)| {
+        let mut done: Vec<String> = Vec::new();
+        for n in ws.iter().filter(|n| n.as_str() != name) {
+            if let Some(left) = readers.get_mut(n) {
                 *left -= 1;
-                (*left == 0).then(|| n.clone())
-            })
-            .collect();
+                if *left == 0 {
+                    done.push(n.clone());
+                }
+            }
+        }
         for n in done {
             readers.remove(&n);
             self.made.remove(&n);
@@ -7430,11 +8331,13 @@ fn read_from(
     )>,
     streams: Option<&dyn Streaming>,
     halt: Option<&Rc<std::cell::Cell<bool>>>,
+    within: Option<&std::cell::Cell<bool>>,
     each: Each,
 ) -> Result<()> {
     let mut reading = Reading {
         streams,
         halt,
+        within,
         reads: asked.reads,
         from,
         named,
@@ -7464,6 +8367,7 @@ fn read_from(
         along: None,
         rows_known,
         whole_from: None,
+        halts: None,
     };
     // A SELECT of no FROM makes its one row, but where its shape alone is read, over tables
     // holding none.
@@ -7574,6 +8478,40 @@ fn read_from(
                     }
                     Ok(())
                 })
+            })?;
+            return chunk.finish();
+        }
+        // A table crossed with one relation it meets by nothing, held whole: the table read a block
+        // at a time, each of its rows crossed with that relation's and handed on, and read no
+        // further once the step reads no row more.
+        if pairs.is_empty()
+            && !matches!(item.what, What::Table { .. })
+            && !item.reads_before()
+            && !reading.drives(item)
+        {
+            let xs = reading.place(item, None, true)?;
+            let halt = reading.halt.cloned();
+            let halted = || halt.as_ref().is_some_and(|h| h.get());
+            let order = std::cell::Cell::new(None);
+            let mut hand = |c: Vec<Vec<Value>>| each(c, order.get());
+            let mut chunk = Chunk::new(&mut hand);
+            reading.halts = Some(first);
+            reading.flow(first, None, true, &mut |c, o| {
+                order.set(o.filter(|_| xs.len() == 1));
+                xs.each_chunk(&mut |xc| {
+                    for r in &c {
+                        for x in &xc {
+                            if halted() {
+                                return Ok(());
+                            }
+                            let mut row = r.clone();
+                            row.extend(x.iter().cloned());
+                            chunk.push(row)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                chunk.flush()
             })?;
             return chunk.finish();
         }
@@ -7803,8 +8741,9 @@ fn on_names(from: &From, n: &Node, on: &Expr) -> Result<()> {
         if !goes_by(n.at..end, q) && !goes_by(from.outer_at..from.columns.len(), q) && goes_by(0..n.at, q) {
             let r = q.rsplit('.').next().unwrap_or(q);
             return Err(Error::new(format!(
-                "invalid reference to FROM-clause entry for table \"{r}\": There is an entry for \
-                 table \"{r}\", but it cannot be referenced from this part of the query."
+                "invalid reference to FROM-clause entry for table \"{r}\"\nDETAIL:  \
+                 There is an entry for table \"{r}\", but it cannot be referenced from this part \
+                 of the query."
             )));
         }
     }
@@ -7845,17 +8784,18 @@ fn on_names(from: &From, n: &Node, on: &Expr) -> Result<()> {
             entries.dedup();
             return Err(Error::new(match (relation, entries.as_slice()) {
                 (Some(r), _) => format!(
-                    "invalid reference to FROM-clause entry for table \"{r}\": There is an entry \
-                     for table \"{}\", {cannot}",
+                    "invalid reference to FROM-clause entry for table \"{r}\"\nDETAIL:  \
+                     There is an entry for table \"{}\", {cannot}",
                     entry(first)
                 ),
                 (None, [one]) => format!(
-                    "column \"{name}\" does not exist: There is a column named \"{name}\" in table \
-                     \"{one}\", {cannot}"
+                    "column \"{name}\" does not exist\nDETAIL:  \
+                     There is a column named \"{name}\" in table \"{one}\", {cannot}"
                 ),
                 (None, _) => format!(
-                    "column \"{name}\" does not exist: There are columns named \"{name}\", but \
-                     they are in tables that cannot be referenced from this part of the query.\n\
+                    "column \"{name}\" does not exist\nDETAIL:  \
+                     There are columns named \"{name}\", but they are in tables that cannot be \
+                     referenced from this part of the query.\n\
                      HINT:  Try using a table-qualified name."
                 ),
             }));
@@ -7938,12 +8878,10 @@ pub(super) trait Streaming {
     fn stream(&self, name: &str, stop: &Rc<std::cell::Cell<bool>>, each: Each) -> Result<()>;
 }
 
-/// A step waiting to be made as its reader reads it, under its name; then the steps waiting before
-/// it.
+/// A step waiting to be made as its reader reads it, under its name.
 struct Waiting<'w> {
     name: &'w str,
     what: &'w dyn Waits,
-    below: Option<&'w Waiting<'w>>,
 }
 
 /// What a waiting step makes as its reader reads it: a SELECT read off its text, or a UNION ALL of
@@ -7955,6 +8893,20 @@ trait Waits {
 impl Waits for Ready<'_> {
     fn rows(&self, streams: &Streams, stop: &Rc<std::cell::Cell<bool>>, each: Each) -> Result<()> {
         let (asked, accrued) = (streams.asked, streams.accrued);
+        // One handing its rows on a chunk at a time reads its FROM whole, as it was priced: what it
+        // makes once its reader reads no row more is let go.
+        let whole = Rc::new(std::cell::Cell::new(false));
+        let mut kept;
+        let (stop, each): (&Rc<std::cell::Cell<bool>>, Each) = match self.by_row {
+            true => (stop, each),
+            false => {
+                kept = |rows: Vec<Vec<Value>>, at: Option<usize>| match stop.get() {
+                    true => Ok(()),
+                    false => each(rows, at),
+                };
+                (&whole, &mut kept)
+            }
+        };
         self.run_into(
             asked,
             streams.outer,
@@ -7984,8 +8936,8 @@ impl Waits for SetWaits {
 /// A VALUES list waiting, and what was made before it.
 struct ValuesWaits {
     step: Step,
-    made: Steps,
-    casings: Casings,
+    made: Rc<Steps>,
+    casings: Rc<Casings>,
 }
 
 impl Waits for ValuesWaits {
@@ -8002,18 +8954,17 @@ struct Streams<'s> {
     accrued: &'s Accrued,
     /// The row of the query around a subquery the steps are made for.
     outer: Option<&'s Outer<'s>>,
-    waiting: &'s Waiting<'s>,
+    /// The steps waiting, in the order they were laid.
+    waiting: &'s [Waiting<'s>],
+    /// Where each waits among them, by its name, the last laid of a name.
+    at: HashMap<&'s str, usize>,
 }
 
 impl Streaming for Streams<'_> {
     fn stream(&self, name: &str, stop: &Rc<std::cell::Cell<bool>>, each: Each) -> Result<()> {
-        let mut at = Some(self.waiting);
-        loop {
-            match at {
-                Some(w) if w.name == name => return w.what.rows(self, stop, each),
-                Some(w) => at = w.below,
-                None => return Err(Error::new(format!("the step {name} is not waiting"))),
-            }
+        match self.at.get(name).map(|&k| &self.waiting[k]) {
+            Some(w) => w.what.rows(self, stop, each),
+            None => Err(Error::new(format!("the step {name} is not waiting"))),
         }
     }
 }
@@ -8047,6 +8998,7 @@ impl Streams<'_> {
                 all: true,
                 left,
                 right,
+                ..
             } => (left, right),
             // Another operation, made whole as the UNION ALL comes to it, each of its steps waiting
             // made whole then, in their order.
@@ -8074,6 +9026,76 @@ impl Streams<'_> {
                     })
             }
         };
+        // A run of UNION ALL down its left, met left to right as `met_of` meets it: its arms read
+        // in turn, each arm's rows taken into the types of the operation it meets and then of
+        // each operation above it where those change, as the pairs one under another take them.
+        let mut rights: Vec<&Arm> = Vec::new();
+        let mut bottom = arm;
+        while let Arm::Op {
+            op: SetOperator::Union,
+            all: true,
+            left,
+            right,
+            ..
+        } = bottom
+        {
+            rights.push(&**right);
+            bottom = &**left;
+        }
+        rights.reverse();
+        let flat = !rights.iter().any(|r| {
+            matches!(
+                r,
+                Arm::Op {
+                    op: SetOperator::Union,
+                    all: true,
+                    enclosed: false,
+                    ..
+                }
+            )
+        });
+        if flat {
+            let typed = |m: &Met| (m.types.clone(), m.untyped.clone());
+            let mut met = met_shape(bottom, made, casings)?;
+            let mut shapes = vec![typed(&met)];
+            let mut levels = vec![typed(&met)];
+            let mut types: Vec<Vec<ColumnType>> = vec![Vec::new()];
+            for r in &rights {
+                let shape = met_shape(r, made, casings)?;
+                shapes.push(typed(&shape));
+                met = met_pair(SetOperator::Union, true, met, shape, casings, false)?;
+                levels.push(typed(&met));
+                types.push(met.types.iter().flatten().copied().collect());
+            }
+            // The operations whose types its rows change in.
+            let changes: Vec<usize> = (2..levels.len())
+                .filter(|&l| {
+                    let (from, untyped) = &levels[l - 1];
+                    !types[l].iter().enumerate().all(|(c, &ty)| {
+                        from[c] == Some(ty) && matches!(untyped[c], Untyped::No) && !ty.is_oid()
+                    })
+                })
+                .collect();
+            for (j, a) in std::iter::once(bottom).chain(rights.iter().copied()).enumerate() {
+                if stop.get() {
+                    break;
+                }
+                let met_at = j.max(1);
+                let mut steps = vec![(&shapes[j].0, &shapes[j].1, &types[met_at])];
+                for &l in &changes[changes.partition_point(|&l| l <= met_at)..] {
+                    steps.push((&levels[l - 1].0, &levels[l - 1].1, &types[l]));
+                }
+                self.arm_rows(a, made, casings, stop, &mut |mut rows| {
+                    for r in &mut rows {
+                        for (from, untyped, to) in &steps {
+                            in_types(r, from, untyped, to)?;
+                        }
+                    }
+                    each(rows)
+                })?;
+            }
+            return Ok(());
+        }
         let types: Vec<ColumnType> = met_shape(arm, made, casings)?
             .types
             .into_iter()
@@ -8104,6 +9126,7 @@ fn appended_leaves(arm: &Arm) -> Vec<String> {
             all: true,
             left,
             right,
+            ..
         } => {
             let mut out = appended_leaves(left);
             out.extend(appended_leaves(right));
@@ -8180,6 +9203,7 @@ impl Once {
             arms,
             joined: joined_sides(&steps),
             sink: None,
+            by_row: HashSet::new(),
         };
         let theirs: Vec<usize> = steps
             .iter()
@@ -8296,6 +9320,8 @@ fn laid(
             telling,
             under: false,
             refused: HashMap::new(),
+            aliases: Vec::new(),
+            domains: Vec::new(),
         };
         let mut items = Vec::with_capacity(s.from.len());
         for item in &s.from {
@@ -8309,13 +9335,12 @@ fn laid(
             hidden: step.inside.hidden.clone(),
             unseen: outer.map(|o| o.unseen.clone()).unwrap_or_default(),
             laid: step.laid.clone(),
+            aliases: laying.aliases,
+            domains: laying.domains,
         }
     };
     {
-        let mut leaves = Vec::new();
-        for n in &from.items {
-            n.leaves(&mut leaves);
-        }
+        let leaves = from.named_leaves();
         for (i, l) in leaves.iter().enumerate() {
             let q = l.leaf_named().unwrap();
             if leaves[..i].iter().any(|x| x.leaf_named() == Some(q)) {
@@ -8369,6 +9394,8 @@ pub(super) struct Ready<'s> {
     /// Whether a step after it meets it as a join's right side, so it watches its rows as it
     /// makes them.
     watching: bool,
+    /// Whether, made as it is read, it hands each row on before the next is made.
+    by_row: bool,
 }
 
 impl<'s> Ready<'s> {
@@ -8399,6 +9426,18 @@ impl<'s> Ready<'s> {
                 )));
             }
         }
+        // Each column of the FROM of the domain it was laid with, one of the query around it of the
+        // one that query's is of: held for its subqueries, made over it.
+        let domains: Vec<Option<String>> = {
+            let columns = from.typed();
+            let mut d = from.domains.clone();
+            d.resize(from.outer_at, None);
+            d.extend(columns[from.outer_at..].iter().map(|(q, n, _)| typed::around_domain(q.as_deref(), n)));
+            d
+        };
+        let _around = typed::around_held(
+            from.typed().into_iter().zip(&domains).map(|((q, n, _), d)| (q, n, d.clone())).collect(),
+        );
         let (mut plans, mut seeded) =
             super::subqueries::Plans::of(asked, &step.query, &from.columns, made, casings)?;
         // A LIMIT's or an OFFSET's subquery reads no column of the step's own FROM.
@@ -8468,6 +9507,19 @@ impl<'s> Ready<'s> {
                     }
                     _ => {}
                 }
+            }
+            // A call's scalar subqueries typed by their one column, as the call was.
+            let called: Vec<&Expr> = leaves
+                .iter()
+                .filter_map(|l| match &l.what {
+                    What::Call { call, .. } => Some(call.functions.iter().map(|c| &c.expr)),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if !called.is_empty() {
+                let of = super::subqueries::Plans::of_exprs;
+                seeded.extend(of(asked, &called, &from.columns, made, casings)?.1);
             }
             fn ons<'n>(n: &'n Node, out: &mut Vec<&'n Node>) {
                 if let What::Join {
@@ -8543,35 +9595,6 @@ impl<'s> Ready<'s> {
                 on_plans.push((*n as *const Node, columns, p));
             }
         }
-        // Each column of a table of the FROM of the domain its DDL gives it, for a row made of it.
-        let mut domains: Vec<Option<String>> = vec![None; typed.len()];
-        {
-            let mut leaves = Vec::new();
-            for n in &from.items {
-                n.leaves(&mut leaves);
-            }
-            for l in leaves {
-                match &l.what {
-                    What::Table { table, .. } => {
-                        let t = &catalog.tables[*table];
-                        for (k, c) in stored(t).enumerate() {
-                            if let Some(d) = domains.get_mut(l.at + k) {
-                                d.clone_from(&t.columns[c].domain);
-                            }
-                        }
-                    }
-                    What::Made { name, .. } => {
-                        let made = super::handed::step_domains(name);
-                        for (k, m) in made.into_iter().flatten().enumerate() {
-                            if let Some(d) = domains.get_mut(l.at + k) {
-                                *d = m;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
         let _domains = typed::domains_held(domains.clone());
         let mut p = pipeline::prepare(
             &step.query,
@@ -8584,6 +9607,7 @@ impl<'s> Ready<'s> {
             seeded,
             plans.around(),
             Some(&plans),
+            Some(&*casings),
         )?;
         // A column it returns as it reads it, or cast to a domain, is of that domain for what
         // reads it.
@@ -8597,7 +9621,10 @@ impl<'s> Ready<'s> {
                     }
                     _ => None,
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            if step.name.is_empty() {
+                typed::question_made(outer, &out);
+            }
             super::handed::step_made(&step.name, out);
         }
         let place = |q: &Option<String>, n: &str| {
@@ -8796,6 +9823,7 @@ impl<'s> Ready<'s> {
             shut,
             keepable,
             watching: false,
+            by_row: true,
         }))
     }
 
@@ -9037,6 +10065,9 @@ impl<'s> Ready<'s> {
         out: Option<Each>,
     ) -> Result<Made> {
         let _domains = typed::domains_held(self.domains.clone());
+        let _around = typed::around_held(
+            self.from.typed().into_iter().zip(&self.domains).map(|((q, n, _), d)| (q, n, d.clone())).collect(),
+        );
         let (params, release, made) = (asked.params, asked.release, self.made);
         let (step, from, plans, casings) = (self.step, self.from, &self.plans, &self.casings);
         let (named, tied, shut) = (&self.named, &self.tied, self.shut);
@@ -9106,11 +10137,12 @@ impl<'s> Ready<'s> {
             .collect();
         let mut run = pipeline::StepRun::new(self.p.clone());
         run.hands_on = true;
-        run.one_at_a_time = streaming;
+        run.one_at_a_time = streaming && self.by_row;
         run.stop = stop.cloned();
         // Set once it makes no row more, its own cut ended or its reader reading none: its FROM
         // then hands it no row more.
         let halt = Rc::new(std::cell::Cell::new(false));
+        let within = std::cell::Cell::new(run.takes_pieces());
         run.reads = Some(asked.reads);
         if !plans.is_empty() {
             run.subqueries = Some(&subs);
@@ -9228,6 +10260,7 @@ impl<'s> Ready<'s> {
                                 None,
                                 None,
                                 None,
+                                None,
                                 each,
                             )
                         };
@@ -9296,6 +10329,7 @@ impl<'s> Ready<'s> {
                         along_wanted,
                         streams,
                         Some(&halt),
+                        Some(&within),
                         &mut feed,
                     )?,
                     // Past the room, a row the keys held do not answer is written beside its
@@ -9322,6 +10356,7 @@ impl<'s> Ready<'s> {
                             along_wanted,
                             streams,
                             Some(&halt),
+                            Some(&within),
                             &mut |c, at| {
                                 let mut now = Vec::new();
                                 for r in c {
@@ -9367,6 +10402,7 @@ impl<'s> Ready<'s> {
                             &rows_known,
                             along_wanted,
                             streams,
+                            None,
                             None,
                             &mut |c, at| {
                                 order = at;
@@ -9813,7 +10849,7 @@ pub(super) fn whole_rows_in_ons(q: &mut Query, catalog: &Catalog) {
             Some(a) => crate::catalog::ident(&a.name),
             None => n.rsplit('.').next().unwrap_or(&n).to_string(),
         };
-        Some((by, t.columns.iter().map(|c| c.name.clone()).collect()))
+        Some((by, t.own_columns().iter().map(|c| c.name.clone()).collect()))
     };
     // The row of a relation's columns, by the name it goes by.
     let row_of = |by: &str, columns: &[String]| -> Option<Expr> {
@@ -10027,4 +11063,16 @@ mod tests {
         assert!(n.names(Some("a"), "id"));
         assert!(n.names(None, "id"));
     }
+}
+/// `q` with the derived tables 18.6 pulls up taken up, where it holds one.
+pub(super) fn pulled_up(catalog: &Catalog, q: &Query) -> Option<Query> {
+    let mut up = q.clone();
+    pulled::up(&mut up, catalog, &[]);
+    (up != *q).then_some(up)
+}
+
+/// The name a function in FROM is called by: a form PostgreSQL reads there as a function
+/// (`image::VALUED`) by the name its FigureColname gives it.
+fn called_name(f: &sqlparser::ast::Function) -> String {
+    super::image::valued_of(f).map_or_else(|| pipeline::function_name(f), pipeline::default_name)
 }

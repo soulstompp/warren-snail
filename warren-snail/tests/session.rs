@@ -1062,6 +1062,60 @@ fn a_casts_type_name_finds_the_files_type_along_the_path_before_pg_catalogs() {
 }
 
 #[test]
+fn a_columns_or_parameters_type_named_alone_finds_the_files_type_along_the_path() {
+    // Each answered as PostgreSQL 18.6 did on 28818 (2026-12-04), W132: a column's, an added
+    // column's or a parameter's type named alone is the file's enum where the path names its
+    // schema before pg_catalog, pg_catalog's where it is named so or pg_catalog comes first; the
+    // file opened again keeps each as it was made.
+    let path = weather::tmp("session-path-column-type.snail");
+    let catalog = warren_snail::catalog::Catalog::parse(
+        "CREATE SCHEMA w; CREATE TYPE w.int4range AS ENUM ('a', 'b');",
+    )
+    .unwrap();
+    weather::write(&path, &catalog, &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for st in [
+        "SET search_path = w, pg_catalog, public",
+        "CREATE TABLE w.t2 (r int4range)",
+        "INSERT INTO w.t2 VALUES ('a')",
+        "CREATE FUNCTION w.fc(x int4range) RETURNS text LANGUAGE sql RETURN x::text",
+        "ALTER TABLE w.t2 ADD COLUMN q int4range DEFAULT 'b'",
+        "CREATE TABLE w.t3 (r pg_catalog.int4range)",
+        "INSERT INTO w.t3 VALUES ('[1,3)')",
+    ] {
+        w.execute(st).unwrap();
+    }
+    for (q, rows) in [
+        ("SELECT r, pg_typeof(r)::text, q FROM w.t2", vec!["a|int4range|b"]),
+        ("SELECT w.fc('b')", vec!["b"]),
+        ("SELECT pg_get_function_arguments('w.fc'::regproc)", vec!["x int4range"]),
+        (
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+             WHERE attrelid = 'w.t2'::regclass AND attname = 'r'",
+            vec!["int4range"],
+        ),
+        ("SELECT r, pg_typeof(r)::text FROM w.t3", vec!["[1,3)|pg_catalog.int4range"]),
+    ] {
+        assert_eq!(printed(&mut w, q), rows, "{q}");
+    }
+    drop(w);
+    let mut w = Snail::open_writing(&path).unwrap();
+    for st in [
+        "SET search_path = pg_catalog, w, public",
+        "CREATE TABLE w.t4 (r int4range)",
+        "INSERT INTO w.t4 VALUES ('[1,3)')",
+    ] {
+        w.execute(st).unwrap();
+    }
+    for (q, rows) in [
+        ("SELECT r, pg_typeof(r)::text FROM w.t4", vec!["[1,3)|int4range"]),
+        ("SELECT r, pg_typeof(r)::text FROM w.t2", vec!["a|w.int4range"]),
+    ] {
+        assert_eq!(printed(&mut w, q), rows, "{q}");
+    }
+}
+
+#[test]
 fn an_array_types_name_with_its_underscore_finds_the_files_array() {
     // Each answered as PostgreSQL 18.6 did on 28818 (2026-11-20), R256.
     let path = weather::tmp("session-underscored-array.snail");
@@ -1466,6 +1520,54 @@ fn vacuum_prunes_and_analyze_reindex_and_cluster_are_answered_their_tags() {
 }
 
 #[test]
+fn cluster_on_another_index_moves_the_mark_cluster_using_left() {
+    // Each answered as PostgreSQL 18.6 did on 28818 (2026-12-04, phase 36's `r266t.probe`), R266.
+    let path = weather::tmp("session-cluster-on.snail");
+    let catalog = warren_snail::catalog::Catalog::parse(
+        "CREATE TABLE b (id integer PRIMARY KEY, w integer, x text);
+         CREATE INDEX b_i ON b (w); CREATE INDEX b_e ON b ((w + 1));",
+    )
+    .unwrap();
+    weather::write(&path, &catalog, &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    let rows = |w: &mut Snail, st: &str| -> Vec<Vec<Option<String>>> {
+        let d = w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+        as_written(&d.answer.expect("an answer"))
+    };
+    let marked = |w: &mut Snail| -> Vec<String> {
+        rows(
+            w,
+            "SELECT indexrelid::regclass::text || '|' || indisclustered::text FROM pg_index \
+             WHERE indrelid = 'b'::regclass ORDER BY 1",
+        )
+        .into_iter()
+        .map(|r| r[0].clone().unwrap())
+        .collect()
+    };
+    for st in [
+        "INSERT INTO b VALUES (1, 30, 'p'), (2, 10, 'q'), (3, 20, 'r')",
+        "CLUSTER b USING b_i",
+        "ALTER TABLE b CLUSTER ON b_i",
+    ] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    assert_eq!(marked(&mut w), ["b_e|false", "b_i|true", "b_pkey|false"]);
+    for st in ["ALTER TABLE b CLUSTER ON b_e", "INSERT INTO b VALUES (4, 5, 's')", "CLUSTER b"] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    assert_eq!(marked(&mut w), ["b_e|true", "b_i|false", "b_pkey|false"]);
+    w.execute("CLUSTER b USING b_pkey").unwrap();
+    assert_eq!(marked(&mut w), ["b_e|false", "b_i|false", "b_pkey|true"]);
+    w.execute("ALTER TABLE b SET WITHOUT CLUSTER").unwrap();
+    assert_eq!(marked(&mut w), ["b_e|false", "b_i|false", "b_pkey|false"]);
+    let ordered: Vec<String> = rows(&mut w, "SELECT id || '|' || w || '|' || x FROM b ORDER BY w")
+        .into_iter()
+        .map(|r| r[0].clone().unwrap())
+        .collect();
+    assert_eq!(ordered, ["4|5|s", "2|10|q", "3|20|r", "1|30|p"]);
+}
+
+#[test]
 fn a_recursive_view_and_a_views_options_are_read_as_postgresql_reads_them() {
     // Each taken, answered or refused as PostgreSQL 18.6 did on 28818 (2026-11-20), R121.
     let path = weather::tmp("session-recursive-view.snail");
@@ -1802,7 +1904,7 @@ fn a_name_written_by_its_schema_or_found_along_the_path_finds_its_key() {
                 &mut w,
                 &format!("SELECT 1 FROM public.ra JOIN (public.rb JOIN public.rc ON {q} = rc.id) ON true")
             ),
-            "invalid reference to FROM-clause entry for table \"ra\": There is an entry for table \
+            "invalid reference to FROM-clause entry for table \"ra\"\nDETAIL:  There is an entry for table \
              \"ra\", but it cannot be referenced from this part of the query.",
             "{q}"
         );
@@ -1921,7 +2023,7 @@ fn a_prepared_statement_runs_with_its_parameters_typed_as_postgresql_types_them(
         ("EXECUTE nope", "prepared statement \"nope\" does not exist"),
         (
             "EXECUTE st(1)",
-            "wrong number of parameters for prepared statement \"st\": Expected 2 parameters but got 1.",
+            "wrong number of parameters for prepared statement \"st\"\nDETAIL:  Expected 2 parameters but got 1.",
         ),
         ("EXECUTE st('a', 1)", "invalid input syntax for type integer: \"a\""),
         ("DEALLOCATE nope", "prepared statement \"nope\" does not exist"),
@@ -1979,7 +2081,10 @@ fn a_cursor_reads_the_generation_its_declaration_read_and_moves_as_postgresqls_d
     w.execute("DECLARE f NO SCROLL CURSOR FOR SELECT r.reading_id FROM weather.readings r ORDER BY r.reading_id")
         .unwrap();
     w.execute("FETCH 2 FROM f").unwrap();
-    assert_eq!(refused(&mut w, "FETCH PRIOR FROM f"), "cursor can only scan forward");
+    assert_eq!(
+        refused(&mut w, "FETCH PRIOR FROM f"),
+        "cursor can only scan forward\nHINT:  Declare it with SCROLL option to enable backward scan."
+    );
     w.execute("ROLLBACK").unwrap();
     // WITH HOLD outlives the commit; a rollback closes those the transaction declared.
     w.execute("BEGIN").unwrap();
@@ -2206,11 +2311,10 @@ fn default_text_search_config_is_the_files_and_set_config_in_a_write_stands_for_
     let mut w = Snail::open_writing(&path).unwrap();
     assert_eq!(show(&mut w, "default_text_search_config"), "pg_catalog.simple");
     w.execute("SET default_text_search_config = 'pg_catalog.simple'").unwrap();
-    assert!(w
-        .execute("SET default_text_search_config = 'pg_catalog.english'")
-        .unwrap_err()
-        .to_string()
-        .contains("refused"));
+    w.execute("SET default_text_search_config = 'english'").unwrap();
+    assert_eq!(show(&mut w, "default_text_search_config"), "pg_catalog.english");
+    w.execute("RESET default_text_search_config").unwrap();
+    assert_eq!(show(&mut w, "default_text_search_config"), "pg_catalog.simple");
     let (network, station) = stations_of(&s)[0];
     w.execute(&format!(
         "UPDATE weather.stations SET name = set_config('myapp.last', 'renamed', false) \

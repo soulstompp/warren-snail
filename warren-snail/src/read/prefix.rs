@@ -29,6 +29,21 @@ impl Fixed {
     }
 }
 
+/// Whether a LIKE pattern ends in its escape, one no escape before it takes as itself.
+pub(super) fn ends_in_escape<T: PartialEq + Copy>(pattern: &[T], escape: Option<T>) -> bool {
+    let mut pos = 0;
+    while pos < pattern.len() {
+        if Some(pattern[pos]) == escape {
+            if pos + 1 == pattern.len() {
+                return true;
+            }
+            pos += 1;
+        }
+        pos += 1;
+    }
+    false
+}
+
 /// `like_fixed_prefix` over a bytea's pattern: its bytes up to its first `%` or `_`, a backslash
 /// taking the byte after it as itself; Exact where it reaches the pattern's end.
 pub(super) fn like_fixed_prefix(pattern: &[u8]) -> Fixed {

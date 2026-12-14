@@ -971,6 +971,12 @@ impl Slots {
     pub(super) fn bytes(&self) -> u64 {
         (self.slots.capacity() * std::mem::size_of::<(u32, u32)>()) as u64
     }
+
+    /// The bytes the slots of `rows` rows take, each row its own.
+    pub(super) fn bytes_of(rows: u64) -> u64 {
+        let n = (rows.saturating_mul(4).div_ceil(3)).next_power_of_two().max(16);
+        n.saturating_mul(std::mem::size_of::<(u32, u32)>() as u64)
+    }
 }
 
 /// A value of a key as a key set holds it: its kind, then its payload, its length first where it
@@ -1069,7 +1075,7 @@ fn encode(k: &Key, types: &mut Vec<ColumnType>, out: &mut Vec<u8>) {
 }
 
 /// A key's share of the slots that find it: 8 bytes a slot, four slots for every three keys.
-const SLOT: u64 = 11;
+pub(super) const SLOT: u64 = 11;
 
 /// Keys held, each as one string of bytes, its values' one after another, so that equal keys are
 /// equal bytes; found by their hash.

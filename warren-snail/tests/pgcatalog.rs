@@ -934,7 +934,7 @@ fn a_file_s_range_is_aligned_as_its_subtype() {
 fn a_body_or_a_stored_expression_the_snail_does_not_print_is_refused_by_name() {
     let depend = "SELECT count(*)::text FROM pg_depend WHERE refobjid = 'dn.a'::regclass";
     let own = ("SELECT count(*)::text FROM pg_depend WHERE objid = 'dn.a'::regclass", "1");
-    let json = "IS JSON is not printed as PostgreSQL prints it";
+    let unprinted = "is not printed as PostgreSQL prints it";
     let cases: [(&str, String, &[&str], &[(&str, &str)]); 5] = [
         (
             "CREATE FUNCTION dn.f() RETURNS double precision LANGUAGE sql RETURN (SELECT \
@@ -946,8 +946,9 @@ fn a_body_or_a_stored_expression_the_snail_does_not_print_is_refused_by_name() {
             &[own],
         ),
         (
-            "CREATE TABLE dn.c (id integer PRIMARY KEY, t text, CONSTRAINT k CHECK (t IS JSON));",
-            format!("the constraint k on table dn.c is not read: t {json}"),
+            "CREATE TABLE dn.c (id integer PRIMARY KEY, t text, CONSTRAINT k CHECK \
+             (JSON_OBJECT('a' VALUE t) IS NOT NULL));",
+            format!("the constraint k on table dn.c is not read: JSON_OBJECT('a' VALUE t) {unprinted}"),
             &[depend, "SELECT conname::text FROM pg_constraint WHERE conrelid = 'dn.c'::regclass"],
             &[
                 (
@@ -960,20 +961,23 @@ fn a_body_or_a_stored_expression_the_snail_does_not_print_is_refused_by_name() {
         ),
         (
             "CREATE TABLE dn.c (id integer PRIMARY KEY, t text, \
-             u boolean GENERATED ALWAYS AS (t IS JSON) STORED);",
-            format!("the default value for column u of table dn.c is not read: t {json}"),
+             u boolean GENERATED ALWAYS AS (JSON_OBJECT('a' VALUE t) IS NOT NULL) STORED);",
+            format!(
+                "the default value for column u of table dn.c is not read: JSON_OBJECT('a' VALUE t) \
+                 {unprinted}"
+            ),
             &[depend],
             &[own],
         ),
         (
-            "CREATE DOMAIN dn.d AS text CONSTRAINT dk CHECK (VALUE IS JSON);",
-            format!("the constraint dk on domain dn.d is not read: VALUE {json}"),
+            "CREATE DOMAIN dn.d AS text CONSTRAINT dk CHECK (JSON_OBJECT('a' VALUE 1) IS NOT NULL);",
+            format!("the constraint dk on domain dn.d is not read: JSON_OBJECT('a' VALUE 1) {unprinted}"),
             &[depend],
             &[own],
         ),
         (
-            "CREATE DOMAIN dn.d AS boolean DEFAULT ('x' IS JSON);",
-            format!("the type dn.d is not read: 'x' {json}"),
+            "CREATE DOMAIN dn.d AS boolean DEFAULT (JSON_OBJECT('a' VALUE 'x') IS NOT NULL);",
+            format!("the type dn.d is not read: JSON_OBJECT('a' VALUE 'x') {unprinted}"),
             &[depend, "SELECT typname::text FROM pg_type WHERE oid = 'dn.d'::regtype"],
             &[own, ("SELECT typname::text FROM pg_type WHERE oid = 'dn.a'::regtype", "a")],
         ),

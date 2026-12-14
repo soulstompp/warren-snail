@@ -125,4 +125,5 @@ LEGO® is a trademark of the LEGO Group, which does not sponsor, authorise or en
 
 ## Licence
 
-GPL-3.0-or-later. Copyright © Kenneth Allen Flegal.
+MIT OR Apache-2.0, at your option ([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)).
+Copyright © Kenneth Allen Flegal.

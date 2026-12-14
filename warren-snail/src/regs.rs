@@ -213,9 +213,10 @@ const INITDB_FIRST: u32 = 12000;
 const INITDB_LAST: u32 = 16384;
 
 /// The objects initdb makes from 12000 on, under each release, as the reg* types write them, drawn
-/// from the carried catalog's rows: pg_catalog's views, its row types and its language and
-/// dictionary functions bare, as the search path finds them; information_schema's and pg_toast's
-/// qualified by their schema, which it does not search.
+/// from the carried catalog's rows: pg_catalog's views, its row types, its language and
+/// dictionary functions and its text search configurations and dictionaries bare, as the search
+/// path finds them; information_schema's and pg_toast's qualified by their schema, which it does
+/// not search.
 fn initdb_rows(census: &HashMap<&'static str, Vec<Row>>) -> Vec<(&'static str, Row)> {
     use crate::deparse::print::quote;
     type Fields = HashMap<&'static str, Option<String>>;
@@ -300,6 +301,16 @@ fn initdb_rows(census: &HashMap<&'static str, Vec<Row>>) -> Vec<(&'static str, R
             }
             add("proc", oid, name);
         }
+        let searched = [("pg_ts_config", "config", "cfg"), ("pg_ts_dict", "dictionary", "dict")];
+        for (table, section, prefix) in searched {
+            for r in crate::pgcatalog::built_in(table, release) {
+                let oid = num(&r, "oid");
+                if made(oid) {
+                    let schema = num(&r, &format!("{prefix}namespace"));
+                    add(section, oid, named(schema, &get(&r, &format!("{prefix}name"))));
+                }
+            }
+        }
     }
     out
 }
@@ -344,6 +355,11 @@ pub fn reg_text(kind: RegKind, oid: u32, release: u8) -> String {
             if let Some(t) = file_text(kind, &o, release) {
                 return t;
             }
+        }
+    }
+    if kind == RegKind::Role {
+        if let Some((_, name)) = crate::textual::built_in_roles_of(release).find(|r| r.0 == oid) {
+            return name.to_string();
         }
     }
     let Some(text) = kind.section().and_then(|s| carried_text(s, oid, release)) else {
@@ -416,6 +432,7 @@ fn file_text(kind: RegKind, o: &crate::oids::Object, release: u8) -> Option<Stri
             O::Class(_) => found_alone(name, shadowed, O::Class),
             O::Type(_) | O::Array(_) => found_alone(name, shadowed, O::Type),
             O::Collation(_) => found_alone(name, shadowed, O::Collation),
+            O::TsConfig(_) => found_alone(name, shadowed, O::TsConfig),
             O::Proc(_, args) if kind == RegKind::Procedure => {
                 found_alone(name, shadowed, |m| O::Proc(m, args.clone()))
             }
@@ -447,6 +464,38 @@ fn file_text(kind: RegKind, o: &crate::oids::Object, release: u8) -> Option<Stri
         }
         (RegKind::Namespace, O::Namespace(name)) => q(name),
         (RegKind::Collation, O::Collation(name)) => shown(name, in_catalog("collation", name)),
+        (RegKind::Config, O::TsConfig(name)) => shown(name, in_catalog("config", name)),
+        (RegKind::Oper | RegKind::Operator, O::Operator(name, args)) => {
+            // A symbol is never quoted; its schema is where the search path does not find it.
+            let (schema, symbol) = crate::oids::parts(name);
+            let alone = match kind {
+                RegKind::Operator => {
+                    let shadowed = n.signed.contains_key(&("operator", symbol.to_string(), args.clone()));
+                    found_alone(name, shadowed, |m| O::Operator(m, args.clone()))
+                }
+                _ => {
+                    !n.shared.contains_key(&("oper", symbol.to_string()))
+                        && path_schemas().unwrap_or_default().into_iter().find(|s| {
+                            let m = format!("{s}.{symbol}");
+                            crate::oids::held_each(|oids| {
+                                oids.each().any(|(_, x)| matches!(x, O::Operator(f, _) if *f == m))
+                            })
+                            .unwrap_or(false)
+                        })
+                        .as_deref()
+                            == Some(schema)
+                }
+            };
+            let named = match alone {
+                true => symbol.to_string(),
+                false => format!("{}.{symbol}", q(schema)),
+            };
+            match kind {
+                // A type of the file's its key names written as regtype writes it.
+                RegKind::Operator => format!("{named}({})", file_types_shown(args, release)),
+                _ => named,
+            }
+        }
         (RegKind::Proc | RegKind::Procedure, O::Proc(name, args)) => {
             // regproc qualifies a name the search path finds more than one function of.
             let several = crate::oids::held_each(|oids| {
@@ -461,11 +510,30 @@ fn file_text(kind: RegKind, o: &crate::oids::Object, release: u8) -> Option<Stri
                 RegKind::Proc => shown(name, shadowed || several),
                 // regprocedure qualifies a function pg_catalog holds one of its name and
                 // arguments before.
-                _ => format!("{}({args})", shown(name, in_catalog_signed(&own(name), args, release))),
+                _ => format!(
+                    "{}({})",
+                    shown(name, in_catalog_signed(&own(name), args, release)),
+                    file_types_shown(args, release)
+                ),
             }
         }
         _ => return None,
     })
+}
+
+/// Arguments' types as a key names them, a type of the file's by its qualified name, each written
+/// as regtype writes it.
+fn file_types_shown(args: &str, release: u8) -> String {
+    if args.is_empty() {
+        return String::new();
+    }
+    args.split(',')
+        .map(|a| match crate::oids::held_oid(&crate::oids::Object::Type(a.to_string())) {
+            Ok(Some(oid)) => reg_text(RegKind::Type, oid, release),
+            _ => a.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Whether pg_catalog holds a function of the name and the arguments' types, written as
@@ -932,10 +1000,16 @@ pub fn reg_parse(kind: RegKind, s: &str, release: u8) -> Result<u32> {
                 }
             }
             if !operator {
-                // A function of the file's, by its name and its arguments' types.
+                // A function of the file's, by its name and its arguments' types, a type of the
+                // file's by its qualified name.
                 let texts: Option<Vec<String>> = args
                     .iter()
-                    .map(|a| a.map(|t| reg_text(RegKind::Type, t, release)))
+                    .map(|a| {
+                        a.map(|t| match crate::oids::held_object(t) {
+                            Ok(Some(crate::oids::Object::Type(full))) => full,
+                            _ => reg_text(RegKind::Type, t, release),
+                        })
+                    })
                     .collect();
                 if let Some(texts) = texts {
                     let joined = texts.join(",");
@@ -944,6 +1018,23 @@ pub fn reg_parse(kind: RegKind, s: &str, release: u8) -> Result<u32> {
                     {
                         return Ok(oid);
                     }
+                }
+            }
+            if operator && args.len() == 2 {
+                // An operator of the file's, by its symbol and its arguments' types.
+                // A type of the file's by its qualified name, as the operator's key names it.
+                let texts: Vec<String> = args
+                    .iter()
+                    .map(|a| {
+                        a.map_or("NONE".to_string(), |t| match crate::oids::held_object(t) {
+                            Ok(Some(crate::oids::Object::Type(full))) => full,
+                            _ => reg_text(RegKind::Type, t, release),
+                        })
+                    })
+                    .collect();
+                let joined = texts.join(",");
+                if let Some(oid) = file_named(&parts, |n| crate::oids::Object::Operator(n, joined.clone()))? {
+                    return Ok(oid);
                 }
             }
             let name = in_catalog(&parts).ok_or_else(|| unknown(kind, s, release))?;
@@ -989,7 +1080,11 @@ pub fn reg_parse(kind: RegKind, s: &str, release: u8) -> Result<u32> {
                     [] => Err(unknown(kind, s, release)),
                     _ => Err(Error::new(format!("more than one function named \"{s}\""))),
                 },
-                None => Err(unknown(kind, s, release)),
+                None => match file_opers(&parts)?.as_slice() {
+                    [oid] => Ok(*oid),
+                    [] => Err(unknown(kind, s, release)),
+                    _ => Err(Error::new(format!("more than one operator named {s}"))),
+                },
             }
         }
         RegKind::Role => {
@@ -997,10 +1092,10 @@ pub fn reg_parse(kind: RegKind, s: &str, release: u8) -> Result<u32> {
             if parts.len() != 1 {
                 return Err(syntax());
             }
-            Err(Error::new(format!(
-                "role \"{}\": a role is the server's own, and the snail names none",
-                parts[0]
-            )))
+            if let Some((oid, _)) = crate::textual::built_in_roles_of(release).find(|r| r.1 == parts[0]) {
+                return Ok(oid);
+            }
+            Err(Error::coded("42704", format!("role \"{}\" does not exist", parts[0])))
         }
         RegKind::Namespace | RegKind::Database => {
             let parts = split_name(s).ok_or_else(syntax)?;
@@ -1036,6 +1131,15 @@ pub fn reg_parse(kind: RegKind, s: &str, release: u8) -> Result<u32> {
     }
 }
 
+/// Whether the release holds a built-in object of the kind by its schema and name.
+pub(crate) fn built_in(kind: RegKind, schema: &str, name: &str, release: u8) -> bool {
+    kind.section().is_some_and(|section| {
+        names(release)
+            .named
+            .contains_key(&(section, schema.to_string(), name.to_string()))
+    })
+}
+
 /// An object named by a name its schema may qualify, unqualified found in pg_catalog, where every
 /// built-in one the search path finds lies.
 fn qualified(kind: RegKind, s: &str, release: u8) -> Result<u32> {
@@ -1056,6 +1160,7 @@ fn qualified(kind: RegKind, s: &str, release: u8) -> Result<u32> {
     let made = match kind {
         RegKind::Class => file_named(&given, crate::oids::Object::Class)?,
         RegKind::Collation => file_named(&given, crate::oids::Object::Collation)?,
+        RegKind::Config => file_named(&given, crate::oids::Object::TsConfig)?,
         _ => None,
     };
     made.ok_or_else(|| unknown(kind, &shown, release))
@@ -1064,6 +1169,15 @@ fn qualified(kind: RegKind, s: &str, release: u8) -> Result<u32> {
 /// The file's functions of a name, in its schema, or in the first schema the search path searches
 /// that holds one where it names none.
 fn file_procs(parts: &[String]) -> Result<Vec<u32>> {
+    file_of(parts, false)
+}
+
+/// The file's operators of a symbol, found as `file_procs` finds functions.
+fn file_opers(parts: &[String]) -> Result<Vec<u32>> {
+    file_of(parts, true)
+}
+
+fn file_of(parts: &[String], operator: bool) -> Result<Vec<u32>> {
     let names = match parts {
         [n] => path_schemas()?.iter().map(|s| format!("{s}.{n}")).collect(),
         [s, n] if s != "pg_catalog" => vec![format!("{s}.{n}")],
@@ -1077,7 +1191,11 @@ fn file_procs(parts: &[String]) -> Result<Vec<u32>> {
     for name in names {
         let found: Vec<u32> = crate::oids::held_each(|o| {
             o.each()
-                .filter(|(_, x)| matches!(x, crate::oids::Object::Proc(m, _) if *m == name))
+                .filter(|(_, x)| match x {
+                    crate::oids::Object::Proc(m, _) => !operator && *m == name,
+                    crate::oids::Object::Operator(m, _) => operator && *m == name,
+                    _ => false,
+                })
                 .map(|(oid, _)| oid)
                 .collect()
         })
@@ -1374,6 +1492,28 @@ fn tokens(s: &str) -> Result<Vec<Token>> {
         }
     }
     Ok(out)
+}
+
+/// A type of the file's by its key, as `format_type_be` writes it along the session's search path.
+pub(crate) fn file_type_shown(key: &str) -> String {
+    file_types_shown(key, crate::read::handed::release_held())
+}
+
+/// A type's name as `format_type_be` writes it along the session's search path: a file's type by its
+/// name alone where the path finds it so, a built-in one by pg_catalog's where a file's type of its
+/// name stands before it; the catalog's key where no OID is known.
+pub(crate) fn type_shown(t: crate::catalog::ColumnType) -> String {
+    let release = crate::read::handed::release_held();
+    let n = t.pg_name();
+    let oid = match n.contains('.') {
+        true => crate::oids::held_oid(&crate::oids::Object::Type(n.clone())).ok().flatten(),
+        false => names(release)
+            .typnames
+            .get(&n)
+            .copied()
+            .or_else(|| type_oid(&n, release).ok()),
+    };
+    oid.map_or(n, |o| reg_text(RegKind::Type, o, release))
 }
 
 /// A type's name read as PostgreSQL's `parseTypeString` reads it, under the catalog of `release`:
@@ -1853,6 +1993,8 @@ mod tests {
         assert_eq!(reg_text(RegKind::Class, 0, 19), "-");
         assert_eq!(reg_text(RegKind::Oper, 0, 19), "0");
         assert_eq!(reg_text(RegKind::Role, 10, 19), "10");
+        assert_eq!(reg_text(RegKind::Role, 3373, 19), "pg_monitor");
+        assert_eq!(reg_text(RegKind::Role, 4544, 14), "4544");
         assert_eq!(reg_text(RegKind::Database, 5, 19), "postgres");
         assert_eq!(reg_text(RegKind::Proc, 1394, 19), "pg_catalog.abs");
         assert_eq!(reg_text(RegKind::Procedure, 3813, 14), "pg_is_in_backup()");
@@ -1892,8 +2034,13 @@ mod tests {
         assert_eq!(r(RegKind::Collation, "\"C\"").unwrap(), 950);
         assert!(r(RegKind::Collation, "C").is_err());
         assert_eq!(r(RegKind::Config, "simple").unwrap(), 3748);
-        assert!(r(RegKind::Config, "english").is_err());
-        assert!(r(RegKind::Role, "pg_monitor").is_err());
+        // initdb's own configurations by the OIDs it gives them.
+        assert_eq!(r(RegKind::Config, "english").unwrap(), 13291);
+        assert_eq!(reg_parse(RegKind::Config, "english", 18).unwrap(), 13264);
+        assert_eq!(r(RegKind::Dictionary, "english_stem").unwrap(), 13290);
+        assert_eq!(r(RegKind::Role, "pg_monitor").unwrap(), 3373);
+        assert!(r(RegKind::Role, "nobody").is_err());
+        assert!(reg_parse(RegKind::Role, "pg_checkpoint", 14).is_err());
         assert_eq!(r(RegKind::Role, "3373").unwrap(), 3373);
         assert!(reg_parse(RegKind::Database, "postgres", 18).is_err());
     }

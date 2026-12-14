@@ -173,7 +173,8 @@ fn a_table_met_with_rows_made_before_it_is_kept_to_their_keys_in_each_place() {
     // Node 3000's two children are 6000 and 6001; their four, 12000 to 12003, sum to 48,006.
     let step = "WITH k AS (SELECT t.id FROM s.t t WHERE t.parent = 3000) \
                 SELECT sum(u.id) FROM k JOIN s.t u ON u.parent = k.id";
-    let comma = "SELECT sum(u.id) FROM (SELECT t.id FROM s.t t WHERE t.parent = 3000) k, s.t u \
+    // OFFSET 0 keeps the derived table one, as 18.6 keeps it, its rows found before what they meet.
+    let comma = "SELECT sum(u.id) FROM (SELECT t.id FROM s.t t WHERE t.parent = 3000 OFFSET 0) k, s.t u \
                  WHERE u.parent = k.id";
     // The children of 4000 to 4003 are 8000 to 8007, each a parent: 8 of them.
     let subquery = "SELECT count(*) FROM s.t t WHERE t.parent BETWEEN 4000 AND 4003 \
@@ -206,7 +207,7 @@ fn a_table_met_with_rows_made_before_it_is_kept_to_their_keys_in_each_place() {
     // A table a RIGHT JOIN keeps whole is never kept to the other side's keys: every node, four of
     // them met, read of the one column of its the question names.
     let right =
-        "SELECT count(*), count(k.id) FROM (SELECT t.id FROM s.t t WHERE t.parent = 3000) k \
+        "SELECT count(*), count(k.id) FROM (SELECT t.id FROM s.t t WHERE t.parent = 3000 OFFSET 0) k \
                  RIGHT JOIN s.t u ON u.parent = k.id";
     let mut snail = Snail::open(&path).unwrap();
     let (b, round) = snail.ask(right, None).unwrap();
@@ -236,7 +237,7 @@ fn a_page_read_once_in_a_round_is_not_read_again() {
     let table = whole(&path);
     // Two arms on one table read it twice, the second from the pages the first kept: every one of
     // them held, none from the file.
-    let q = "SELECT count(*) FROM (SELECT t.id FROM s.t t UNION ALL SELECT u.id FROM s.t u) x";
+    let q = "SELECT count(x.id) FROM (SELECT t.id FROM s.t t UNION ALL SELECT u.id FROM s.t u) x";
     let (got, round) = asked(&path, q);
     assert_eq!(got, 2 * N);
     assert_eq!(round.reads.len(), 2);
@@ -343,15 +344,19 @@ fn a_step_past_the_round_s_room_writes_the_rows_past_it_once_and_reads_them_back
     assert_eq!((held, pages), (4_032, 55));
     let least_held = rows_in(room - 2_656, 2);
     assert_eq!(((N as u64 - least_held) * row).div_ceil(4096), pages);
-    let q = "SELECT sum(a.id) FROM (SELECT t.parent, t.id FROM s.t t) a";
+    // Both its columns read around it, so it holds both, as 18.6 holds only what is read. Read
+    // twice, it is made whole, written once, and read back once by each reader.
+    let q = "WITH a AS (SELECT t.parent, t.id FROM s.t t) \
+             SELECT x.s + y.s FROM (SELECT sum(a.id) AS s FROM a) x, (SELECT sum(a.parent) AS s FROM a) y";
+    let parents: i64 = (2..=N).map(|id| id / 2).sum::<i64>() + ROOT_PARENT;
     let mut snail = Snail::open(&path).unwrap();
     snail.size_rounds(Sizes::of(room).in_dir(&dir));
     let (b, round) = snail.ask(q, None).unwrap();
     each_read_exact(q, &round);
-    assert_eq!(one(&b), N * (N + 1) / 2, "{q}");
+    assert_eq!(one(&b), N * (N + 1) / 2 + parents, "{q}");
     assert_eq!(
         (round.spill_pages_written, round.spill_pages_read),
-        (pages, pages),
+        (pages, 2 * pages),
         "{q}: {round:?}"
     );
     // The step reading it is handed its FROM a chunk at a time: the most held is the room, and what
@@ -375,6 +380,38 @@ fn a_step_past_the_round_s_room_writes_the_rows_past_it_once_and_reads_them_back
     snail.size_rounds(Sizes::of(room).in_dir(&dir).at_most(10 * 4096));
     let refused = snail.ask(q, None).unwrap_err().to_string();
     assert!(refused.contains("lets it spill"), "{refused}");
+}
+
+#[test]
+fn a_step_read_once_is_made_as_its_reader_reads_it_and_writes_nothing() {
+    let path = tree("read-once");
+    let dir = spill_dir("read-once");
+    // A derived table, a WITH query and a set read once, each its reader's whole FROM: made as its
+    // reader reads it, as 18.6's subquery scan pulls its rows, a chunk at a time, nothing written
+    // and nothing held whole. Made whole past a room of 64 KiB, the tree's two columns wrote 55
+    // pages, and the set's 200,000 integers 422 (2026-12-04).
+    let room: u64 = 65_536;
+    let parents: i64 = (2..=N).map(|id| id / 2).sum::<i64>() + ROOT_PARENT;
+    let tree_sum = N * (N + 1) / 2 + parents;
+    for (q, want) in [
+        ("SELECT sum(a.id) + sum(a.parent) FROM (SELECT t.parent, t.id FROM s.t t) a", tree_sum),
+        (
+            "WITH a AS (SELECT t.parent, t.id FROM s.t t) SELECT sum(a.id) + sum(a.parent) FROM a",
+            tree_sum,
+        ),
+        ("SELECT count(*) FROM (SELECT generate_series(1, 200000) AS g) x", 200_000),
+    ] {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(one(&b), want, "{q}");
+        assert_eq!(
+            (round.spill_pages_written, round.spill_pages_read),
+            (0, 0),
+            "{q}: {round:?}"
+        );
+        assert!(round.bytes_held <= room + one_chunk(&path, 18), "{q}: {round:?}");
+    }
 }
 
 /// Each row's integers.
@@ -402,20 +439,21 @@ fn a_window_past_the_round_s_room_holds_every_partition_whole_and_writes_the_row
     let q = "SELECT t.id, row_number() OVER (PARTITION BY t.id % 64 ORDER BY t.id) FROM s.t t";
     let rank = |i: i64| (i - i % 64) / 64 + i64::from(i % 64 != 0);
     // The step holds every row as the table's read gives it, keyed by its partition's hash: each row
-    // one string of bytes as the spill writes it, its two integers 18 bytes, beside the 32 bytes that
-    // find it (its hash, its place, the string's box): 50 bytes a row. The 16,383 rows to come are
-    // 819,150 bytes, within two rooms of 512 KiB, so the rows past the room are written as one part,
-    // once. The read's plan holds a block read's 40 bytes for each of the table's 31 blocks, 1,240:
-    // the room holds 10,460 rows, and the other 5,923 at 18 bytes are 106,614 bytes, 27 pages, 27 for
-    // any share of the plan's from 939 to 12,338 bytes.
+    // one string of bytes as the spill writes it, the one column it names, `id`, 9 bytes, beside the
+    // 32 bytes that find it (its hash, its place, the string's box): 41 bytes a row. The 16,383 rows
+    // to come are 671,703 bytes, within two rooms of 512 KiB, so the rows past the room are written
+    // as one part, once. The read's plan holds a block read's 40 bytes for each of the table's 31
+    // blocks, 1,240: the room holds 12,757 rows, and the other 3,626 at 9 bytes are 32,634 bytes, 8
+    // pages, 8 for any share of the plan's to 1,825 bytes. (Read with the table's other column, 18
+    // bytes a row and 50 with what finds it, 27 pages, until K11.)
     let room: u64 = 512 << 10;
-    let row = 18 + 32;
+    let row = 9 + 32;
     assert!(N as u64 * row <= 2 * room);
     let rows_held = |plan: u64| (room - plan) / row;
-    let pages = ((N as u64 - rows_held(31 * 40)) * 18).div_ceil(4096);
-    assert_eq!((rows_held(31 * 40), pages), (10_460, 27));
-    for plan in [939, 12_338] {
-        assert_eq!(((N as u64 - rows_held(plan)) * 18).div_ceil(4096), pages);
+    let pages = ((N as u64 - rows_held(31 * 40)) * 9).div_ceil(4096);
+    assert_eq!((rows_held(31 * 40), pages), (12_757, 8));
+    for plan in [0, 1_825] {
+        assert_eq!(((N as u64 - rows_held(plan)) * 9).div_ceil(4096), pages);
     }
     for (sizes, written) in [
         (Sizes::of(room).in_dir(&dir), pages),
@@ -636,7 +674,8 @@ fn a_table_kept_to_a_few_keys_reads_their_block_in_part() {
     .unwrap();
     // Node 3000's children, 6000 and 6001, lie in the block of 5,120 to 6,143, at its 880th and 881st
     // rows: the key's one page and the second of v's two.
-    let q = "SELECT sum(w.v) FROM (SELECT t.id FROM s.t t WHERE t.parent = 3000) k \
+    // OFFSET 0 keeps the derived table one, as 18.6 keeps it, its rows found before what they meet.
+    let q = "SELECT sum(w.v) FROM (SELECT t.id FROM s.t t WHERE t.parent = 3000 OFFSET 0) k \
              JOIN s.w w ON w.k = k.id";
     let (got, round) = asked(&path, q);
     assert_eq!(got, 3 * (6000 + 6001));
@@ -706,14 +745,19 @@ fn a_join_of_two_sides_past_the_room_is_met_in_batches_each_row_read_back_once()
         // The first step holds its rows column-wise in the room less the read's plan, a block read's
         // 40 bytes for each of the table's 31 blocks: 3,956, and writes the other 12,427, 55 pages.
         // The second, the room taken, writes all 16,383, 72 pages; the first's held rows are written
-        // once the room is wanted, 18 more. Each side then goes into 9 batches, its 72 pages' bytes
-        // and a part page each at most. Every page is read back once.
+        // once the room is wanted, 18 more. Each side then goes into batches, a batch hashed counted
+        // with its map, each row its 18 bytes and its key's 48: 1,081,278 bytes, 33 batches at least
+        // in half the room, at most 41 in half of what the room leaves free, 54,000 bytes or more. So
+        // its 72 pages' bytes, and more part pages than the 9 batches of its rows alone make, a part
+        // page a batch at most. Every page is read back once.
         let held = rows_in(room - 31 * 40, 2);
         let first = ((N as u64 - held) * row).div_ceil(4096);
         let least = first + 72 + (held * row).div_ceil(4096) + 2 * 72;
         assert_eq!((held, first, least), (3_956, 55, 289));
+        let hashed = N as u64 * (row + 48);
+        assert_eq!((hashed, hashed / (room / 2) + 1, hashed / 27_000 + 1), (1_081_278, 33, 41));
         assert!(
-            round.spill_pages_written >= least && round.spill_pages_written <= least + 18,
+            round.spill_pages_written > least + 2 * 9 && round.spill_pages_written <= least + 2 * 41,
             "{q}: {round:?}"
         );
         assert_eq!(
@@ -747,14 +791,198 @@ fn a_join_of_two_sides_past_the_room_is_met_in_batches_each_row_read_back_once()
 }
 
 #[test]
+fn a_join_s_side_hashed_past_the_room_is_cut_by_its_rows_and_its_map() {
+    // The owners' purchases, then each purchase's moment met with an id, the pipeline's hash join
+    // past a room of 256 KiB: its side hashed, counted with its map in the decision to cut it, is
+    // cut into batches each within the room, and the round holds within twice its room (1,167,811
+    // bytes where the map was counted beside the room, 466,650 within it, 2026-12-03).
+    let path = owned("keys-past");
+    let dir = spill_dir("keys-past");
+    let room: u64 = 256 << 10;
+    let q = "SELECT count(*), sum(b.id) FROM s.o o JOIN s.p p ON p.owner = o.k JOIN s.p b ON b.id = p.at";
+    let mut snail = Snail::open(&path).unwrap();
+    snail.size_rounds(Sizes::of(room).in_dir(&dir));
+    let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(ints_or_nums(&b), vec![16_383, 16_383 * 16_384 / 2], "{q}");
+    assert!(round.bytes_held <= 2 * room, "{q}: {round:?}");
+    // Each row written read back once: none read again for the keys the next side is kept to.
+    assert_eq!(round.spill_pages_read, round.spill_pages_written, "{q}: {round:?}");
+}
+
+#[test]
+fn a_join_of_two_tables_past_the_room_writes_its_sides_in_batches() {
+    // Each purchase's moment met with an id, both sides the purchases' 16,384 rows: the first side
+    // is priced with the index its rows are found by, and a side's map stops where it passes what the
+    // room leaves free; the sides are written and met in batches (1,330,027 and 1,616,259 bytes held
+    // at 256 and 512 KiB, 44 pages and none written, 2026-12-03).
+    let path = owned("two-past");
+    let dir = spill_dir("two-past");
+    let q = "SELECT count(*), sum(b.owner) FROM s.p a JOIN s.p b ON b.id = a.at";
+    let sum: i64 = (1..PURCHASES).map(owner).sum();
+    for room in [256u64 << 10, 512 << 10] {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(ints_or_nums(&b), vec![PURCHASES - 1, sum], "{q}");
+        assert!(round.spill_pages_written > 0, "{room}: {round:?}");
+        assert!(round.bytes_held <= 2 * room + room / 4, "{room}: {round:?}");
+    }
+}
+
+#[test]
+fn a_left_join_s_first_side_is_priced_with_the_index_its_rows_are_found_by() {
+    // Each purchase's moment met with an owner, every purchase kept, in 256 KiB: the first side is
+    // read for its keys alone, so it is held with the index its rows are found by, its 16,384
+    // moments (131,072 bytes) and their slots (262,144) past what the room leaves free, where the
+    // 512 owners take 4,096; the round stops before it reads a page and the pipeline reads the
+    // question, 278,560 bytes held. Priced without the index the sides fit, and the round holds them
+    // as it meets them, 1,386,672 (2026-12-08). Moments 1 to 511 meet an owner.
+    let path = owned("left-index");
+    let dir = spill_dir("left-index");
+    let room: u64 = 256 << 10;
+    let q = "SELECT count(*), sum(o.k) FROM s.p a LEFT JOIN s.o o ON o.k = a.at";
+    let mut snail = Snail::open(&path).unwrap();
+    snail.size_rounds(Sizes::of(room).in_dir(&dir));
+    let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(ints_or_nums(&b), vec![PURCHASES, (1..512).sum()], "{q}");
+    assert!(round.reads.len() > 1, "{q}: {round:?}");
+    assert_eq!(round.spill_pages_read, round.spill_pages_written, "{q}: {round:?}");
+    assert!(round.bytes_held < 2 * room, "{q}: {round:?}");
+}
+
+#[test]
+fn a_left_join_s_key_set_and_met_rows_are_priced_with_its_sides() {
+    // Each purchase's moment met with an owner, every purchase kept, in 512 KiB: the owners are
+    // kept to a key set of the 16,384 moments and the rows met are held, priced with the sides, so
+    // the round stops before it reads a page and the pipeline reads the question; priced with the
+    // sides alone it held them as it met them, 1,386,672 bytes, past the room (2026-12-08).
+    let path = owned("left-keys");
+    let dir = spill_dir("left-keys");
+    let room: u64 = 512 << 10;
+    let q = "SELECT count(*), sum(o.k) FROM s.p a LEFT JOIN s.o o ON o.k = a.at";
+    let mut snail = Snail::open(&path).unwrap();
+    snail.size_rounds(Sizes::of(room).in_dir(&dir));
+    let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(ints_or_nums(&b), vec![PURCHASES, (1..512).sum()], "{q}");
+    assert!(round.reads.len() > 1, "{q}: {round:?}");
+    assert!(round.bytes_held < 2 * room, "{q}: {round:?}");
+}
+
+#[test]
+fn a_run_s_rows_read_back_are_handed_on_a_chunk_held_at_a_time() {
+    // The purchases met with themselves past a room of 512 KiB: the rows a run hands back are handed
+    // on a chunk at a time, a chunk closed where its rows held reach four pages, so the round holds
+    // its room and one chunk in hand (540,704 bytes, where a chunk closed only at four pages on the
+    // spill flew at its rows held, 846,128, 2026-12-04).
+    let path = owned("chunk-held");
+    let dir = spill_dir("chunk-held");
+    let room: u64 = 512 << 10;
+    let q = "SELECT count(*), sum(b.owner) FROM s.p a JOIN s.p b ON b.id = a.at";
+    let sum: i64 = (1..PURCHASES).map(owner).sum();
+    let mut snail = Snail::open(&path).unwrap();
+    snail.size_rounds(Sizes::of(room).in_dir(&dir));
+    let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(ints_or_nums(&b), vec![PURCHASES - 1, sum], "{q}");
+    assert!(round.spill_pages_written > 0, "{round:?}");
+    // Without `standalone` no pages are held between rounds: the round's room keeps them for its
+    // later reads, counted in the most it holds, a read's own kept until it ends.
+    #[cfg(feature = "standalone")]
+    assert!(round.bytes_held <= room + 4 * 4096 + in_hand(3), "{q}: {round:?}");
+    #[cfg(not(feature = "standalone"))]
+    assert!(
+        round.bytes_held <= room + 4096 * round.column_pages_held + one_chunk(&path, 27),
+        "{q}: {round:?}"
+    );
+}
+
+#[test]
+fn a_side_read_as_it_is_met_whose_keys_pass_the_room_is_met_by_hash_in_batches() {
+    // The purchases met with themselves past a room of 768 KiB: the second side, read as it is met,
+    // is kept to a key set that passes the room, so the round stops and the pipeline meets the two
+    // by hash, in batches within it, its room and one chunk in hand (802,848 bytes, where the key
+    // set was held past it, 923,392, 2026-12-04).
+    let path = owned("keys-past");
+    let dir = spill_dir("keys-past");
+    let room: u64 = 768 << 10;
+    let q = "SELECT count(*), sum(b.owner) FROM s.p a JOIN s.p b ON b.id = a.at";
+    let sum: i64 = (1..PURCHASES).map(owner).sum();
+    let mut snail = Snail::open(&path).unwrap();
+    snail.size_rounds(Sizes::of(room).in_dir(&dir));
+    let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(ints_or_nums(&b), vec![PURCHASES - 1, sum], "{q}");
+    assert!(round.spill_pages_written > 0, "{round:?}");
+    // Without `standalone` no pages are held between rounds: the round's room keeps them for its
+    // later reads, counted in the most it holds, a read's own kept until it ends.
+    #[cfg(feature = "standalone")]
+    assert!(round.bytes_held <= room + 4 * 4096 + in_hand(3), "{q}: {round:?}");
+    #[cfg(not(feature = "standalone"))]
+    assert!(
+        round.bytes_held <= room + 4096 * round.column_pages_held + one_chunk(&path, 27),
+        "{q}: {round:?}"
+    );
+}
+
+/// 8,000 rows keyed by 200 bytes of text each: the id in eight digits, then x.
+fn long_keys(name: &str) -> PathBuf {
+    let path = tmp(&format!("rounds-{name}.snail"));
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.k (id bigint NOT NULL, name text NOT NULL, \
+               PRIMARY KEY (id));";
+    let catalog = Catalog::parse(ddl).unwrap();
+    let k = Rows {
+        columns: vec![
+            weather::ints(&(0..8_000).collect::<Vec<_>>()),
+            Values::Text(
+                (0..8_000)
+                    .map(|i| Some(format!("{i:08}{}", "x".repeat(192))))
+                    .collect(),
+            ),
+        ],
+    };
+    write(&path, &catalog, &[("s.k".into(), k)]).unwrap();
+    path
+}
+
+#[test]
+fn a_join_s_map_past_the_room_as_it_is_made_cuts_its_sides_into_batches() {
+    // Sides met on keys of 200 bytes: the side hashed and its map at the estimate's 48 bytes a row
+    // fit what the room leaves free; the map counted as it is made, 200 bytes and more a key, passes
+    // it, and the sides go into batches. The 8,000 rows met with themselves in 2 MiB, one side
+    // held whole (4,026,547 bytes held where the map grew past the room, 2026-12-03); and met
+    // with the 3,000 below id 3,000 in 768 KiB, neither side held whole (1,395,923). Each row written
+    // is read back once, and the round holds the room and a block's rows in hand, 292,784 bytes.
+    let path = long_keys("long-keys");
+    let dir = spill_dir("long-keys");
+    let every = "WITH a AS (SELECT k.id, k.name FROM s.k k), b AS (SELECT u.id, u.name FROM s.k u) \
+                 SELECT count(*), sum(b.id) FROM a JOIN b ON b.name = a.name";
+    let below = "WITH a AS (SELECT k.id, k.name FROM s.k k), \
+                 b AS (SELECT u.id, u.name FROM s.k u WHERE u.id < 3000) \
+                 SELECT count(*), sum(b.id) FROM a JOIN b ON b.name = a.name";
+    for (q, room, n) in [(every, 2u64 << 20, 8_000), (below, 768 << 10, 3_000)] {
+        let want = vec![n, (n - 1) * n / 2];
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(ints_or_nums(&b), want, "{q}");
+        assert!(round.spill_pages_written > 0, "{q}: {round:?}");
+        assert_eq!(round.spill_pages_read, round.spill_pages_written, "{q}: {round:?}");
+        assert!(round.bytes_held <= room + 300_000, "{q}: {round:?}");
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::default().in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap();
+        assert_eq!(ints_or_nums(&b), want, "{q}");
+        assert_eq!(round.spill_pages_written, 0, "{q}: {round:?}");
+    }
+}
+
+#[test]
 fn a_join_of_a_side_the_room_holds_hashes_it_and_reads_the_other_a_chunk_at_a_time() {
     let path = tree("one-side");
     let dir = spill_dir("one-side");
-    // A hundred nodes held column-wise, 816 bytes, against every node written: the step's rows, two
-    // integers held column-wise, fill what the hundred and the read's plan leave; the rest, 18 bytes
-    // each on the spill, are 72 pages for any share the plan and the hundred's map take above 112
-    // bytes, written once and read back once; the hash is the hundred's. Nodes 5000 to 5099 have 200
-    // children.
+    // A hundred nodes held column-wise, 816 bytes, against every node: the hundred's map priced
+    // before it is made, 48 bytes a row, is 4,800 bytes, past the whole room, so both sides are cut
+    // into batches, the fewest, two: each node 18 bytes on the spill, 36 pages a batch on these keys,
+    // and the hundred a page in each, 74 pages, each written once and read back once. Nodes 5000 to
+    // 5099 have 200 children.
     let q = "WITH k AS (SELECT t.id FROM s.t t WHERE t.id BETWEEN 5000 AND 5099), \
              b AS (SELECT u.parent, u.id FROM s.t u) \
              SELECT count(*) FROM k JOIN b ON b.parent = k.id";
@@ -765,9 +993,11 @@ fn a_join_of_a_side_the_room_holds_hashes_it_and_reads_the_other_a_chunk_at_a_ti
     each_read_exact(q, &round);
     assert_eq!(one(&b), 200);
     let side = held_ints(100, 1);
-    let pages = |plan: u64| ((N as u64 - rows_in(room - side - plan, 2)) * 18).div_ceil(4096);
-    assert_eq!((side, pages(113), pages(room - side)), (816, 72, 72));
-    let past = pages(113);
+    assert_eq!(side, 816);
+    assert!(100 * 48 > room);
+    let batch = (N as u64 / 2 * 18).div_ceil(4096);
+    let past = 2 * batch + 2;
+    assert_eq!(past, 74);
     assert_eq!(
         (round.spill_pages_written, round.spill_pages_read),
         (past, past),
@@ -836,19 +1066,36 @@ fn a_set_operation_s_image_past_the_room_is_met_in_passes_each_key_whole_in_one(
         assert_eq!(one(&b), want, "{q}");
         assert_eq!(round.spill_pages_written, 0, "{q}");
     }
-    // A UNION ALL's arms lie one after the other, its rows written once, read back once: the
-    // first arm's 8,065 held, the rest of its 16,383 and all the second's at 9 bytes a row, 19 + 36.
-    let q = "SELECT count(*) FROM (SELECT t.id FROM s.t t UNION ALL SELECT u.id FROM s.t u) x";
+    // A UNION ALL's arms lie one after the other. Read twice, its rows are written once and read
+    // back once by each reader: the first arm's 8,065 held, the rest of its 16,383 and all the
+    // second's at 9 bytes a row, 19 + 36. Read once, it is made as it is read and writes nothing.
+    let q = "WITH x AS (SELECT t.id FROM s.t t UNION ALL SELECT u.id FROM s.t u) \
+             SELECT a.c + b.c FROM (SELECT count(x.id) AS c FROM x) a, (SELECT count(x.id) AS c FROM x) b";
+    let mut snail = Snail::open(&path).unwrap();
+    snail.size_rounds(Sizes::of(room).in_dir(&dir));
+    let (b, round) = snail.ask(q, None).unwrap();
+    each_read_exact(q, &round);
+    assert_eq!(one(&b), 4 * N, "{q}");
+    let pages = first.div_ceil(4096) + (N as u64 * 9).div_ceil(4096);
+    assert_eq!(pages, 55);
+    assert_eq!(
+        (round.spill_pages_written, round.spill_pages_read),
+        (pages, 2 * pages),
+        "{q}: {round:?}"
+    );
+    assert!(
+        round.bytes_held <= room + one_chunk(&path, 9),
+        "{q}: {round:?}"
+    );
+    let q = "SELECT count(x.id) FROM (SELECT t.id FROM s.t t UNION ALL SELECT u.id FROM s.t u) x";
     let mut snail = Snail::open(&path).unwrap();
     snail.size_rounds(Sizes::of(room).in_dir(&dir));
     let (b, round) = snail.ask(q, None).unwrap();
     each_read_exact(q, &round);
     assert_eq!(one(&b), 2 * N, "{q}");
-    let pages = first.div_ceil(4096) + (N as u64 * 9).div_ceil(4096);
-    assert_eq!(pages, 55);
     assert_eq!(
         (round.spill_pages_written, round.spill_pages_read),
-        (pages, pages),
+        (0, 0),
         "{q}: {round:?}"
     );
     assert!(
@@ -897,20 +1144,21 @@ fn a_sort_past_the_room_writes_the_rows_that_sort_last_and_hands_on_each_pass_in
     let (got, _) =
         ints_of("SELECT t.parent FROM s.t t ORDER BY t.parent FETCH FIRST 3 ROWS WITH TIES");
     assert_eq!(got, [[1], [1], [2], [2]]);
-    // Sorted in a step, read back in that order by the one after it.
+    // Sorted in a step, read back in that order by the one after it: by columns no order leads with,
+    // as the key read backward under the LIMIT is read along it, as 18.6 reads it.
     let q =
-        "SELECT x.id FROM (SELECT t.parent, t.id FROM s.t t ORDER BY t.parent DESC, t.id DESC) x \
+        "SELECT x.id FROM (SELECT t.parent, t.id FROM s.t t ORDER BY t.id DESC, t.parent DESC) x \
          LIMIT 2";
     let (got, round) = ints_of(q);
-    // The root's parent sorts first, then node 8,191's two children.
-    assert_eq!(got, [[1], [16_383]]);
+    // The greatest ids sort first.
+    assert_eq!(got, [[16_383], [16_382]]);
     // A row held to be sorted by two values is 32 bytes beside it, its key's 18 bytes and their
     // length's 1, and the row's 18: 69 bytes, 456 rows a run in the room less the plan's 1,240 bytes
     // (456 for any plan from 1,236 bytes to 1,304), each run 8,208 bytes, 3 pages. 35 runs, the last
     // 423 rows held. A merge takes 8 runs at most in this room, the first only as many as leave
     // merges of 8 to bring them to 8: 7 runs, 3,192 rows of 18 bytes, 15 pages; then 3 of 8, 3,648
-    // rows, 17 pages each: 35, 29, 22, 15, 8. The step after it holds its rows column-wise beside the
-    // 423 held, 219 of them, and writes the other 16,164, 72 pages: 105 + 15 + 51 + 72.
+    // rows, 17 pages each: 35, 29, 22, 15, 8. The last merge's rows are handed to the step that reads
+    // them as they come, none written in its place: 105 + 15 + 51.
     let per_run = |plan: u64| (room - plan) / 69;
     assert_eq!((per_run(1_236), per_run(1_240), per_run(1_304)), (456, 456, 456));
     let per_run = per_run(1_240);
@@ -918,15 +1166,13 @@ fn a_sort_past_the_room_writes_the_rows_that_sort_last_and_hands_on_each_pass_in
     let first = (runs - 2) % 7 + 2;
     assert_eq!((runs, left, first, (runs - first + 1 - 8) / 7), (35, 423, 7, 3));
     let pages = |rows: u64| (rows * 18).div_ceil(4096);
-    let held = rows_in(room - left * 69, 2);
-    let place = pages(N as u64 - held);
     assert_eq!(
-        (pages(per_run), pages(first * per_run), pages(8 * per_run), held, place),
-        (3, 15, 17, 219, 72)
+        (pages(per_run), pages(first * per_run), pages(8 * per_run)),
+        (3, 15, 17)
     );
     assert_eq!(
         round.spill_pages_written,
-        runs * pages(per_run) + pages(first * per_run) + 3 * pages(8 * per_run) + place,
+        runs * pages(per_run) + pages(first * per_run) + 3 * pages(8 * per_run),
         "{q}: {round:?}"
     );
     // Rows that tie across 9 runs, in the order they came: the root, then the children of nodes
@@ -982,6 +1228,285 @@ fn a_grouping_and_a_distinct_past_the_room_write_the_rows_of_groups_none_has_com
         assert_eq!(ints_or_nums(&b), want, "{q}");
         assert_eq!(round.spill_pages_written, 0, "{q}");
     }
+}
+
+#[test]
+fn windows_over_groups_past_the_room_hold_the_groups_rows_as_a_window_over_rows_holds_its_rows() {
+    let path = tree("windowed");
+    let dir = spill_dir("windowed");
+    // Every node its own group, partitioned by its id modulo 64: each group's window the count of
+    // its partition, and its rank there from the greatest id.
+    let groups = "SELECT count(*), sum(x.n) FROM (SELECT t.id, count(*) AS n FROM s.t t GROUP BY t.id) x";
+    let windowed = "SELECT count(*), sum(x.w), max(x.r) FROM (SELECT t.id, \
+                    sum(count(*)) OVER (PARTITION BY t.id % 64) AS w, \
+                    rank() OVER (PARTITION BY t.id % 64 ORDER BY t.id DESC) AS r \
+                    FROM s.t t GROUP BY t.id) x";
+    let part = |k: i64| (1..=N).filter(|i| i % 64 == k).count() as i64;
+    let want = vec![N, (0..64).map(|k| part(k) * part(k)).sum(), part(1)];
+    let asked = |q: &str, sizes: Sizes| {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(sizes);
+        snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"))
+    };
+    // In a larger room the groups let their own rows go as the windows' are written: each partition
+    // whole all the same.
+    for room in [32u64 << 10, 128 << 10] {
+        let (_, alone) = asked(groups, Sizes::of(room).in_dir(&dir));
+        let (b, round) = asked(windowed, Sizes::of(room).in_dir(&dir));
+        each_read_exact(windowed, &round);
+        assert_eq!(ints_or_nums(&b), want, "{windowed} in {room}");
+        // The groups' rows past the room are written for the windows, beside what the groups write.
+        assert!(
+            round.spill_pages_written > alone.spill_pages_written,
+            "{windowed}: {round:?}, the groups alone {alone:?}"
+        );
+        assert_eq!(round.spill_pages_read, round.spill_pages_written, "{windowed}: {round:?}");
+        // Beside what the groups alone hold, the room the windows' rows take, and one chunk in hand:
+        // the part written read back a chunk at a time.
+        assert!(
+            round.bytes_held <= alone.bytes_held + room + one_chunk(&path, 18),
+            "{windowed}: {round:?}, the groups alone {alone:?}"
+        );
+    }
+    let (b, round) = asked(windowed, Sizes::default().in_dir(&dir));
+    assert_eq!(ints_or_nums(&b), want, "{windowed}");
+    assert_eq!(round.spill_pages_written, 0, "{windowed}");
+}
+
+#[test]
+fn a_window_s_one_partition_past_the_room_is_read_from_a_tape_not_held_whole() {
+    let path = tree("taped");
+    let dir = spill_dir("taped");
+    // Every node in one partition: ranked from the greatest id, the ids of the three before it to
+    // the two after it summed, the id five before it, and numbered among the nodes of its id
+    // modulo 3.
+    let over = "SELECT count(*), sum(x.r), sum(x.s), sum(x.l), sum(x.m) FROM (SELECT t.id, \
+                rank() OVER (ORDER BY t.id DESC) AS r, \
+                row_number() OVER (PARTITION BY t.id % 3 ORDER BY t.id) AS m, \
+                sum(t.id) OVER (ORDER BY t.id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING) AS s, \
+                lag(t.id, 5) OVER (ORDER BY t.id) AS l FROM s.t t) x";
+    let framed: i64 = (1..=N)
+        .map(|i| ((i - 3).max(1)..=(i + 2).min(N)).sum::<i64>())
+        .sum();
+    let third = N / 3;
+    let over_want = vec![
+        N,
+        N * (N + 1) / 2,
+        framed,
+        (N - 5) * (N - 4) / 2,
+        3 * third * (third + 1) / 2,
+    ];
+    // The same over the groups, one a node.
+    let groups = "SELECT count(*), sum(x.r) FROM (SELECT t.id, \
+                  rank() OVER (ORDER BY count(*), t.id) AS r FROM s.t t GROUP BY t.id) x";
+    let groups_want = vec![N, N * (N + 1) / 2];
+    let room: u64 = 64 << 10;
+    for (q, want) in [(over, &over_want), (groups, &groups_want)] {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(&ints_or_nums(&b), want, "{q}");
+        assert!(round.spill_pages_written > 0, "{q}: {round:?}");
+        // 2,688,860 bytes held whole at crate 81a9a65 (2026-12-03); 1,187,480 at crate 83d7b6e
+        // (2026-12-04), each piece read back held as its rows, three at once as the next was read.
+        // Held as the spill wrote them, two at most, a chunk's bytes and a page each: 249,128 over
+        // the rows and 347,427 over the groups (the release CLI), what the step hands on a chunk at
+        // a time beside them, as a sort of the same rows holds 217,904.
+        assert!(round.bytes_held < 400_000, "{q}: {round:?}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::default().in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap();
+        assert_eq!(&ints_or_nums(&b), want, "{q}");
+        assert_eq!(round.spill_pages_written, 0, "{q}");
+    }
+}
+
+#[test]
+fn a_window_s_partition_in_a_part_or_under_a_limit_past_the_room_is_read_from_a_tape() {
+    let path = tree("taped-parts");
+    let dir = spill_dir("taped-parts");
+    // Two partitions, the ids to 100 and the rest: in a room of 1 MiB every row is held packed in
+    // one pass, the rows in hand of the greater pass what the room leaves free. At crate 83d7b6e
+    // (2026-12-04) handed whole: 2,939,884 bytes held, nothing written; on a tape, 767,302 and 617
+    // pages written. The pass is handed as it holds its rows, column-wise, each row made as it is
+    // read: 767,302, nothing written.
+    let parts = "SELECT count(*), sum(x.r) FROM (SELECT t.id, \
+                 rank() OVER (PARTITION BY t.id > 100 ORDER BY t.id DESC) AS r FROM s.t t) x";
+    let big = N - 100;
+    let parts_want = vec![N, 100 * 101 / 2 + big * (big + 1) / 2];
+    // The same over the groups, each id a group: its partitions in parts and on a tape, 870 pages
+    // written and 1,114,071 bytes held, the groups' own values beside the room (2026-12-04); handed
+    // whole, past twice the room.
+    let groups = "SELECT count(*), sum(x.r) FROM (SELECT t.id, rank() OVER (PARTITION BY t.id > 100 \
+                  ORDER BY count(*), t.id DESC) AS r FROM s.t t GROUP BY t.id) x";
+    // Under a LIMIT, along the windows' order, every row in one partition, in 64 KiB: at crate
+    // 83d7b6e the tape's rows held whole, 2,764,880 bytes; sorted and made over tapes, 208,452, the
+    // table's block read and the rows handed on a chunk at a time beside the tapes' pieces.
+    let limit = "SELECT t.id, rank() OVER (ORDER BY t.id DESC) AS r FROM s.t t ORDER BY t.id DESC LIMIT 3";
+    let limit_want = vec![N, 1, N - 1, 2, N - 2, 3];
+    let kept = "SELECT t.id, rank() OVER (ORDER BY t.id DESC) AS r FROM s.t t WHERE t.parent > 2 \
+                ORDER BY t.id DESC LIMIT 3";
+    for (q, want, room, most) in [
+        (parts, &parts_want, 1u64 << 20, 1u64 << 20),
+        (groups, &parts_want, 1 << 20, (1 << 20) + (1 << 17)),
+        (limit, &limit_want, 64 << 10, 400_000),
+        (kept, &limit_want, 64 << 10, 400_000),
+    ] {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let got: Vec<i64> = match q == parts || q == groups {
+            true => ints_or_nums(&b),
+            false => ints(&b).concat(),
+        };
+        assert_eq!(&got, want, "{q}");
+        assert_eq!(round.spill_pages_written > 0, q != parts, "{q}: {round:?}");
+        assert!(round.bytes_held < most, "{q}: {round:?}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_pass_s_window_values_are_made_a_row_at_a_time_those_held_counted_in_the_room() {
+    let path = tree("made-values");
+    let dir = spill_dir("made-values");
+    // In 1 MiB the two partitions, the ids to 100 and the rest, are one pass held packed and handed
+    // as it holds them (C141). One window: each row's value made as the row is handed on, none held
+    // beside the rows, the most held the rows' alone, 767,302. Two windows: the first's values held
+    // column-wise a partition at a time, 16,283 of the greater, counted in the room, the second's
+    // made as the rows are handed on: 794,456 while the derived table above them was made whole, the
+    // values in the room and pages kept for later reads let go for them (2026-12-04; 18.6's answers
+    // `k7/w1.probe`); 767,302 once it is made as it is read (C12), as with one window. Four windows of
+    // four orders, the three earlier windows' values held for the whole pass, counted: 991,531, where
+    // uncounted the most held is the rows' alone, 767,302.
+    let one = "SELECT count(*), sum(x.r) FROM (SELECT t.id, \
+               rank() OVER (PARTITION BY t.id > 100 ORDER BY t.id DESC) AS r FROM s.t t) x";
+    let two = "SELECT count(*), sum(x.r), sum(x.m), sum(x.r * x.m) FROM (SELECT t.id, \
+               rank() OVER (PARTITION BY t.id > 100 ORDER BY t.id DESC) AS r, \
+               row_number() OVER (PARTITION BY t.id > 100 ORDER BY t.id) AS m FROM s.t t) x";
+    let big = N - 100;
+    let ranks = 100 * 101 / 2 + big * (big + 1) / 2;
+    // In a partition of k rows a row's rank from the greatest is k + 1 less its number.
+    let products = 100 * 101 * 102 / 6 + big * (big + 1) * (big + 2) / 6;
+    assert_eq!((ranks, products), (132_581_236, 719_667_901_370));
+    let room: u64 = 1 << 20;
+    let four = "SELECT count(*), sum(x.r), sum(x.s), sum(x.l), sum(x.m) FROM (SELECT t.id, \
+                rank() OVER (ORDER BY t.id DESC) AS r, \
+                row_number() OVER (PARTITION BY t.id % 3 ORDER BY t.id) AS m, \
+                sum(t.id) OVER (ORDER BY t.id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING) AS s, \
+                lag(t.id, 5) OVER (ORDER BY t.id) AS l FROM s.t t) x";
+    let framed: i64 = (1..=N)
+        .map(|i| ((i - 3).max(1)..=(i + 2).min(N)).sum::<i64>())
+        .sum();
+    let third = N / 3;
+    let four_want = vec![
+        N,
+        N * (N + 1) / 2,
+        framed,
+        (N - 5) * (N - 4) / 2,
+        3 * third * (third + 1) / 2,
+    ];
+    let mut held = Vec::new();
+    for (q, want) in [
+        (one, vec![N, ranks]),
+        (two, vec![N, ranks, ranks, products]),
+        (four, four_want),
+    ] {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(ints_or_nums(&b), want, "{q}");
+        assert_eq!(round.spill_pages_written, 0, "{q}: {round:?}");
+        // Without `standalone` the room keeps the table's pages for later reads beside the rows.
+        #[cfg(feature = "standalone")]
+        assert!(round.bytes_held < room, "{q}: {round:?}");
+        #[cfg(not(feature = "standalone"))]
+        assert!(round.bytes_held <= room, "{q}: {round:?}");
+        held.push(round.bytes_held);
+    }
+    #[cfg(feature = "standalone")]
+    assert!(held[2] > held[0], "{held:?}");
+}
+
+#[test]
+fn a_partition_a_strand_gives_past_the_room_is_read_from_a_tape_not_held_whole() {
+    // The purchases of two owners, 8,192 each, read along `p_owner` a partition at a time past a
+    // room of 64 KiB: an owner's purchases go to a tape as they come once they pass it, and the
+    // windows are made over the tape, read along it as they came, not sorted again. Held whole, each
+    // owner held 2,295,000 bytes (2026-12-04).
+    let path = tmp("rounds-two-owners.snail");
+    let dir = spill_dir("two-owners");
+    let catalog = Catalog::parse(P_DDL).unwrap();
+    let table = catalog.table("s.p").unwrap();
+    let rows: Vec<(i64, i64, i64)> = (0..PURCHASES).map(|i| (i, i % 2, PURCHASES - i)).collect();
+    let columns = table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(c, col)| {
+            let mut v = Values::new(col.ty);
+            for r in &rows {
+                let x = [r.0, r.1, r.2][c];
+                push_datum(&mut v, &warren_snail::composed::scalar_in(col.ty, &x.to_string()).unwrap());
+            }
+            v
+        })
+        .collect();
+    write(&path, &catalog, &[("s.p".into(), Rows { columns })]).unwrap();
+    let room: u64 = 64 << 10;
+    let counted = "SELECT p.id, count(*) OVER (PARTITION BY p.owner) FROM s.p p";
+    let placed = "SELECT p.id, row_number() OVER (PARTITION BY p.owner ORDER BY p.at) FROM s.p p";
+    let half = PURCHASES / 2;
+    let want_counted: Vec<Vec<i64>> = (0..PURCHASES).map(|i| vec![i, half]).collect();
+    for (q, want, past, named) in [
+        (counted, want_counted, 0, 2),
+        // Each purchase a peer group of its own, where each begins found as the window reads along
+        // the tape: none held beside (65,536 bytes while each was held, 8 bytes each).
+        (placed, places(&rows), 0, 3),
+    ] {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(round.order, "p_owner", "{q}");
+        let mut got = ints(&b);
+        got.sort();
+        assert_eq!(got, want, "{q}");
+        // Each owner's purchases written once, the integers it names of 9 bytes each, then once
+        // more with the window's value beside them: nothing sorted. Counted, `id` and `owner`, 180
+        // pages (252 while it read `at` too, until K11); placed, the three, 252.
+        let width = 9 * named;
+        let written =
+            2 * ((half as u64 * width).div_ceil(4096) + (half as u64 * (width + 9)).div_ceil(4096));
+        let want_written = if named == 2 { 180 } else { 252 };
+        assert_eq!(
+            (written, round.spill_pages_written),
+            (want_written, want_written),
+            "{q}: {round:?}"
+        );
+        // Its room, a chunk in hand and what the windows hold beside the tape.
+        assert!(round.bytes_held <= room + 4 * 4096 + in_hand(3) + past, "{q}: {round:?}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_table_crossed_with_a_set_under_a_limit_reads_no_further_than_its_rows() {
+    let path = purchases("crossed");
+    let dir = spill_dir("crossed");
+    // The table read first, a block at a time, each purchase met with the set: the first purchase
+    // with the set's first five, and nothing read past them, as 18.6's Limit stops its nested loop
+    // at its fifth pair (34.5 s, 759,735 pages written and every block read, 2026-12-03): the set
+    // alone written past the room, once, and read back once (10,000 integers, 9 bytes each, at
+    // most 22 pages), one block of the purchases read, its two column pages.
+    let q = "SELECT p.id, s FROM s.p p, generate_series(1, 10000) s LIMIT 5";
+    let mut snail = Snail::open(&path).unwrap();
+    snail.size_rounds(Sizes::of(64 << 10).in_dir(&dir));
+    let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(ints(&b), (1..=5).map(|s| vec![0, s]).collect::<Vec<_>>(), "{q}");
+    assert_eq!(round.spill_pages_read, round.spill_pages_written, "{q}: {round:?}");
+    assert!(round.spill_pages_written <= (10_000u64 * 9).div_ceil(4096), "{q}: {round:?}");
+    assert_eq!((round.blocks_read, round.column_pages_read), (1, 2), "{q}: {round:?}");
 }
 
 #[test]
@@ -1165,31 +1690,28 @@ fn an_order_by_a_strand_gives_is_read_along_it_where_its_price_is_fewest() {
             "{round:?}"
         );
     }
-    // A step's ORDER BY, read along the strand: its rows past the room are its own, written once and
-    // read back once in that order. Three integers a row held column-wise, 8 bytes each and a word of
-    // NULL bits a column every 64 rows: the room holds 2,688; the other 13,696 at 27 bytes on the
-    // spill are 91 pages, 91 still while the read's plan takes under 2,650 bytes of the room.
+    // A step's ORDER BY, read along the strand under its reader's cut: the cut is the step's, its
+    // strand read only as far as the cut, and none written. Made whole, three integers a row held
+    // column-wise, 8 bytes each and a word of NULL bits a column every 64 rows, the room would hold
+    // 2,688 and write the other 13,696 at 27 bytes, 91 pages.
     let q =
         "SELECT y.id FROM (SELECT p.owner, p.at, p.id FROM s.p p ORDER BY p.owner, p.at) y LIMIT 4";
     let room: u64 = 64 << 10;
     let mut snail = Snail::open(&path).unwrap();
     snail.size_rounds(Sizes::of(room).in_dir(&dir));
     let (b, round) = snail.ask(q, None).unwrap();
-    each_read_exact(q, &round);
+    weather::exact(q, &round);
     assert_eq!(ints(&b), want, "{q}");
     assert_eq!(round.reads[0].order, "p_owner", "{q}: {round:?}");
     let pages = ((PURCHASES as u64 - rows_in(room, 3)) * 27).div_ceil(4096);
     assert_eq!((rows_in(room, 3), pages), (2_688, 91));
     assert_eq!(
-        ((PURCHASES as u64 - rows_in(room - 2_650, 3)) * 27).div_ceil(4096),
-        pages
-    );
-    assert_eq!(
         (round.spill_pages_written, round.spill_pages_read),
-        (pages, pages),
+        (0, 0),
         "{q}: {round:?}"
     );
-    // A DESC is no strand's, its rows read along the table's own order and sorted.
+    // A DESC under a LIMIT is the strand read backward, its last blocks first (C5's strand read
+    // backward, as 18.6's Index Only Scan Backward using p_owner).
     let q = "SELECT p.id FROM s.p p ORDER BY p.owner DESC, p.at DESC LIMIT 2";
     let mut last = all_purchases();
     last.sort_by_key(|&(_, o, at)| std::cmp::Reverse((o, at)));
@@ -1197,7 +1719,7 @@ fn an_order_by_a_strand_gives_is_read_along_it_where_its_price_is_fewest() {
     snail.size_rounds(Sizes::of(room).in_dir(&dir));
     let (b, round) = snail.ask(q, None).unwrap();
     assert_eq!(ints(&b), [[last[0].0], [last[1].0]], "{q}");
-    assert_eq!(round.order, "p_pkey", "{q}");
+    assert_eq!(round.order, "p_owner", "{q}");
     // Nor a name an item takes as its alias, read as that item.
     let q = "SELECT p.id AS at, p.at AS id FROM s.p p ORDER BY id LIMIT 1";
     let mut snail = Snail::open(&path).unwrap();
@@ -1205,6 +1727,218 @@ fn an_order_by_a_strand_gives_is_read_along_it_where_its_price_is_fewest() {
     let (b, round) = snail.ask(q, None).unwrap();
     assert_eq!(ints(&b), [[PURCHASES - 1, 1]], "{q}");
     assert_eq!(round.order, "p_pkey", "{q}");
+}
+
+#[test]
+fn a_step_ordered_under_its_reader_s_cut_reads_only_as_far_as_the_cut() {
+    let path = purchases("step-cut");
+    let dir = spill_dir("step-cut");
+    // A step read once, a derived table or a WITH, ordering its rows under its reader's LIMIT 4,
+    // reads as the step asked with that LIMIT: along the strand, its first pages; else its sort
+    // keeping the first four.
+    let along = "SELECT p.owner, p.at, p.id FROM s.p p ORDER BY p.owner, p.at";
+    let sorted = "SELECT p.owner, p.at, p.id FROM s.p p ORDER BY p.at";
+    for (step, room) in [
+        (along, 64u64 << 10),
+        (along, 128 << 20),
+        (sorted, 64 << 10),
+        (sorted, 128 << 20),
+    ] {
+        let alone = format!("{step} LIMIT 4");
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (b, want) = snail.ask(&alone, None).unwrap();
+        let ids: Vec<Vec<i64>> = ints(&b).into_iter().map(|r| vec![r[2]]).collect();
+        for q in [
+            format!("SELECT y.id FROM ({step}) y LIMIT 4"),
+            format!("WITH y AS ({step}) SELECT y.id FROM y LIMIT 4"),
+        ] {
+            let mut snail = Snail::open(&path).unwrap();
+            snail.size_rounds(Sizes::of(room).in_dir(&dir));
+            let (b, round) = snail.ask(&q, None).unwrap();
+            weather::exact(&q, &round);
+            assert_eq!(ints(&b), ids, "{q}");
+            assert_eq!(
+                (
+                    round.column_pages_read,
+                    round.spill_pages_written,
+                    round.spill_pages_read
+                ),
+                (
+                    want.column_pages_read,
+                    want.spill_pages_written,
+                    want.spill_pages_read
+                ),
+                "{q}: {round:?}"
+            );
+            // Along the strand past the sort's room, its first six pages of the 192.
+            if step == along && room == 64 << 10 {
+                assert_eq!(round.column_pages_read, 6, "{q}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_step_s_own_cut_under_its_reader_s_cut_reads_only_as_far_as_the_rows_its_reader_keeps() {
+    let path = purchases("cut-in-cut");
+    let dir = spill_dir("cut-in-cut");
+    let along = "SELECT p.owner, p.at, p.id FROM s.p p ORDER BY p.owner, p.at";
+    // A step's own cut under its reader's, a derived table or a WITH, reads as the step asked with
+    // the rows its reader keeps: past both OFFSETs, as many as the smaller LIMIT leaves. Along the
+    // strand at 64 KiB, the plain question's six pages, where the step's own 3,000 rows read 36.
+    for (own, reader, kept) in [
+        ("LIMIT 3000", "LIMIT 4", "LIMIT 4"),
+        ("LIMIT 3000 OFFSET 2", "LIMIT 4 OFFSET 3", "LIMIT 4 OFFSET 5"),
+        ("LIMIT 5 OFFSET 2", "LIMIT 4 OFFSET 3", "LIMIT 2 OFFSET 5"),
+    ] {
+        let alone = format!("{along} {kept}");
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(64 << 10).in_dir(&dir));
+        let (b, want) = snail.ask(&alone, None).unwrap();
+        let ids: Vec<Vec<i64>> = ints(&b).into_iter().map(|r| vec![r[2]]).collect();
+        assert_eq!(want.column_pages_read, 6, "{alone}");
+        for q in [
+            format!("SELECT y.id FROM ({along} {own}) y {reader}"),
+            format!("WITH y AS ({along} {own}) SELECT y.id FROM y {reader}"),
+        ] {
+            let mut snail = Snail::open(&path).unwrap();
+            snail.size_rounds(Sizes::of(64 << 10).in_dir(&dir));
+            let (b, round) = snail.ask(&q, None).unwrap();
+            weather::exact(&q, &round);
+            assert_eq!(ints(&b), ids, "{q}");
+            assert_eq!(
+                (
+                    round.column_pages_read,
+                    round.spill_pages_written,
+                    round.spill_pages_read
+                ),
+                (want.column_pages_read, 0, 0),
+                "{q}: {round:?}"
+            );
+        }
+    }
+    // Under a WHERE its reader's cut stays its reader's, and stops the step a row at a time, as
+    // 18.6's Subquery Scan pulls each row through its Filter from the Limit beneath: the rows it
+    // hands lie in the strand's first block, its six pages, the plain question's, where the step
+    // read as far as its own 3,000 rows, 36 (C230); under an OFFSET alone, the whole strand, 192.
+    for (own, reader, ids) in [
+        ("LIMIT 3000", "WHERE y.id % 2 = 0 LIMIT 4", [15872, 15360, 14848, 14336]),
+        ("LIMIT 3000 OFFSET 5", "WHERE y.id % 2 = 0 LIMIT 4 OFFSET 1", [12800, 12288, 11776, 11264]),
+        ("LIMIT 3000", "WHERE y.id % 3 = 0 LIMIT 4", [15360, 13824, 12288, 10752]),
+        ("FETCH FIRST 3000 ROWS ONLY", "WHERE y.id % 2 = 0 LIMIT 4", [15872, 15360, 14848, 14336]),
+        ("OFFSET 5", "WHERE y.id % 2 = 0 LIMIT 4", [13312, 12800, 12288, 11776]),
+    ] {
+        let q = format!("SELECT y.id FROM ({along} {own}) y {reader}");
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(64 << 10).in_dir(&dir));
+        let (b, round) = snail.ask(&q, None).unwrap();
+        weather::exact(&q, &round);
+        let want: Vec<Vec<i64>> = ids.iter().map(|&i| vec![i]).collect();
+        assert_eq!(ints(&b), want, "{q}");
+        assert_eq!(
+            (round.column_pages_read, round.spill_pages_written),
+            (6, 0),
+            "{q}: {round:?}"
+        );
+    }
+}
+
+#[test]
+fn a_derived_table_under_its_reader_s_cut_holds_only_the_rows_it_hands_on() {
+    let path = purchases("derived-cut");
+    let dir = spill_dir("derived-cut");
+    // A step reading one table's column, handed a block's 512 rows at a time, hands them on a piece
+    // at a time, a row, two, four: its reader's LIMIT 4 stops it at the seventh, and the most it
+    // holds is the most the table read whole holds, its directory's pages, where a block's rows
+    // were 111,872 bytes, past a room of 64 KiB. Pulled up as 18.6 pulls it up, the step is the
+    // question written out, which holds less (2,816 bytes against 4,352 at 64 KiB, 2026-12-07).
+    for room in [64u64 << 10, 128 << 20] {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(room).in_dir(&dir));
+        let (_, whole) = snail.ask("SELECT p.id FROM s.p p", None).unwrap();
+        for (q, want) in [
+            ("SELECT y.id FROM (SELECT p.id FROM s.p p) y LIMIT 4", [0, 1, 2, 3]),
+            (
+                "SELECT y.owner FROM (SELECT p.owner FROM s.p p) y LIMIT 4",
+                [0, 239, 478, 205],
+            ),
+        ] {
+            let mut snail = Snail::open(&path).unwrap();
+            snail.size_rounds(Sizes::of(room).in_dir(&dir));
+            let (b, round) = snail.ask(q, None).unwrap();
+            weather::exact(q, &round);
+            let got: Vec<i64> = ints(&b).into_iter().map(|r| r[0]).collect();
+            assert_eq!(got, want, "{q}");
+            assert_eq!(round.column_pages_read, 2, "{q}: {round:?}");
+            assert!(round.bytes_held <= whole.bytes_held, "{q}: {room}: {round:?}");
+        }
+    }
+}
+
+#[test]
+fn a_question_under_a_cut_reads_only_the_columns_it_names() {
+    let path = purchases("named-columns");
+    let dir = spill_dir("named-columns");
+    // A question of one table under a LIMIT reads the columns it names, each block's page of each,
+    // as its derived form does, where it read the table's three: `id` alone, a page of the first
+    // block's, 2 where 6; to the thousandth row, two blocks', 4 where 12; `owner` with the `at` its
+    // WHERE reads, 4 where 6. Naming none, it reads one column whole, 64 where 192; a star, all.
+    for (q, want, pages) in [
+        ("SELECT p.id FROM s.p p LIMIT 4", vec![0, 1, 2, 3], 2),
+        ("SELECT p.id FROM s.p p LIMIT 1000", (0..1000).collect(), 4),
+        ("SELECT p.owner FROM s.p p WHERE p.at > 100 LIMIT 3", vec![0, 239, 478], 4),
+        ("SELECT count(*) FROM s.p p LIMIT 1", vec![PURCHASES], 64),
+        ("SELECT * FROM s.p p LIMIT 2", vec![0, 1], 6),
+    ] {
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(64 << 10).in_dir(&dir));
+        let (b, round) = snail.ask(q, None).unwrap();
+        weather::exact(q, &round);
+        let got: Vec<i64> = ints(&b).into_iter().map(|r| r[0]).collect();
+        assert_eq!(got, want, "{q}");
+        assert_eq!(
+            (round.column_pages_read, round.spill_pages_written),
+            (pages, 0),
+            "{q}: {round:?}"
+        );
+    }
+}
+
+#[test]
+fn a_with_query_read_once_is_read_as_its_derived_form() {
+    let path = purchases("with-inlined");
+    let dir = spill_dir("with-inlined");
+    let id = "SELECT p.id FROM s.p p";
+    let along = "SELECT p.owner, p.at, p.id FROM s.p p ORDER BY p.owner, p.at LIMIT 3000";
+    // A WITH query read once, not MATERIALIZED and calling nothing volatile, is read in its place as
+    // 18.6's planner reads it, its derived form's answer and pages, whether or not anything of its
+    // reader's moves into it: `id` under a LIMIT 4 a page of the first block's, 2, where it read the
+    // column whole, 64; along the strand under its own cut and its reader's WHERE, the six pages of
+    // C230, where it was made whole, 192 read and 204 written.
+    for (step, reader, pages) in [
+        (id, "SELECT y.id FROM {y} LIMIT 4", 2),
+        (id, "SELECT y.id FROM {y}", 64),
+        (along, "SELECT y.id FROM {y} WHERE y.id % 2 = 0 LIMIT 4", 6),
+    ] {
+        let derived = reader.replace("{y}", &format!("({step}) y"));
+        let with = format!("WITH y AS ({step}) {}", reader.replace("{y}", "y"));
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(64 << 10).in_dir(&dir));
+        let (b, want) = snail.ask(&derived, None).unwrap();
+        let ids = ints(&b);
+        assert_eq!(want.column_pages_read, pages, "{derived}: {want:?}");
+        let mut snail = Snail::open(&path).unwrap();
+        snail.size_rounds(Sizes::of(64 << 10).in_dir(&dir));
+        let (b, round) = snail.ask(&with, None).unwrap();
+        weather::exact(&with, &round);
+        assert_eq!(ints(&b), ids, "{with}");
+        assert_eq!(
+            (round.column_pages_read, round.spill_pages_written),
+            (pages, 0),
+            "{with}: {round:?}"
+        );
+    }
 }
 
 /// The id of the last row a group gives it, in the order it gives them.
@@ -1298,7 +2032,8 @@ fn a_join_whose_right_side_is_held_whole_lets_its_left_side_flow_past_it() {
         assert_eq!(round.spill_pages_written, 0, "{q}: {round:?}");
         ints(&b)
     };
-    let q = "SELECT p.id FROM s.p p JOIN (SELECT o.k FROM s.o o WHERE o.k < 256) d ON d.k = p.owner";
+    // OFFSET 0 keeps the derived table one, as 18.6 keeps it, its rows found before what they meet.
+    let q = "SELECT p.id FROM s.p p JOIN (SELECT o.k FROM s.o o WHERE o.k < 256 OFFSET 0) d ON d.k = p.owner";
     let mut got = asked(q);
     got.sort();
     let want: Vec<Vec<i64>> = (0..PURCHASES)
@@ -1308,7 +2043,7 @@ fn a_join_whose_right_side_is_held_whole_lets_its_left_side_flow_past_it() {
     assert_eq!(got, want, "{q}");
     // A LEFT JOIN keeps every purchase, those of the owners from 256 on beside NULLs.
     let q = "SELECT count(*), count(d.k), min(d.k), max(d.k) FROM s.p p \
-             LEFT JOIN (SELECT o.k FROM s.o o WHERE o.k < 256) d ON d.k = p.owner";
+             LEFT JOIN (SELECT o.k FROM s.o o WHERE o.k < 256 OFFSET 0) d ON d.k = p.owner";
     let met: Vec<i64> = (0..PURCHASES).map(owner).filter(|&o| few(o)).collect();
     let (least, most) = (*met.iter().min().unwrap(), *met.iter().max().unwrap());
     assert_eq!(
@@ -1316,6 +2051,116 @@ fn a_join_whose_right_side_is_held_whole_lets_its_left_side_flow_past_it() {
         [vec![PURCHASES, met.len() as i64, least, most]],
         "{q}"
     );
+}
+
+#[test]
+fn an_order_read_backward_under_a_limit_reads_its_last_blocks_first_and_stops() {
+    let path = owned("backward");
+    let ask = |q: &str| {
+        let mut snail = Snail::open(&path).unwrap();
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        weather::exact(q, &round);
+        (ints(&b), round)
+    };
+    let (_, whole) = ask("SELECT p.id, p.owner FROM s.p p ORDER BY p.id");
+    let last = |n: i64, keep: &dyn Fn(i64) -> bool| -> Vec<Vec<i64>> {
+        (0..PURCHASES)
+            .rev()
+            .filter(|&i| keep(i))
+            .take(n as usize)
+            .map(|i| vec![i, owner(i)])
+            .collect()
+    };
+    for (q, want) in [
+        ("SELECT p.id, p.owner FROM s.p p ORDER BY p.id DESC LIMIT 3", last(3, &|_| true)),
+        (
+            "SELECT p.id, p.owner FROM s.p p WHERE p.owner > 100 ORDER BY p.id DESC LIMIT 3",
+            last(3, &|i| owner(i) > 100),
+        ),
+        (
+            "SELECT p.id, p.owner FROM s.p p ORDER BY p.id DESC LIMIT 2 OFFSET 600",
+            last(602, &|_| true).split_off(600),
+        ),
+    ] {
+        let (got, round) = ask(q);
+        assert_eq!(got, want, "{q}");
+        assert_eq!(round.order, "p_pkey", "{q}: {round:?}");
+        assert!(
+            round.column_pages_read * 8 < whole.column_pages_read,
+            "{q}: {round:?} {whole:?}"
+        );
+    }
+    // Rows that tie on the ORDER BY come as 18.6's backward read of the key gives them: its later
+    // levels descending.
+    let path = tmp("rounds-backward-ties.snail");
+    let catalog = Catalog::parse(
+        "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b integer NOT NULL, \
+         PRIMARY KEY (a, b));",
+    )
+    .unwrap();
+    let ty = catalog.table("s.t").unwrap().columns[0].ty;
+    let column = |f: &dyn Fn(i64) -> i64| {
+        let mut v = Values::new(ty);
+        for i in 0..20_000 {
+            push_datum(
+                &mut v,
+                &warren_snail::composed::scalar_in(ty, &f(i).to_string()).unwrap(),
+            );
+        }
+        v
+    };
+    let rows = Rows {
+        columns: vec![column(&|i| i / 1000), column(&|i| i % 1000)],
+    };
+    write(&path, &catalog, &[("s.t".into(), rows)]).unwrap();
+    let q = "SELECT t.a, t.b FROM s.t t ORDER BY t.a DESC LIMIT 3";
+    let (b, round) = Snail::open(&path).unwrap().ask(q, None).unwrap();
+    weather::exact(q, &round);
+    assert_eq!(ints(&b), [[19, 999], [19, 998], [19, 997]], "{q}");
+    assert!(round.blocks_read < 4, "{q}: {round:?}");
+}
+
+#[test]
+fn another_order_read_backward_under_a_limit_reads_its_last_blocks_first_and_stops() {
+    // The purchases by owner and moment, the greatest first: `p_owner` read backward, its last
+    // blocks first and none past the third row, as 18.6's Index Only Scan Backward using p_owner
+    // (192 column pages and every row sorted, 2026-12-03).
+    let path = owned("backward-strand");
+    let ask = |q: &str| {
+        let mut snail = Snail::open(&path).unwrap();
+        let (b, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        weather::exact(q, &round);
+        (ints(&b), round)
+    };
+    let (_, whole) = ask("SELECT p.owner, p.at FROM s.p p ORDER BY p.owner, p.at");
+    let mut by: Vec<(i64, i64)> = (0..PURCHASES).map(|i| (owner(i), PURCHASES - i)).collect();
+    by.sort();
+    let q = "SELECT p.owner, p.at FROM s.p p ORDER BY p.owner DESC, p.at DESC LIMIT 3";
+    let want: Vec<Vec<i64>> = by.iter().rev().take(3).map(|&(o, a)| vec![o, a]).collect();
+    let (got, round) = ask(q);
+    assert_eq!(got, want, "{q}");
+    assert_eq!(round.order, "p_owner", "{q}: {round:?}");
+    assert!(round.column_pages_read * 8 < whole.column_pages_read, "{q}: {round:?} {whole:?}");
+}
+
+#[test]
+fn a_join_on_an_expression_of_one_side_is_met_by_its_values_each_row_written_once() {
+    let path = owned("made");
+    let dir = spill_dir("made");
+    // `at` is PURCHASES - id: purchase a meets the one purchase whose id is PURCHASES - 1 - a.
+    let want = vec![vec![PURCHASES, PURCHASES - 1, PURCHASES - 1]];
+    let met = "count(*), min(a.id + b.id), max(a.id + b.id) FROM s.p a JOIN s.p b ON";
+    for q in [
+        format!("SELECT {met} b.at = a.id + 1"),
+        format!("SELECT {met} a.id + 1 = b.at"),
+        format!("SELECT {met} b.at - 1 = a.id"),
+    ] {
+        for room in [64 << 10, 256 << 10] {
+            let (got, round) = past_room(&path, &dir, room, &q);
+            assert_eq!(got, want, "{q} at {room}");
+            assert!(round.spill_pages_written > 0, "{q} at {room}: {round:?}");
+        }
+    }
 }
 
 /// A question's rows, each value an integer or NULL.
@@ -1820,10 +2665,11 @@ fn rows_past_several_rooms_are_written_once_and_read_back_once_at_each_place() {
         );
     };
     // A window over every purchase on an order no strand gives, in 128 KiB: each row held as the spill
-    // writes it, its three integers 27 bytes, beside the 32 that find it, 59: 966,656 bytes, 7.4
-    // rooms, cut at once into parts of whole partitions, at most 8. The 2,221 rows the room holds at
-    // most are never written; the other 14,163, 382,401 bytes, are 94 pages; every row written once,
-    // 108, a part page more in each part. Its moments fall as its ids rise.
+    // writes it, the two integers it names 18 bytes, beside the 32 that find it, 50: 819,200 bytes,
+    // 6.25 rooms, cut at once into parts of whole partitions, at most 7. The 2,621 rows the room
+    // holds at most are never written; the other 13,763, 247,734 bytes, are 61 pages; every row
+    // written once, 72, a part page more in each part. Its moments fall as its ids rise. (Read with
+    // `owner` too, 27 bytes a row, 94 to 108 pages and 8 parts, until K11.)
     let room: u64 = 128 << 10;
     let q = "SELECT p.id, row_number() OVER (PARTITION BY p.id % 64 ORDER BY p.at) FROM s.p p";
     let rank = |i: i64| 256 - i / 64;
@@ -1831,10 +2677,10 @@ fn rows_past_several_rooms_are_written_once_and_read_back_once_at_each_place() {
     got.sort();
     let want: Vec<Vec<i64>> = (0..PURCHASES).map(|i| vec![i, rank(i)]).collect();
     assert_eq!(got, want, "{q}");
-    assert_eq!((pages(n - room / 59, 27), pages(n, 27)), (94, 108));
-    once(q, &round, room, 59, 27, 8);
+    assert_eq!((pages(n - room / 50, 18), pages(n, 18)), (61, 72));
+    once(q, &round, room, 50, 18, 7);
     assert!(
-        round.bytes_held <= room + one_chunk(&path, 27) + 8 * 4096,
+        round.bytes_held <= room + one_chunk(&path, 18) + 8 * 4096,
         "{q}: {round:?}"
     );
     // The same over a join in 64 KiB, how many rows come not known before the first write: each row
@@ -1853,18 +2699,25 @@ fn rows_past_several_rooms_are_written_once_and_read_back_once_at_each_place() {
         round.spill_pages_written >= past && round.spill_pages_written <= 2 * pages(n, 20),
         "{q}: {round:?}"
     );
-    // A grouping, in 384 KiB: each group its first row, its fold and its key with its rows, 300 bytes
-    // held: 4,915,200 bytes, 12.5 rooms, cut at once into 13 parts. The 1,310 groups the room holds at
-    // most write nothing; the other rows, 27 bytes each, are 100 pages at least; every row written
-    // once, 108, a part page more in each part.
+    // A grouping, in 384 KiB: each group its first row, the one column it names, 9 bytes, its
+    // count''s 8 bytes in the count''s column and its key with its rows, 42 bytes held: 688,128
+    // bytes, 1.75 rooms, cut at once into 2 parts. The 9,362 groups the room holds at most write
+    // nothing; the other rows, 9 bytes each, are 16 pages at least; every row written once, 36, a
+    // part page more in each part. (Read with the table's three columns, 60 bytes a group, 3 parts
+    // and 65 to 111 pages, until K11.)
     let room: u64 = 384 << 10;
-    let q = "SELECT p.id, count(*) FROM s.p p GROUP BY p.id LIMIT 100000";
+    let q = "SELECT p.id + 0, count(*) FROM s.p p GROUP BY p.id + 0 LIMIT 100000";
     let (mut got, round) = past_room(&path, &dir, room, q);
     got.sort();
     let ones: Vec<Vec<i64>> = (0..PURCHASES).map(|i| vec![i, 1]).collect();
     assert_eq!(got, ones, "{q}");
-    assert_eq!(((n * 300).div_ceil(room), pages(n - room / 300, 27)), (13, 100));
-    once(q, &round, room, 300, 27, 13);
+    assert_eq!(((n * 42).div_ceil(room), pages(n - room / 42, 9)), (2, 16));
+    once(q, &round, room, 42, 9, 2);
+    // In 1 MiB the groups, 688,128 bytes, fit: nothing written.
+    let (mut got, round) = past_room(&path, &dir, 1 << 20, q);
+    got.sort();
+    assert_eq!(got, ones, "{q}");
+    assert_eq!(round.spill_pages_written, 0, "{q}: {round:?}");
     // A DISTINCT no order leads with, in 64 KiB: every purchase's moment at 9 bytes, held at 28 with
     // its key: 458,752 bytes, 7 rooms, cut at once into 7 parts. The 2,340 the room holds at most
     // write nothing; the other 14,044 are 31 pages at least; every moment written once, 36, a part
@@ -1884,34 +2737,53 @@ fn rows_past_several_rooms_are_written_once_and_read_back_once_at_each_place() {
     let ids: Vec<Vec<i64>> = (0..PURCHASES).map(|i| vec![i]).collect();
     assert_eq!(got, ids, "{q}");
     assert_eq!(round.spill_pages_written, 0, "{q}: {round:?}");
-    // A sort, in 128 KiB: every id held at 51 bytes (32 beside it, its key's 9 and their length's 1,
-    // the row's 9), 835,584 bytes known past two rooms, cut into runs of 2,544 rows in the room less
-    // the plan's 32 blocks of 40 bytes (any plan to 11,681 bytes), 6 pages each: 6 of them, the last
-    // 1,120 rows held and merged with them, as many runs as a merge takes in this room. Each page read
-    // back once.
+    // A sort on an order no key gives, in 128 KiB: the moments, last first. Every moment held at 51
+    // bytes (32 beside it, its key's 9 and their length's 1, the row's 9), 835,584 bytes known past
+    // two rooms, cut into runs of 2,544 rows in the room less the plan's 32 blocks of 40 bytes (any
+    // plan to 11,681 bytes), 6 pages each: 6 of them, the last 1,120 rows held and merged with them,
+    // as many runs as a merge takes in this room. Each page read back once.
     let room: u64 = 128 << 10;
     let per_run = |plan: u64| (room - plan) / 51;
     let runs = |plan: u64| (n / per_run(plan), pages(per_run(plan), 9));
     assert_eq!((per_run(32 * 40), runs(0), runs(32 * 40), runs(11_681)), (2_544, (6, 6), (6, 6), (6, 6)));
-    let q = "SELECT p.id FROM s.p p ORDER BY p.id DESC LIMIT 100000";
+    let q = "SELECT p.at FROM s.p p ORDER BY p.at DESC LIMIT 100000";
     let (got, round) = past_room(&path, &dir, room, q);
+    let last: Vec<Vec<i64>> = (1..=PURCHASES).rev().map(|a| vec![a]).collect();
+    assert_eq!(got, last, "{q}");
     let down: Vec<Vec<i64>> = (0..PURCHASES).rev().map(|i| vec![i]).collect();
-    assert_eq!(got, down, "{q}");
     assert_eq!(round.spill_pages_written, 6 * 6, "{q}: {round:?}");
     assert!(
         round.bytes_held <= room + one_chunk(&path, 9) + 6 * 4096,
         "{q}: {round:?}"
     );
-    // Over a join in 96 KiB, not known: once a room of them is written they are cut into runs, the
-    // rows written standing as one part, held for the merge. The 1,927 the room holds at most are
-    // never written; the rest 32 pages at least; every row written once, 36, a part page more in each
-    // of the 9 runs at most.
-    let room: u64 = 96 << 10;
-    let q = "SELECT p.id FROM s.o o JOIN s.p p ON p.owner = o.k ORDER BY p.id DESC LIMIT 100000";
+    // The ids' own order read backward needs no sort: its key's blocks read last first, each block's
+    // rows handed on last first, nothing written, and the pages read the ones the order read forward
+    // reads, every block of the ids, the cut past every row.
+    let q = "SELECT p.id FROM s.p p ORDER BY p.id DESC LIMIT 100000";
     let (got, round) = past_room(&path, &dir, room, q);
     assert_eq!(got, down, "{q}");
-    assert_eq!(((n * 51).div_ceil(room), pages(n - room / 51, 9)), (9, 32));
-    once(q, &round, room, 51, 9, 9);
+    let up = "SELECT p.id FROM s.p p ORDER BY p.id LIMIT 100000";
+    let (_, forward) = past_room(&path, &dir, room, up);
+    assert_eq!(
+        (round.spill_pages_written, round.column_pages_read),
+        (0, forward.column_pages_read),
+        "{q}: {round:?}"
+    );
+    assert!(round.bytes_held <= one_chunk(&path, 9), "{q}: {round:?}");
+    // Over a join, not known: once a room of them, as the room holds them at 51 bytes and not at the
+    // 9 they are written in, is set aside, they are cut into runs, the rows set aside standing as one
+    // part, held for the merge in place of the rows held then, which are written. So no row is set
+    // aside again as the rows set aside come round: every row written once, 36 pages, and a room of
+    // them more, a part page more in each run and in the part's two. In 96 KiB the 1,927 rows the
+    // room holds at most, 5 pages, are written once more; the rest 32 pages at least; 9 runs.
+    assert_eq!(((n * 51).div_ceil(96 << 10), pages(n - (96 << 10) / 51, 9)), (9, 32));
+    let q = "SELECT p.id FROM s.o o JOIN s.p p ON p.owner = o.k ORDER BY p.id DESC LIMIT 100000";
+    for room in [96u64 << 10, 128 << 10, 160 << 10, 192 << 10] {
+        let (got, round) = past_room(&path, &dir, room, q);
+        assert_eq!(got, down, "{q}");
+        let parts = (n * 51).div_ceil(room) + 2;
+        once(q, &round, room, 51, 9, pages(room / 51, 9) + parts);
+    }
 }
 
 /// Rows of very different widths: 20 of 3,000 bytes of text, then 280 of one byte that sort before
@@ -2000,13 +2872,15 @@ fn a_step_read_after_a_fold_over_one_table_holds_its_rows_in_the_room() {
     // value and the row's 9, so in 64 KiB less the read's plan, a block read's 40 bytes for each of
     // the table's 32 blocks, a run is 443 rows, one page: 36 runs and 436 rows held. A merge takes 8
     // runs at most, so 4 merges of 8 runs bring them to 8, 3,544 rows, 8 pages each: 68 pages. Its
-    // rows as a step lie past the room as well: more than those 68 pages are written.
+    // rows as a step lie past the room as well: more than those 68 pages are written. MATERIALIZED
+    // keeps it a step: read once, it is read in its place, along the table's key, nothing sorted.
     let room: u64 = 64 << 10;
     let per_run = (room - 32 * 40) / 145;
     assert_eq!((per_run, PURCHASES as u64 / per_run), (443, 36));
     let sorted = 36 + 4 * (8 * per_run * 9).div_ceil(4096);
     assert_eq!(sorted, 68);
-    let q = "WITH g AS (SELECT p.id FROM s.p p ORDER BY p.id LIMIT 100000) SELECT sum(g.id) FROM g";
+    let q = "WITH g AS MATERIALIZED (SELECT p.id FROM s.p p ORDER BY p.id LIMIT 100000) \
+             SELECT sum(g.id) FROM g";
     let mut snail = Snail::open(&path).unwrap();
     snail.size_rounds(Sizes::of(room).in_dir(&dir));
     let (b, round) = snail.ask(q, None).unwrap();
@@ -2030,11 +2904,13 @@ fn a_step_read_after_a_fold_over_one_table_holds_its_rows_in_the_room() {
 fn a_join_s_rows_read_as_a_place_go_on_a_block_s_at_a_time() {
     let path = owned("c1-rows");
     let dir = spill_dir("c1-rows");
-    // A join of tables the question path reads, kept as a step: its 16,384 rows past the room lie in
-    // the step's place, written, none held whole in between; the side it holds fits.
+    // A join of tables the question path reads, kept as a step read twice: its 16,384 rows past the
+    // room lie in the step's place, written, none held whole in between, and each reader reads them
+    // back once; the side it holds fits.
     let room: u64 = 64 << 10;
-    let q = "SELECT sum(x.id) FROM (SELECT p.id, o.k FROM s.o o JOIN s.p p ON p.owner = o.k) x";
-    let want = PURCHASES * (PURCHASES - 1) / 2;
+    let q = "WITH x AS (SELECT p.id, o.k FROM s.o o JOIN s.p p ON p.owner = o.k) \
+             SELECT a.s + b.s FROM (SELECT sum(x.id) AS s FROM x) a, (SELECT sum(x.id) AS s FROM x) b";
+    let want = PURCHASES * (PURCHASES - 1);
     let mut snail = Snail::open(&path).unwrap();
     snail.size_rounds(Sizes::of(room).in_dir(&dir));
     let (b, round) = snail.ask(q, None).unwrap();
@@ -2051,7 +2927,7 @@ fn a_join_s_rows_read_as_a_place_go_on_a_block_s_at_a_time() {
     // of the slots 11, its first and last row 8 and its row's next 4, 48 bytes, 24,576. Beside them
     // the purchases' read's plan, as its walks count it, 17,664 bytes. The step's rows, two integers
     // held column-wise, fill the rest: 673 of them; the other 15,711, 18 bytes each on the spill, are
-    // written once and read back once, 70 pages, 70 for any plan from 17,505 bytes to 21,184.
+    // written once, 70 pages, 70 for any plan from 17,505 bytes to 21,184, and read back twice.
     let side = held_ints(512, 1) + 512 * 8 + 512 * 2 * 4 + 512 * 48;
     assert_eq!(side, 36_928);
     let pages = |plan: u64| {
@@ -2064,7 +2940,7 @@ fn a_join_s_rows_read_as_a_place_go_on_a_block_s_at_a_time() {
     let pages = pages(17_664);
     assert_eq!(
         (round.spill_pages_written, round.spill_pages_read),
-        (pages, pages),
+        (pages, 2 * pages),
         "{q}: {round:?}"
     );
     assert!(
@@ -2122,4 +2998,62 @@ fn a_distinct_s_passes_past_the_room_hold_the_parts_they_read_back() {
         written.push(round.spill_pages_written);
     }
     assert!(written.windows(2).all(|w| w[1] <= w[0]), "{q}: {written:?}");
+}
+
+#[test]
+fn a_join_past_the_room_is_bounded_from_its_directories_and_reads_no_page_twice() {
+    // Owners, their purchases, and each purchase again by its id: the sides the join would hold
+    // priced from their directories before a column page is read. Within the room one round; past
+    // a room of 64 KiB the round stops before any column page and the pipeline reads the question
+    // once: the same 194 column pages read and 64 held (the second purchases the first's), where the
+    // round stopping after the owners read their 2 pages twice (2026-12-07).
+    let path = owned("d3");
+    let dir = spill_dir("d3");
+    let q = "SELECT count(*), sum(b.at)::bigint FROM s.o o JOIN s.p a ON a.owner = o.k JOIN s.p b ON b.id = a.id";
+    let at: i64 = (0..PURCHASES).map(|i| PURCHASES - i).sum();
+    for room in [128u64 << 20, 64 << 10] {
+        let (rows, round) = past_room(&path, &dir, room, q);
+        assert_eq!(rows, vec![vec![PURCHASES, at]], "{q}");
+        // Without `standalone` no page is held between rounds: past the room the pages it cannot
+        // keep are read again.
+        match cfg!(feature = "standalone") || room > 1 << 20 {
+            true => assert_eq!(
+                (round.column_pages_read, round.column_pages_held),
+                (194, 64),
+                "{room}: {round:?}"
+            ),
+            false => assert_eq!(
+                round.column_pages_read + round.column_pages_held,
+                258,
+                "{room}: {round:?}"
+            ),
+        }
+        assert_eq!(round.reads.len() > 1, room < 1 << 20, "{room}: {round:?}");
+        if room > 1 << 20 {
+            assert_eq!(round.directory_pages, 17, "{round:?}");
+        }
+    }
+}
+
+#[test]
+fn a_join_whose_met_rows_pass_the_room_stops_before_it_reads_a_page() {
+    // The same three tables in 768 KiB, which their sides fit and the rows they meet in do not: the
+    // owners and their purchases priced at what they hold, their 16,384 rows met (each purchase meets
+    // one owner, the owners' key unique) and the index the purchases by id are met through priced
+    // with them, so the round stops before any column page and the pipeline reads the question once:
+    // 194 column pages read and 64 held, as in a room that holds it all. Priced without the rows met,
+    // the round stops past its first tables and holds all 194 (2026-12-08).
+    let path = owned("d3-met");
+    let dir = spill_dir("d3-met");
+    let q = "SELECT count(*), sum(b.at)::bigint FROM s.o o JOIN s.p a ON a.owner = o.k JOIN s.p b ON b.id = a.id";
+    let at: i64 = (0..PURCHASES).map(|i| PURCHASES - i).sum();
+    let (rows, round) = past_room(&path, &dir, 768 << 10, q);
+    assert_eq!(rows, vec![vec![PURCHASES, at]], "{q}");
+    // Without `standalone` no page is held between rounds: the pages the room cannot keep beside
+    // the rows met are read again.
+    #[cfg(feature = "standalone")]
+    assert_eq!((round.column_pages_read, round.column_pages_held), (194, 64), "{round:?}");
+    #[cfg(not(feature = "standalone"))]
+    assert_eq!(round.column_pages_read + round.column_pages_held, 258, "{round:?}");
+    assert!(round.reads.len() > 1, "{round:?}");
 }

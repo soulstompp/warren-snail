@@ -144,8 +144,8 @@ pub(crate) fn set_name(name: &str) -> Result<Option<String>> {
             .is_none_or(|east| (t2000 + east).rem_euclid(60) != 0)
         {
             return Err(Error::new(format!(
-                "time zone \"{name}\" appears to use leap seconds: PostgreSQL does not support \
-                 leap seconds."
+                "time zone \"{name}\" appears to use leap seconds\nDETAIL:  PostgreSQL does not \
+                 support leap seconds."
             )));
         }
         Ok(Some(zone.canonical.clone()))

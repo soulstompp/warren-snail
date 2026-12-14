@@ -791,6 +791,17 @@ fn what_a_join_does_not_read_is_refused_with_its_reason() {
             "SELECT theme_id FROM j.sets s JOIN j.themes t ON t.theme_id = s.theme_id",
             "column reference \"theme_id\" is ambiguous",
         ),
+        // A missing column of the table its qualifier names, in the refusal 18.6 gives it, not
+        // another table's (2026-12-12).
+        (
+            "SELECT count(*) FROM j.sets s JOIN j.owned o ON o.set_num = s.set_num AND o.nope < 5",
+            "column o.nope does not exist",
+        ),
+        (
+            "SELECT count(*) FROM j.sets s JOIN j.owned o ON o.set_num = s.set_num WHERE j.owned.row_no < 5",
+            "invalid reference to FROM-clause entry for table \"owned\"\nHINT:  Perhaps you meant to \
+             reference the table alias \"o\".",
+        ),
     ] {
         let e = snail.ask(q, None).unwrap_err().to_string();
         assert!(e.contains(why), "{q}: {e}");
@@ -1000,14 +1011,23 @@ fn a_step_reads_its_tables_as_the_question_path_reads_them() {
             .map(|x| vec![s(&x.num), s(x.year)])
             .collect(),
     );
+    // Read once, the step is taken up into the question around it, as 18.6's planner pulls it up:
+    // its round the question's written out, which reads only the column it counts.
+    let counted = vec![vec![s(years.len()), s(years.iter().min().unwrap())]];
     let q = format!("WITH x AS ({joined}) SELECT count(*), min(x.year) FROM x");
-    let round = same(
+    let round = same(&mut snail, &q, counted.clone());
+    let written = same(
         &mut snail,
-        &q,
-        vec![vec![s(years.len()), s(years.iter().min().unwrap())]],
+        &format!(
+            "SELECT count(*), min(s.year) FROM j.themes t JOIN j.sets s ON s.theme_id = t.theme_id \
+             WHERE t.theme_id = {theme}"
+        ),
+        counted,
     );
     assert_eq!(round.order, alone.order);
-    assert_eq!(round.column_pages_predicted, alone.column_pages_predicted);
+    assert_eq!(round.order, written.order);
+    assert_eq!(round.column_pages_predicted, written.column_pages_predicted);
+    assert!(round.column_pages_predicted < alone.column_pages_predicted);
     // A table a step reads alone is read by its own conditions: the sets of the theme along their
     // index on it, the rows owned whole; then met by the step.
     let sets = format!("SELECT s.set_num FROM j.sets s WHERE s.theme_id = {theme}");
@@ -1042,5 +1062,50 @@ fn a_step_reads_its_tables_as_the_question_path_reads_them() {
         round.column_pages_predicted,
         first.column_pages_predicted + second.column_pages_predicted,
         "{round:?}"
+    );
+}
+
+#[test]
+fn an_or_of_keys_on_a_joined_table_reads_only_the_blocks_its_keys_lie_in() {
+    let d = data();
+    let path = snail("joins_or_keys", &d);
+    let mut snail = fresh(&path);
+    let first = d.buys.iter().find(|b| b.id == 1).unwrap();
+    let mine: Vec<&Owned> = d.owned.iter().filter(|o| o.builder >= 1950).collect();
+    let or = mine
+        .iter()
+        .map(|o| format!("(o.builder_id = {} AND o.row_no = {})", o.builder, o.row))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    // The keys alone, read along the table's order as a join's keys are.
+    let alone = same(
+        &mut snail,
+        &format!("SELECT o.builder_id, o.row_no FROM j.owned o WHERE ({or})"),
+        mine.iter().map(|o| vec![s(o.builder), s(o.row)]).collect(),
+    );
+    // The same keys on a table joined to another that keeps it to none, whose columns the other
+    // names alike: read as they are alone, never the table whole held to the OR a row at a time.
+    let joined = same(
+        &mut snail,
+        &format!(
+            "SELECT o.builder_id, o.row_no, b.row_no FROM j.owned o, j.buys b \
+             WHERE b.buy_id = 1 AND ({or})"
+        ),
+        mine.iter()
+            .map(|o| vec![s(o.builder), s(o.row), s(first.row)])
+            .collect(),
+    );
+    let blocks = snail
+        .blocks()
+        .unwrap()
+        .iter()
+        .filter(|r| r.order == "owned_pkey" && r.column == "builder_id")
+        .count() as u64;
+    assert!(alone.blocks_read < blocks, "{alone:?}");
+    let owned = joined.reads.iter().find(|r| r.order == "owned_pkey").unwrap();
+    assert_eq!(
+        (owned.blocks_read, owned.rows_walked, owned.column_pages_read),
+        (alone.blocks_read, alone.rows_walked, alone.column_pages_read),
+        "{joined:?}"
     );
 }

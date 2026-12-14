@@ -90,6 +90,44 @@ fn snail(name: &str, release: u8) -> std::path::PathBuf {
     path
 }
 
+/// The tables of `snail`, `a.w` of `n` rows: ties, NULLs and NaNs in each column ordered by.
+fn many(name: &str, n: i64) -> std::path::PathBuf {
+    let path = tmp(&format!("windows-{name}.snail"));
+    let catalog = Catalog::parse(DDL).unwrap();
+    let w = Rows {
+        columns: vec![
+            Values::Int((1..=n).map(Some).collect()),
+            Values::Int((1..=n).map(|i| (i % 7 != 0).then_some(i % 3 + 1)).collect()),
+            Values::Int((1..=n).map(|i| (i % 11 != 0).then_some(i * 7 % 13)).collect()),
+            Values::Float8(
+                (1..=n)
+                    .map(|i| match i % 19 {
+                        0 => None,
+                        5 => Some(f64::NAN.to_bits()),
+                        r => Some((r as f64 / 2.0).to_bits()),
+                    })
+                    .collect(),
+            ),
+            Values::Text(
+                (1..=n)
+                    .map(|i| ["a", "b", "c", ""].get((i % 4) as usize).filter(|s| !s.is_empty()))
+                    .map(|s| s.map(|s| s.to_string()))
+                    .collect(),
+            ),
+        ],
+    };
+    let k = Rows {
+        columns: vec![
+            Values::Int(vec![Some(1), Some(2), Some(3)]),
+            Values::Text(vec![Some("one".into()), Some("two".into()), Some("one".into())]),
+        ],
+    };
+    let tables = [("a.w".into(), w), ("a.k".into(), k)];
+    warren_snail::write::write_released(&path, &catalog, &tables, &[], weather::span(), 19)
+        .unwrap();
+    path
+}
+
 type Row = Vec<Option<String>>;
 
 fn rows(b: &RecordBatch) -> Vec<Row> {
@@ -227,6 +265,37 @@ fn frames_run_offset_from_the_current_row_by_rows_range_and_groups() {
          WINDOW o AS (ORDER BY id) ORDER BY id",
         &["1,-,1", "2,1,2", "3,3,2", "4,6,2", "5,10,2", "6,15,2", "7,21,2", "8,28,1"],
     );
+}
+
+#[test]
+fn frames_over_a_partition_past_the_room_are_read_as_over_one_it_holds() {
+    // Each frame above over 3,000 rows, each partition past a room of 256 bytes and read from a
+    // tape: every row and value as in the default room.
+    let path = many("frames-past", 3_000);
+    let dir = tmp("windows-frames-past-spill");
+    let _ = std::fs::create_dir_all(&dir);
+    for q in [
+        "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), \
+         sum(id) OVER (ORDER BY v RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING), \
+         count(*) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW), \
+         min(id) OVER (ORDER BY v DESC RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING), \
+         sum(id) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM a.w ORDER BY id",
+        "SELECT id, sum(id) OVER (ORDER BY v, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), \
+         sum(id) OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP), \
+         first_value(id) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE TIES), \
+         last_value(id) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES), \
+         nth_value(id, 2) OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) \
+         FROM a.w ORDER BY id",
+        "SELECT id, lag(id, 2) OVER (PARTITION BY g ORDER BY v DESC NULLS LAST, id), \
+         rank() OVER (ORDER BY s NULLS FIRST), ntile(3) OVER (ORDER BY d DESC, id) FROM a.w ORDER BY id",
+    ] {
+        let (held, _) = fresh(&path).ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let mut snail = fresh(&path);
+        snail.size_rounds(warren_snail::room::Sizes::of(256).in_dir(&dir));
+        let (past, round) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(rows(&past), rows(&held), "{q}");
+        assert!(round.spill_pages_written > 0, "{q}: {round:?}");
+    }
 }
 
 #[test]

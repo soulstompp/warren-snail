@@ -303,9 +303,15 @@ fn what_sqlparser_takes_past_postgresql_s_grammar_is_refused_in_its_words() {
     }
     assert!(refused(&mut s, "SELECT id FROM s.a QUALIFY row_number() OVER () = 1")
         .starts_with("QUALIFY row_number() OVER () = 1 is not read"));
-    for sql in ["SELECT id, g INTO q FROM s.a", "SELECT 1 INTO q", "SELECT id INTO TEMP q FROM s.a"] {
+    for sql in ["SELECT id, g INTO q FROM s.a", "SELECT 1 INTO q"] {
         assert!(refused(&mut s, sql).starts_with("SELECT … INTO is not read"), "{sql}");
     }
+    // A TEMP table is a session's file, which a build without `standalone` never makes.
+    let temp = refused(&mut s, "SELECT id INTO TEMP q FROM s.a");
+    #[cfg(feature = "standalone")]
+    assert!(temp.starts_with("SELECT … INTO is not read"), "{temp}");
+    #[cfg(not(feature = "standalone"))]
+    assert!(temp.starts_with("a snail built without `standalone` makes no TEMP file"), "{temp}");
     // A name then a string is a literal of the type it names; SEMI and ANTI before JOIN an alias.
     assert_eq!(
         column(&mut s, "WITH q AS (SELECT id, name 'x' FROM s.a) SELECT * FROM q ORDER BY id LIMIT 2"),
@@ -639,4 +645,31 @@ fn default_outside_an_insert_s_values_or_an_assignment_is_refused_as_postgresql_
         rows(&mut w, "SELECT id, n, e FROM s.t WHERE id >= 6 ORDER BY id"),
         [["6", "NULL", "y"], ["7", "NULL", "z"]]
     );
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn a_domain_s_refusal_names_the_domain_as_the_search_path_finds_it() {
+    // 18.6 (2026-12-08): format_type_be's name, `d` where the search path finds the domain, `s.d`
+    // where it does not; SQLSTATE 23514 for a CHECK, 23502 for NOT NULL; a cast and a write alike.
+    let path = tmp("wrongs-domain-named.snail");
+    let ddl = "CREATE SCHEMA s; CREATE DOMAIN s.d AS integer CHECK (VALUE > 0);\n\
+               CREATE DOMAIN s.nn AS integer NOT NULL;\n\
+               CREATE TABLE s.dt (k integer PRIMARY KEY, v s.d, n s.nn);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    let check = |name: &str| format!("value for domain {name} violates check constraint \"d_check\"");
+    let null = |name: &str| format!("domain {name} does not allow null values");
+    for (path, name, nn) in [("s, public", "d", "nn"), ("public", "s.d", "s.nn")] {
+        w.execute(&format!("SET search_path = {path}")).unwrap();
+        for (sql, words, code) in [
+            ("SELECT 0::s.d", check(name), "23514"),
+            ("INSERT INTO s.dt VALUES (1, 0, 1)", check(name), "23514"),
+            ("SELECT NULL::s.nn", null(nn), "23502"),
+            ("INSERT INTO s.dt VALUES (1, 1, NULL)", null(nn), "23502"),
+        ] {
+            let e = w.execute(sql).map(|_| ()).unwrap_err();
+            assert_eq!((e.to_string(), e.sqlstate()), (words, Some(code)), "{path}: {sql}");
+        }
+    }
 }

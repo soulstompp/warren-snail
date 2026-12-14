@@ -4,7 +4,7 @@
 //! the tree printed is the one PostgreSQL would print.
 
 use super::cat::{self, Cat};
-use crate::error::{FUNCTION_NOT_UNIQUE, NO_OPERATOR, NO_PREFIX_OPERATOR, OPERATOR_NOT_UNIQUE};
+use crate::error::{FUNCTION_NOT_UNIQUE, NO_FUNCTION, NO_OPERATOR, NO_PREFIX_OPERATOR, OPERATOR_NOT_UNIQUE};
 use crate::{Error, Result};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -105,6 +105,11 @@ pub(crate) enum Node {
         not: bool,
     },
     BoolTest {
+        arg: Box<Node>,
+        test: &'static str,
+    },
+    /// IS JSON: its argument, and the test after it as ruleutils writes it.
+    JsonIs {
         arg: Box<Node>,
         test: &'static str,
     },
@@ -250,6 +255,7 @@ impl Node {
             N::Bool { .. }
             | N::NullTest { .. }
             | N::BoolTest { .. }
+            | N::JsonIs { .. }
             | N::Distinct { .. }
             | N::AnyAll { .. } => cat::BOOL,
             N::Grouping { .. } => cat::INT4,
@@ -368,6 +374,7 @@ impl Node {
             | N::Domain { arg, .. }
             | N::NullTest { arg, .. }
             | N::BoolTest { arg, .. }
+            | N::JsonIs { arg, .. }
             | N::Collate { arg, .. }
             | N::Field { arg, .. }
             | N::Named { arg, .. } => arg.walk(f),
@@ -426,6 +433,11 @@ pub(crate) fn not_read(e: &impl std::fmt::Display) -> Error {
     Error::new(format!("{e} is not printed as PostgreSQL prints it"))
 }
 
+/// bytea, json and jsonb, the types IS JSON reads beside text.
+const BYTEA: u32 = 17;
+const JSON: u32 = 114;
+const JSONB: u32 = 3802;
+
 /// What brackets a literal's number where a fold writes it as a mark (`fold`).
 const MARK: char = '\u{F8FF}';
 
@@ -436,6 +448,9 @@ thread_local! {
     /// The calls an analysis resolved while they are kept: each call by its place and its name,
     /// and the OID of the function it chose.
     static CALLS: RefCell<Option<Vec<(u64, String, u32)>>> = const { RefCell::new(None) };
+    /// The operators an analysis read while they are kept (`operators_kept`).
+    static OPERATORS: RefCell<Option<std::collections::HashMap<usize, OperatorRead>>> =
+        const { RefCell::new(None) };
 }
 
 /// What `f` gives, with every call the analyses under it resolved: each by the place
@@ -459,6 +474,35 @@ pub(crate) fn kept_call(f: &sqlparser::ast::Function, n: &Node) {
     });
 }
 
+/// What an operator an analysis read came to: the OID of the operator its types chose, or the
+/// refusal its types met.
+pub(crate) type OperatorRead = std::result::Result<u32, Error>;
+
+/// What `f` gives, with every operator the analyses under it read: each by the address of the
+/// expression it stands in, and what it came to.
+pub(crate) fn operators_kept<T>(
+    f: impl FnOnce() -> T,
+) -> (T, std::collections::HashMap<usize, OperatorRead>) {
+    let before = OPERATORS.with(|c| c.replace(Some(Default::default())));
+    let out = f();
+    let kept = OPERATORS.with(|c| c.replace(before)).unwrap_or_default();
+    (out, kept)
+}
+
+/// An operator read, kept where operators are.
+fn kept_operator(e: &Expr, n: &Result<Node>) {
+    OPERATORS.with(|c| {
+        if let Some(kept) = c.borrow_mut().as_mut() {
+            let read = match n {
+                Ok(Node::Op { oid, .. }) => Ok(*oid),
+                Ok(_) => return,
+                Err(err) => Err(err.clone()),
+            };
+            kept.insert(e as *const Expr as usize, read);
+        }
+    });
+}
+
 /// A literal a fold is typing: its text, and each type and text a coercion of it gave.
 #[derive(Default)]
 pub(crate) struct Marked {
@@ -469,6 +513,23 @@ pub(crate) struct Marked {
 /// The mark a fold writes in place of its `k`th literal.
 pub(crate) fn mark(k: usize) -> String {
     format!("{MARK}{k}{MARK}")
+}
+
+/// A fold's mark read as type `ty` where no analysis reads it, its value `value` as the type's
+/// output writes it, kept as a coercion of it is.
+pub(crate) fn mark_typed(text: &str, ty: u32, value: &str) {
+    let Some(k) = text
+        .strip_prefix(MARK)
+        .and_then(|t| t.strip_suffix(MARK))
+        .and_then(|n| n.parse::<usize>().ok())
+    else {
+        return;
+    };
+    MARKED.with(|m| {
+        if let Some(x) = m.borrow_mut().as_mut().and_then(|m| m.get_mut(k)) {
+            x.typed.push((ty, value.to_string()));
+        }
+    });
 }
 
 /// The literal a fold's mark stands for, where a fold is typing it.
@@ -595,6 +656,14 @@ impl Analyzer<'_, '_> {
                 let names: Vec<String> = parts.iter().map(folded).collect();
                 self.column(&names, e)?
             }
+            // A relation's star where an expression stands: its whole row.
+            E::QualifiedWildcard(name, _) if self.scope.is_none() => {
+                let n = name.0.last().and_then(|p| p.as_ident()).map(folded).unwrap_or_default();
+                match self.columns.iter().find(|c| c.attno == 0 && c.name == n) {
+                    Some(c) => Node::Var { attno: 0, ty: c.ty, typmod: -1, rel: 1, up: 0, syn: (1, 0) },
+                    None => return Err(Error::new(format!("missing FROM-clause entry for table \"{n}\""))),
+                }
+            }
             E::Value(v) => self.value(&v.value, e)?,
             E::TypedString(t) => {
                 let lit = match &t.value.value {
@@ -616,6 +685,22 @@ impl Analyzer<'_, '_> {
                 self.coerce_to_target(node, ty, typmod, Context::Explicit, Form::Explicit)?
             }
             E::UnaryOp { op, expr } => self.unary(*op, expr, e)?,
+            // An operator of a symbol of its own before its operand, as the dialect reads it.
+            E::Prefixed { prefix, value }
+                if prefix.quote_style.is_none()
+                    && prefix.value.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c)) =>
+            {
+                self.prefix_op(&prefix.value, value, e)?
+            }
+            E::Prefixed { prefix, value } if prefix.quote_style.is_none() => {
+                let Some((s, symbol)) = crate::ddl::operators::qualified(&prefix.value) else {
+                    return Err(not_read(e));
+                };
+                let arg = self.expr(value)?;
+                let n = self.op(symbol, Some(self.schema_oid(s)?), None, arg);
+                kept_operator(e, &n);
+                n?
+            }
             E::BinaryOp { left, op, right } => self.binary(left, op, right, e)?,
             E::IsNull(x) | E::IsNotNull(x) => Node::NullTest {
                 arg: Box::new(self.expr(x)?),
@@ -639,6 +724,49 @@ impl Analyzer<'_, '_> {
                 Node::BoolTest {
                     arg: Box::new(arg),
                     test,
+                }
+            }
+            // IS JSON of a bytea as written, of any string read as text, of a json or a jsonb; its
+            // VALUE and WITHOUT UNIQUE KEYS printed away, IS NOT its NOT.
+            E::IsJson {
+                expr,
+                kind,
+                unique_keys,
+                negated,
+            } => {
+                use sqlparser::ast::{JsonKeyUniqueness as U, JsonPredicateType as K};
+                let mut arg = self.expr(expr)?;
+                let t = arg.ty();
+                if t == cat::UNKNOWN || (t != BYTEA && self.cat.category(t) == 'S') {
+                    arg = self.coerce_to_target(arg, cat::TEXT, -1, Context::Implicit, Form::Implicit)?;
+                }
+                if ![BYTEA, cat::TEXT, JSON, JSONB].contains(&arg.ty()) {
+                    return Err(Error::coded(
+                        "42804",
+                        format!("cannot use type {} in IS JSON predicate", self.type_name(arg.ty())),
+                    ));
+                }
+                let unique = matches!(unique_keys, Some(U::WithUniqueKeys));
+                let test = match (kind, unique) {
+                    (Some(K::Scalar), false) => " IS JSON SCALAR",
+                    (Some(K::Scalar), true) => " IS JSON SCALAR WITH UNIQUE KEYS",
+                    (Some(K::Array), false) => " IS JSON ARRAY",
+                    (Some(K::Array), true) => " IS JSON ARRAY WITH UNIQUE KEYS",
+                    (Some(K::Object), false) => " IS JSON OBJECT",
+                    (Some(K::Object), true) => " IS JSON OBJECT WITH UNIQUE KEYS",
+                    (_, false) => " IS JSON",
+                    (_, true) => " IS JSON WITH UNIQUE KEYS",
+                };
+                let node = Node::JsonIs {
+                    arg: Box::new(arg),
+                    test,
+                };
+                match negated {
+                    false => node,
+                    true => Node::Bool {
+                        op: BoolOp::Not,
+                        args: vec![node],
+                    },
                 }
             }
             // A call of pg_catalog's is_normalized in SQL's own spelling, of the text and the form
@@ -871,6 +999,10 @@ impl Analyzer<'_, '_> {
                 let name = if matches!(e, E::Ceil { .. }) { "ceil" } else { "floor" };
                 self.func_call(name, None, vec![self.expr(expr)?], e)?
             }
+            // An argument written VARIADIC: its value.
+            E::Function(_) if crate::read::image::variadic_of(e).is_some() => {
+                self.expr(crate::read::image::variadic_of(e).unwrap())?
+            }
             E::Function(f) => match self.query_function(f, e)? {
                 Some(n) => n,
                 None => self.function(f, e)?,
@@ -955,20 +1087,31 @@ impl Analyzer<'_, '_> {
         let t = self.cat.base(node.ty());
         let relid = self.cat.ty(t).map_or(0, |x| x.relid);
         let fields = super::row_fields(self.cat, relid);
-        let f = fields
-            .into_iter()
-            .find(|f| f.0 == name)
+        let place = fields
+            .iter()
+            .position(|f| f.0 == name)
             .ok_or_else(|| Error::new(format!("column \"{name}\" not found in data type")))?;
         let _ = e;
+        // The field under the name a rename being printed gives it.
+        let names: Vec<String> = fields.iter().map(|f| f.0.clone()).collect();
+        let printed = match self.cat.catalog.oids.object(relid) {
+            Some(crate::oids::Object::Class(n)) => {
+                let (schema, own) = crate::path::parts(&n);
+                let ns = super::query::namespace_oid(self.cat, schema);
+                super::viewdef::renamed(own, ns, &names).swap_remove(place)
+            }
+            _ => name.to_string(),
+        };
+        let f = &fields[place];
         Ok(Node::Field {
             arg: Box::new(node),
-            name: name.to_string(),
+            name: printed,
             ty: f.1,
             typmod: f.2,
         })
     }
 
-    fn column(&self, names: &[String], e: &Expr) -> Result<Node> {
+    fn column(&self, names: &[String], _e: &Expr) -> Result<Node> {
         if let Some(s) = self.scope {
             return s
                 .column(names)
@@ -976,7 +1119,17 @@ impl Analyzer<'_, '_> {
                     [n] => s.whole_row(n, self.cat),
                     _ => None,
                 })
-                .ok_or_else(|| Error::new(format!("column \"{}\" does not exist: {e}", names.join("."))));
+                .ok_or_else(|| {
+                    // A qualified name's relation in reach or not, in 18.6's words.
+                    let mut held = std::iter::successors(Some(s), |x| x.parent);
+                    Error::new(match names {
+                        [n] => format!("column \"{n}\" does not exist"),
+                        [.., t, _] if !held.any(|x| x.names.borrow().iter().any(|n| n.rel_visible && n.refname == *t)) => {
+                            format!("missing FROM-clause entry for table \"{t}\"")
+                        }
+                        _ => format!("column {} does not exist", names.join(".")),
+                    })
+                });
         }
         let name = names.last().map(String::as_str).unwrap_or("");
         if names.len() == 1 && name == "value" {
@@ -993,7 +1146,11 @@ impl Analyzer<'_, '_> {
                 up: 0,
                 syn: (1, c.attno),
             }),
-            None => Err(Error::new(format!("column \"{name}\" does not exist: {e}"))),
+            // A qualified name where no relation stands, a parameter's DEFAULT, names a relation not there.
+            None => Err(Error::new(match names {
+                [.., t, _] if self.columns.is_empty() => format!("missing FROM-clause entry for table \"{t}\""),
+                _ => format!("column \"{name}\" does not exist"),
+            })),
         }
     }
 
@@ -1062,15 +1219,19 @@ impl Analyzer<'_, '_> {
                         return Ok(number(s, true));
                     }
                 }
-                self.op("-", None, None, self.expr(x)?)
+                self.prefix_op("-", x, e)
             }
-            UnaryOperator::Plus => self.op("+", None, None, self.expr(x)?),
-            UnaryOperator::BitwiseNot => self.op("~", None, None, self.expr(x)?),
-            UnaryOperator::PGSquareRoot => self.op("|/", None, None, self.expr(x)?),
-            UnaryOperator::PGCubeRoot => self.op("||/", None, None, self.expr(x)?),
-            UnaryOperator::PGAbs => self.op("@", None, None, self.expr(x)?),
-            _ => Err(not_read(e)),
+            UnaryOperator::BangNot | UnaryOperator::PGPostfixFactorial => Err(not_read(e)),
+            other => self.prefix_op(&other.to_string(), x, e),
         }
+    }
+
+    /// A prefix operator of a name applied to its operand, `e` the whole.
+    fn prefix_op(&self, name: &str, x: &Expr, e: &Expr) -> Result<Node> {
+        let arg = self.expr(x)?;
+        let n = self.op(name, None, None, arg);
+        kept_operator(e, &n);
+        n
     }
 
     fn binary(&self, left: &Expr, op: &BinaryOperator, right: &Expr, e: &Expr) -> Result<Node> {
@@ -1081,24 +1242,41 @@ impl Analyzer<'_, '_> {
                 } else {
                     BoolOp::Or
                 };
-                // The grammar folds a chain written on the left into one: (a AND b) AND c.
-                let mut l = self.expr(left)?;
-                let mut raw = left;
-                while let Expr::Nested(i) = raw {
-                    raw = i;
-                }
-                let folds = matches!(raw, Expr::BinaryOp { op: o, .. } if o == op);
-                let r = self.boolean(self.expr(right)?)?;
-                match (&mut l, folds) {
-                    (Node::Bool { op: o, args }, true) if *o == which => {
-                        args.push(r);
-                        Ok(l)
+                // The run's arms as written, gathered without a level an arm: a bare OR or AND of
+                // its kind on either side is the same run (the grammar's chain on the left,
+                // `image::Balanced`'s on both).
+                let mut arms: Vec<&Expr> = Vec::new();
+                let mut next: Vec<&Expr> = vec![right, left];
+                while let Some(x) = next.pop() {
+                    match x {
+                        Expr::BinaryOp {
+                            left: l,
+                            op: o,
+                            right: r,
+                        } if o == op => {
+                            next.push(r);
+                            next.push(l);
+                        }
+                        _ => arms.push(x),
                     }
-                    _ => Ok(Node::Bool {
-                        op: which,
-                        args: vec![self.boolean(l)?, r],
-                    }),
                 }
+                // The grammar folds the run's first arm into it where that arm is one of its kind,
+                // parenthesized or not: (a AND b) AND c; any later one stands as an arm.
+                let mut args = Vec::with_capacity(arms.len());
+                for (i, &arm) in arms.iter().enumerate() {
+                    let mut raw = arm;
+                    while let Expr::Nested(x) = raw {
+                        raw = x;
+                    }
+                    let folds = i == 0 && matches!(raw, Expr::BinaryOp { op: o, .. } if o == op);
+                    match self.expr(arm)? {
+                        Node::Bool { op: o, args: inner } if folds && o == which => {
+                            args.extend(inner)
+                        }
+                        n => args.push(self.boolean(n)?),
+                    }
+                }
+                Ok(Node::Bool { op: which, args })
             }
             _ => {
                 let (name, schema) = match op {
@@ -1109,10 +1287,17 @@ impl Analyzer<'_, '_> {
                     },
                     other => (binary_name(other).ok_or_else(|| not_read(e))?, None),
                 };
+                // A row compared with a subquery is a sublink of its own (transformAExprOp).
+                if schema.is_none() && matches!(right, Expr::Subquery(_)) && row_led(left) {
+                    return self.sublink(e);
+                }
                 if let (Some(l), Some(r)) = (row_written(left), row_written(right)) {
                     return self.row_comparison(&name, schema, l, r);
                 }
-                self.op(&name, schema, Some(self.expr(left)?), self.expr(right)?)
+                let (l, r) = (self.expr(left)?, self.expr(right)?);
+                let n = self.op(&name, schema, Some(l), r);
+                kept_operator(e, &n);
+                n
             }
         }
     }
@@ -1189,6 +1374,21 @@ impl Analyzer<'_, '_> {
             Some(l) => self.oper(name, schema, l.ty(), rt)?,
             None => self.left_oper(name, schema, rt)?,
         };
+        // A shell, which a COMMUTATOR or a NEGATOR made, has no function to call.
+        if o.result == 0 {
+            let left = match o.left {
+                0 => String::new(),
+                l => format!("{} ", self.type_name(l)),
+            };
+            return Err(Error::coded(
+                "42883",
+                format!(
+                    "operator is only a shell: {left}{} {}",
+                    self.shown_name(name, schema),
+                    self.type_name(o.right)
+                ),
+            ));
+        }
         let (mut args, actual, mut declared) = match left {
             Some(l) => {
                 let lt = l.ty();
@@ -1199,6 +1399,14 @@ impl Analyzer<'_, '_> {
         let ty = self.generic(&actual, &mut declared, o.result)?;
         self.fn_arguments(&mut args, &actual, &declared)?;
         Ok(Node::Op { oid: o.oid, args, ty })
+    }
+
+    /// An operator's name as a refusal writes it: with its schema where the question names one.
+    fn shown_name(&self, name: &str, schema: Option<u32>) -> String {
+        match schema {
+            Some(s) => format!("{}.{name}", self.cat.namespace(s)),
+            None => name.to_string(),
+        }
     }
 
     fn oper(&self, name: &str, schema: Option<u32>, l: u32, r: u32) -> Result<super::cat::Oper> {
@@ -1224,11 +1432,12 @@ impl Analyzer<'_, '_> {
             }
         }
         let list: Vec<Vec<u32>> = candidates.iter().map(|o| vec![o.left, o.right]).collect();
-        let found = |not: &str| format!("operator {not}: {} {name} {}", self.type_name(l), self.type_name(r));
+        let shown = self.shown_name(name, schema);
+        let found = |not: &str| format!("operator {not}: {} {shown} {}", self.type_name(l), self.type_name(r));
         match self.choose(&[l, r], &list) {
             Chosen::One(i) => Ok(candidates[i].clone()),
-            Chosen::NotFound => Err(Error::new(found("does not exist") + NO_OPERATOR)),
-            Chosen::NotUnique => Err(Error::new(found("is not unique") + OPERATOR_NOT_UNIQUE)),
+            Chosen::NotFound => Err(Error::coded("42883", found("does not exist") + NO_OPERATOR)),
+            Chosen::NotUnique => Err(Error::coded("42725", found("is not unique") + OPERATOR_NOT_UNIQUE)),
         }
     }
 
@@ -1238,11 +1447,12 @@ impl Analyzer<'_, '_> {
             return Ok((*o).clone());
         }
         let list: Vec<Vec<u32>> = candidates.iter().map(|o| vec![o.right]).collect();
-        let found = |not: &str| format!("operator {not}: {name} {}", self.type_name(r));
+        let shown = self.shown_name(name, schema);
+        let found = |not: &str| format!("operator {not}: {shown} {}", self.type_name(r));
         match self.choose(&[r], &list) {
             Chosen::One(i) => Ok(candidates[i].clone()),
-            Chosen::NotFound => Err(Error::new(found("does not exist") + NO_PREFIX_OPERATOR)),
-            Chosen::NotUnique => Err(Error::new(found("is not unique") + OPERATOR_NOT_UNIQUE)),
+            Chosen::NotFound => Err(Error::coded("42883", found("does not exist") + NO_PREFIX_OPERATOR)),
+            Chosen::NotUnique => Err(Error::coded("42725", found("is not unique") + OPERATOR_NOT_UNIQUE)),
         }
     }
 
@@ -1582,6 +1792,26 @@ impl Analyzer<'_, '_> {
                 typmod: -1,
                 form,
             });
+        }
+        // A ROW to a row type: each field coerced to its attribute's type, the row of that type
+        // (coerce_record_to_complex).
+        if from == cat::RECORD && target != cat::RECORD && self.cat.complex(target) {
+            if let Node::Row { args, .. } = &node {
+                let fields = super::row_fields(self.cat, self.cat.ty(target).map_or(0, |t| t.relid));
+                if fields.len() == args.len() {
+                    let Node::Row { args, .. } = node else { unreachable!("a row") };
+                    let mut out = Vec::with_capacity(args.len());
+                    for (a, f) in args.into_iter().zip(&fields) {
+                        let t = a.ty();
+                        let mut c = self.coerce(a, t, f.1, f.2, ctx, Form::Implicit)?;
+                        if f.2 >= 0 {
+                            c = self.coerce_typmod(c, f.1, f.2, ctx, Form::Implicit, false)?;
+                        }
+                        out.push(c);
+                    }
+                    return Ok(Node::Row { args: out, ty: target, explicit: matches!(form, Form::Explicit) });
+                }
+            }
         }
         if (from == cat::RECORD && self.cat.complex(target)) || (target == cat::RECORD && self.cat.complex(from)) {
             return Ok(node);
@@ -2061,6 +2291,25 @@ impl Analyzer<'_, '_> {
     }
 
     fn function(&self, f: &sqlparser::ast::Function, e: &Expr) -> Result<Node> {
+        let marked = crate::read::image::marked_variadic(f);
+        // A relation's star given as an argument: its whole row, as where an expression stands.
+        if let FunctionArguments::List(l) = &f.args {
+            if l.args.iter().any(|a| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(_)))) {
+                let mut whole = f.clone();
+                if let FunctionArguments::List(l) = &mut whole.args {
+                    for a in &mut l.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(n)) = a {
+                            let star = Expr::QualifiedWildcard(
+                                n.clone(),
+                                sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                            );
+                            *a = FunctionArg::Unnamed(FunctionArgExpr::Expr(star));
+                        }
+                    }
+                }
+                return self.function(&whole, e);
+            }
+        }
         let parts: Vec<String> = f
             .name
             .0
@@ -2072,6 +2321,19 @@ impl Analyzer<'_, '_> {
             [s, n] => (Some(s.clone()), n.clone()),
             _ => return Err(not_read(e)),
         };
+        // ROW(…) as the parser writes it: a row of its arguments.
+        if let (None, "row", FunctionArguments::List(l)) = (&schema, name.as_str(), &f.args) {
+            if l.duplicate_treatment.is_none() && l.clauses.is_empty() {
+                let mut args = Vec::with_capacity(l.args.len());
+                for a in &l.args {
+                    match a {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => args.push(self.expr(x)?),
+                        _ => return Err(not_read(e)),
+                    }
+                }
+                return Ok(Node::Row { args, ty: cat::RECORD, explicit: true });
+            }
+        }
         // Each argument, and its name where it is given by one.
         let mut names: Vec<Option<String>> = Vec::new();
         let args: Vec<&Expr> = match &f.args {
@@ -2108,7 +2370,7 @@ impl Analyzer<'_, '_> {
                         _ => {}
                     }
                     names.push(named);
-                    out.push(x);
+                    out.push(crate::read::image::variadic_of(x).unwrap_or(x));
                 }
                 out
             }
@@ -2120,7 +2382,7 @@ impl Analyzer<'_, '_> {
             }
             let nodes = args.iter().map(|x| self.expr(x)).collect::<Result<Vec<_>>>()?;
             let schema = schema.map(|s| self.schema_oid(&s)).transpose()?;
-            let n = self.func_call_named(&name, schema, nodes, names)?;
+            let n = self.func_call_named(&name, schema, nodes, names, marked)?;
             kept_call(f, &n);
             return Ok(n);
         }
@@ -2161,7 +2423,7 @@ impl Analyzer<'_, '_> {
         }
         let nodes = args.iter().map(|x| self.expr(x)).collect::<Result<Vec<_>>>()?;
         let schema = schema.map(|s| self.schema_oid(&s)).transpose()?;
-        let n = self.func_call(&name, schema, nodes, e)?;
+        let n = self.func_call_as(&name, schema, nodes, marked)?;
         kept_call(f, &n);
         Ok(n)
     }
@@ -2230,14 +2492,22 @@ impl Analyzer<'_, '_> {
     /// candidate whose parameters take the arguments by place, then by name at a place none took,
     /// every parameter left one with a DEFAULT; the arguments coerced in the call's order, each
     /// given by name kept with its name.
-    pub(crate) fn func_call_named(&self, name: &str, schema: Option<u32>, args: Vec<Node>, names: Vec<Option<String>>) -> Result<Node> {
+    pub(crate) fn func_call_named(
+        &self,
+        name: &str,
+        schema: Option<u32>,
+        args: Vec<Node>,
+        names: Vec<Option<String>>,
+        marked: bool,
+    ) -> Result<Node> {
         let actual: Vec<u32> = args.iter().map(Node::ty).collect();
         let candidates = self.cat.procs_named(name, schema);
         // Each candidate that matches: its declared types in the call's order, and the parameter
         // each argument takes.
         let mut forms: Vec<(usize, Vec<u32>, Vec<usize>)> = Vec::new();
         for (i, p) in candidates.iter().enumerate() {
-            if p.argnames.is_empty() || actual.len() > p.args.len() {
+            // A variadic function is called by names only with its last argument written VARIADIC.
+            if p.argnames.is_empty() || actual.len() > p.args.len() || p.variadic != 0 && !marked {
                 continue;
             }
             let mut taken = vec![false; p.args.len()];
@@ -2256,7 +2526,9 @@ impl Analyzer<'_, '_> {
                 }
             }
             let required = p.args.len() - p.nargdefaults.min(p.args.len());
-            if at.len() != names.len() || (0..required).any(|j| !taken[j]) {
+            if at.len() != names.len() || (0..required).any(|j| !taken[j])
+                || marked && at.last() != Some(&(names.len() - 1))
+             {
                 continue;
             }
             forms.push((i, at.iter().map(|&j| p.args[j]).collect(), at));
@@ -2286,10 +2558,12 @@ impl Analyzer<'_, '_> {
             }
         };
         let Some(c) = chosen else {
-            return Err(Error::new(format!("function {name}({}) does not exist", shown())));
+            let name = self.as_written(name, schema);
+            return Err(Error::new(format!("function {name}({}) does not exist{NO_FUNCTION}", shown())));
         };
         let (pi, mut declared, _) = forms[c].clone();
         let p = candidates[pi];
+        self.variadic_array(p, &actual, marked)?;
         let ty = self.generic(&actual, &mut declared, p.result)?;
         let mut args = args;
         self.fn_arguments(&mut args, &actual, &declared)?;
@@ -2309,12 +2583,38 @@ impl Analyzer<'_, '_> {
             args,
             ty,
             form: Form::Call,
-            variadic: false,
+            variadic: marked && p.variadic != 0,
         })
     }
 
     /// A function called, as ParseFuncOrColumn resolves and coerces it.
+    /// A function's name as its call wrote it, with the schema it named.
+    fn as_written(&self, name: &str, schema: Option<u32>) -> String {
+        match schema {
+            Some(s) => format!("{}.{name}", self.cat.namespace(s)),
+            None => name.to_string(),
+        }
+    }
+
     pub(crate) fn func_call(&self, name: &str, schema: Option<u32>, args: Vec<Node>, e: &Expr) -> Result<Node> {
+        let _ = e;
+        self.func_call_as(name, schema, args, false)
+    }
+
+    /// An "any" VARIADIC parameter's argument written VARIADIC, refused unless an array, as
+    /// ParseFuncOrColumn refuses it.
+    fn variadic_array(&self, p: &cat::Proc, actual: &[u32], marked: bool) -> Result<()> {
+        match actual.last() {
+            Some(&t) if marked && p.variadic == cat::ANY && self.cat.element(self.cat.base(t)) == 0 => {
+                Err(Error::coded("42804", "VARIADIC argument must be an array"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A function called, its last argument written VARIADIC where `marked`: a VARIADIC parameter
+    /// then takes it as its array, never spread.
+    pub(crate) fn func_call_as(&self, name: &str, schema: Option<u32>, args: Vec<Node>, marked: bool) -> Result<Node> {
         let actual: Vec<u32> = args.iter().map(Node::ty).collect();
         let candidates = self.cat.procs_named(name, schema);
         // Each candidate as its arguments are matched: variadic ones spread, defaults dropped.
@@ -2324,7 +2624,7 @@ impl Analyzer<'_, '_> {
             if actual.len() == n {
                 forms.push((i, p.args.clone(), false));
             }
-            if p.variadic != 0 && actual.len() >= n && n > 0 {
+            if p.variadic != 0 && !marked && actual.len() >= n && n > 0 {
                 let mut a = p.args[..n - 1].to_vec();
                 let elem = if p.variadic == cat::ANY { cat::ANY } else { p.variadic };
                 while a.len() < actual.len() {
@@ -2338,6 +2638,12 @@ impl Analyzer<'_, '_> {
                 forms.push((i, p.args[..actual.len()].to_vec(), false));
             }
         }
+        // A spread form giving way to a plain one of its schema with the same arguments.
+        let plain = forms.clone();
+        let same = |f: &(usize, Vec<u32>, bool), g: &(usize, Vec<u32>, bool)| {
+            f.1 == g.1 && candidates[f.0].namespace == candidates[g.0].namespace
+        };
+        forms.retain(|f| !f.2 || !plain.iter().any(|g| !g.2 && same(f, g)));
         // The exact match first.
         let chosen = forms.iter().position(|f| f.1 == actual);
         let chosen = match chosen {
@@ -2373,7 +2679,8 @@ impl Analyzer<'_, '_> {
         };
         let Some(c) = chosen else {
             return Err(Error::new(format!(
-                "function {name}({}) does not exist",
+                "function {}({}) does not exist{NO_FUNCTION}",
+                self.as_written(name, schema),
                 actual.iter().map(|&t| self.type_name(t)).collect::<Vec<_>>().join(", ")
             )));
         };
@@ -2395,9 +2702,10 @@ impl Analyzer<'_, '_> {
         let ty = self.generic(&actual, &mut declared, p.result)?;
         let mut args = args;
         self.fn_arguments(&mut args, &actual, &declared)?;
+        self.variadic_array(p, &actual, marked)?;
         // The spread arguments gathered into the array the function takes: a VARIADIC call.
-        let variadic = spread && p.variadic != cat::ANY;
-        if variadic {
+        let variadic = spread && p.variadic != cat::ANY || marked && p.variadic != 0;
+        if variadic && !marked {
             let fixed = p.args.len() - 1;
             let tail: Vec<Node> = args.split_off(fixed);
             let elem = declared.get(fixed).copied().unwrap_or(p.variadic);
@@ -2408,7 +2716,6 @@ impl Analyzer<'_, '_> {
                 multidims: false,
             });
         }
-        let _ = e;
         Ok(Node::Func {
             oid: p.oid,
             args,
@@ -2428,6 +2735,19 @@ fn row_written(e: &Expr) -> Option<&[Expr]> {
     match x {
         Expr::Tuple(v) => Some(v),
         _ => None,
+    }
+}
+
+/// Whether an expression is a row constructor, `(a, b)` or `ROW(…)`, in parentheses or not.
+fn row_led(e: &Expr) -> bool {
+    let mut x = e;
+    while let Expr::Nested(i) = x {
+        x = i;
+    }
+    match x {
+        Expr::Tuple(_) => true,
+        Expr::Function(f) => f.name.0.len() == 1 && crate::catalog::object_name(&f.name).eq_ignore_ascii_case("row"),
+        _ => false,
     }
 }
 

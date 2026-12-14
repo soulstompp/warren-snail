@@ -591,6 +591,55 @@ pub fn ts_rewrite(query: &str, target: &str, substitute: &str) -> Result<String>
     })
 }
 
+/// `ts_rewrite(tsquery, text)` over its question's rows (`tsquery_rewrite_query`): the query's tree
+/// made ternary and sorted, then each pair's target replaced by its substitute in turn, the tree
+/// cleared, made ternary and sorted again after each; a pair whose target is empty passed over, and
+/// none once the tree is empty.
+pub fn ts_rewrite_rows(query: &str, pairs: &[(String, String)]) -> Result<String> {
+    let items = held_query(query);
+    if items.is_empty() {
+        return Ok(query.to_string());
+    }
+    let held: Vec<_> = pairs
+        .iter()
+        .map(|(t, s)| (held_query(t), held_query(s)))
+        .filter(|(t, _)| !t.is_empty())
+        .collect();
+    let deep = held
+        .iter()
+        .fold(depth(&items), |d, (t, s)| d.max(depth(t)).max(depth(s)));
+    on_stack(deep, || {
+        let mut root = tree(&items, 0);
+        ternary(&mut root);
+        sort_tree(&mut root);
+        for (t, s) in &held {
+            let mut ex = tree(t, 0);
+            ternary(&mut ex);
+            sort_tree(&mut ex);
+            let subs = (!s.is_empty()).then(|| tree(s, 0));
+            root = match find_sub(root, &ex, subs.as_ref()) {
+                None => return Ok(String::new()),
+                Some(r) => r,
+            };
+            cleared(&mut root);
+            ternary(&mut root);
+            sort_tree(&mut root);
+        }
+        binary(&mut root);
+        let mut out = Vec::new();
+        flat(&root, &mut out);
+        Ok(infix(&packed(out)?, true))
+    })
+}
+
+/// A tree's nodes made changeable again for the next pair (`QTNClearFlags`).
+fn cleared(node: &mut Node) {
+    node.nochange = false;
+    for c in &mut node.child {
+        cleared(c);
+    }
+}
+
 /// The weights of D, C, B and A when none are given.
 const DEFAULT_WEIGHTS: [f32; 4] = [0.1, 0.2, 0.4, 1.0];
 
@@ -1158,6 +1207,9 @@ mod tests {
         assert_eq!(r("5 & (6 | 5)", "5", ""), "'6'");
         assert_eq!(r("!5", "5", ""), "");
         assert_eq!(r("b & a", "x", "y"), "'b' & 'a'");
+        assert_eq!(r("b & a & c", "b", "b"), "'b' & 'c' & 'a'");
+        assert_eq!(r("(b | a | c) & d", "a", "a"), "'d' & ( 'b' | 'c' | 'a' )");
+        assert_eq!(r("b & a & c", "a", "z | y"), "'b' & 'c' & ( 'z' | 'y' )");
     }
 
     #[test]

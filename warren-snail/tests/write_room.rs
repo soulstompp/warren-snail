@@ -29,19 +29,31 @@ fn past_the_root(path: &Path) -> Vec<Vec<u8>> {
     out
 }
 
+/// What a write says of its orders, but what it wrote past its room and held.
+fn shown(written: &[Written]) -> String {
+    written
+        .iter()
+        .map(|w| {
+            let w = format!("{w:?}");
+            w[..w.find(", spill_pages_written").unwrap()].to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Writes `tables` within `room` and within a room past every row: the two files the same past
-/// their roots, and what each says of its orders.
+/// their roots, and what each says of its orders; what the write within `room` says.
 fn alike(name: &str, catalog: &Catalog, tables: &[(String, Rows)], room: u64) -> Vec<Written> {
     let whole = tmp(&format!("room-{name}-whole.snail"));
     let within = tmp(&format!("room-{name}-within.snail"));
     let a = write_within(&whole, catalog, tables, &[], span(), WHOLE).unwrap();
     let b = write_within(&within, catalog, tables, &[], span(), room).unwrap();
-    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    assert_eq!(shown(&a), shown(&b));
     assert!(
         past_the_root(&whole) == past_the_root(&within),
         "{name}: the files part"
     );
-    a
+    b
 }
 
 /// A table's rows from each row's values spelled as PostgreSQL's input reads them.
@@ -202,9 +214,10 @@ fn a_key_two_rows_share_is_refused_past_the_room_as_within_it() {
     let whole = refusal(WHOLE);
     assert_eq!(
         whole,
-        "duplicate key value violates unique constraint \"t_pkey\": Key (a)=(4321) already exists."
+        "duplicate key value violates unique constraint \"t_pkey\"\nDETAIL:  Key (a)=(4321) already exists."
     );
     assert_eq!(refusal(1 << 14), whole);
+    assert_eq!(refusal(800_000), whole);
 }
 
 #[test]
@@ -226,7 +239,7 @@ fn the_first_row_a_check_refuses_is_refused_as_postgresql_s_copy_refuses_it() {
         let e = write_within(&path, &catalog, &tables, &[], span(), room).unwrap_err();
         assert_eq!(
             e.to_string(),
-            "null value in column \"b\" of relation \"t\" violates not-null constraint: Failing \
+            "null value in column \"b\" of relation \"t\" violates not-null constraint\nDETAIL:  Failing \
              row contains (8500, null)."
         );
     }
@@ -266,7 +279,7 @@ fn files_out_of_a_snail_come_back_past_the_room_by_their_pages_as_whole() {
     };
     let (whole, a) = write("room-out-whole.snail", WHOLE);
     let (within, b) = write("room-out-within.snail", 1 << 16);
-    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    assert_eq!(shown(&a), shown(&b));
     assert!(past_the_root(&whole) == past_the_root(&within));
     let readings = a.iter().find(|w| w.order == "r_station").unwrap();
     assert!(
@@ -373,5 +386,84 @@ fn a_reference_from_files_is_held_to_its_parent_as_from_rows_held() {
             }
             (a, b) => panic!("{:?} against {:?}", a.err(), b.err()),
         }
+    }
+}
+
+#[test]
+fn rows_within_two_rooms_write_only_those_past_the_room() {
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a)); \
+               CREATE INDEX t_b ON s.t (b);";
+    let catalog = Catalog::parse(ddl).unwrap();
+    let n = 20_000i64;
+    let rows = Rows {
+        columns: vec![
+            Values::Int((0..n).map(|i| Some((i * 7919) % n)).collect()),
+            Values::Int((0..n).map(|i| Some((i * 31) % 1000)).collect()),
+        ],
+    };
+    let tables = [("s.t".to_string(), rows)];
+    let written = alike("two-rooms", &catalog, &tables, 1 << 20);
+    for w in &written {
+        assert!(w.spill_pages_written > 0, "{w:?}");
+        assert_eq!(w.spill_pages_written, w.spill_pages_read, "{w:?}");
+        assert!(w.spill_pages_written <= 30, "{w:?}");
+    }
+}
+
+#[test]
+fn rows_wider_past_the_room_than_before_it_write_as_whole() {
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (a integer NOT NULL, c text, PRIMARY KEY (a));";
+    let catalog = Catalog::parse(ddl).unwrap();
+    let rows: Vec<Vec<Option<String>>> = (0..16_384i64)
+        .map(|i| {
+            let wide = if i < 12_288 { i % 10 } else { 400 };
+            vec![
+                Some(((i * 7919) % 16_384).to_string()),
+                Some("x".repeat(wide as usize)),
+            ]
+        })
+        .collect();
+    let tables = [("s.t".to_string(), spelled(&catalog, "s.t", &rows))];
+    let written = alike("wider", &catalog, &tables, 1 << 20);
+    assert!(written[0].spill_pages_written > 0, "{written:?}");
+}
+
+// Rows handed for a partitioned table routed once within the room, as 18.6's COPY routes each row
+// once: a partition's rows past the room written aside once and read back once as it is written,
+// the file the file a write of a room past every row makes (phase 36, item 8).
+#[test]
+fn rows_handed_for_a_partitioned_table_are_routed_once_within_the_room() {
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.q (id integer NOT NULL, d date NOT NULL, v text, \
+               PRIMARY KEY (id, d)) PARTITION BY RANGE (d); \
+               CREATE TABLE s.q1 PARTITION OF s.q FOR VALUES FROM ('2026-01-01') TO ('2026-02-01'); \
+               CREATE TABLE s.q2 PARTITION OF s.q FOR VALUES FROM ('2026-02-01') TO (MAXVALUE); \
+               CREATE TABLE s.qd PARTITION OF s.q DEFAULT;";
+    let catalog = Catalog::parse(ddl).unwrap();
+    let n = 20_000i64;
+    let rows: Vec<Vec<Option<String>>> = (0..n)
+        .map(|i| {
+            let id = (i * 7919) % n;
+            let (month, day) = match id % 120 {
+                d @ 0..=30 => ("2025-12", d + 1),
+                d @ 31..=61 => ("2026-01", d - 30),
+                d @ 62..=89 => ("2026-02", d - 61),
+                d => ("2026-03", d - 89),
+            };
+            vec![
+                Some(id.to_string()),
+                Some(format!("{month}-{day:02}")),
+                Some(format!("v{id}{}", "x".repeat((id % 40) as usize))),
+            ]
+        })
+        .collect();
+    let room = 1 << 16;
+    let tables = [("s.q".to_string(), spelled(&catalog, "s.q", &rows))];
+    let written = alike("routed", &catalog, &tables, room);
+    let q = written.iter().find(|w| w.table == "s.q").unwrap();
+    assert!(q.spill_pages_written > 0, "{q:?}");
+    assert_eq!(q.spill_pages_read, q.spill_pages_written, "{q:?}");
+    assert!(q.bytes_held <= room, "{q:?}");
+    for leaf in ["s.q1", "s.q2", "s.qd"] {
+        assert!(written.iter().any(|w| w.table == leaf && w.rows > 0), "{leaf}");
     }
 }

@@ -248,7 +248,7 @@ pub(super) fn unpopulated_read(catalog: &crate::catalog::Catalog, sql: &str) -> 
             }
             seen.push(key.clone());
             if let Some(v) = catalog.view_keyed(&key) {
-                texts.push(v.query.clone());
+                texts.push(crate::ddl::only_read(&v.query).0);
             } else if catalog.materialized(&key).is_some_and(|m| !m.populated) {
                 return Err(Error::coded(
                     "55000",
@@ -610,7 +610,7 @@ fn index_rebuilt(e: Error) -> Error {
     let Some(rest) = e.0.strip_prefix("duplicate key value violates unique constraint \"") else {
         return e;
     };
-    let Some((name, key)) = rest.split_once("\": ") else {
+    let Some((name, key)) = rest.split_once("\"\nDETAIL:  ") else {
         return e;
     };
     let key = key.strip_suffix(" already exists.").unwrap_or(key);

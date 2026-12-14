@@ -462,10 +462,52 @@ const ACL_RIGHTS: &[u8] = b"arwdDxtXUCTcsAm";
 /// The superuser PostgreSQL's `aclparse` takes for a grantor left out.
 const BOOTSTRAP_SUPERUSER: u32 = 10;
 
+/// PostgreSQL's built-in roles but the bootstrap superuser, whose name each server gives: each
+/// role's OID, its name and the first release that holds it, as each release's postgres.bki
+/// writes them (14 to 19).
+const BUILT_IN_ROLES: [(u32, &str, u8); 16] = [
+    (3373, "pg_monitor", 14),
+    (3374, "pg_read_all_settings", 14),
+    (3375, "pg_read_all_stats", 14),
+    (3377, "pg_stat_scan_tables", 14),
+    (4200, "pg_signal_backend", 14),
+    (4544, "pg_checkpoint", 15),
+    (4550, "pg_use_reserved_connections", 16),
+    (4569, "pg_read_server_files", 14),
+    (4570, "pg_write_server_files", 14),
+    (4571, "pg_execute_server_program", 14),
+    (6171, "pg_database_owner", 14),
+    (6181, "pg_read_all_data", 14),
+    (6182, "pg_write_all_data", 14),
+    (6304, "pg_create_subscription", 16),
+    (6337, "pg_maintain", 17),
+    (6392, "pg_signal_autovacuum_worker", 18),
+];
+
+/// The built-in roles a release holds, by OID.
+pub(crate) fn built_in_roles_of(release: u8) -> impl Iterator<Item = (u32, &'static str)> {
+    BUILT_IN_ROLES.iter().filter(move |r| r.2 <= release).map(|r| (r.0, r.1))
+}
+
+/// The built-in roles the release of the round under way holds, by OID.
+pub(crate) fn built_in_roles() -> impl Iterator<Item = (u32, &'static str)> {
+    built_in_roles_of(crate::read::handed::release_held())
+}
+
+/// A built-in role's name, where the release of the round under way holds the role.
+pub(crate) fn built_in_role(oid: u32) -> Option<&'static str> {
+    built_in_roles().find(|r| r.0 == oid).map(|r| r.1)
+}
+
+/// A built-in role's OID by its name, where the release of the round under way holds the role.
+pub(crate) fn built_in_role_named(name: &str) -> Option<u32> {
+    built_in_roles().find(|r| r.1 == name).map(|r| r.0)
+}
+
 /// An aclitem's role, as `getid` reads one: white space passed over, a name quoted or of letters,
-/// digits and underscores. The snail names no role: one written as its OID's decimal digits is
-/// that OID, and any name is refused by name.
-fn acl_role<'a>(s: &'a str, empty_ok: bool) -> Result<(Option<u32>, &'a str)> {
+/// digits and underscores. A built-in role is read by its name; one written as its OID's decimal
+/// digits is that OID, and any other name does not exist, found so where `aclparse` looks it up.
+fn acl_role<'a>(s: &'a str, empty_ok: bool) -> Result<(Option<Result<u32>>, &'a str)> {
     let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let mut name = String::new();
     let mut quoted_any = false;
@@ -504,12 +546,12 @@ fn acl_role<'a>(s: &'a str, empty_ok: bool) -> Result<(Option<u32>, &'a str)> {
             Err(Error::new("a name must follow the \"/\" sign"))
         };
     }
-    match name.parse::<u32>() {
-        Ok(oid) if !quoted_any && name.bytes().all(|b| b.is_ascii_digit()) => Ok((Some(oid), rest)),
-        _ => Err(Error::new(format!(
-            "role \"{name}\": a role is the server's own, and the snail names none"
-        ))),
-    }
+    let role = match name.parse::<u32>() {
+        Ok(oid) if !quoted_any && name.bytes().all(|b| b.is_ascii_digit()) => Ok(oid),
+        _ => built_in_role_named(&name)
+            .ok_or_else(|| Error::coded("42704", format!("role \"{name}\" does not exist"))),
+    };
+    Ok((Some(role), rest))
 }
 
 /// An aclitem read as `aclitemin` reads one, its roles as the snail spells them: its grantee (0
@@ -540,11 +582,12 @@ pub fn aclitem_parse(s: &str) -> Result<(u32, u32, u64)> {
         privs |= read;
         rest = &rest[1..];
     }
+    let grantee = grantee.transpose()?;
     let grantor = match rest.strip_prefix('/') {
         Some(r) => {
             let (g, r) = acl_role(r, false)?;
             rest = r;
-            g.unwrap_or(BOOTSTRAP_SUPERUSER)
+            g.transpose()?.unwrap_or(BOOTSTRAP_SUPERUSER)
         }
         None => BOOTSTRAP_SUPERUSER,
     };
@@ -591,13 +634,13 @@ pub fn aclcontains(
     Ok(false)
 }
 
-/// An aclitem as `aclitemout` writes it where no role is named: its grantee's OID (none for
-/// PUBLIC), `=`, each privilege's letter and `*` where it is granted with its option, `/`, its
-/// grantor's OID.
+/// An aclitem as `aclitemout` writes it: its grantee (none for PUBLIC), `=`, each privilege's
+/// letter and `*` where it is granted with its option, `/`, its grantor; a built-in role by its
+/// name, any other by its OID.
 pub fn aclitem_text(grantee: u32, grantor: u32, privileges: u64) -> String {
     let mut out = String::new();
     if grantee != 0 {
-        out.push_str(&grantee.to_string());
+        out.push_str(&role_text(grantee));
     }
     out.push('=');
     for (i, &c) in ACL_RIGHTS.iter().enumerate() {
@@ -609,8 +652,13 @@ pub fn aclitem_text(grantee: u32, grantor: u32, privileges: u64) -> String {
         }
     }
     out.push('/');
-    out.push_str(&grantor.to_string());
+    out.push_str(&role_text(grantor));
     out
+}
+
+/// A role as `aclitemout` writes one: a built-in role by its name, any other by its OID.
+fn role_text(oid: u32) -> String {
+    built_in_role(oid).map_or_else(|| oid.to_string(), str::to_string)
 }
 
 /// A text[] read as `array_in` reads one of one dimension: `{`, its elements split on commas, each

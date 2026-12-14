@@ -32,11 +32,13 @@ pub(crate) enum JoinKind {
 /// What a range table entry reads.
 #[derive(Clone, Debug)]
 pub(crate) enum RteKind {
-    /// A table or view: its own name, its schema's OID and its columns' names.
+    /// A table or view: its own name, its schema's OID and its columns' names; whether it was
+    /// named with ONLY.
     Relation {
         name: String,
         namespace: u32,
         columns: Vec<String>,
+        only: bool,
     },
     Subquery(Box<Query>),
     /// A join: each output column's expression, the left and right inputs' columns each output
@@ -75,6 +77,8 @@ pub(crate) struct Rte {
     pub ename: String,
     pub ecols: Vec<String>,
     pub in_from: bool,
+    /// Whether it is a subquery written LATERAL, reading the items before it.
+    pub lateral: bool,
 }
 
 /// An item of a FROM list or a join's side.
@@ -90,6 +94,8 @@ pub(crate) struct Join {
     pub left: Jt,
     pub right: Jt,
     pub using: Vec<String>,
+    /// A USING's alias.
+    pub using_alias: Option<String>,
     pub quals: Option<Node>,
     pub alias: Option<Alias>,
     pub rtindex: usize,
@@ -174,11 +180,13 @@ pub(crate) enum GroupingSet {
 #[derive(Clone, Debug)]
 pub(crate) enum SetOp {
     Leaf(usize),
+    /// `enclosed` where the operation was written in parentheses of its own.
     Op {
         op: &'static str,
         all: bool,
         left: Box<SetOp>,
         right: Box<SetOp>,
+        enclosed: bool,
     },
 }
 
@@ -197,6 +205,9 @@ pub(crate) enum SubKind {
     All,
     Expr,
     Array,
+    /// A row compared with a subquery's one row: its test's left side the row of the pairs' left
+    /// sides, its operator and right type the first pair's.
+    RowCompare,
 }
 
 /// A query as the parser leaves it.
@@ -227,6 +238,30 @@ pub(crate) struct Query {
     pub assigned: Vec<Node>,
     /// Whether it is a SQL function's RETURN, which prints as RETURN where a question prints SELECT.
     pub is_return: bool,
+    /// A write's own parts, as its Query keeps them for ruleutils to print; none for a question.
+    pub write: Option<Write>,
+}
+
+/// What a write keeps beside its range table, its WHERE and its RETURNING (`targets`): the entry
+/// it writes, and each column it writes by its number with the value written to it, a VALUES
+/// list's rows of several, or the SELECT an INSERT reads.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Write {
+    /// `i`, `u` or `d`.
+    pub command: char,
+    /// The range table entry written, from 1.
+    pub result: usize,
+    /// Each column written, by its number, in the order written.
+    pub columns: Vec<i16>,
+    /// The value each column takes, beside it: none for DEFAULT. A SELECT's or a VALUES list's of
+    /// several rows are their columns'.
+    pub values: Vec<Option<Node>>,
+    /// The rows of a VALUES list of several, each value beside its column, none for DEFAULT.
+    pub rows: Vec<Vec<Option<Node>>>,
+    /// The range table entry of the SELECT an INSERT reads, from 1.
+    pub select: Option<usize>,
+    /// Whether an INSERT holds ON CONFLICT.
+    pub conflict: bool,
 }
 
 impl Query {
@@ -536,7 +571,7 @@ pub(crate) fn figure(cat: &Cat, e: &A::Expr, node: Option<&Node>) -> (String, u8
         E::Array(_) => ("array".into(), 2),
         E::Tuple(_) => ("row".into(), 2),
         E::Exists { negated: false, .. } => ("exists".into(), 2),
-        E::Subquery(_) => {
+        E::Subquery(q) => {
             let mut name = None;
             if let Some(n) = node {
                 n.walk(&mut |x| {
@@ -547,7 +582,8 @@ pub(crate) fn figure(cat: &Cat, e: &A::Expr, node: Option<&Node>) -> (String, u8
                     }
                 });
             }
-            name.map_or(none, |n| (n, 2))
+            // Not yet analyzed: its first column's name, as its words give it.
+            name.or_else(|| first_figured(cat, q)).map_or(none, |n| (n, 2))
         }
         E::Extract { .. } => ("extract".into(), 2),
         E::Substring { .. } => ("substring".into(), 2),
@@ -568,6 +604,26 @@ pub(crate) fn figure(cat: &Cat, e: &A::Expr, node: Option<&Node>) -> (String, u8
         E::Collate { expr, .. } => figure(cat, expr, node),
         _ => none,
     }
+}
+
+/// The name a question's first column takes, as its words give it: its alias, or the name its
+/// expression figures; a set operation's its first arm's, a VALUES list's `column1`. None where a
+/// star stands first.
+fn first_figured(cat: &Cat, q: &A::Query) -> Option<String> {
+    fn of(cat: &Cat, body: &A::SetExpr) -> Option<String> {
+        match body {
+            A::SetExpr::Select(s) => match s.projection.first()? {
+                A::SelectItem::ExprWithAlias { alias, .. } => Some(super::analyze::folded(alias)),
+                A::SelectItem::UnnamedExpr(e) => Some(figure(cat, e, None).0),
+                _ => None,
+            },
+            A::SetExpr::SetOperation { left, .. } => of(cat, left),
+            A::SetExpr::Values(_) => Some("column1".into()),
+            A::SetExpr::Query(q) => of(cat, &q.body),
+            _ => None,
+        }
+    }
+    of(cat, &q.body)
 }
 
 /// The last name of a type as the grammar names it: its pg_type name, an array's its element's.
@@ -609,14 +665,27 @@ pub(crate) fn namespace_oid(cat: &Cat, schema: &str) -> u32 {
 /// A relation's columns: each name, type and typmod.
 pub(crate) type Columns = Vec<(String, u32, i32)>;
 
+/// Where a relation named after ONLY in a view's question is marked while it is analyzed: the line
+/// its name's span begins on.
+const ONLY_LINE: u64 = u64::MAX;
+
 /// A file's view analyzed, and its columns as the view names them.
 pub(crate) fn view_query(cat: &Cat, v: &crate::catalog::View) -> Result<(Query, Columns)> {
-    let bound = crate::grammar::bound(&v.query);
-    let parsed = crate::read::image::parse_sql(bound.as_deref().unwrap_or(&v.query))?;
+    let (text, only) = crate::ddl::only_read(&v.query);
+    let bound = crate::grammar::bound(&text);
+    let parsed = crate::read::image::parse_sql(bound.as_deref().unwrap_or(&text))?;
     let [A::Statement::Query(q)] = parsed.as_slice() else {
         return Err(Error::new(format!("the view {} is no question", v.name)));
     };
-    let q = crate::grammar::query(q);
+    let mut q = crate::grammar::query(q);
+    let mut at = 0;
+    let _ = A::visit_relations_mut(&mut q, |name| {
+        if let (true, Some(A::ObjectNamePart::Identifier(i))) = (only.contains(&at), name.0.first_mut()) {
+            i.span.start.line = ONLY_LINE;
+        }
+        at += 1;
+        std::ops::ControlFlow::<()>::Continue(())
+    });
     let query = analyze(cat, &q, None, true)?;
     let mut cols = query.columns();
     for (c, n) in cols.iter_mut().zip(&v.columns) {
@@ -661,6 +730,25 @@ pub(crate) fn statement(cat: &Cat, st: &A::Statement) -> Result<Query> {
         A::Statement::Insert(_) | A::Statement::Update(_) | A::Statement::Delete(_) => b.write(st),
         other => Err(not_read(other)),
     }
+}
+
+
+/// Statements read a level below a question, as transformRuleStmt reads a rule's actions under
+/// its `old` and `new`: the question's level, and each statement's query.
+pub(crate) fn under_level(cat: &Cat, level: &A::Query, statements: &[A::Statement]) -> Result<(Query, Vec<Query>)> {
+    let scope = Scope::new(None);
+    let top = Builder { cat, scope: &scope }.query(level, false, None)?;
+    let mut out = Vec::new();
+    for st in statements {
+        let inner = Scope::new(Some(&scope));
+        let b = Builder { cat, scope: &inner };
+        out.push(match st {
+            A::Statement::Query(q) => b.query(q, true, None)?,
+            A::Statement::Insert(_) | A::Statement::Update(_) | A::Statement::Delete(_) => b.write(st)?,
+            other => return Err(not_read(other)),
+        });
+    }
+    Ok((top, out))
 }
 
 /// A recursive WITH query being read: the level it is defined at, its name and its column names.
@@ -1382,13 +1470,23 @@ impl<'b> Builder<'b, '_, '_> {
                 self.function_item(name, &args.args, alias.as_ref(), *with_ordinality)
             }
             A::TableFactor::Derived {
-                lateral: false,
+                lateral,
                 subquery,
                 alias,
                 sample: None,
             } => {
                 let alias = alias.as_ref().map(table_alias).transpose()?;
-                let sub = analyze(self.cat, subquery, Some(self.scope), true)?;
+                // A LATERAL one reads the items before it, as a function in FROM does.
+                let sub = match lateral {
+                    false => analyze(self.cat, subquery, Some(self.scope), true)?,
+                    true => {
+                        let before = self.scope.lateral.borrow().clone();
+                        let before = std::mem::replace(&mut *self.scope.names.borrow_mut(), before);
+                        let sub = analyze(self.cat, subquery, Some(self.scope), true);
+                        *self.scope.names.borrow_mut() = before;
+                        sub?
+                    }
+                };
                 let cols = sub.columns();
                 let names = renamed(cols.iter().map(|c| c.0.clone()).collect(), alias.as_ref());
                 let ename = alias.as_ref().map_or_else(|| "unnamed_subquery".to_string(), |a| a.name.clone());
@@ -1398,6 +1496,7 @@ impl<'b> Builder<'b, '_, '_> {
                     ename: ename.clone(),
                     ecols: names.clone(),
                     in_from: true,
+                    lateral: *lateral,
                 });
                 let ns = Ns {
                     refname: ename,
@@ -1647,6 +1746,7 @@ impl<'b> Builder<'b, '_, '_> {
             ename: ename.clone(),
             ecols: names.clone(),
             in_from: true,
+            lateral: false,
         });
         let ns = Ns {
             refname: ename,
@@ -1669,7 +1769,14 @@ impl<'b> Builder<'b, '_, '_> {
             }
         }
         let (schema, rel) = match parts.as_slice() {
-            [n] => ("public".to_string(), n.clone()),
+            // A name no schema qualifies is the file's relation the search path finds.
+            [n] => match self.cat.catalog.relation_key(n).map(|k| full(&k)) {
+                Some(key) => match key.split_once('.') {
+                    Some((s, r)) => (s.to_string(), r.to_string()),
+                    None => ("public".to_string(), key),
+                },
+                None => ("public".to_string(), n.clone()),
+            },
             [s, n] => (s.clone(), n.clone()),
             _ => return Err(not_read(name)),
         };
@@ -1686,11 +1793,13 @@ impl<'b> Builder<'b, '_, '_> {
                 name: rel,
                 namespace: namespace_oid(self.cat, &schema),
                 columns: cols.iter().map(|c| c.0.clone()).collect(),
+                only: matches!(name.0.first(), Some(A::ObjectNamePart::Identifier(i)) if i.span.start.line == ONLY_LINE),
             },
             alias: alias.clone(),
             ename: ename.clone(),
             ecols: names.clone(),
             in_from: true,
+            lateral: false,
         });
         let ns = Ns {
             refname: ename,
@@ -1712,6 +1821,7 @@ impl<'b> Builder<'b, '_, '_> {
             ename: ename.clone(),
             ecols: names.clone(),
             in_from: true,
+            lateral: false,
         });
         let cols: Vec<(String, u32, i32)> = def
             .cols
@@ -1743,13 +1853,10 @@ impl<'b> Builder<'b, '_, '_> {
             O::CrossJoin(c) => (JoinKind::Inner, c),
             _ => return Err(Error::new("a join of that kind is not printed as PostgreSQL prints it")),
         };
-        let using: Vec<String> = match c {
-            A::JoinConstraint::Using(cols) => cols
-                .iter()
-                .map(|o| o.0.last().and_then(|p| p.as_ident()).map(super::analyze::folded).unwrap_or_default())
-                .collect(),
-            A::JoinConstraint::Natural => lt.names.iter().filter(|n| rt.names.contains(n)).cloned().collect(),
-            _ => Vec::new(),
+        let (using, using_alias): (Vec<String>, Option<String>) = match c {
+            A::JoinConstraint::Using(cols) => crate::read::spelled::using_list(cols),
+            A::JoinConstraint::Natural => (lt.names.iter().filter(|n| rt.names.contains(n)).cloned().collect(), None),
+            _ => (Vec::new(), None),
         };
         let a = self.analyzer();
         let rtindex = self.scope.rtable.borrow().len() + 1;
@@ -1826,6 +1933,7 @@ impl<'b> Builder<'b, '_, '_> {
             ename: "unnamed_join".into(),
             ecols: names.clone(),
             in_from: true,
+            lateral: false,
         });
         debug_assert_eq!(added, rtindex);
         let top = Ns {
@@ -1843,12 +1951,25 @@ impl<'b> Builder<'b, '_, '_> {
                 n
             })
             .collect();
+        // A USING's alias names a relation of the merged columns alone (transformFromClauseItem's
+        // jnsitem).
+        if let Some(alias) = &using_alias {
+            ns.push(Ns {
+                refname: alias.clone(),
+                schema: None,
+                rel_visible: true,
+                cols_visible: false,
+                names: top.names[..using.len()].to_vec(),
+                cols: top.cols[..using.len()].to_vec(),
+            });
+        }
         ns.push(top.clone());
         let j = Join {
             kind,
             left: l,
             right: r,
             using,
+            using_alias,
             quals,
             alias: None,
             rtindex,
@@ -1937,6 +2058,9 @@ impl<'b> Builder<'b, '_, '_> {
                     A::SetQuantifier::Distinct | A::SetQuantifier::None => false,
                     _ => return Err(not_read(e)),
                 };
+                if op == "UNION" && all && !(top && rec.is_some()) {
+                    return self.union_all_run(e);
+                }
                 let (l, lcols) = self.setop_tree(left, None, false)?;
                 if let (true, Some(r)) = (top, rec) {
                     // The non-recursive term's columns let the recursive one name the query.
@@ -1985,6 +2109,7 @@ impl<'b> Builder<'b, '_, '_> {
                         all,
                         left: Box::new(l),
                         right: Box::new(rr),
+                        enclosed: false,
                     },
                     cols,
                 ))
@@ -1997,7 +2122,11 @@ impl<'b> Builder<'b, '_, '_> {
                     && q.fetch.is_none()
                     && matches!(q.body.as_ref(), A::SetExpr::SetOperation { .. } | A::SetExpr::Query(_)) =>
             {
-                self.setop_tree(&q.body, rec, top)
+                let (mut tree, cols) = self.setop_tree(&q.body, rec, top)?;
+                if let SetOp::Op { enclosed, .. } = &mut tree {
+                    *enclosed = true;
+                }
+                Ok((tree, cols))
             }
             A::SetExpr::Select(_) | A::SetExpr::Values(_) | A::SetExpr::Query(_) => {
                 let leaf = match e {
@@ -2025,11 +2154,70 @@ impl<'b> Builder<'b, '_, '_> {
                     ename: format!("*SELECT* {n}"),
                     ecols: names,
                     in_from: false,
+                    lateral: false,
                 });
                 Ok((SetOp::Leaf(rtindex), cols))
             }
             other => Err(not_read(other)),
         }
+    }
+
+    /// A run of UNION ALL, however it is held, its arms typed one at a time in the order written, as
+    /// transformSetOperationTree types the left-deep tree of the chain; one in parentheses of its own
+    /// is one arm. The tree is held as the parse holds the run (`pairs_to_last`).
+    fn union_all_run(&self, e: &A::SetExpr) -> Result<(SetOp, Vec<(u32, i32)>)> {
+        let mut arms = Vec::new();
+        let mut next = vec![e];
+        while let Some(x) = next.pop() {
+            match x {
+                A::SetExpr::SetOperation {
+                    left,
+                    op: A::SetOperator::Union,
+                    set_quantifier: A::SetQuantifier::All,
+                    right,
+                } => {
+                    next.push(right);
+                    next.push(left);
+                }
+                other => arms.push(other),
+            }
+        }
+        let a = self.analyzer();
+        let mut held: Vec<SetOp> = Vec::with_capacity(arms.len());
+        let mut cols: Vec<(u32, i32)> = Vec::new();
+        for arm in arms {
+            let (s, c) = self.setop_tree(arm, None, false)?;
+            if held.is_empty() {
+                held.push(s);
+                cols = c;
+                continue;
+            }
+            if cols.len() != c.len() {
+                return Err(Error::new("each UNION query must have the same number of columns"));
+            }
+            for i in 0..cols.len() {
+                let ty = a.common_type_of(&[cols[i].0, c[i].0])?;
+                let typmod = if cols[i].0 == c[i].0 && cols[i].1 == c[i].1 {
+                    cols[i].1
+                } else {
+                    -1
+                };
+                if let [first] = held.as_slice() {
+                    self.coerce_unknown_leaf(first, i, ty)?;
+                }
+                self.coerce_unknown_leaf(&s, i, ty)?;
+                cols[i] = (ty, typmod);
+            }
+            held.push(s);
+        }
+        let tree = crate::read::image::pairs_to_last(held, |l, r| SetOp::Op {
+            op: "UNION",
+            all: true,
+            left: Box::new(l),
+            right: Box::new(r),
+            enclosed: false,
+        });
+        Ok((tree, cols))
     }
 
     fn leaf_names(&self, t: &SetOp) -> Vec<String> {
@@ -2095,6 +2283,7 @@ impl<'b> Builder<'b, '_, '_> {
             ename: "*VALUES*".into(),
             ecols: names.clone(),
             in_from: true,
+            lateral: false,
         });
         let targets = types
             .iter()
@@ -2311,7 +2500,15 @@ impl Analyzer<'_, '_> {
         if schema.is_none()
             && matches!(
                 name.as_str(),
-                "coalesce" | "greatest" | "least" | "nullif" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp"
+                "coalesce"
+                    | "greatest"
+                    | "least"
+                    | "nullif"
+                    | "current_time"
+                    | "current_timestamp"
+                    | "localtime"
+                    | "localtimestamp"
+                    | "row"
             )
             || crate::normalize::spelled(f)
         {
@@ -2353,7 +2550,7 @@ impl Analyzer<'_, '_> {
         let schema = schema
             .map(|s| crate::regs::reg_parse(crate::regs::RegKind::Namespace, &s, self.cat.release))
             .transpose()?;
-        let n = self.func_call(&name, schema, nodes, e)?;
+        let n = self.func_call_as(&name, schema, nodes, crate::read::image::marked_variadic(f))?;
         super::analyze::kept_call(f, &n);
         let Node::Func {
             oid,
@@ -2463,6 +2660,9 @@ impl Analyzer<'_, '_> {
         Ok(match e {
             A::Expr::Subquery(q) => {
                 let query = sub(q)?;
+                if query.output().count() != 1 {
+                    return Err(Error::coded("42601", "subquery must return only one column"));
+                }
                 let (ty, typmod) = first(&query);
                 Node::SubLink {
                     kind: SubKind::Expr,
@@ -2515,6 +2715,50 @@ impl Analyzer<'_, '_> {
                 let name = super::analyze::binary_name(compare_op).ok_or_else(|| not_read(e))?;
                 let kind = if matches!(e, A::Expr::AnyOp { .. }) { SubKind::Any } else { SubKind::All };
                 compared(left, &name, q, kind)?
+            }
+            // A row compared with a subquery: each pair by its operator, the subquery of as many
+            // columns as the row has fields.
+            A::Expr::BinaryOp { left, op, right } => {
+                let A::Expr::Subquery(q) = right.as_ref() else {
+                    return Err(not_read(e));
+                };
+                let name = super::analyze::binary_name(op).ok_or_else(|| not_read(e))?;
+                let Node::Row { args: fields, .. } = self.expr(left)? else {
+                    return Err(not_read(e));
+                };
+                let query = sub(q)?;
+                let outputs: Vec<(u32, i32)> = query.output().map(|t| (t.expr.ty(), t.expr.typmod())).collect();
+                if fields.len() < outputs.len() {
+                    return Err(Error::new("subquery has too many columns"));
+                }
+                if fields.len() > outputs.len() {
+                    return Err(Error::new("subquery has too few columns"));
+                }
+                let (mut lefts, mut first) = (Vec::with_capacity(fields.len()), None);
+                for (l, (ty, typmod)) in fields.into_iter().zip(outputs) {
+                    let Node::Op { oid, mut args, ty: yields, .. } =
+                        self.op(&name, None, Some(l), Node::CaseTest { ty, typmod })?
+                    else {
+                        return Err(not_read(e));
+                    };
+                    if yields != cat::BOOL {
+                        return Err(Error::new(format!(
+                            "row comparison operator must yield type boolean, not type {}",
+                            self.type_name(yields)
+                        )));
+                    }
+                    let right = args.pop().map_or(ty, |a| a.ty());
+                    lefts.push(args.pop().ok_or_else(|| not_read(e))?);
+                    first.get_or_insert((oid, right));
+                }
+                let (oid, right) = first.ok_or_else(|| not_read(e))?;
+                Node::SubLink {
+                    kind: SubKind::RowCompare,
+                    test: Some((Box::new(Node::Row { args: lefts, ty: cat::RECORD, explicit: false }), oid, right)),
+                    query: Box::new(query),
+                    ty: cat::BOOL,
+                    typmod: -1,
+                }
             }
             other => return Err(not_read(other)),
         })

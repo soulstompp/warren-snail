@@ -46,7 +46,7 @@ fn method_name(m: Method) -> &'static str {
     }
 }
 
-fn method_oid(m: Method) -> u32 {
+pub(crate) fn method_oid(m: Method) -> u32 {
     match m {
         Method::Btree => 403,
         Method::Hash => 405,
@@ -132,6 +132,7 @@ fn index_of(catalog: &crate::catalog::Catalog, oid: u32) -> Option<Index<'_>> {
         }
         let key_of = |level: Option<usize>, written: &str, opclass: &str, params: Option<String>, desc: bool, nulls_first: bool| {
             let (written, collation) = split_collate(written);
+            let level = level.map(|c| t.keyed_as(c).unwrap_or(c));
             let column = level.filter(|&c| t.columns.get(c).is_some_and(|x| quote(&x.name) == written || x.name == written));
             Key {
                 column,
@@ -148,7 +149,7 @@ fn index_of(catalog: &crate::catalog::Catalog, oid: u32) -> Option<Index<'_>> {
         if order.is_some() || !elements.is_empty() {
             let mut keys: Vec<(usize, Key)> = elements
                 .iter()
-                .map(|e| (e.key, key_of(Some(e.column), &t.columns[e.column].name, &e.opclass, e.params.clone(), false, false)))
+                .map(|e| (e.key, key_of(Some(e.column), &e.written, &e.opclass, e.params.clone(), false, false)))
                 .collect();
             if let Some(o) = order {
                 let mut at = 0;
@@ -308,9 +309,15 @@ fn printed(cat: &Cat, t: &Table, rel: u32, node: &Node, pretty: bool) -> Result<
 }
 
 fn analyzer<'c, 'a>(cat: &'c Cat<'a>, t: &Table) -> Analyzer<'c, 'a> {
+    // Past its columns, the table's whole row by its name, of its row type.
+    let mut columns = super::columns_of(cat, t);
+    let rel = cat.catalog.oids.of(&Object::Class(full(&t.name))).unwrap_or(0);
+    if let Some(ty) = cat.row_type(rel) {
+        columns.push(super::analyze::Column { name: parts(&full(&t.name)).1.to_string(), attno: 0, ty, typmod: -1 });
+    }
     Analyzer {
         cat,
-        columns: super::columns_of(cat, t),
+        columns,
         value: None,
         scope: None,
     }
@@ -346,12 +353,17 @@ fn index_text(cat: &Cat, ix: &Index, colno: usize, pretty: bool) -> Result<Strin
             } else {
                 let n = full(&t.name);
                 let (s, o) = parts(&n);
+                // The session's own TEMP schema is written as its alias, as
+                // get_namespace_name_or_temp writes it.
+                let s = if crate::path::is_temp(s) { "pg_temp" } else { s };
                 format!("{}.{}", quote(s), quote(o))
             };
+            let only = cat.catalog.hierarchy.partitioned(&t.name).is_some();
             buf.push_str(&format!(
-                "CREATE {}INDEX {} ON {relname} USING {} (",
+                "CREATE {}INDEX {} ON {}{relname} USING {} (",
                 if ix.unique { "UNIQUE " } else { "" },
                 quote(&ix.name),
+                if only { "ONLY " } else { "" },
                 method_name(ix.method)
             ));
         }
@@ -613,7 +625,23 @@ pub(crate) fn constraintdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<
         } else if let Some(c) = (0..t.columns.len())
             .find(|&c| t.columns[c].not_null && t.not_null_name(c) == *name)
         {
+            if catalog.hierarchy.no_inherits(&t.name, name) {
+                tail.push_str(" NO INHERIT");
+            }
             format!("NOT NULL {}", quote(&t.columns[c].name))
+        } else if let Some(k) = catalog
+            .triggers
+            .iter()
+            .filter(|x| full(&x.table) == *owner)
+            .find_map(|x| x.constraint.as_ref().filter(|k| k.name == *name))
+        {
+            if k.deferrable {
+                tail.push_str(" DEFERRABLE");
+            }
+            if k.deferred {
+                tail.push_str(" INITIALLY DEFERRED");
+            }
+            "TRIGGER".to_string()
         } else {
             return Ok(None);
         }
@@ -788,7 +816,14 @@ pub(crate) fn triggerdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<Str
         (_, true) => "INSTEAD OF",
         _ => "AFTER",
     });
-    let events: Vec<&str> = [
+    // A trigger CREATE TRIGGER made, as the catalog keeps it.
+    let made = match catalog.oids.object(oid) {
+        Some(Object::Trigger(t, n, crate::oids::trigger::USER)) => {
+            catalog.triggers.iter().find(|x| full(&x.table) == *t && x.name == *n)
+        }
+        _ => None,
+    };
+    let events: Vec<String> = [
         (TRIGGER_INSERT, "INSERT"),
         (TRIGGER_DELETE, "DELETE"),
         (TRIGGER_UPDATE, "UPDATE"),
@@ -796,7 +831,13 @@ pub(crate) fn triggerdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<Str
     ]
     .into_iter()
     .filter(|(bit, _)| tgtype & bit != 0)
-    .map(|(_, e)| e)
+    .map(|(bit, e)| match made {
+        Some(x) if bit == TRIGGER_UPDATE && !x.columns.is_empty() => {
+            let cols: Vec<String> = x.columns.iter().map(|c| quote(c)).collect();
+            format!("{e} OF {}", cols.join(", "))
+        }
+        _ => e.to_string(),
+    })
     .collect();
     let rel = number("tgrelid");
     let on = match (pretty, catalog.oids.object(rel)) {
@@ -818,10 +859,46 @@ pub(crate) fn triggerdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<Str
         s.push_str("DEFERRABLE INITIALLY ");
         s.push_str(if text("tginitdeferred") == "t" { "DEFERRED " } else { "IMMEDIATE " });
     }
+    if let Some(x) = made.filter(|x| x.old_table.is_some() || x.new_table.is_some()) {
+        s.push_str("REFERENCING ");
+        if let Some(t) = &x.old_table {
+            s.push_str(&format!("OLD TABLE AS {} ", quote(t)));
+        }
+        if let Some(t) = &x.new_table {
+            s.push_str(&format!("NEW TABLE AS {} ", quote(t)));
+        }
+    }
     s.push_str(if tgtype & TRIGGER_ROW != 0 { "FOR EACH ROW " } else { "FOR EACH STATEMENT " });
+    if let Some((x, when)) = made.and_then(|x| Some((x, x.when.as_ref()?))) {
+        let q = crate::ddl::triggers::when_query(catalog, &x.table, when)?;
+        let node = q.targets.first().map(|t| t.expr.clone());
+        let q = std::rc::Rc::new(q);
+        let dpns = std::rc::Rc::new(super::viewdef::Dpns::of(q, &[]));
+        let mut p = Printer {
+            cat,
+            paren: pretty,
+            indent: true,
+            level: 0,
+            buf: String::new(),
+            relations: Vec::new(),
+            q: super::viewdef::Ctx {
+                ns: vec![dpns],
+                varprefix: true,
+                ..Default::default()
+            },
+        };
+        if let Some(node) = node {
+            p.expr(&node, false)?;
+        }
+        s.push_str(&format!("WHEN ({}) ", p.buf));
+    }
+    let args: Vec<String> = made
+        .map(|x| x.args.iter().map(|a| super::print::literal(a)).collect())
+        .unwrap_or_default();
     s.push_str(&format!(
-        "EXECUTE FUNCTION {}()",
-        reg_text(RegKind::Proc, number("tgfoid"), cat.release)
+        "EXECUTE FUNCTION {}({})",
+        reg_text(RegKind::Proc, number("tgfoid"), cat.release),
+        args.join(", ")
     ));
     Ok(Some(s))
 }
@@ -885,4 +962,126 @@ pub(crate) fn index_classes(cat: &Cat, oid: u32) -> Result<Option<(Vec<u32>, Vec
         });
     }
     Ok(Some((classes, options)))
+}
+
+/// pg_get_partkeydef: a partitioned table's key as 18.6's pg_get_partkeydef_worker prints it,
+/// each key a column by its name or an expression, its COLLATE where it is another than the key's
+/// own and its operator class where it is another than its type's default; none for any other
+/// relation.
+pub(crate) fn partkeydef(cat: &Cat, oid: u32) -> Result<Option<String>> {
+    use crate::hierarchy::Strategy;
+    let Some(t) = super::table_of(cat.catalog, oid) else {
+        return Ok(None);
+    };
+    let Some(p) = cat.catalog.hierarchy.partitioned(&t.name) else {
+        return Ok(None);
+    };
+    let a = analyzer(cat, t);
+    let am = method_oid(match p.strategy {
+        Strategy::Hash => Method::Hash,
+        _ => Method::Btree,
+    });
+    let mut buf = format!("{} (", p.strategy.word());
+    for (n, k) in p.keys.iter().enumerate() {
+        if n > 0 {
+            buf.push_str(", ");
+        }
+        let (keytype, keycol) = match (&k.column, &k.expr) {
+            _ if k.whole => {
+                buf.push_str(&format!("({}.*)", quote(parts(&full(&t.name)).1)));
+                (crate::pgcatalog::type_oid_of(cat.catalog, k.ty, None), None)
+            }
+            (Some(c), _) => {
+                let col = t.columns.iter().find(|x| x.name == *c);
+                buf.push_str(&quote(c));
+                (col.map_or(0, |col| super::column_type(cat, col).0), col)
+            }
+            (None, Some(e)) => {
+                let node = a.expr(&super::parse_expr(e)?)?;
+                let s = printed(cat, t, oid, &node, false)?;
+                match looks_like_function(&node) {
+                    true => buf.push_str(&s),
+                    false => buf.push_str(&format!("({s})")),
+                }
+                (node.ty(), None)
+            }
+            _ => (0, None),
+        };
+        if let Some(c) = &k.collation {
+            if !keycol.is_some_and(|x| crate::catalog::own_collation(x, c)) {
+                buf.push_str(&format!(" COLLATE {}", collation_shown(c)));
+            }
+        }
+        if default_opclass(cat, keytype, am).as_deref() != Some(k.opclass.as_str()) {
+            buf.push_str(&format!(" {}", quote(&k.opclass)));
+        }
+    }
+    buf.push(')');
+    Ok(Some(buf))
+}
+
+/// A partitioned table's key expressions as pg_get_expr prints its partexprs list: each printed
+/// as a lone expression, a comma between them; none where its key holds none.
+pub(crate) fn partexprs(cat: &Cat, oid: u32) -> Result<Option<String>> {
+    let Some(t) = super::table_of(cat.catalog, oid) else {
+        return Ok(None);
+    };
+    let Some(p) = cat.catalog.hierarchy.partitioned(&t.name) else {
+        return Ok(None);
+    };
+    let a = analyzer(cat, t);
+    let mut shown = Vec::new();
+    for k in p.keys.iter().filter(|k| k.expressed()) {
+        let Some(e) = &k.expr else {
+            shown.push(format!("{}.*", quote(parts(&full(&t.name)).1)));
+            continue;
+        };
+        let node = a.expr(&super::parse_expr(e)?)?;
+        shown.push(printed(cat, t, oid, &node, false)?);
+    }
+    Ok((!shown.is_empty()).then(|| shown.join(", ")))
+}
+
+/// pg_get_statisticsobjdef, or with `columns_only` pg_get_statisticsobjdef_columns: its columns in
+/// the table's order, then its expressions; its kinds where it names some and not all.
+pub(crate) fn statisticsdef(cat: &Cat, oid: u32, columns_only: bool) -> Result<Option<String>> {
+    let catalog = cat.catalog;
+    let Some(Object::StatisticExt(name)) = catalog.oids.object(oid) else {
+        return Ok(None);
+    };
+    let Some(s) = catalog.statistics.iter().find(|s| s.name == *name) else {
+        return Ok(None);
+    };
+    let Some(t) = catalog.tables.iter().find(|t| full(&t.name) == full(&s.table)) else {
+        return Ok(None);
+    };
+    let rel = catalog.oids.of(&Object::Class(full(&t.name))).unwrap_or(0);
+    let mut items: Vec<String> = s.columns.iter().map(|c| quote(c)).collect();
+    for e in &s.exprs {
+        let node = crate::ddl::statistics::expr_tree(catalog, &s.table, e)?;
+        let text = printed(cat, t, rel, &node, true)?;
+        items.push(match looks_like_function(&node) {
+            true => text,
+            false => format!("({text})"),
+        });
+    }
+    if columns_only {
+        return Ok(Some(items.join(", ")));
+    }
+    let (schema, own) = parts(name);
+    let mut out = format!("CREATE STATISTICS {}.{}", quote(schema), quote(own));
+    let named: Vec<&str> = [('d', "ndistinct"), ('f', "dependencies"), ('m', "mcv")]
+        .into_iter()
+        .filter(|(k, _)| s.kinds.contains(k))
+        .map(|(_, w)| w)
+        .collect();
+    if named.len() < 3 && items.len() > 1 {
+        out.push_str(&format!(" ({})", named.join(", ")));
+    }
+    out.push_str(&format!(
+        " ON {} FROM {}",
+        items.join(", "),
+        crate::regs::reg_text(crate::regs::RegKind::Class, rel, cat.release)
+    ));
+    Ok(Some(out))
 }

@@ -6,9 +6,11 @@
 
 use super::{
     args, column_of, columns_read, compare, computed_none, eval, function_name, grouped_key, ident,
-    is_aggregate, is_count_star, key_under, kind_name, naming, Acc, Computed, Frame, Key, Relation,
-    Value,
+    is_aggregate, is_count_star, key_under, kind_name, naming, Acc, Computed, Folds, Frame, Key,
+    Relation, Value,
 };
+use crate::read::held::Columns;
+use crate::read::spill::{row_width, Cursor, Run, Tape, CHUNK};
 use crate::catalog::{Casing, ColumnType};
 use crate::{Error, Result};
 use sqlparser::ast::{
@@ -290,6 +292,10 @@ pub(super) fn checked(
         let Expr::Function(f) = call else {
             continue;
         };
+        // A plain function over a window: refused where its call is typed.
+        if super::super::own::plain_called(f, &function_name(f), release) {
+            typing.type_of(call)?;
+        }
         let spec = match &f.over {
             Some(WindowType::WindowSpec(s)) => s,
             _ => {
@@ -345,26 +351,25 @@ pub(super) fn checked(
                 ));
             }
         }
-        if !aggregate && f.filter.is_some() {
-            return Err(Error::new(
-                "FILTER is not implemented for non-aggregate window functions",
-            ));
-        }
         if let FunctionArguments::List(l) = &f.args {
-            if aggregate && l.duplicate_treatment.is_some() {
+            if l.duplicate_treatment == Some(sqlparser::ast::DuplicateTreatment::Distinct) {
                 return Err(Error::new(
                     "DISTINCT is not implemented for window functions",
                 ));
             }
-            if aggregate
-                && l.clauses
-                    .iter()
-                    .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
+            if l.clauses
+                .iter()
+                .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
             {
                 return Err(Error::new(
                     "aggregate ORDER BY is not implemented for window functions",
                 ));
             }
+        }
+        if !aggregate && f.filter.is_some() {
+            return Err(Error::new(
+                "FILTER is not implemented for non-aggregate window functions",
+            ));
         }
         // Its ORDER BY's operators found before any row, then its PARTITION BY's, as PostgreSQL's
         // parser reads a window's definition.
@@ -596,6 +601,70 @@ pub(super) fn leading_spec<'q>(calls: &[&'q Expr]) -> Option<&'q WindowSpec> {
         .then_some(first)
 }
 
+/// The order 18.6's rows leave its last WindowAgg in, where a step's windows stand with nothing
+/// grouping or sorting them after: its windows ordered as `select_active_windows` orders them, each
+/// expression numbered as it is first sorted on, the last's PARTITION BY ascending and then its ORDER
+/// BY. None where a window is named.
+pub(super) fn last_sorted(calls: &[&Expr]) -> Option<Vec<OrderByExpr>> {
+    use super::super::ordering::descends;
+    let specs = calls
+        .iter()
+        .map(|c| match c {
+            Expr::Function(f) => match &f.over {
+                Some(WindowType::WindowSpec(s)) if s.window_name.is_none() => Some(s),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Option<Vec<&WindowSpec>>>()?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut place = |e: &Expr| {
+        let t = e.to_string();
+        seen.iter().position(|s| *s == t).unwrap_or_else(|| {
+            seen.push(t);
+            seen.len() - 1
+        })
+    };
+    // Each window's sort: (the place, descending, NULLs first) of each item, none twice.
+    let mut sorts: Vec<(Vec<(usize, bool, bool)>, &WindowSpec)> = Vec::new();
+    for s in specs {
+        let mut k: Vec<(usize, bool, bool)> = Vec::new();
+        for e in &s.partition_by {
+            let x = (place(e), false, false);
+            if !k.contains(&x) {
+                k.push(x);
+            }
+        }
+        for o in &s.order_by {
+            let down = descends(&o.options);
+            let x = (place(&o.expr), down, o.options.nulls_first.unwrap_or(down));
+            if !k.contains(&x) {
+                k.push(x);
+            }
+        }
+        sorts.push((k, s));
+    }
+    let before = |a: &[(usize, bool, bool)], b: &[(usize, bool, bool)]| {
+        for (x, y) in a.iter().zip(b) {
+            match x.0.cmp(&y.0).reverse().then(y.1.cmp(&x.1)).then(y.2.cmp(&x.2)) {
+                Ordering::Equal => continue,
+                o => return o,
+            }
+        }
+        b.len().cmp(&a.len())
+    };
+    let (_, last) = sorts.iter().max_by(|a, b| before(&a.0, &b.0))?;
+    let ascending = |e: &Expr| OrderByExpr {
+        expr: e.clone(),
+        options: sqlparser::ast::OrderByOptions {
+            sort: None,
+            nulls_first: None,
+        },
+        with_fill: None,
+    };
+    Some(last.partition_by.iter().map(ascending).chain(last.order_by.iter().cloned()).collect())
+}
+
 /// Whether every window call reads no row past the current one, as PostgreSQL's WindowAgg makes it
 /// as the row comes: row_number, rank and dense_rank, lag of one argument, first_value over the
 /// frame it is given when none is written.
@@ -651,6 +720,27 @@ pub(super) fn sorted_on(
         return Err(e);
     }
     Ok(keyed.into_iter().map(|(_, r)| r).collect())
+}
+
+/// A tape's rows sorted on `items` as `sorted_on` sorts rows held, onto a tape of their own.
+pub(super) fn tape_sorted_on(tape: Tape, items: &[OrderByExpr], frame: &Frame) -> Result<Tape> {
+    if items.is_empty() || tape.len() == 0 {
+        return Ok(tape);
+    }
+    let none = computed_none();
+    let under = items
+        .iter()
+        .map(|o| frame.casings.keyed(&o.expr))
+        .collect::<Result<Vec<_>>>()?;
+    let sorted_by = |r: &[Value]| -> Result<(Vec<Value>, Vec<Value>)> {
+        let k = items
+            .iter()
+            .zip(&under)
+            .map(|(o, &u)| sort_key(eval(&o.expr, r, frame, &none)?, u))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((Vec::new(), k))
+    };
+    sorted_tape(&tape, &sorted_by, items, None)
 }
 
 /// Whether the windows fold along the order a relation's rows come in.
@@ -943,14 +1033,12 @@ fn in_range(val: &Value, base: &Value, offset: &Value, sub: bool, less: bool) ->
     }
 }
 
-/// One partition of a window, sorted: its rows, the values of its ORDER BY on each, and the peer
-/// group each lies in, with each group's first row and the row after its last.
+/// One partition of a window, sorted: its rows, the values of its ORDER BY on each, and each peer
+/// group's first row.
 struct Sorted {
     rows: Vec<usize>,
     keys: Vec<Vec<Value>>,
-    group: Vec<usize>,
     starts: Vec<usize>,
-    ends: Vec<usize>,
 }
 
 /// Two rows' ORDER BY values compared as the window's ORDER BY sorts them.
@@ -1004,294 +1092,256 @@ pub(super) fn values(
     frame: &Frame,
     given: Option<&[Computed]>,
 ) -> Result<Vec<HashMap<*const Expr, Value>>> {
-    let mut out: Vec<HashMap<*const Expr, Value>> = vec![HashMap::new(); rel.rows.len()];
-    let none = computed_none();
-    let at = |e: &Expr, r: usize| eval(e, &rel.rows[r], frame, given.map_or(&none, |g| &g[r]));
+    let row = |r: usize| std::borrow::Cow::Borrowed(rel.rows[r].as_slice());
+    values_by(calls, rel.rows.len(), &row, frame, given)
+}
+
+/// The same over `n` rows each made by `row` as it is read: rows held column-wise, none in hand.
+pub(super) fn values_by<'r>(
+    calls: &[&Expr],
+    n: usize,
+    row: &dyn Fn(usize) -> std::borrow::Cow<'r, [Value]>,
+    frame: &Frame,
+    given: Option<&[Computed]>,
+) -> Result<Vec<HashMap<*const Expr, Value>>> {
+    let mut out: Vec<HashMap<*const Expr, Value>> = vec![HashMap::new(); n];
     for &call in calls {
-        let Expr::Function(f) = call else {
-            unreachable!()
-        };
-        let Some(WindowType::WindowSpec(spec)) = &f.over else {
-            return Err(Error::new(format!(
-                "{call}: a named window is not read here"
-            )));
-        };
-        let name = function_name(f);
-        let a = if is_count_star(f) {
-            Vec::new()
-        } else {
-            args(f)?
-        };
-        let aggregate = is_aggregate(&name) || is_count_star(f);
-        let ignore = matches!(f.null_treatment, Some(NullTreatment::IgnoreNulls));
-        let shape = Shape::of(spec, frame)?;
-        // The partitions, each its rows in the order they came.
-        let parted_under = spec
-            .partition_by
-            .iter()
-            .map(|p| frame.casings.keyed(p))
-            .collect::<Result<Vec<_>>>()?;
-        let mut parts: Vec<Vec<usize>> = Vec::new();
-        let mut index: crate::read::hash::WordMap<Vec<Key>, usize> = Default::default();
-        for r in 0..rel.rows.len() {
-            let mut k = Vec::with_capacity(spec.partition_by.len());
-            for (p, &u) in spec.partition_by.iter().zip(&parted_under) {
-                let v = at(p, r)?;
-                grouped_key(&v)?;
-                k.push(key_under(&v, u));
-            }
-            let i = *index.entry(k).or_insert_with(|| {
-                parts.push(Vec::new());
-                parts.len() - 1
-            });
-            parts[i].push(r);
-        }
-        let ordered_under = spec
-            .order_by
-            .iter()
-            .map(|o| match crate::read::ordering::by_bytes(&o.options) {
-                true => Ok(None),
-                false => frame.casings.keyed(&o.expr),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let folding = if aggregate {
-            let (acc, folds) = Acc::of(call, frame.types)?;
-            let (under, refused) = frame.casings.folded(call, &folds.args)?;
-            Some((acc, folds, under, refused))
-        } else {
-            None
-        };
-        for ix in parts {
-            if f.null_treatment.is_some()
-                && !aggregate
-                && !matches!(
-                    name.as_str(),
-                    "lag" | "lead" | "first_value" | "last_value" | "nth_value"
-                )
-            {
-                return Err(Error::new(format!(
-                    "function {name} does not allow RESPECT/IGNORE NULLS"
-                )));
-            }
-            let s = sorted(spec, &ix, &ordered_under, &at)?;
-            let n = s.rows.len();
-            let bounds = frames(&shape, &s, spec)?;
-            let in_frame = |pos: usize, i: usize| -> bool {
-                let (head, tail) = bounds[i];
-                if pos < head || pos >= tail {
-                    return false;
-                }
-                let peer = spec.order_by.is_empty() || s.group[pos] == s.group[i];
-                match shape.exclusion {
-                    Exclusion::NoOthers => true,
-                    Exclusion::CurrentRow => pos != i,
-                    Exclusion::Group => !peer,
-                    Exclusion::Ties => pos == i || !peer,
-                }
-            };
-            if let Some((empty, folds, under, refused)) = &folding {
-                // Folded along the frame: a frame whose head holds and whose tail moves on takes the
-                // rows it gains; any other is folded again from its head, as PostgreSQL restarts it.
-                let mut held: Option<(usize, usize, Acc)> = None;
-                for i in 0..n {
-                    let (head, tail) = bounds[i];
-                    let fold = |acc: &mut Acc, pos: usize| -> Result<()> {
-                        let row = s.rows[pos];
-                        if let Some(w) = folds.filter {
-                            if super::truth_of(w, at(w, row)?)? != Some(true) {
-                                return Ok(());
-                            }
-                        }
-                        let values: Vec<Value> = folds
-                            .args
-                            .iter()
-                            .map(|x| at(x, row))
-                            .collect::<Result<_>>()?;
-                        if let Some(e) = refused.as_ref().filter(|_| acc.compares(&values)) {
-                            return Err(Error::new(e.clone()));
-                        }
-                        acc.add_row(values, under)
-                    };
-                    let value = if shape.exclusion == Exclusion::NoOthers {
-                        match &mut held {
-                            Some((h, t, acc)) if *h == head && *t <= tail => {
-                                for pos in *t..tail {
-                                    fold(acc, pos)?;
-                                }
-                                *t = tail;
-                                acc.value()?
-                            }
-                            _ => {
-                                let mut acc = empty.clone();
-                                for pos in head..tail.max(head) {
-                                    fold(&mut acc, pos)?;
-                                }
-                                let v = acc.value()?;
-                                held = Some((head, tail.max(head), acc));
-                                v
-                            }
-                        }
-                    } else {
-                        let mut acc = empty.clone();
-                        for pos in head..tail.max(head) {
-                            if in_frame(pos, i) {
-                                fold(&mut acc, pos)?;
-                            }
-                        }
-                        acc.value()?
-                    };
-                    out[s.rows[i]].insert(call as *const Expr, value);
-                }
-                continue;
-            }
-            let mut ntile: Option<(i64, i64, i64, i64)> = None;
-            for i in 0..n {
-                let r = s.rows[i];
-                let g = s.group[i];
-                let value = match (name.as_str(), a.as_slice()) {
-                    ("row_number", []) => Value::Int(i as i64 + 1),
-                    ("rank", []) => Value::Int(s.starts[g] as i64 + 1),
-                    ("dense_rank", []) => Value::Int(g as i64 + 1),
-                    ("percent_rank", []) => Value::Double(if n > 1 {
-                        s.starts[g] as f64 / (n - 1) as f64
-                    } else {
-                        0.0
-                    }),
-                    ("cume_dist", []) => Value::Double(s.ends[g] as f64 / n as f64),
-                    ("ntile", [k]) => {
-                        if ntile.is_none() {
-                            match at(k, r)? {
-                                Value::Null => {
-                                    out[r].insert(call as *const Expr, Value::Null);
-                                    continue;
-                                }
-                                Value::Int(b) if b <= 0 => {
-                                    return Err(Error::new(
-                                        "argument of ntile must be greater than zero",
-                                    ))
-                                }
-                                Value::Int(b) => {
-                                    let total = n as i64;
-                                    let mut boundary = total / b;
-                                    let mut remainder = 0;
-                                    if boundary <= 0 {
-                                        boundary = 1;
-                                    } else {
-                                        remainder = total % b;
-                                        if remainder != 0 {
-                                            boundary += 1;
-                                        }
-                                    }
-                                    ntile = Some((1, 0, boundary, remainder));
-                                }
-                                other => {
-                                    return Err(Error::new(format!(
-                                        "function ntile({}) does not exist",
-                                        kind_name(&other)
-                                    )))
-                                }
-                            }
-                        }
-                        let (tile, per, boundary, remainder) = ntile.as_mut().unwrap();
-                        *per += 1;
-                        if *boundary < *per {
-                            if *remainder != 0 && *tile == *remainder {
-                                *remainder = 0;
-                                *boundary -= 1;
-                            }
-                            *tile += 1;
-                            *per = 1;
-                        }
-                        Value::Int(*tile)
-                    }
-                    ("lag" | "lead", [x, rest @ ..]) if rest.len() <= 2 => {
-                        let k = match rest.first() {
-                            None => 1,
-                            Some(k) => match at(k, r)? {
-                                Value::Null => {
-                                    out[r].insert(call as *const Expr, Value::Null);
-                                    continue;
-                                }
-                                Value::Int(k) => k,
-                                other => {
-                                    return Err(Error::new(format!(
-                                        "function {name}(…, {}) does not exist",
-                                        kind_name(&other)
-                                    )))
-                                }
-                            },
-                        };
-                        let relpos = if name == "lag" { -k } else { k };
-                        let found = if !ignore || relpos == 0 {
-                            let target = i as i64 + relpos;
-                            match (0..n as i64).contains(&target) {
-                                true => Some(at(x, s.rows[target as usize])?),
-                                false => None,
-                            }
-                        } else {
-                            // The relpos-th row past the current whose value is not NULL.
-                            let step = relpos.signum();
-                            let mut pos = i as i64;
-                            let mut seen = 0;
-                            loop {
-                                pos += step;
-                                if !(0..n as i64).contains(&pos) {
-                                    break None;
-                                }
-                                let v = at(x, s.rows[pos as usize])?;
-                                if !v.is_null() {
-                                    seen += 1;
-                                    if seen == relpos.abs() {
-                                        break Some(v);
-                                    }
-                                }
-                            }
-                        };
-                        match (found, rest.get(1)) {
-                            (Some(v), _) => v,
-                            (None, Some(d)) => at(d, r)?,
-                            (None, None) => Value::Null,
-                        }
-                    }
-                    ("first_value", [x]) => {
-                        seek(&s, &bounds, &shape, i, 0, true, ignore, x, &at, &in_frame)?
-                    }
-                    ("last_value", [x]) => {
-                        seek(&s, &bounds, &shape, i, 0, false, ignore, x, &at, &in_frame)?
-                    }
-                    ("nth_value", [x, k]) => match at(k, r)? {
-                        Value::Null => Value::Null,
-                        Value::Int(k) if k <= 0 => {
-                            return Err(Error::new(
-                                "argument of nth_value must be greater than zero",
-                            ))
-                        }
-                        Value::Int(k) => seek(
-                            &s,
-                            &bounds,
-                            &shape,
-                            i,
-                            k - 1,
-                            true,
-                            ignore,
-                            x,
-                            &at,
-                            &in_frame,
-                        )?,
-                        other => {
-                            return Err(Error::new(format!(
-                                "function nth_value(…, {}) does not exist",
-                                kind_name(&other)
-                            )))
-                        }
-                    },
-                    _ => return Err(Error::new(format!("the window {call} is not read"))),
-                };
-                out[r].insert(call as *const Expr, value);
-            }
-        }
+        call_values(call, n, row, frame, given, &mut |r, v| {
+            out[r].insert(call as *const Expr, v);
+            Ok(())
+        })?;
     }
     Ok(out)
+}
+
+/// The same handed to `each` a row at a time, with every call's value, as the last call makes them:
+/// the values of the calls before it held a column a call, counted in the room, the last's not held
+/// at all. Whether every row was handed, `each` saying whether it takes more.
+pub(super) fn values_each<'r>(
+    calls: &[&Expr],
+    n: usize,
+    row: &dyn Fn(usize) -> std::borrow::Cow<'r, [Value]>,
+    frame: &Frame,
+    each: &mut dyn FnMut(usize, HashMap<*const Expr, Value>) -> Result<bool>,
+) -> Result<bool> {
+    let Some((&last, before)) = calls.split_last() else {
+        return Ok(true);
+    };
+    // The values of the calls before the last, each held column-wise as it is made, beside the
+    // place each row's value lies at.
+    let mut held = crate::room::holding(0);
+    let mut columns: Vec<(Columns, Vec<u32>)> = Vec::with_capacity(before.len());
+    for &call in before {
+        let (mut column, mut place) = (Columns::default(), vec![0u32; n]);
+        held.more(n as u64 * 4);
+        call_values(call, n, row, frame, None, &mut |r, v| {
+            place[r] = column.len() as u32;
+            held.more(column.hold(vec![v]));
+            Ok(())
+        })?;
+        columns.push((column, place));
+    }
+    let mut going = true;
+    call_values(last, n, row, frame, None, &mut |r, v| {
+        if !going {
+            return Ok(());
+        }
+        let mut w = HashMap::with_capacity(calls.len());
+        for (&c, (column, place)) in before.iter().zip(&columns) {
+            w.insert(c as *const Expr, column.value(place[r] as usize, 0));
+        }
+        w.insert(last as *const Expr, v);
+        going = each(r, w)?;
+        Ok(())
+    })?;
+    Ok(going)
+}
+
+/// The rows a window call's run condition leaves unmade, as 18.6's WindowAgg stops a partition once
+/// its run condition fails (`nodeWindowAgg.c`): with no PARTITION BY, every row after the first,
+/// along the call's order, the condition (`holds`) fails on; with one, in each partition every row
+/// after that one and after those the call had read ahead by then: none for `row_number`, `rank`
+/// and `dense_rank`; the partition for `percent_rank`, `cume_dist` and `ntile`; for an aggregate,
+/// the row after its frame's end, the partition where the frame ends with it.
+pub(super) fn past_run(
+    call: &Expr,
+    rel: &Relation,
+    frame: &Frame,
+    given: Option<&[Computed]>,
+    values: &[HashMap<*const Expr, Value>],
+    holds: &dyn Fn(&Value) -> Result<bool>,
+) -> Result<Vec<bool>> {
+    let n = rel.rows.len();
+    let none = computed_none();
+    let at = |e: &Expr, r: usize| eval(e, &rel.rows[r], frame, given.map_or(&none, |g| &g[r]));
+    let mut past = vec![false; n];
+    let Expr::Function(f) = call else {
+        return Ok(past);
+    };
+    let Some(WindowType::WindowSpec(spec)) = &f.over else {
+        return Ok(past);
+    };
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut index: crate::read::hash::WordMap<Vec<Key>, usize> = Default::default();
+    let parted_under = spec
+        .partition_by
+        .iter()
+        .map(|p| frame.casings.keyed(p))
+        .collect::<Result<Vec<_>>>()?;
+    for r in 0..n {
+        let mut k = Vec::with_capacity(spec.partition_by.len());
+        for (p, &u) in spec.partition_by.iter().zip(&parted_under) {
+            k.push(key_under(&at(p, r)?, u));
+        }
+        let i = *index.entry(k).or_insert_with(|| {
+            parts.push(Vec::new());
+            parts.len() - 1
+        });
+        parts[i].push(r);
+    }
+    let ordered_under = spec
+        .order_by
+        .iter()
+        .map(|o| match crate::read::ordering::by_bytes(&o.options) {
+            true => Ok(None),
+            false => frame.casings.keyed(&o.expr),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let name = function_name(f);
+    let ended = spec.window_frame.as_ref().is_some_and(|w| {
+        matches!(w.end_bound, Some(WindowFrameBound::Following(None)))
+    }) || spec.order_by.is_empty()
+        && spec.window_frame.as_ref().is_none_or(|w| w.units != WindowFrameUnits::Rows);
+    let rows = spec.window_frame.as_ref().is_some_and(|w| w.units == WindowFrameUnits::Rows);
+    for ix in parts {
+        let s = sorted(spec, &ix, &ordered_under, &at)?;
+        let mut failed = None;
+        for (i, &r) in s.rows.iter().enumerate() {
+            let v = values[r].get(&(call as *const Expr)).cloned().unwrap_or(Value::Null);
+            if !holds(&v)? {
+                failed = Some(i);
+                break;
+            }
+        }
+        let Some(i) = failed else {
+            continue;
+        };
+        let read = match name.as_str() {
+            _ if spec.partition_by.is_empty() => i + 1,
+            "row_number" | "rank" | "dense_rank" => i + 1,
+            "percent_rank" | "cume_dist" | "ntile" => s.rows.len(),
+            _ if ended => s.rows.len(),
+            _ if rows => i + 2,
+            _ => s.starts.iter().copied().find(|&g| g > i).unwrap_or(s.rows.len()) + 1,
+        };
+        for &r in s.rows.iter().skip(read) {
+            past[r] = true;
+        }
+    }
+    Ok(past)
+}
+
+/// One window call's value on each of `n` rows, handed to `hand` by the row, a partition at a time,
+/// each partition along the call's order.
+fn call_values<'r>(
+    call: &Expr,
+    n: usize,
+    row: &dyn Fn(usize) -> std::borrow::Cow<'r, [Value]>,
+    frame: &Frame,
+    given: Option<&[Computed]>,
+    hand: &mut dyn FnMut(usize, Value) -> Result<()>,
+) -> Result<()> {
+    let none = computed_none();
+    let at = |e: &Expr, r: usize| eval(e, &row(r), frame, given.map_or(&none, |g| &g[r]));
+    let Expr::Function(f) = call else {
+        unreachable!()
+    };
+    let Some(WindowType::WindowSpec(spec)) = &f.over else {
+        return Err(Error::new(format!(
+            "{call}: a named window is not read here"
+        )));
+    };
+    let name = function_name(f);
+    let a = if is_count_star(f) {
+        Vec::new()
+    } else {
+        args(f)?
+    };
+    let aggregate = is_aggregate(&name) || is_count_star(f);
+    let ignore = matches!(f.null_treatment, Some(NullTreatment::IgnoreNulls));
+    let shape = Shape::of(spec, frame)?;
+    // The partitions, each its rows in the order they came.
+    let parted_under = spec
+        .partition_by
+        .iter()
+        .map(|p| frame.casings.keyed(p))
+        .collect::<Result<Vec<_>>>()?;
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut index: crate::read::hash::WordMap<Vec<Key>, usize> = Default::default();
+    for r in 0..n {
+        let mut k = Vec::with_capacity(spec.partition_by.len());
+        for (p, &u) in spec.partition_by.iter().zip(&parted_under) {
+            let v = at(p, r)?;
+            grouped_key(&v)?;
+            k.push(key_under(&v, u));
+        }
+        let i = *index.entry(k).or_insert_with(|| {
+            parts.push(Vec::new());
+            parts.len() - 1
+        });
+        parts[i].push(r);
+    }
+    let ordered_under = spec
+        .order_by
+        .iter()
+        .map(|o| match crate::read::ordering::by_bytes(&o.options) {
+            true => Ok(None),
+            false => frame.casings.keyed(&o.expr),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let folding = if aggregate {
+        let (acc, folds) = Acc::of(call, frame.types, frame.now)?;
+        let (under, refused) = frame.casings.folded(call, &folds.args)?;
+        Some((acc, folds, under, refused))
+    } else {
+        None
+    };
+    for ix in parts {
+        if f.null_treatment.is_some()
+            && !aggregate
+            && !matches!(
+                name.as_str(),
+                "lag" | "lead" | "first_value" | "last_value" | "nth_value"
+            )
+        {
+            return Err(Error::new(format!(
+                "function {name} does not allow RESPECT/IGNORE NULLS"
+            )));
+        }
+        let s = sorted(spec, &ix, &ordered_under, &at)?;
+        let along = Along {
+            n: s.rows.len(),
+            peers: &s.starts,
+            at: &|e: &Expr, pos: usize| at(e, s.rows[pos]),
+            first_key: &|pos: usize| Ok(s.keys[pos][0].clone()),
+            reads: frame.reads,
+        };
+        let mut put = |i: usize, v: Value| -> Result<()> {
+            hand(s.rows[i], v)
+        };
+        made(
+            call,
+            &name,
+            &a,
+            ignore,
+            &shape,
+            spec,
+            folding.as_ref(),
+            &along,
+            &mut put,
+        )?;
+    }
+    Ok(())
 }
 
 /// A partition's rows sorted on the window's ORDER BY, ties in the order they came, and its peer
@@ -1324,95 +1374,446 @@ fn sorted(
     if let Some(e) = failed {
         return Err(e);
     }
-    let n = keyed.len();
-    let mut group = Vec::with_capacity(n);
     let mut starts = Vec::new();
-    let mut ends = Vec::new();
-    for i in 0..n {
+    for i in 0..keyed.len() {
         let peer =
             i > 0 && ordered(&keyed[i - 1].0, &keyed[i].0, &spec.order_by)? == Ordering::Equal;
         if !peer {
-            if i > 0 {
-                ends.push(i);
-            }
             starts.push(i);
         }
-        group.push(starts.len() - 1);
-    }
-    if n > 0 {
-        ends.push(n);
     }
     let (keys, rows) = keyed.into_iter().map(|(_, raw, r)| (raw, r)).unzip();
-    Ok(Sorted {
-        rows,
-        keys,
-        group,
-        starts,
-        ends,
-    })
+    Ok(Sorted { rows, keys, starts })
 }
 
-/// Each row's frame in a sorted partition: its head and the row after its tail, before any row is
-/// left out, as PostgreSQL's update_frameheadpos and update_frametailpos find them. A RANGE bound
-/// an offset away moves only forward along the partition.
-fn frames(shape: &Shape, s: &Sorted, spec: &WindowSpec) -> Result<Vec<(usize, usize)>> {
-    let n = s.rows.len();
-    let groups = s.starts.len();
-    let desc = spec
-        .order_by
-        .first()
-        .is_some_and(|o| crate::read::ordering::descends(&o.options));
-    let nulls_first = spec
-        .order_by
-        .first()
-        .map(|o| o.options.nulls_first.unwrap_or(desc))
-        .unwrap_or(false);
-    let rows = |i: usize, k: i64, forward: bool| -> usize {
-        let at = if forward {
-            (i as i128) + i128::from(k)
-        } else {
-            (i as i128) - i128::from(k)
+/// One partition read in its window's order: how many rows, where each peer group begins, the
+/// value of an expression on the row at a place, and the first ORDER BY value there.
+struct Along<'a> {
+    n: usize,
+    peers: &'a dyn Peers,
+    at: &'a dyn Fn(&Expr, usize) -> Result<Value>,
+    first_key: &'a dyn Fn(usize) -> Result<Value>,
+    /// The round an aggregate of the file's calls its functions in.
+    reads: Option<&'a dyn super::super::relations::Reads>,
+}
+
+impl Along<'_> {
+    /// The place peer group `g` begins at; past the partition's last row where there is none.
+    fn start(&self, g: usize) -> Result<usize> {
+        Ok(self.peers.start(g)?.unwrap_or(self.n))
+    }
+
+    /// The place after peer group `g`'s last row.
+    fn end(&self, g: usize) -> Result<usize> {
+        self.start(g.saturating_add(1))
+    }
+}
+
+/// Where a partition's peer groups begin.
+trait Peers {
+    /// The place peer group `g` begins at; none past its last group.
+    fn start(&self, g: usize) -> Result<Option<usize>>;
+
+    /// No group before `g` is asked for again.
+    fn behind(&self, _g: usize) {}
+}
+
+impl Peers for Vec<usize> {
+    fn start(&self, g: usize) -> Result<Option<usize>> {
+        Ok(self.get(g).copied())
+    }
+}
+
+/// Where the peer groups of a partition on a tape begin, found as they are asked for by reading its
+/// rows along it: those of the groups behind the ones still asked for let go, so that what is held
+/// is the groups a frame spans, not one place for each group. A group behind them asked for again
+/// is found again from the partition's first row.
+struct Found<'f> {
+    n: usize,
+    key: &'f dyn Fn(usize) -> Result<Vec<Value>>,
+    same: &'f dyn Fn(&[Value], &[Value]) -> Result<bool>,
+    seen: std::cell::RefCell<Seen>,
+}
+
+/// The groups found so far from group `base` on, where each begins; the row read next, and the
+/// key of the row before it.
+struct Seen {
+    base: usize,
+    starts: std::collections::VecDeque<usize>,
+    next: usize,
+    last: Vec<Value>,
+    held: crate::room::Holding,
+    most: usize,
+}
+
+impl<'f> Found<'f> {
+    fn new(
+        n: usize,
+        key: &'f dyn Fn(usize) -> Result<Vec<Value>>,
+        same: &'f dyn Fn(&[Value], &[Value]) -> Result<bool>,
+    ) -> Result<Found<'f>> {
+        let seen = Seen {
+            base: 0,
+            starts: std::collections::VecDeque::from([0]),
+            next: 1,
+            last: key(0)?,
+            held: crate::room::holding(8),
+            most: 1,
         };
-        at.clamp(0, n as i128) as usize
-    };
-    let first_of_group = |g: i128| -> usize {
-        if g <= 0 {
-            0
-        } else if g >= groups as i128 {
-            n
-        } else {
-            s.starts[g as usize]
+        Ok(Found {
+            n,
+            key,
+            same,
+            seen: std::cell::RefCell::new(seen),
+        })
+    }
+}
+
+impl Peers for Found<'_> {
+    fn start(&self, g: usize) -> Result<Option<usize>> {
+        let mut s = self.seen.borrow_mut();
+        if g < s.base {
+            s.base = 0;
+            s.starts = std::collections::VecDeque::from([0]);
+            s.next = 1;
+            s.last = (self.key)(0)?;
         }
-    };
-    let end_of_group = |g: i128| -> usize {
-        if g < 0 {
-            0
-        } else if g >= groups as i128 - 1 {
-            n
-        } else {
-            s.ends[g as usize]
+        while s.base + s.starts.len() <= g && s.next < self.n {
+            let k = (self.key)(s.next)?;
+            if !(self.same)(&s.last, &k)? {
+                let at = s.next;
+                s.starts.push_back(at);
+            }
+            s.last = k;
+            s.next += 1;
         }
-    };
-    let k_of = |v: &Value| match v {
-        Value::Int(k) => *k,
+        if s.starts.len() > s.most {
+            let more = (s.starts.len() - s.most) as u64 * 8;
+            s.held.more(more);
+            s.most = s.starts.len();
+        }
+        Ok(s.starts.get(g - s.base).copied())
+    }
+
+    fn behind(&self, g: usize) {
+        let mut s = self.seen.borrow_mut();
+        while s.base < g && s.starts.len() > 1 {
+            s.starts.pop_front();
+            s.base += 1;
+        }
+    }
+}
+
+/// A window call's value on each row of one partition read along its order, handed to `put` by
+/// the row's place, a row at a time in that order.
+#[allow(clippy::too_many_arguments)]
+fn made(
+    call: &Expr,
+    name: &str,
+    a: &[&Expr],
+    ignore: bool,
+    shape: &Shape,
+    spec: &WindowSpec,
+    folding: Option<&(Acc, Folds, Vec<Option<Casing>>, Option<String>)>,
+    along: &Along,
+    put: &mut dyn FnMut(usize, Value) -> Result<()>,
+) -> Result<()> {
+    let n = along.n;
+    let at = along.at;
+    let mut framer = Framer::default();
+    let mut g = 0;
+    // The groups a frame reaches back to, behind the row's own.
+    let back = match shape.units {
+        WindowFrameUnits::Groups => [&shape.start, &shape.end]
+            .into_iter()
+            .map(|b| match b {
+                Bound::Preceding(Value::Int(k)) => usize::try_from(*k).unwrap_or(0),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0),
         _ => 0,
     };
-    let mut out = Vec::with_capacity(n);
-    let mut head_at = 0;
-    let mut tail_at = 0;
+    // The peer group of each row in turn, where it begins and the place after its last row, and
+    // the row's frame.
+    let mut step = |i: usize, g: &mut usize| -> Result<((usize, usize), (usize, usize))> {
+        while along.start(*g + 1)? <= i {
+            *g += 1;
+        }
+        along.peers.behind(g.saturating_sub(back));
+        let frame = framer.at(shape, along, spec, i, *g)?;
+        Ok((frame, (along.start(*g)?, along.end(*g)?)))
+    };
+    let in_frame = |pos: usize, i: usize, (head, tail): (usize, usize), peers: (usize, usize)| -> bool {
+        if pos < head || pos >= tail {
+            return false;
+        }
+        let peer = spec.order_by.is_empty() || (peers.0 <= pos && pos < peers.1);
+        match shape.exclusion {
+            Exclusion::NoOthers => true,
+            Exclusion::CurrentRow => pos != i,
+            Exclusion::Group => !peer,
+            Exclusion::Ties => pos == i || !peer,
+        }
+    };
+    if let Some((empty, folds, under, refused)) = folding {
+        // Folded along the frame: a frame whose head holds and whose tail moves on takes the
+        // rows it gains; any other is folded again from its head, as PostgreSQL restarts it.
+        let mut held: Option<(usize, usize, Acc)> = None;
+        for i in 0..n {
+            let ((head, tail), peers) = step(i, &mut g)?;
+            let fold = |acc: &mut Acc, pos: usize| -> Result<()> {
+                if let Some(w) = folds.filter {
+                    if super::truth_of(w, at(w, pos)?)? != Some(true) {
+                        return Ok(());
+                    }
+                }
+                let values: Vec<Value> = folds
+                    .args
+                    .iter()
+                    .map(|x| at(x, pos))
+                    .collect::<Result<_>>()?;
+                if let Some(e) = refused.as_ref().filter(|_| acc.compares(&values)) {
+                    return Err(Error::new(e.clone()));
+                }
+                acc.add_row(values, under, along.reads)
+            };
+            let value = if shape.exclusion == Exclusion::NoOthers {
+                match &mut held {
+                    Some((h, t, acc)) if *h == head && *t <= tail => {
+                        for pos in *t..tail {
+                            fold(acc, pos)?;
+                        }
+                        *t = tail;
+                        acc.value(along.reads)?
+                    }
+                    _ => {
+                        let mut acc = empty.clone();
+                        for pos in head..tail.max(head) {
+                            fold(&mut acc, pos)?;
+                        }
+                        let v = acc.value(along.reads)?;
+                        held = Some((head, tail.max(head), acc));
+                        v
+                    }
+                }
+            } else {
+                let mut acc = empty.clone();
+                for pos in head..tail.max(head) {
+                    if in_frame(pos, i, (head, tail), peers) {
+                        fold(&mut acc, pos)?;
+                    }
+                }
+                acc.value(along.reads)?
+            };
+            put(i, value)?;
+        }
+        return Ok(());
+    }
+    let mut ntile: Option<(i64, i64, i64, i64)> = None;
     for i in 0..n {
-        let g = s.group[i] as i128;
+        let (bounds, peers) = step(i, &mut g)?;
+        let in_frame = |pos: usize, i: usize| in_frame(pos, i, bounds, peers);
+        let value = match (name, a) {
+            ("row_number", []) => Value::Int(i as i64 + 1),
+            ("rank", []) => Value::Int(peers.0 as i64 + 1),
+            ("dense_rank", []) => Value::Int(g as i64 + 1),
+            ("percent_rank", []) => Value::Double(if n > 1 {
+                peers.0 as f64 / (n - 1) as f64
+            } else {
+                0.0
+            }),
+            ("cume_dist", []) => Value::Double(peers.1 as f64 / n as f64),
+            ("ntile", [k]) => {
+                if ntile.is_none() {
+                    match at(k, i)? {
+                        Value::Null => {
+                            put(i, Value::Null)?;
+                            continue;
+                        }
+                        Value::Int(b) if b <= 0 => {
+                            return Err(Error::new(
+                                "argument of ntile must be greater than zero",
+                            ))
+                        }
+                        Value::Int(b) => {
+                            let total = n as i64;
+                            let mut boundary = total / b;
+                            let mut remainder = 0;
+                            if boundary <= 0 {
+                                boundary = 1;
+                            } else {
+                                remainder = total % b;
+                                if remainder != 0 {
+                                    boundary += 1;
+                                }
+                            }
+                            ntile = Some((1, 0, boundary, remainder));
+                        }
+                        other => {
+                            return Err(Error::new(format!(
+                                "function ntile({}) does not exist",
+                                kind_name(&other)
+                            )))
+                        }
+                    }
+                }
+                let (tile, per, boundary, remainder) = ntile.as_mut().unwrap();
+                *per += 1;
+                if *boundary < *per {
+                    if *remainder != 0 && *tile == *remainder {
+                        *remainder = 0;
+                        *boundary -= 1;
+                    }
+                    *tile += 1;
+                    *per = 1;
+                }
+                Value::Int(*tile)
+            }
+            ("lag" | "lead", [x, rest @ ..]) if rest.len() <= 2 => {
+                let k = match rest.first() {
+                    None => 1,
+                    Some(k) => match at(k, i)? {
+                        Value::Null => {
+                            put(i, Value::Null)?;
+                            continue;
+                        }
+                        Value::Int(k) => k,
+                        other => {
+                            return Err(Error::new(format!(
+                                "function {name}(…, {}) does not exist",
+                                kind_name(&other)
+                            )))
+                        }
+                    },
+                };
+                let relpos = if name == "lag" { -k } else { k };
+                let found = if !ignore || relpos == 0 {
+                    let target = i as i64 + relpos;
+                    match (0..n as i64).contains(&target) {
+                        true => Some(at(x, target as usize)?),
+                        false => None,
+                    }
+                } else {
+                    // The relpos-th row past the current whose value is not NULL.
+                    let step = relpos.signum();
+                    let mut pos = i as i64;
+                    let mut seen = 0;
+                    loop {
+                        pos += step;
+                        if !(0..n as i64).contains(&pos) {
+                            break None;
+                        }
+                        let v = at(x, pos as usize)?;
+                        if !v.is_null() {
+                            seen += 1;
+                            if seen == relpos.abs() {
+                                break Some(v);
+                            }
+                        }
+                    }
+                };
+                match (found, rest.get(1)) {
+                    (Some(v), _) => v,
+                    (None, Some(d)) => at(d, i)?,
+                    (None, None) => Value::Null,
+                }
+            }
+            ("first_value", [x]) => {
+                seek(along, bounds, peers, shape, i, 0, true, ignore, x, &in_frame)?
+            }
+            ("last_value", [x]) => {
+                seek(along, bounds, peers, shape, i, 0, false, ignore, x, &in_frame)?
+            }
+            ("nth_value", [x, k]) => match at(k, i)? {
+                Value::Null => Value::Null,
+                Value::Int(k) if k <= 0 => {
+                    return Err(Error::new(
+                        "argument of nth_value must be greater than zero",
+                    ))
+                }
+                Value::Int(k) => {
+                    seek(along, bounds, peers, shape, i, k - 1, true, ignore, x, &in_frame)?
+                }
+                other => {
+                    return Err(Error::new(format!(
+                        "function nth_value(…, {}) does not exist",
+                        kind_name(&other)
+                    )))
+                }
+            },
+            _ => return Err(Error::new(format!("the window {call} is not read"))),
+        };
+        put(i, value)?;
+    }
+    Ok(())
+}
+
+/// Where a RANGE frame's head and tail stand, moved only forward along the partition.
+#[derive(Default)]
+struct Framer {
+    head_at: usize,
+    tail_at: usize,
+}
+
+impl Framer {
+    /// Row `i`'s frame in a sorted partition, `g` its peer group: its head and the row after its
+    /// tail, before any row is left out, as PostgreSQL's update_frameheadpos and
+    /// update_frametailpos find them. A RANGE bound an offset away moves only forward.
+    fn at(
+        &mut self,
+        shape: &Shape,
+        along: &Along,
+        spec: &WindowSpec,
+        i: usize,
+        g: usize,
+    ) -> Result<(usize, usize)> {
+        let n = along.n;
+        let desc = spec
+            .order_by
+            .first()
+            .is_some_and(|o| crate::read::ordering::descends(&o.options));
+        let nulls_first = spec
+            .order_by
+            .first()
+            .map(|o| o.options.nulls_first.unwrap_or(desc))
+            .unwrap_or(false);
+        let rows = |i: usize, k: i64, forward: bool| -> usize {
+            let at = if forward {
+                (i as i128) + i128::from(k)
+            } else {
+                (i as i128) - i128::from(k)
+            };
+            at.clamp(0, n as i128) as usize
+        };
+        let first_of_group = |g: i128| -> Result<usize> {
+            match g <= 0 {
+                true => Ok(0),
+                false => along.start(usize::try_from(g).unwrap_or(usize::MAX)),
+            }
+        };
+        let end_of_group = |g: i128| -> Result<usize> {
+            match g < 0 {
+                true => Ok(0),
+                false => along.end(usize::try_from(g).unwrap_or(usize::MAX)),
+            }
+        };
+        let k_of = |v: &Value| match v {
+            Value::Int(k) => *k,
+            _ => 0,
+        };
+        let gi = g as i128;
         let head = match (&shape.start, shape.units) {
             (Bound::Unbounded, _) => 0,
             (Bound::Current, WindowFrameUnits::Rows) => i,
-            (Bound::Current, _) => s.starts[s.group[i]],
+            (Bound::Current, _) => along.start(g)?,
             (Bound::Preceding(k), WindowFrameUnits::Rows) => rows(i, k_of(k), false),
             (Bound::Following(k), WindowFrameUnits::Rows) => rows(i, k_of(k), true),
             (Bound::Preceding(k), WindowFrameUnits::Groups) => {
-                first_of_group(g - i128::from(k_of(k)))
+                first_of_group(gi - i128::from(k_of(k)))?
             }
             (Bound::Following(k), WindowFrameUnits::Groups) => {
-                first_of_group(g + i128::from(k_of(k)))
+                first_of_group(gi + i128::from(k_of(k)))?
             }
             (Bound::Preceding(o) | Bound::Following(o), WindowFrameUnits::Range) => {
                 let (mut sub, mut less) = (matches!(shape.start, Bound::Preceding(_)), false);
@@ -1420,33 +1821,33 @@ fn frames(shape: &Shape, s: &Sorted, spec: &WindowSpec) -> Result<Vec<(usize, us
                     sub = !sub;
                     less = true;
                 }
-                let curr = &s.keys[i][0];
-                while head_at < n {
-                    let h = &s.keys[head_at][0];
+                let curr = (along.first_key)(i)?;
+                while self.head_at < n {
+                    let h = (along.first_key)(self.head_at)?;
                     let stop = match (h.is_null(), curr.is_null()) {
-                        (false, false) => in_range(h, curr, o, sub, less)?,
+                        (false, false) => in_range(&h, &curr, o, sub, less)?,
                         (hn, cn) if nulls_first => !hn || cn,
                         (hn, cn) => hn || !cn,
                     };
                     if stop {
                         break;
                     }
-                    head_at += 1;
+                    self.head_at += 1;
                 }
-                head_at
+                self.head_at
             }
         };
         let tail = match (&shape.end, shape.units) {
             (Bound::Unbounded, _) => n,
             (Bound::Current, WindowFrameUnits::Rows) => i + 1,
-            (Bound::Current, _) => s.ends[s.group[i]],
+            (Bound::Current, _) => along.end(g)?,
             (Bound::Preceding(k), WindowFrameUnits::Rows) => rows(i + 1, k_of(k), false),
             (Bound::Following(k), WindowFrameUnits::Rows) => rows(i + 1, k_of(k), true),
             (Bound::Preceding(k), WindowFrameUnits::Groups) => {
-                end_of_group(g - i128::from(k_of(k)))
+                end_of_group(gi - i128::from(k_of(k)))?
             }
             (Bound::Following(k), WindowFrameUnits::Groups) => {
-                end_of_group(g + i128::from(k_of(k)))
+                end_of_group(gi + i128::from(k_of(k)))?
             }
             (Bound::Preceding(o) | Bound::Following(o), WindowFrameUnits::Range) => {
                 let (mut sub, mut less) = (matches!(shape.end, Bound::Preceding(_)), true);
@@ -1454,25 +1855,24 @@ fn frames(shape: &Shape, s: &Sorted, spec: &WindowSpec) -> Result<Vec<(usize, us
                     sub = !sub;
                     less = false;
                 }
-                let curr = &s.keys[i][0];
-                while tail_at < n {
-                    let t = &s.keys[tail_at][0];
+                let curr = (along.first_key)(i)?;
+                while self.tail_at < n {
+                    let t = (along.first_key)(self.tail_at)?;
                     let stop = match (t.is_null(), curr.is_null()) {
-                        (false, false) => !in_range(t, curr, o, sub, less)?,
+                        (false, false) => !in_range(&t, &curr, o, sub, less)?,
                         (tn, _) if nulls_first => !tn,
                         (_, cn) => !cn,
                     };
                     if stop {
                         break;
                     }
-                    tail_at += 1;
+                    self.tail_at += 1;
                 }
-                tail_at
+                self.tail_at
             }
         };
-        out.push((head, tail));
+        Ok((head, tail))
     }
-    Ok(out)
 }
 
 /// The value of `x` on the row `relpos` rows into the frame from its head (`from_head`) or back
@@ -1481,19 +1881,19 @@ fn frames(shape: &Shape, s: &Sorted, spec: &WindowSpec) -> Result<Vec<(usize, us
 /// NULL where no such row lies in the frame.
 #[allow(clippy::too_many_arguments)]
 fn seek(
-    s: &Sorted,
-    bounds: &[(usize, usize)],
+    along: &Along,
+    bounds: (usize, usize),
+    peers: (usize, usize),
     shape: &Shape,
     i: usize,
     relpos: i64,
     from_head: bool,
     ignore: bool,
     x: &Expr,
-    at: &dyn Fn(&Expr, usize) -> Result<Value>,
     in_frame: &dyn Fn(usize, usize) -> bool,
 ) -> Result<Value> {
-    let n = s.rows.len() as i64;
-    let (head, tail) = (bounds[i].0 as i64, bounds[i].1 as i64);
+    let n = along.n as i64;
+    let (head, tail) = (bounds.0 as i64, bounds.1 as i64);
     let cur = i as i64;
     if ignore {
         let (mut pos, step) = if from_head { (head, 1) } else { (tail - 1, -1) };
@@ -1506,7 +1906,7 @@ fn seek(
                 return Ok(Value::Null);
             }
             if in_frame(pos as usize, i) {
-                let v = at(x, s.rows[pos as usize])?;
+                let v = (along.at)(x, pos as usize)?;
                 if !v.is_null() {
                     if seen == relpos {
                         return Ok(v);
@@ -1517,7 +1917,7 @@ fn seek(
             pos += step;
         }
     }
-    let (gh, gt) = (s.starts[s.group[i]] as i64, s.ends[s.group[i]] as i64);
+    let (gh, gt) = (peers.0 as i64, peers.1 as i64);
     let pos = if from_head {
         let mut pos = head + relpos;
         match shape.exclusion {
@@ -1577,7 +1977,362 @@ fn seek(
     if pos < 0 || pos >= n || !in_frame(pos as usize, i) {
         return Ok(Value::Null);
     }
-    at(x, s.rows[pos as usize])
+    (along.at)(x, pos as usize)
+}
+
+/// Each window call's value on each row of a partition past the room, its rows on a tape in the
+/// order they came, each row's own values made whole by `split`: for each call the rows sorted on
+/// its PARTITION BY and ORDER BY, ties in the order they came, in runs of what the room leaves
+/// free, merged; then read along that order a partition at a time, its value written beside each
+/// row. The rows are handed to `each` in the order they came, as the rows held are, sorted back on
+/// their places where a call sorted them, with every call's value, while it takes them.
+pub(super) fn values_past<'q>(
+    calls: &[&Expr],
+    tape: Tape,
+    frame: &Frame,
+    split: &dyn Fn(Vec<Value>) -> (Vec<Value>, Computed<'q>),
+    each: &mut dyn FnMut(Vec<Value>, Computed<'q>) -> Result<bool>,
+) -> Result<()> {
+    values_on(calls, tape, false, frame, split, each)
+}
+
+/// The same, over rows that came along a strand in their windows' PARTITION BY and ORDER BY: read
+/// once to see that they did, and sorted only where they did not.
+pub(super) fn values_along<'q>(
+    calls: &[&Expr],
+    tape: Tape,
+    frame: &Frame,
+    split: &dyn Fn(Vec<Value>) -> (Vec<Value>, Computed<'q>),
+    each: &mut dyn FnMut(Vec<Value>, Computed<'q>) -> Result<bool>,
+) -> Result<()> {
+    values_on(calls, tape, true, frame, split, each)
+}
+
+/// Each window call's value on each row of a tape, as `values_past` makes them; with `came_sorted`,
+/// the rows sorted only where they do not come sorted already.
+fn values_on<'q>(
+    calls: &[&Expr],
+    tape: Tape,
+    came_sorted: bool,
+    frame: &Frame,
+    split: &dyn Fn(Vec<Value>) -> (Vec<Value>, Computed<'q>),
+    each: &mut dyn FnMut(Vec<Value>, Computed<'q>) -> Result<bool>,
+) -> Result<()> {
+    if tape.len() == 0 {
+        return Ok(());
+    }
+    let width = tape.row(0)?.len();
+    let at_row = |e: &Expr, row: &[Value]| -> Result<Value> {
+        let (row, given) = split(row[..width].to_vec());
+        eval(e, &row, frame, &given)
+    };
+    let mut tape = tape;
+    // Whether the rows carry their places, beside their own values, once a call sorts them.
+    let mut numbered = false;
+    for &call in calls {
+        let Expr::Function(f) = call else {
+            unreachable!()
+        };
+        let Some(WindowType::WindowSpec(spec)) = &f.over else {
+            return Err(Error::new(format!(
+                "{call}: a named window is not read here"
+            )));
+        };
+        let name = function_name(f);
+        let a = if is_count_star(f) {
+            Vec::new()
+        } else {
+            args(f)?
+        };
+        let aggregate = is_aggregate(&name) || is_count_star(f);
+        let ignore = matches!(f.null_treatment, Some(NullTreatment::IgnoreNulls));
+        let shape = Shape::of(spec, frame)?;
+        let parted_under = spec
+            .partition_by
+            .iter()
+            .map(|p| frame.casings.keyed(p))
+            .collect::<Result<Vec<_>>>()?;
+        let ordered_under = spec
+            .order_by
+            .iter()
+            .map(|o| match crate::read::ordering::by_bytes(&o.options) {
+                true => Ok(None),
+                false => frame.casings.keyed(&o.expr),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let folding = if aggregate {
+            let (acc, folds) = Acc::of(call, frame.types, frame.now)?;
+            let (under, refused) = frame.casings.folded(call, &folds.args)?;
+            Some((acc, folds, under, refused))
+        } else {
+            None
+        };
+        // A row's partition, as the partitions are told apart, and the values it is sorted by: its
+        // partition's, then its ORDER BY's.
+        let part_of = |row: &[Value]| -> Result<Vec<Key>> {
+            let mut k = Vec::with_capacity(spec.partition_by.len());
+            for (p, &u) in spec.partition_by.iter().zip(&parted_under) {
+                let v = at_row(p, row)?;
+                grouped_key(&v)?;
+                k.push(key_under(&v, u));
+            }
+            Ok(k)
+        };
+        let sorted_by = |row: &[Value]| -> Result<(Vec<Value>, Vec<Value>)> {
+            let mut part = Vec::with_capacity(spec.partition_by.len());
+            for (p, &u) in spec.partition_by.iter().zip(&parted_under) {
+                part.push(sort_key(at_row(p, row)?, u)?);
+            }
+            let mut order = Vec::with_capacity(spec.order_by.len());
+            for (o, &u) in spec.order_by.iter().zip(&ordered_under) {
+                order.push(sort_key(at_row(&o.expr, row)?, u)?);
+            }
+            Ok((part, order))
+        };
+        let given = spec.partition_by.is_empty() && spec.order_by.is_empty()
+            || came_sorted && sorted_already(&tape, &sorted_by, &spec.order_by)?;
+        let sorted = match given {
+            true => tape,
+            false => {
+                let place = (!numbered).then_some(width);
+                numbered = true;
+                sorted_tape(&tape, &sorted_by, &spec.order_by, place)?
+            }
+        };
+        let mut next = Tape::new();
+        let n = sorted.len();
+        let mut from = 0;
+        while from < n {
+            if f.null_treatment.is_some()
+                && !aggregate
+                && !matches!(
+                    name.as_str(),
+                    "lag" | "lead" | "first_value" | "last_value" | "nth_value"
+                )
+            {
+                return Err(Error::new(format!(
+                    "function {name} does not allow RESPECT/IGNORE NULLS"
+                )));
+            }
+            // The partition's rows read along it, its peer groups found as its windows ask for them.
+            let first = sorted.row(from)?;
+            let part = part_of(&first)?;
+            let mut to = from + 1;
+            while to < n {
+                if part_of(&sorted.row(to)?)? != part {
+                    break;
+                }
+                to += 1;
+            }
+            let key = |i: usize| -> Result<Vec<Value>> { Ok(sorted_by(&sorted.row(from + i)?)?.1) };
+            let same = |a: &[Value], b: &[Value]| -> Result<bool> {
+                Ok(ordered(a, b, &spec.order_by)? == Ordering::Equal)
+            };
+            let one = vec![0];
+            let found;
+            let peers: &dyn Peers = match spec.order_by.is_empty() {
+                true => &one,
+                false => {
+                    found = Found::new(to - from, &key, &same)?;
+                    &found
+                }
+            };
+            let at = |e: &Expr, i: usize| at_row(e, &sorted.row(from + i)?);
+            let first_key = |i: usize| at_row(&spec.order_by[0].expr, &sorted.row(from + i)?);
+            let along = Along {
+                n: to - from,
+                peers,
+                at: &at,
+                first_key: &first_key,
+                reads: frame.reads,
+            };
+            made(
+                call,
+                &name,
+                &a,
+                ignore,
+                &shape,
+                spec,
+                folding.as_ref(),
+                &along,
+                &mut |i, v| {
+                    let mut row = sorted.row(from + i)?;
+                    row.push(v);
+                    next.push(row)
+                },
+            )?;
+            from = to;
+        }
+        next.seal()?;
+        tape = next;
+    }
+    if numbered {
+        let place = |r: &[Value]| -> Result<(Vec<Value>, Vec<Value>)> {
+            Ok((vec![r[width].clone()], Vec::new()))
+        };
+        tape = sorted_tape(&tape, &place, &[], None)?;
+    }
+    for i in 0..tape.len() {
+        let mut row = tape.row(i)?;
+        let mut values = row.split_off(width);
+        if numbered {
+            values.remove(0);
+        }
+        let (row, mut given) = split(row);
+        given
+            .calls
+            .extend(calls.iter().map(|&c| c as *const Expr).zip(values));
+        if !each(row, given)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a tape's rows come sorted as `sorted_tape` sorts them: read once along it.
+fn sorted_already(
+    tape: &Tape,
+    sorted_by: &dyn Fn(&[Value]) -> Result<(Vec<Value>, Vec<Value>)>,
+    order: &[OrderByExpr],
+) -> Result<bool> {
+    let mut last: Option<(Vec<Value>, Vec<Value>)> = None;
+    for i in 0..tape.len() {
+        let next = sorted_by(&tape.row(i)?)?;
+        if let Some(last) = &last {
+            let mut o = Ordering::Equal;
+            for (x, y) in last.0.iter().zip(&next.0) {
+                o = match (x.is_null(), y.is_null()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => compare(x, y)?.unwrap_or(Ordering::Equal),
+                };
+                if o != Ordering::Equal {
+                    break;
+                }
+            }
+            if o == Ordering::Equal {
+                o = ordered(&last.1, &next.1, order)?;
+            }
+            if o == Ordering::Greater {
+                return Ok(false);
+            }
+        }
+        last = Some(next);
+    }
+    Ok(true)
+}
+
+/// A tape's rows sorted on the values `sorted_by` gives each, its partition's first and then its
+/// ORDER BY's as `order` sorts them, ties in their places: runs of what half the room leaves free,
+/// each sorted in it and written, then merged onto a tape of their own. With `place`, each row
+/// carries its place on `tape` at that column.
+fn sorted_tape(
+    tape: &Tape,
+    sorted_by: &dyn Fn(&[Value]) -> Result<(Vec<Value>, Vec<Value>)>,
+    order: &[OrderByExpr],
+    place: Option<usize>,
+) -> Result<Tape> {
+    type Keyed = ((Vec<Value>, Vec<Value>), usize, Vec<Value>);
+    let cmp = |a: &Keyed, b: &Keyed| -> Result<Ordering> {
+        for (x, y) in a.0 .0.iter().zip(&b.0 .0) {
+            let o = match (x.is_null(), y.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => compare(x, y)?.unwrap_or(Ordering::Equal),
+            };
+            if o != Ordering::Equal {
+                return Ok(o);
+            }
+        }
+        Ok(ordered(&a.0 .1, &b.0 .1, order)?.then(a.1.cmp(&b.1)))
+    };
+    let free = crate::room::current()
+        .map_or(u64::MAX, |r| r.free_bytes())
+        .max(CHUNK);
+    let mut runs: Vec<Run> = Vec::new();
+    let mut held: Vec<Keyed> = Vec::new();
+    let mut bytes = 0;
+    let write = |held: &mut Vec<Keyed>, runs: &mut Vec<Run>| -> Result<()> {
+        let mut failed = None;
+        held.sort_by(|a, b| match cmp(a, b) {
+            Ok(o) => o,
+            Err(e) => {
+                failed.get_or_insert(e);
+                Ordering::Equal
+            }
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let run = Run::past();
+        for (_, seq, mut row) in held.drain(..) {
+            row.push(Value::Int(seq as i64));
+            run.push(row)?;
+        }
+        run.seal()?;
+        runs.push(run);
+        Ok(())
+    };
+    // The rows sorted in the room, each with the values it is sorted by, counted as they come.
+    let mut holding = crate::room::holding(0);
+    for i in 0..tape.len() {
+        let mut row = tape.row(i)?;
+        if let Some(at) = place {
+            row.insert(at, Value::Int(i as i64));
+        }
+        let keyed = (sorted_by(&row)?, i, row);
+        let w = row_width(&keyed.2) + row_width(&keyed.0 .0) + row_width(&keyed.0 .1);
+        bytes += w;
+        holding.more(w);
+        held.push(keyed);
+        if bytes > free / 2 {
+            write(&mut held, &mut runs)?;
+            bytes = 0;
+            holding = crate::room::holding(0);
+        }
+    }
+    if !held.is_empty() {
+        write(&mut held, &mut runs)?;
+    }
+    drop(holding);
+    let mut cursors: Vec<Cursor> = runs.iter().map(|_| Cursor::default()).collect();
+    let mut heads: Vec<Option<Keyed>> = Vec::with_capacity(runs.len());
+    let read = |run: &Run, c: &mut Cursor| -> Result<Option<Keyed>> {
+        Ok(match run.read_on(c)? {
+            Some(mut row) => {
+                let seq = match row.pop() {
+                    Some(Value::Int(s)) => s as usize,
+                    _ => unreachable!(),
+                };
+                Some((sorted_by(&row)?, seq, row))
+            }
+            None => None,
+        })
+    };
+    for (run, c) in runs.iter().zip(cursors.iter_mut()) {
+        heads.push(read(run, c)?);
+    }
+    let mut out = Tape::new();
+    loop {
+        let mut least: Option<usize> = None;
+        for (i, h) in heads.iter().enumerate() {
+            let Some(h) = h else { continue };
+            least = match least {
+                Some(l) if cmp(heads[l].as_ref().expect("a head"), h)? != Ordering::Greater => {
+                    Some(l)
+                }
+                _ => Some(i),
+            };
+        }
+        let Some(l) = least else { break };
+        let (_, _, row) = heads[l].take().expect("a head");
+        out.push(row)?;
+        heads[l] = read(&runs[l], &mut cursors[l])?;
+    }
+    out.seal()?;
+    Ok(out)
 }
 
 /// Whether a call stands in a select list's item outside any parentheses, a CASE or a call's

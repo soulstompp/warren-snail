@@ -61,7 +61,7 @@ fn shop(name: &str) -> (std::path::PathBuf, Vec<Written>) {
 fn whole_pages_read(snail: &Snail, before: u64, r: &Round) {
     assert_eq!(
         snail.pages_read() - before,
-        r.directory_pages - r.directory_pages_held + r.column_pages_read,
+        r.pages_at_start + r.directory_pages - r.directory_pages_held + r.column_pages_read,
         "{r:?}"
     );
 }
@@ -267,4 +267,49 @@ fn a_writer_s_whole_read_reads_each_map_for_what_its_dead_rows_waste() {
         .execute(&format!("DELETE FROM s.b WHERE id = {}", N - 1))
         .unwrap();
     assert!(d.blocks_pruned >= 1, "{d:?}");
+}
+
+/// A first table whose round holds its alike rows as one, counted, is priced at the distinct values
+/// of the columns it keeps, as its directory counts them, before it reads: `b`'s 4,096 rows are held
+/// as their 64 `a_id`s, so from a room of 8 KiB the round reads `b` by its own conditions and keeps
+/// `a` to its keys, never both along their orders.
+#[test]
+fn a_first_table_holding_alike_rows_as_one_is_priced_at_their_distinct_values() {
+    let (path, _) = shop("alike");
+    let q = "SELECT a.id, count(*) FROM s.b b JOIN s.a a ON a.id = b.a_id WHERE b.id < 4096 \
+             GROUP BY a.id";
+    let mut snail = fresh(&path);
+    let (want, all) = snail.ask(q, None).unwrap();
+    assert_eq!(want.num_rows(), 64);
+    assert_eq!(all.order, "b_pkey+a_pkey", "{all:?}");
+    assert_eq!(all.column_pages_predicted, 17, "{all:?}");
+    for room in [8u64 << 10, 64 << 10, 192 << 10] {
+        let mut snail = fresh(&path);
+        snail.size_rounds(Sizes::of(room));
+        let (b, r) = snail.ask(q, None).unwrap();
+        assert_eq!(b, want, "in {room}");
+        assert_eq!(r.order, all.order, "in {room}: {r:?}");
+        assert_eq!(r.column_pages_predicted, 17, "in {room}: {r:?}");
+    }
+}
+
+/// A round turned to the merge meets a first table it holds as alike rows counted as it holds them,
+/// each row standing for its count: in 4 KiB the round reads `b`, holds its 4,096 rows as their 64
+/// `a_id`s, passes the room and turns to the merge, which meets those 64 with `a` along `a_pkey`,
+/// `b` read once, as in every room from 8 KiB, where it read `b` again along `b_a`.
+#[test]
+fn a_round_turned_to_the_merge_meets_a_first_table_held_as_alike_rows_as_it_holds_them() {
+    let (path, _) = shop("alike-merged");
+    let q = "SELECT a.id, count(*) FROM s.b b JOIN s.a a ON a.id = b.a_id WHERE b.id < 4096 \
+             GROUP BY a.id ORDER BY a.id";
+    let mut snail = fresh(&path);
+    let (want, all) = snail.ask(q, None).unwrap();
+    assert_eq!(want.num_rows(), 64);
+    assert_eq!(all.column_pages_read, 17, "{all:?}");
+    let mut snail = fresh(&path);
+    snail.size_rounds(Sizes::of(4 << 10));
+    let (b, r) = snail.ask(q, None).unwrap();
+    assert_eq!(b, want);
+    assert_eq!(r.order, "b_pkey+a_pkey", "{r:?}");
+    assert_eq!((r.column_pages_predicted, r.column_pages_read), (17, 17), "{r:?}");
 }

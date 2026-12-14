@@ -452,6 +452,7 @@ fn row_value(ty: ColumnType, v: &Values, i: usize) -> crate::read::statement::Da
     match (ty, v) {
         (_, Values::Int(x)) => x[i].map_or(Datum::Null, Datum::Int),
         (_, Values::Wide(x)) => x[i].map_or(Datum::Null, Datum::Wide),
+        (_, Values::Composed(x)) => x[i].clone().map_or(Datum::Null, Datum::Compound),
         (ty, _) if ty.held_as_bytes() => v
             .text_value(i)
             .map_or(Datum::Null, |b| Datum::Bytes(b.data().to_vec())),
@@ -474,6 +475,12 @@ pub struct Written {
     pub levels: u32,
     pub map_pages: u64,
     pub columns: Vec<ColumnWritten>,
+    /// The pages its sort wrote past the room and read back, and the bytes the room held at most; a
+    /// partitioned table's, those of the rows handed for it as they were routed to its partitions,
+    /// the bytes held counting a partition's write beside them.
+    pub spill_pages_written: u64,
+    pub spill_pages_read: u64,
+    pub bytes_held: u64,
 }
 
 #[derive(Debug)]
@@ -1105,6 +1112,32 @@ fn write_made(
             return Err(Error::new(format!("{name} is not in the DDL")));
         }
     }
+    // Rows for a partitioned table routed once into its partitions as INSERT routes them, within the
+    // room, with the rows handed for each of those partitions in their place; a partition's own
+    // rows held to its bound (`Checks`).
+    let routing = given::routed(catalog, tables, room)?;
+    // The tables are written in the room the routed rows leave.
+    let room = room - routing.holding();
+    let written = |n: &String| routing.writes(n);
+    let tables: Vec<(String, Given)> = tables
+        .iter()
+        .filter(|(n, _)| catalog.hierarchy.partitioned(n).is_none() && !written(n))
+        .map(|(n, g)| (n.clone(), g.again()))
+        .chain(routing.leaves().map(|(leaf, n)| {
+            (
+                n.to_string(),
+                Given::Routed {
+                    routing: &routing,
+                    leaf,
+                },
+            )
+        }))
+        .collect();
+    let sources: Vec<(String, &Source)> = sources
+        .iter()
+        .filter(|(n, _)| !written(n))
+        .map(|(n, s)| (n.clone(), s))
+        .collect();
     let mut named = catalog.clone();
     // The DDL's last statement kept with its `;`, so a declaration after it is a statement of its
     // own.
@@ -1121,7 +1154,7 @@ fn write_made(
             .unwrap_or(crate::file::TEXT_SEARCH),
     )?;
     let w = Writer::create_spanned(path, span)?;
-    let written = write_tables(w, &named, tables, sources, carried, room);
+    let written = write_tables(w, &named, &tables, &sources, carried, room);
     if written.is_err() {
         // A write refused leaves no file of its own behind.
         let _ = std::fs::remove_file(path);
@@ -1133,7 +1166,26 @@ fn write_made(
             }
         }
     }
-    written
+    // What routing wrote aside past the room and read back, and held at most, the first partitioned
+    // table's to say: the most it held while routing, or what it still held beside a partition's
+    // write.
+    let mut written = written?;
+    let beside = written
+        .iter()
+        .filter(|w| routing.writes(&w.table))
+        .map(|w| w.bytes_held)
+        .max()
+        .unwrap_or(0);
+    if let Some(w) = written
+        .iter_mut()
+        .find(|w| catalog.hierarchy.partitioned(&w.table).is_some())
+        .filter(|_| routing.leaves().next().is_some())
+    {
+        let (pages, read, most) = routing.spilled();
+        (w.spill_pages_written, w.spill_pages_read) = (pages, read);
+        w.bytes_held = most.max(routing.holding() + beside);
+    }
+    Ok(written)
 }
 
 /// Every table of the catalog written into a new snail, and the root committed. A table given no
@@ -1142,7 +1194,7 @@ fn write_tables(
     mut w: Writer,
     catalog: &Catalog,
     tables: &[(String, Given)],
-    sources: &[(String, Source)],
+    sources: &[(String, &Source)],
     carried: Option<&Carried>,
     room: u64,
 ) -> Result<Vec<Written>> {
@@ -1207,7 +1259,7 @@ fn within_tables(
     w: &mut Writer,
     catalog: &Catalog,
     tables: &[(String, Given)],
-    sources: &[(String, Source)],
+    sources: &[(String, &Source)],
     root: &mut Root,
     room: u64,
 ) -> Result<Vec<Written>> {
@@ -1248,7 +1300,7 @@ fn within_tables(
         let source = sources
             .iter()
             .find(|(n, _)| *n == table.name)
-            .map(|(_, s)| s);
+            .map(|(_, s)| *s);
         let mut checks = Checks::new(catalog, table);
         let held = matches!(rows, Given::Held(_));
         if let Given::Held(r) = rows {
@@ -1288,8 +1340,8 @@ fn within_tables(
     Ok(out)
 }
 
-/// Hands `each` a table's rows a chunk at a time, a table with no column of a B-tree numbered from
-/// 1 as its rows are given.
+/// Hands `each` a table's rows a chunk at a time, each expression its indexes key computed from
+/// them, and a table with no column of a B-tree numbered from 1 as its rows are given.
 fn each_numbered(
     given: &Given,
     catalog: &Catalog,
@@ -1297,8 +1349,9 @@ fn each_numbered(
     each: &mut dyn FnMut(Rows) -> Result<()>,
 ) -> Result<()> {
     let mut before = 0i64;
-    given.each(catalog, &mut |rows| {
+    given.each(catalog, &mut |mut rows| {
         let n = rows.len() as i64;
+        keyed_computed(table, &mut rows)?;
         let rows = match table.arrival() {
             Some(a) if rows.columns.len() == a => {
                 let mut columns = rows.columns;
@@ -1310,6 +1363,33 @@ fn each_numbered(
         before += n;
         each(rows)
     })
+}
+
+/// Each column a table keeps an index's expression in, computed from rows given only its own
+/// columns, as a stored generation is computed at a write.
+fn keyed_computed(table: &Table, rows: &mut Rows) -> Result<()> {
+    let keyed: Vec<usize> = (0..table.columns.len()).filter(|&c| table.columns[c].is_keyed()).collect();
+    if keyed.is_empty() || rows.columns.len() != table.own_columns().len() {
+        return Ok(());
+    }
+    let mut out: Vec<Values> = keyed.iter().map(|&c| Values::new(table.columns[c].ty)).collect();
+    for r in 0..rows.len() {
+        let mut row: Vec<crate::read::statement::Datum> = table
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(c, col)| match rows.columns.get(c) {
+                Some(v) => crate::values::datum_of(v, r, col.ty),
+                None => crate::read::statement::Datum::Null,
+            })
+            .collect();
+        crate::read::fill::generate(table, &mut row)?;
+        for (o, &c) in out.iter_mut().zip(&keyed) {
+            crate::values::push_datum(o, &row[c]);
+        }
+    }
+    rows.columns.extend(out);
+    Ok(())
 }
 
 /// One order of a table written from its rows as they come: sorted within the room, cut as they
@@ -1351,14 +1431,18 @@ fn within_order(
     };
     let stride = order.levels.len();
     let bits: Vec<bool> = order
-        .leaves(table)
+        .columns
         .iter()
-        .map(|(_, l)| of_bits(l))
+        .flat_map(|&c| cut_leaves(table, order, c))
+        .map(|l| of_bits(&l))
         .collect();
     let leaves = bits.len();
     let room = crate::room::Room::new(crate::room::Sizes::of(room));
     let back = |columns: Vec<Values>| keyed(table, order, columns, collators, None);
     let mut sorter = sorting::Sorter::new(room.clone(), table, stride, leaves, &back);
+    if predicate.is_none() {
+        sorter.rows_to_come = given.rows()?;
+    }
     let mut kinds = level_kinds(table, order);
     let mut rows = 0usize;
     let mut totals = vec![0u64; leaves];
@@ -1442,19 +1526,33 @@ fn within_order(
     let source = source.filter(|_| in_order && predicate.is_none());
     let mut blocks = Blocks::new(table, order, rows, &totals, &bits, source)?;
     let mut prev: Vec<KeyValue> = Vec::new();
+    // Under record_image_ops, the values of each row of the run of one key so far.
+    let mut run: Vec<Vec<crate::read::statement::Datum>> = Vec::new();
     // Keys holding a NULL are each their own, unless the order says they are not distinct.
     let shared = |a: &[KeyValue], b: &[KeyValue]| {
         a == b && !(order.nulls_distinct && a.iter().any(KeyValue::is_null))
     };
     sorter.merge(&mut |columns, r, key, widths| {
         if order.unique {
-            if !prev.is_empty() && shared(&prev, key) {
-                let values: Vec<_> = order
+            let values = || -> Vec<_> {
+                order
                     .levels
                     .iter()
                     .map(|l| row_value(table.columns[l.column()].ty, &columns[l.column()], r))
-                    .collect();
-                return Err(key_shared(table, order, &values));
+                    .collect()
+            };
+            let same = !prev.is_empty() && shared(&prev, key);
+            if same && !imaged(order) {
+                return Err(key_shared(table, order, &values()));
+            }
+            if imaged(order) {
+                let v = values();
+                if !same {
+                    run.clear();
+                } else if run.iter().any(|x| images_same(table, order, x, &v)) {
+                    return Err(key_shared(table, order, &v));
+                }
+                run.push(v);
             }
             prev.clear();
             prev.extend_from_slice(key);
@@ -1469,7 +1567,10 @@ fn within_order(
     while let Some(b) = closing.take() {
         blocks.write(&mut *w, b)?;
     }
-    blocks.finish(w, &kinds)
+    let (extent, mut written) = blocks.finish(w, &kinds)?;
+    (written.spill_pages_written, written.spill_pages_read) = room.spill_pages();
+    written.bytes_held = room.most();
+    Ok((extent, written))
 }
 
 /// Rows of an order as the write sorts them: each row's key and its widths, and the bytes they
@@ -1794,6 +1895,9 @@ impl<'b> Blocks<'b> {
                 levels,
                 map_pages: self.maps.pages,
                 columns,
+                spill_pages_written: 0,
+                spill_pages_read: 0,
+                bytes_held: 0,
             },
         ))
     }
@@ -1809,6 +1913,36 @@ pub(crate) struct Laid {
     pub blocks: Vec<Block>,
 }
 
+/// Whether the order holds a level under `record_image_ops`, whose keys are one only where their
+/// fields' images are.
+pub(crate) fn imaged(order: &Order) -> bool {
+    order.opclasses.iter().any(|o| o == "record_image_ops")
+}
+
+/// Whether two rows' values of a unique order's levels are one key: a level under
+/// `record_image_ops` where its fields' images are the same, as `record_image_eq` holds them; any
+/// other where its keys are.
+pub(crate) fn images_same(
+    table: &Table,
+    order: &Order,
+    a: &[crate::read::statement::Datum],
+    b: &[crate::read::statement::Datum],
+) -> bool {
+    use crate::read::statement::Datum;
+    order.levels.iter().zip(a.iter().zip(b)).enumerate().all(|(l, (level, (x, y)))| {
+        if order.opclasses.get(l).map(String::as_str) != Some("record_image_ops") {
+            return true;
+        }
+        let ty = table.columns[level.column()].ty;
+        match (x, y) {
+            (Datum::Compound(p), Datum::Compound(q)) => {
+                crate::read::image::records_same(ty, &p.item, ty, &q.item).unwrap_or(false)
+            }
+            (x, y) => x == y,
+        }
+    })
+}
+
 /// The refusal of a row whose key a unique order already holds, in PostgreSQL's words, its DETAIL
 /// the order's columns and the row's `values` of them.
 pub(crate) fn key_shared(
@@ -1816,12 +1950,119 @@ pub(crate) fn key_shared(
     order: &Order,
     values: &[crate::read::statement::Datum],
 ) -> Error {
-    let columns: Vec<usize> = order.levels.iter().map(|l| l.column()).collect();
+    if crate::read::fill::rows_hidden(table) {
+        return Error::new(format!("duplicate key value violates unique constraint \"{}\"", order.name));
+    }
     Error::new(format!(
-        "duplicate key value violates unique constraint \"{}\": Key {} already exists.",
+        "duplicate key value violates unique constraint \"{}\"\nDETAIL:  Key {} already exists.",
         order.name,
-        crate::read::foreign::shown(table, &columns, values)
+        order_shown(table, order, values)
     ))
+}
+
+/// The refusal of a row whose key an EXCLUDE's strand holds a row conflicting with, in
+/// PostgreSQL's words, its DETAIL the row's `values` of the strand's levels and the other row's.
+pub(crate) fn key_excluded(
+    table: &Table,
+    order: &Order,
+    values: &[crate::read::statement::Datum],
+    other: &[crate::read::statement::Datum],
+) -> Error {
+    if crate::read::fill::rows_hidden(table) {
+        return Error::new(format!(
+            "conflicting key value violates exclusion constraint \"{}\"\nDETAIL:  Key conflicts with \
+             existing key.",
+            order.name
+        ));
+    }
+    Error::new(format!(
+        "conflicting key value violates exclusion constraint \"{}\"\nDETAIL:  Key {} conflicts with \
+         existing key {}.",
+        order.name,
+        order_shown(table, order, values),
+        order_shown(table, order, other)
+    ))
+}
+
+/// An order's levels and a row's values of them as a key's DETAIL writes them.
+fn order_shown(table: &Table, order: &Order, values: &[crate::read::statement::Datum]) -> String {
+    let columns: Vec<usize> = order.levels.iter().map(|l| l.column()).collect();
+    let names: Vec<String> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| match order.keys.get(i).filter(|_| table.columns[c].is_keyed()) {
+            Some(k) => key_written(k, table),
+            None => table.columns[c].name.clone(),
+        })
+        .collect();
+    crate::read::foreign::shown_as(table, &names, &columns, values)
+}
+
+/// An index's key on an expression of `table` as PostgreSQL's DETAIL writes it: a call as it is,
+/// anything else in parentheses, each call named as the search path finds it, the table's whole
+/// row by its star.
+fn key_written(key: &str, table: &Table) -> String {
+    use sqlparser::ast::{Expr, ObjectNamePart, VisitMut, VisitorMut};
+    struct Unpinned<'a>(&'a Table);
+    impl VisitorMut for Unpinned<'_> {
+        type Break = ();
+        fn post_visit_expr(&mut self, e: &mut Expr) -> std::ops::ControlFlow<()> {
+            let own = crate::path::parts(&self.0.name).1;
+            match e {
+                // A row constructor is written as ruleutils writes it.
+                Expr::Function(f)
+                    if matches!(f.name.0.as_slice(), [ObjectNamePart::Identifier(i)]
+                        if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("row")) =>
+                {
+                    f.name = sqlparser::ast::ObjectName(vec![ObjectNamePart::Identifier(
+                        sqlparser::ast::Ident::new("ROW"),
+                    )]);
+                }
+                Expr::Function(f) => {
+                    let schema = match f.name.0.as_slice() {
+                        [ObjectNamePart::Identifier(s), _] => Some(crate::catalog::ident(s)),
+                        _ => None,
+                    };
+                    let path = crate::path::searched_for_calls(|_| true);
+                    match schema {
+                        Some(s) if !path.contains(&s) => {
+                            for p in f.name.0.iter_mut() {
+                                if let ObjectNamePart::Identifier(i) = p {
+                                    i.value = crate::catalog::ident(i);
+                                    i.quote_style = None;
+                                }
+                            }
+                        }
+                        _ => crate::catalog::call_unpinned(f, &self.0.name),
+                    }
+                }
+                Expr::Identifier(i)
+                    if crate::catalog::ident(i) == own
+                        && !self.0.columns.iter().any(|c| c.name == own) =>
+                {
+                    *e = Expr::QualifiedWildcard(
+                        sqlparser::ast::ObjectName(vec![ObjectNamePart::Identifier(
+                            sqlparser::ast::Ident::new(own),
+                        )]),
+                        sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                    );
+                }
+                _ => {}
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let Ok(mut e) = crate::deparse::parse_expr(key) else {
+        return key.to_string();
+    };
+    let _ = e.visit(&mut Unpinned(table));
+    while let Expr::Nested(x) = e {
+        e = *x;
+    }
+    match e {
+        Expr::Function(_) => e.to_string(),
+        e => format!("({e})"),
+    }
 }
 
 /// The values of an order's columns in row `r` of rows laid out, for its refusal.
@@ -1839,13 +2080,30 @@ fn order_values(
 }
 
 /// Sorts rows on an order and cuts them into blocks. A text level is cut on the sublevels `given`, or,
-/// where none are given, on its longest value's bytes and one more.
+/// where none are given, on its longest value's bytes and one more. A unique order refuses them where
+/// two share a key, naming the first row among `rows` whose key a row before it holds.
 pub(crate) fn laid_out(
     table: &Table,
     order: &Order,
     rows: &Rows,
     given: Option<&[u32]>,
 ) -> Result<Laid> {
+    laid_out_or_shared(table, order, rows, given)?.map_err(|r| key_shared_by(table, order, rows, r))
+}
+
+/// The refusal of row `r` of `rows`, whose key a unique order holds already.
+pub(crate) fn key_shared_by(table: &Table, order: &Order, rows: &Rows, r: usize) -> Error {
+    key_shared(table, order, &order_values(table, order, rows, r))
+}
+
+/// As `laid_out`, where a unique order's key is shared: the first row among `rows` whose key a row
+/// before it holds.
+pub(crate) fn laid_out_or_shared(
+    table: &Table,
+    order: &Order,
+    rows: &Rows,
+    given: Option<&[u32]>,
+) -> Result<std::result::Result<Laid, usize>> {
     let n = rows.len();
     let stride = order.levels.len();
     let mut unsorted: Vec<KeyValue> = Vec::with_capacity(n * stride);
@@ -1885,12 +2143,34 @@ pub(crate) fn laid_out(
         let shared = |a: &[KeyValue], b: &[KeyValue]| {
             a == b && !(order.nulls_distinct && a.iter().any(KeyValue::is_null))
         };
-        if let Some(p) = perm.windows(2).find(|p| shared(row(p[0]), row(p[1]))) {
-            return Err(key_shared(
-                table,
-                order,
-                &order_values(table, order, rows, p[1]),
-            ));
+        // The sort keeps the rows of one key in their order among `rows`: of each run, the first
+        // row a row before it shares the key with.
+        let mut first: Option<usize> = None;
+        if !imaged(order) {
+            for p in perm.windows(2).filter(|p| shared(row(p[0]), row(p[1]))) {
+                first = Some(first.map_or(p[1], |f| f.min(p[1])));
+            }
+        } else {
+            // Under record_image_ops, each row against those of its run of one key before it.
+            let mut run: Vec<Vec<crate::read::statement::Datum>> = Vec::new();
+            let mut met = false;
+            for (i, &r) in perm.iter().enumerate() {
+                if i == 0 || !shared(row(perm[i - 1]), row(r)) {
+                    run.clear();
+                    met = false;
+                } else if met {
+                    continue;
+                }
+                let v = order_values(table, order, rows, r);
+                if run.iter().any(|x| images_same(table, order, x, &v)) {
+                    first = Some(first.map_or(r, |f| f.min(r)));
+                    met = true;
+                }
+                run.push(v);
+            }
+        }
+        if let Some(r) = first {
+            return Ok(Err(r));
         }
     }
     let keys = Keys {
@@ -1900,19 +2180,19 @@ pub(crate) fn laid_out(
     let sublevels = Sublevels::new(order, table, &text_sublevels);
     let mut widths = Widths(Vec::new());
     for &c in &order.columns {
-        let leaves = table.column_leaves(c);
+        let leaves = cut_leaves(table, order, c);
         for (leaf, values) in leaves.iter().zip(leaf_values(table, c, &rows.columns[c])) {
             widths.0.push(width(leaf, &values, &perm));
         }
     }
     let blocks = cut(&keys, &sublevels, &widths);
-    Ok(Laid {
+    Ok(Ok(Laid {
         perm,
         keys,
         text_sublevels,
         widths,
         blocks,
-    })
+    }))
 }
 
 /// Row `r`'s key on an order, a value a level, onto `out`; where `text_sublevels` is given, each text
@@ -1990,8 +2270,7 @@ fn row_widths(table: &Table, order: &Order, columns: &[Values], n: usize) -> Vec
     let mut out = vec![0u64; n * leaves];
     let mut s = 0;
     for &c in &order.columns {
-        for (leaf, values) in table
-            .column_leaves(c)
+        for (leaf, values) in cut_leaves(table, order, c)
             .iter()
             .zip(leaf_values(table, c, &columns[c]))
         {
@@ -2019,6 +2298,18 @@ fn row_widths(table: &Table, order: &Order, columns: &[Values], n: usize) -> Vec
         }
     }
     out
+}
+
+/// The leaves of column `c` as the cut of `order` weighs them: on the table's order, a column an
+/// index keeps its expression in passed over, as a boolean is, so that it never decides the cut.
+fn cut_leaves(table: &Table, order: &Order, c: usize) -> Vec<crate::catalog::Leaf> {
+    let mut leaves = table.column_leaves(c);
+    if order.table_order && table.columns[c].is_keyed() {
+        for l in &mut leaves {
+            l.thin = true;
+        }
+    }
+    leaves
 }
 
 /// Whether a leaf's widths are bits, which never decide the cut.
@@ -2468,6 +2759,9 @@ fn empty_order(w: &mut dyn Place, table: &Table, order: &Order) -> Result<(Exten
             levels: head.height,
             map_pages: 0,
             columns,
+            spill_pages_written: 0,
+            spill_pages_read: 0,
+            bytes_held: 0,
         },
     ))
 }
@@ -2641,7 +2935,9 @@ pub(crate) fn write_block(
                 .collect(),
             sorted: b.rows() as u32,
             dead: Vec::new(),
+            died: Vec::new(),
             chains: Vec::new(),
+            own_chains: Vec::new(),
         }
     };
     let map_bytes = map_at(0).encode().len();
@@ -2652,15 +2948,16 @@ pub(crate) fn write_block(
         sum.pages = (cp.dictionary.map_or(0, Extent::pages)
             + cp.pages.iter().map(|p| p.at.pages()).sum::<u64>()) as u32;
     }
-    let map_encoded = map.encode();
+    let mut marks = Vec::new();
+    let map_encoded = map.encode_marking(&mut marks);
     debug_assert_eq!(map_encoded.len(), map_bytes);
-    maps.write(w, child, &map_encoded)?;
+    maps.write_marked(w, child, &map_encoded, &marks)?;
     for (e, cp) in encoded.iter().zip(&map.columns) {
         if let (Some(d), Some(at)) = (&e.dictionary, cp.dictionary) {
-            w.write_at(at.start, d)?;
+            w.write_lying_at(at.start, d)?;
         }
         for (p, pe) in e.pages.iter().zip(&cp.pages) {
-            w.write_at(pe.at.start, &p.bytes)?;
+            w.write_lying_at(pe.at.start, &p.bytes)?;
         }
     }
     let entry = Entry {

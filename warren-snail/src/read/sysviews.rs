@@ -229,7 +229,6 @@ const SERVERS_VIEWS: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "pg_user_mappings",
             "user_mappings",
             "user_mapping_options",
             "_pg_user_mappings",
@@ -266,7 +265,6 @@ const SERVERS_VIEWS: &[(&[&str], &str)] = &[
         &[
             "pg_replication_slots",
             "pg_replication_origin_status",
-            "pg_publication_tables",
             "pg_publication_sequences",
         ],
         "replication",
@@ -325,8 +323,60 @@ fn function_name(f: &sqlparser::ast::Function) -> String {
     n.strip_prefix("pg_catalog.").unwrap_or(&n).to_string()
 }
 
+/// Whether a call reads a value of pg_settings through its refusal or carries it.
+pub(super) fn read_through(f: &sqlparser::ast::Function) -> bool {
+    let n = function_name(f);
+    n == super::settings::VALUE || n == super::settings::CARRY
+}
+
+/// The names of the roles a policy is TO, as pg_policies reads them from pg_authid.
+fn policy_roles(x: &Expr) -> bool {
+    matches!(x, Expr::Function(f) if function_name(f) == "array") && {
+        let t: String = x.to_string().chars().filter(|c| !c.is_whitespace()).collect();
+        t.contains("FROMpg_authid") && t.contains("ANY(pol.polroles)")
+    }
+}
+
+/// The name of the role a user mapping is for, as pg_user_mappings reads it from pg_authid.
+fn mapping_role(x: &Expr) -> bool {
+    matches!(x, Expr::Case { .. }) && {
+        let t: String = x.to_string().chars().filter(|c| !c.is_whitespace()).collect();
+        t.contains("THEN'public'::nameELSEa.rolnameEND")
+    }
+}
+
+/// A CASE showing its value to a superuser among others, read as its value: whoever opens a file
+/// stands as the owner of every object it holds, the bootstrap superuser.
+fn shown_to_a_superuser(x: &Expr) -> Option<Expr> {
+    let Expr::Case {
+        operand: None,
+        conditions,
+        else_result: Some(_),
+        ..
+    } = x
+    else {
+        return None;
+    };
+    let [when] = conditions.as_slice() else {
+        return None;
+    };
+    let t: String = when.condition.to_string().chars().filter(|c| !c.is_whitespace()).collect();
+    t.contains("OR(SELECTpg_authid.rolsuperFROMpg_authidWHEREpg_authid.rolname=CURRENT_USER)")
+        .then(|| when.result.clone())
+}
+
 /// What only a server could fill that an expression reads, where it reads one.
 fn servers_read(e: &Expr) -> Option<String> {
+    // pg_policies' roles read only the roles a policy names, each one the snail holds, and
+    // pg_user_mappings' the role a mapping is for, PUBLIC or a built-in role.
+    let mut e = e.clone();
+    let _ = sqlparser::ast::visit_expressions_mut(&mut e, |x| {
+        if policy_roles(x) || mapping_role(x) {
+            *x = Expr::Value(Value::Null.into());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let e = &e;
     let mut found = None;
     let _ = sqlparser::ast::visit_expressions(e, |x| {
         let why = match x {
@@ -462,6 +512,14 @@ pub(crate) fn system_view(
              read"
         )));
     }
+    // pg_publication_tables reads each publication's tables by its OID, as a name two snails of
+    // a round may each hold.
+    let text = match bare {
+        "pg_publication_tables" => text
+            .replace("tables(VARIADIC ARRAY[p.pubname::text])", "tables(p.oid)")
+            .replace("tables(p.pubname::text)", "tables(p.oid)"),
+        _ => text,
+    };
     let parsed = crate::read::image::parse_sql(&super::spelled::spelled(&text)?)?;
     let [sqlparser::ast::Statement::Query(q)] = parsed.as_slice() else {
         return Err(Error::new(format!("{full}'s definition is no question")));
@@ -469,6 +527,9 @@ pub(crate) fn system_view(
     let mut q = (**q).clone();
     if bare == "pg_settings" {
         settings_read(&mut q)?;
+    }
+    if bare == "pg_publication_tables" {
+        publications_read(&mut q)?;
     }
     let refused = rewrite(&mut q, catalog)?;
     Ok(Some((super::spelled::between_written(&q), refused)))
@@ -494,16 +555,39 @@ fn settings_read(q: &mut Query) -> Result<()> {
     Ok(())
 }
 
+/// pg_publication_tables read from each publication's rows by its OID (`published::BY_OID`), where its
+/// definition calls pg_get_publication_tables by the publication's name.
+fn publications_read(q: &mut Query) -> Result<()> {
+    use sqlparser::ast::TableFactor;
+    let SetExpr::Select(s) = q.body.as_mut() else {
+        return Err(Error::new("pg_publication_tables' definition is no question"));
+    };
+    for t in &mut s.from {
+        if let TableFactor::Function { name, .. } | TableFactor::Table { name, .. } = &mut t.relation {
+            if crate::catalog::object_name(name) == super::published::NAME {
+                *name = sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::with_quote(
+                    '"',
+                    super::published::BY_OID,
+                )]);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A SELECT whose FROM reads pg_settings, its expressions that read a value a setting holds
 /// (`settings::VALUES`) reading it through the refusal of a server's own, by the row's name: an
 /// item that is the value alone keeps its column's name, a star over pg_settings is its columns
 /// so read, and its whole row is refused, as a server's own values in it are. A bare name is
 /// pg_settings' where it is the FROM's one pg_settings, and in a subquery only where no FROM
-/// standing between them gives a column of that name. A WITH query of the name is no view.
+/// standing between them gives a column of that name. A WITH query of the name is no view. Where
+/// the SELECT is a step another reads (`carries`) and neither groups nor drops a duplicate, an item
+/// that is a value alone, beside the row's name as an item of its own, is carried (`carried`).
 pub(crate) fn settings_values(
     q: &mut Query,
     visible: &[String],
     catalog: &crate::catalog::Catalog,
+    carries: bool,
 ) -> Result<()> {
     use sqlparser::ast::{JoinConstraint, JoinOperator, TableFactor, TableWithJoins, VisitMut};
     let SetExpr::Select(s) = q.body.as_mut() else {
@@ -676,10 +760,7 @@ pub(crate) fn settings_values(
                 _ => (None, 0),
             };
             let merged: Vec<String> = match constraint {
-                Some(JoinConstraint::Using(names)) => names
-                    .iter()
-                    .filter_map(|n| n.0.last().and_then(|p| p.as_ident()).map(crate::catalog::ident))
-                    .collect(),
+                Some(JoinConstraint::Using(names)) => super::spelled::using_list(names).0,
                 Some(JoinConstraint::Natural) => out
                     .iter()
                     .map(|(n, _)| n.clone())
@@ -789,10 +870,45 @@ pub(crate) fn settings_values(
         }
     }
     let _ = q.order_by.visit(&mut wrap);
-    match wrap.failed {
-        Some(e) => Err(e),
-        None => Ok(()),
+    if let Some(e) = wrap.failed {
+        return Err(e);
     }
+    let grouped = s.distinct.is_some()
+        || s.having.is_some()
+        || !matches!(&s.group_by, sqlparser::ast::GroupByExpr::Expressions(g, _) if g.is_empty());
+    if carries && !grouped {
+        let name = Expr::CompoundIdentifier(vec![
+            sqlparser::ast::Ident::with_quote('"', relation.as_str()),
+            sqlparser::ast::Ident::new("name"),
+        ]);
+        let named = s.projection.iter().any(|i| match i {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                super::carried::same_column(e, &name)
+            }
+            _ => false,
+        });
+        for item in s.projection.iter_mut().filter(|_| named) {
+            if let SelectItem::ExprWithAlias {
+                expr: Expr::Function(f),
+                ..
+            } = item
+            {
+                let alone = match &f.args {
+                    sqlparser::ast::FunctionArguments::List(l) => matches!(
+                        l.args.get(2),
+                        Some(sqlparser::ast::FunctionArg::Unnamed(
+                            sqlparser::ast::FunctionArgExpr::Expr(x)
+                        )) if value_column(x, &relation).is_some()
+                    ),
+                    _ => false,
+                };
+                if alone && function_name(f) == super::settings::VALUE {
+                    f.name = super::carried::named(super::settings::CARRY);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A select list's items, as written.
@@ -960,7 +1076,7 @@ impl sqlparser::ast::VisitorMut for Wrap<'_> {
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         // A value already read through its refusal is read so once.
         if let Expr::Function(f) = e {
-            if function_name(f) == super::settings::VALUE {
+            if read_through(f) {
                 self.inside += 1;
             }
         }
@@ -969,7 +1085,7 @@ impl sqlparser::ast::VisitorMut for Wrap<'_> {
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         if let Expr::Function(f) = e {
-            if function_name(f) == super::settings::VALUE {
+            if read_through(f) {
                 self.inside -= 1;
                 return ControlFlow::Continue(());
             }
@@ -1014,12 +1130,16 @@ impl sqlparser::ast::VisitorMut for Wrap<'_> {
 /// base types, information_schema's functions inlined.
 fn rewrite(q: &mut Query, catalog: &crate::catalog::Catalog) -> Result<Vec<Option<String>>> {
     let mut refused: Vec<Option<String>> = Vec::new();
-    // A privilege test holds for whoever opens a file, so what it reads decides no column.
+    // A privilege test holds for whoever opens a file, so what it reads decides no column; what
+    // a superuser is shown is shown.
     let _ = sqlparser::ast::visit_expressions_mut(q, |e| {
         if let Expr::Function(f) = e {
             if privilege_test(&function_name(f)) {
                 *e = Expr::Value(Value::Boolean(true).into());
             }
+        }
+        if let Some(shown) = shown_to_a_superuser(e) {
+            *e = shown;
         }
         ControlFlow::<()>::Continue(())
     });

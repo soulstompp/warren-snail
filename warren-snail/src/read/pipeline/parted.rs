@@ -5,9 +5,9 @@
 //! each fits the room, each row written once and read back once. Held for windows that read their
 //! partitions whole, and for a subquery's table met by its keys.
 
-use super::{eval, grouped_key, key_under, Frame, Key, Relation, Value};
+use super::{eval, grouped_key, key_under, Computed, Frame, Key, Relation, Value};
 use crate::read::held::Columns;
-use crate::read::spill::{Packed, Packer, Parts, Queue, CHUNK};
+use crate::read::spill::{Packed, Packer, Parts, Queue, Tape, CHUNK};
 use crate::room::{current, Room};
 use crate::Result;
 use sqlparser::ast::Expr;
@@ -41,6 +41,17 @@ pub(in crate::read) struct Pass {
     pub(in crate::read) below: Option<u64>,
     bytes: u64,
     room: Option<Rc<Room>>,
+    /// Where the windows read the pass, its one key past the room by itself, on a tape of its own.
+    tape: Option<Tape>,
+}
+
+/// What the windows are handed: rows a partition at a time or more, held; a pass's rows as the
+/// pass holds them, column-wise, each made as it is read; or one partition past the room by itself,
+/// on a tape.
+pub(super) enum Windowed<'p> {
+    Held(Relation),
+    Within(&'p Columns),
+    Past(Tape),
 }
 
 impl Drop for Pass {
@@ -60,6 +71,8 @@ pub(in crate::read) struct Parted {
     heap: BinaryHeap<(u64, usize)>,
     /// The rows being written of the hashes being read, those to come known as bytes where they are.
     writing: Option<Parts>,
+    /// The least hash written in this pass.
+    least_written: Option<u64>,
     range: (u64, u64),
     expected: Option<u64>,
     /// How many rows are to come, where known, its bytes read from the first row written.
@@ -70,19 +83,48 @@ pub(in crate::read) struct Parted {
     seq: u64,
     packer: Packer,
     pub(super) order: Option<usize>,
+    /// Whether a key past the room by itself is written to a tape, as the windows read it.
+    taped: bool,
 }
 
 /// The hash of a row's partition, as the windows' PARTITION BY keys it.
 pub(super) fn partition_hash(by: &[Expr], row: &[Value], frame: &Frame) -> Result<u64> {
-    let none = super::computed_none();
+    partition_hash_given(by, row, frame, &super::computed_none())
+}
+
+/// The hash of a row's partition where its values beside the row are `given`: a group's.
+pub(super) fn partition_hash_given(
+    by: &[Expr],
+    row: &[Value],
+    frame: &Frame,
+    given: &Computed,
+) -> Result<u64> {
     let mut h = std::hash::DefaultHasher::new();
     for p in by {
-        let v = eval(p, row, frame, &none)?;
+        let v = eval(p, row, frame, given)?;
         grouped_key(&v)?;
         let k: Key = key_under(&v, frame.casings.keyed(p)?);
         k.hash(&mut h);
     }
     Ok(h.finish())
+}
+
+/// Rows held column-wise by their partitions, each its rows' places in the order they came, the
+/// partitions in the order their first rows came.
+pub(super) fn partitions_of(
+    rows: &Columns,
+    hash_of: &dyn Fn(&[Value]) -> Result<u64>,
+) -> Result<Vec<Vec<u32>>> {
+    let mut parts: Vec<Vec<u32>> = Vec::new();
+    let mut of_hash: std::collections::HashMap<u64, usize> = Default::default();
+    for i in 0..rows.len() {
+        let p = *of_hash.entry(hash_of(&rows.row(i))?).or_insert_with(|| {
+            parts.push(Vec::new());
+            parts.len() - 1
+        });
+        parts[p].push(i as u32);
+    }
+    Ok(parts)
 }
 
 /// The hash of a key, salted by how many times its rows were cut into batches.
@@ -111,6 +153,7 @@ impl Parted {
             free: Vec::new(),
             heap: BinaryHeap::new(),
             writing: None,
+            least_written: None,
             range: (0, u64::MAX),
             expected: None,
             rows_to_come: None,
@@ -119,6 +162,7 @@ impl Parted {
             seq: 0,
             packer: Packer::default(),
             order: None,
+            taped: false,
         }
     }
 
@@ -136,6 +180,15 @@ impl Parted {
         let bytes = h.bytes();
         self.seq += 1;
         if let Some(room) = self.room.clone() {
+            // A row of a key at or past one written is written beside it, though the room has
+            // room for it again: a pass holds no row of a key some of whose rows are written.
+            if self.least_written.is_some_and(|w| hash >= w) {
+                let row = match whole {
+                    Some(row) => row,
+                    None => self.packer.unpack(&h.row)?,
+                };
+                return self.write(hash, row);
+            }
             loop {
                 if room.hold(bytes) {
                     break;
@@ -183,6 +236,7 @@ impl Parted {
     }
 
     fn write(&mut self, hash: u64, row: Vec<Value>) -> Result<()> {
+        self.least_written = Some(self.least_written.map_or(hash, |w| w.min(hash)));
         let (lo, hi) = self.range;
         let expected = self.expected;
         self.writing
@@ -250,8 +304,10 @@ impl Parted {
                 below,
                 bytes,
                 room: this.room.clone(),
+                tape: None,
             })
         };
+        self.least_written = None;
         let Some(written) = self.writing.take() else {
             if rows.is_empty() && self.queue.is_empty() {
                 return Ok(None);
@@ -277,11 +333,29 @@ impl Parted {
         self.range = (lo, hi);
         self.expected = None;
         self.rows_to_come = Some(rows);
+        // Where the windows read it, its rows go on a tape, those held let go once written there.
+        let mut tape = match self.taped {
+            true => {
+                let mut tape = Tape::new();
+                for h in whole.drain(..) {
+                    if let Some(room) = &self.room {
+                        room.let_go(h.bytes());
+                    }
+                    tape.push(self.packer.unpack(&h.row)?)?;
+                }
+                Some(tape)
+            }
+            false => None,
+        };
         for run in runs {
             run.each_chunk(&mut |c| {
                 for r in c {
                     let hash = hash_of(&r)?;
                     if *last.get_or_insert(hash) == hash {
+                        if let Some(tape) = &mut tape {
+                            tape.push(r)?;
+                            continue;
+                        }
                         let h = Held::of(hash, 0, self.packer.pack(&r));
                         if let Some(room) = &self.room {
                             room.hold_anyway(h.bytes());
@@ -295,20 +369,32 @@ impl Parted {
             })?;
         }
         let below = last.map(|h| h.saturating_add(1));
-        Ok(Some(pass(whole, below, self)?))
+        let mut done = pass(whole, below, self)?;
+        if let Some(mut tape) = tape {
+            tape.seal()?;
+            done.tape = Some(tape);
+        }
+        Ok(Some(done))
     }
 
     /// Hands `fold` the rows a partition at a time or more, each partition whole: every row, in the
-    /// order it came, where none was written.
+    /// order it came, where none was written; a partition past the room by itself on a tape. With
+    /// `within`, a pass whose rows in hand pass what the room leaves free is handed as it holds them.
     pub(super) fn finish(
         mut self,
         hash_of: &dyn Fn(&[Value]) -> Result<u64>,
-        fold: &mut dyn FnMut(Relation) -> Result<()>,
+        within: bool,
+        fold: &mut dyn FnMut(Windowed) -> Result<()>,
     ) -> Result<bool> {
         let order = self.order;
         let mut spilled = false;
+        self.taped = true;
         while let Some(mut pass) = self.pass(&mut |r| hash_of(r))? {
             spilled |= pass.below.is_some();
+            if let Some(tape) = pass.tape.take() {
+                fold(Windowed::Past(tape))?;
+                continue;
+            }
             let held = std::mem::take(&mut pass.rows);
             // The windows read a pass's rows whole, flying while they are folded, where the room
             // has room for them so; past that, as many whole partitions at a time as it has room
@@ -321,11 +407,15 @@ impl Parted {
             if most <= free {
                 let rows: Vec<Vec<Value>> = held.rows().collect();
                 let _flying = crate::room::flying(crate::read::spill::rows_width(&rows));
-                fold(Relation {
+                fold(Windowed::Held(Relation {
                     names: Vec::new(),
                     rows,
                     order: order.filter(|_| !spilled),
-                })?;
+                }))?;
+                continue;
+            }
+            if within {
+                fold(Windowed::Within(&held))?;
                 continue;
             }
             let _index = crate::room::holding(held.len() as u64 * 4);
@@ -343,13 +433,23 @@ impl Parted {
             }
             let whole = parts.len() == 1;
             let mut hand = |at: Vec<u32>, bytes: u64| -> Result<()> {
+                // A partition whose rows in hand pass what the room leaves free goes on a tape,
+                // as one past the room by itself.
+                if bytes > free {
+                    let mut tape = Tape::new();
+                    for i in at {
+                        tape.push(held.row(i as usize))?;
+                    }
+                    tape.seal()?;
+                    return fold(Windowed::Past(tape));
+                }
                 let rows: Vec<Vec<Value>> = at.into_iter().map(|i| held.row(i as usize)).collect();
                 let _flying = crate::room::flying(bytes);
-                fold(Relation {
+                fold(Windowed::Held(Relation {
                     names: Vec::new(),
                     rows,
                     order: order.filter(|_| !spilled && whole),
-                })
+                }))
             };
             let (mut group, mut bytes) = (Vec::new(), 0);
             for (at, w) in parts {

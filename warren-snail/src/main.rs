@@ -774,7 +774,6 @@ fn cmd_write(args: &[String]) -> Result<()> {
     let ddl_path = flag(args, "--ddl").ok_or_else(|| Error::new(USAGE))?;
     let ddl =
         std::fs::read_to_string(ddl_path).map_err(|e| Error::new(format!("{ddl_path}: {e}")))?;
-    let catalog = Catalog::parse(&ddl)?;
     // A table past the span comes as a directory of its files, read in turn.
     let given: Vec<(String, std::path::PathBuf)> = args
         .iter()
@@ -797,6 +796,18 @@ fn cmd_write(args: &[String]) -> Result<()> {
                 .map_err(|_| Error::new("--release takes PostgreSQL's major release, 14 to 19"))
         })
         .transpose()?;
+    // The DDL read as a session begun under the lc_monetary and the text search configuration the
+    // write takes, its files' or its flags'.
+    let mut named = Vec::new();
+    for (name, p) in &given {
+        let files = warren_snail::write::parquet_files(p)?;
+        named.push((name.clone(), warren_snail::write::named(name, &files)?));
+    }
+    let (_, lc_monetary) =
+        warren_snail::write::settled(&named, release, flag(args, "--lc-monetary"))?;
+    let text_search =
+        warren_snail::write::settled_text_search(&named, flag(args, "--text-search-config"))?;
+    let catalog = Catalog::parse_begun(&ddl, lc_monetary.as_deref(), Some(&text_search))?;
     let room = match flag(args, "--room") {
         Some(bytes) => bytes
             .parse()
@@ -899,6 +910,14 @@ fn cmd_write(args: &[String]) -> Result<()> {
             n(w.levels as u64, "level"),
             n(w.map_pages, "page")
         );
+        if w.spill_pages_written > 0 {
+            println!(
+                "    past its room: {} written, {} read back, {} bytes held at most",
+                n(w.spill_pages_written, "page"),
+                n(w.spill_pages_read, "page"),
+                w.bytes_held
+            );
+        }
         for c in &w.columns {
             println!(
                 "    {:<14} k {:>2}  {:>6} data pages  {:>6} disk pages  dictionary in {} blocks  moved {} of {} blocks{}",
@@ -1741,10 +1760,14 @@ fn with_copy_rows(text: &str) -> Result<(Vec<String>, Vec<Option<Vec<u8>>>)> {
     let mut statements = Vec::new();
     let mut rows = Vec::new();
     let mut buf = String::new();
+    // Whether the text read since the last COPY … FROM STDIN names STDIN at all: where it does not,
+    // no statement in it takes the lines after it, and it is split once, at the end.
+    let mut stdin = false;
     let mut lines = text.split_inclusive('\n');
     while let Some(line) = lines.next() {
         buf.push_str(line);
-        if !line.trim_end().ends_with(';') {
+        stdin |= line.to_ascii_uppercase().contains("STDIN");
+        if !stdin || !line.trim_end().ends_with(';') {
             continue;
         }
         let Ok(parts) = warren_snail::read::statement::split(&buf) else {
@@ -1766,6 +1789,7 @@ fn with_copy_rows(text: &str) -> Result<(Vec<String>, Vec<Option<Vec<u8>>>)> {
             rows.push((k + 1 == n).then(|| std::mem::take(&mut data)));
         }
         buf.clear();
+        stdin = false;
     }
     for p in warren_snail::read::statement::split(&buf)? {
         statements.push(p);

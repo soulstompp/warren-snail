@@ -538,6 +538,15 @@ pub fn inet_key(text: &str) -> Vec<u8> {
     out
 }
 
+/// The bytes `hashinet` hashes of an inet or a cidr: its family as PostgreSQL numbers it (2 for
+/// IPv4, 3 for IPv6), its mask's bits, then its address.
+pub fn inet_hashed(text: &str) -> Vec<u8> {
+    let v = held(text);
+    let mut out = vec![if v.v6 { 3 } else { 2 }, v.bits];
+    out.extend_from_slice(v.bytes());
+    out
+}
+
 /// The first `n` bits of two addresses compared, as `bitncmp` compares them.
 fn bitncmp(l: &[u8], r: &[u8], n: usize) -> Ordering {
     let b = n / 8;

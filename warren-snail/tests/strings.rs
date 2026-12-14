@@ -1251,4 +1251,17 @@ fn a_collation_is_derived_as_postgresql_derives_it_and_carried_by_each_column() 
         let (b, _) = s.ask(&sql, None).unwrap();
         assert_eq!(texts(&b, 1), want.iter().map(|v| v.map(str::to_string)).collect::<Vec<_>>(), "{q}");
     }
+    // A derived table taken up whose column carries its collation: 18.6's answers (2026-12-08);
+    // asked along an order handed in, refused by name, the pipeline choosing its orders itself.
+    let sql = "SELECT id, upper(x || 'z') AS x FROM (SELECT id, a || b AS x FROM s.t) d ORDER BY id";
+    let (b, _) = s.ask(sql, None).unwrap();
+    assert_eq!(texts(&b, 1), vec![Some("ÉBZ".to_string()), None]);
+    let refused = "a question taking up a column that carries its collation chooses its orders itself";
+    assert_eq!(s.ask(sql, Some("t_pkey")).unwrap_err().to_string(), refused);
+    let sql = "SELECT id, upper(x) AS x FROM (SELECT id, a || b AS x FROM s.t) d ORDER BY id";
+    assert_eq!(
+        s.ask(sql, None).unwrap_err().to_string(),
+        "could not determine which collation to use for upper() function"
+    );
+    assert_eq!(s.ask(sql, Some("t_pkey")).unwrap_err().to_string(), refused);
 }

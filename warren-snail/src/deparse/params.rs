@@ -89,7 +89,7 @@ pub(crate) fn settled(cat: &Cat, n: usize, target: u32) -> Result<Node> {
         None => Err(Error::new(format!("there is no parameter ${n}"))),
         Some(b) if b == cat::UNKNOWN || b == target => Ok(Node::Param { n, ty: target }),
         Some(b) => Err(Error::new(format!(
-            "inconsistent types deduced for parameter ${n}: {} versus {}",
+            "inconsistent types deduced for parameter ${n}\nDETAIL:  {} versus {}",
             super::print::format_type_be(cat, b),
             super::print::format_type_be(cat, target)
         ))),

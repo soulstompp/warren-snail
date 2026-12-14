@@ -249,13 +249,310 @@ impl Runs for Snail {
     }
 }
 
+/// A statement's constant parts answered as 18.6's planner folds them before it prices anything
+/// (eval_const_expressions), a refusal of one in PostgreSQL's words refusing the EXPLAIN: each part
+/// reading no column, parameter or subquery and calling nothing but plain functions and operators
+/// that are immutable. A CASE's tests are folded in turn: an arm a constant test does not take is
+/// left unread, and one it takes is the last read. One the snail refuses in its own words is left
+/// to the pricing.
+fn folded(r: &mut dyn Runs, sql: &str) -> Result<()> {
+    let Ok(parsed) = super::image::parse_sql(sql) else {
+        return Ok(());
+    };
+    parsed.iter().try_for_each(|s| folded_in(r, s))
+}
+
+/// `folded` of each part of `node` outside a CASE, then each CASE's arms as 18.6 folds them.
+fn folded_in<V: sqlparser::ast::Visit>(r: &mut dyn Runs, node: &V) -> Result<()> {
+    use sqlparser::ast::{Expr, Visitor};
+    use std::ops::ControlFlow;
+    let release = super::handed::release_held();
+    // Whether a part may be folded by its shape: its calls plain ones of the release.
+    let shaped = |e: &Expr| {
+        let mut plain = true;
+        let _ = sqlparser::ast::visit_expressions(e, |x| {
+            plain &= match x {
+                Expr::Identifier(_)
+                | Expr::CompoundIdentifier(_)
+                | Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+                | Expr::Case { .. } => false,
+                Expr::Value(v) => !matches!(v.value, sqlparser::ast::Value::Placeholder(_)),
+                Expr::Function(f) => {
+                    f.over.is_none()
+                        && f.filter.is_none()
+                        && f.within_group.is_empty()
+                        && super::own::plain_by_name(&super::pipeline::function_name(f), release)
+                }
+                _ => true,
+            };
+            ControlFlow::<()>::Continue(())
+        });
+        plain
+    };
+    // A part's refusal while it is typed is its parse analysis', before any folding.
+    let foldable = |e: &Expr| -> Result<bool> {
+        if matches!(e, Expr::Value(_) | Expr::Nested(_)) || !shaped(e) {
+            return Ok(false);
+        }
+        match super::pipeline::typed_on(e, &[], release) {
+            Ok(types) => Ok(super::own::immutable(
+                e,
+                &|x| types.get(&(x as *const Expr)).copied(),
+                release,
+            )),
+            Err(why) if why.sqlstate().is_some() => Err(why),
+            Err(_) => Ok(false),
+        }
+    };
+    struct Parts<'f> {
+        foldable: &'f dyn Fn(&Expr) -> Result<bool>,
+        inside: Option<*const Expr>,
+        found: Vec<Expr>,
+        cases: Vec<Expr>,
+        refused: Option<Error>,
+    }
+    impl Visitor for Parts<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if self.inside.is_some() {
+                return ControlFlow::Continue(());
+            }
+            if matches!(e, Expr::Case { .. }) {
+                self.cases.push(e.clone());
+                self.inside = Some(e);
+                return ControlFlow::Continue(());
+            }
+            match (self.foldable)(e) {
+                Ok(true) => {
+                    self.found.push(e.clone());
+                    self.inside = Some(e);
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    self.refused = Some(why);
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if self.inside == Some(e as *const Expr) {
+                self.inside = None;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut parts = Parts {
+        foldable: &foldable,
+        inside: None,
+        found: Vec::new(),
+        cases: Vec::new(),
+        refused: None,
+    };
+    let _ = node.visit(&mut parts);
+    if let Some(why) = parts.refused {
+        return Err(why);
+    }
+    for e in parts.found {
+        if let Err(why) = r.ask_round(&format!("SELECT {e}")) {
+            if why.sqlstate().is_some() {
+                return Err(why);
+            }
+        }
+    }
+    for case in &parts.cases {
+        let Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } = case
+        else {
+            continue;
+        };
+        if let Some(o) = operand {
+            folded_in(r, o.as_ref())?;
+        }
+        let mut taken = false;
+        for w in conditions {
+            let test = match operand {
+                Some(o) => Expr::BinaryOp {
+                    left: o.clone(),
+                    op: sqlparser::ast::BinaryOperator::Eq,
+                    right: Box::new(w.condition.clone()),
+                },
+                None => w.condition.clone(),
+            };
+            // A constant test answered: false or NULL leaves its arm unread, true reads its arm
+            // and none after it.
+            let mut bare = &test;
+            while let Expr::Nested(x) = bare {
+                bare = x;
+            }
+            let literal = matches!(bare, Expr::Value(v)
+                if !matches!(v.value, sqlparser::ast::Value::Placeholder(_)));
+            let answered = match literal || foldable(bare)? {
+                true => match r.ask_round(&format!("SELECT {test}")) {
+                    Ok((batch, _)) => truth(&batch),
+                    Err(why) if why.sqlstate().is_some() => return Err(why),
+                    Err(_) => None,
+                },
+                false => None,
+            };
+            match answered {
+                Some(Some(false) | None) => continue,
+                Some(Some(true)) => {
+                    folded_in(r, &w.result)?;
+                    taken = true;
+                    break;
+                }
+                None => {
+                    folded_in(r, &w.condition)?;
+                    folded_in(r, &w.result)?;
+                }
+            }
+        }
+        if let (false, Some(x)) = (taken, else_result) {
+            folded_in(r, x.as_ref())?;
+        }
+    }
+    Ok(())
+}
+
+/// A test's answer, one boolean of one row: whether it is known, and its truth or NULL.
+#[allow(clippy::option_option)]
+fn truth(batch: &arrow::array::RecordBatch) -> Option<Option<bool>> {
+    use arrow::array::{Array, BooleanArray};
+    let column = batch.columns().first()?;
+    if batch.num_rows() != 1 {
+        return None;
+    }
+    if *column.data_type() == arrow::datatypes::DataType::Null || column.is_null(0) {
+        return Some(None);
+    }
+    let b = column.as_any().downcast_ref::<BooleanArray>()?;
+    Some(Some(b.value(0)))
+}
+
+/// A question reading no table, as 18.6 plans it: one Result, its cost a row its items' calls left
+/// once folded (`left_cost`) past cpu_tuple_cost, its width its items' types' (get_typavgwidth).
+/// None for any other question, and under VERBOSE or JSON, whose lines are 18.6's own.
+fn no_table(sql: &str, e: &Explain) -> Option<String> {
+    use sqlparser::ast::{Expr, GroupByExpr, SelectItem, SetExpr, Statement};
+    if e.verbose || e.json {
+        return None;
+    }
+    let parsed = super::image::parse_sql(sql).ok()?;
+    let [Statement::Query(q)] = parsed.as_slice() else {
+        return None;
+    };
+    if q.with.is_some()
+        || q.order_by.is_some()
+        || q.limit_clause.is_some()
+        || q.fetch.is_some()
+        || !q.locks.is_empty()
+    {
+        return None;
+    }
+    let items: Vec<&Expr> = match q.body.as_ref() {
+        SetExpr::Select(s)
+            if s.from.is_empty()
+                && s.selection.is_none()
+                && s.having.is_none()
+                && s.distinct.is_none()
+                && s.named_window.is_empty()
+                && s.qualify.is_none()
+                && matches!(&s.group_by, GroupByExpr::Expressions(g, m) if g.is_empty() && m.is_empty()) =>
+        {
+            s.projection
+                .iter()
+                .map(|i| match i {
+                    SelectItem::UnnamedExpr(x) | SelectItem::ExprWithAlias { expr: x, .. } => {
+                        Some(x)
+                    }
+                    _ => None,
+                })
+                .collect::<Option<_>>()?
+        }
+        SetExpr::Values(v) if v.rows.len() == 1 => v.rows[0].content.iter().collect(),
+        _ => return None,
+    };
+    let release = super::handed::release_held();
+    let (mut cost, mut width) = (0.0, 0);
+    for x in items {
+        let types = super::pipeline::typed_on(x, &[], release).ok()?;
+        let type_of = |y: &Expr| types.get(&(y as *const Expr)).copied();
+        cost += super::own::left_cost(x, &type_of, release)?;
+        // A type not read is no width to print, but a NULL's or a quoted literal's.
+        let ty = type_of(x);
+        if ty.is_none() && !matches!(x, Expr::Value(_)) {
+            return None;
+        }
+        width += average_width(ty);
+    }
+    // cpu_tuple_cost for its one row, then its target list's.
+    let total = 0.01 + cost;
+    Some(match e.costs {
+        true => format!("Result  (cost=0.00..{total:.2} rows=1 width={width})"),
+        false => "Result".to_string(),
+    })
+}
+
+/// The bytes 18.6's planner takes a value of a type to hold (get_typavgwidth): a fixed width's
+/// own, a declared length's bound past the header, its maximum where it is 32 or less and half
+/// the rest past 32 where it is less than 1000; 32 for any other.
+fn average_width(t: Option<crate::catalog::ColumnType>) -> u64 {
+    use crate::catalog::ColumnType as T;
+    use crate::geo::GeoKind as G;
+    // UTF8's four bytes a character, as the database's encoding holds them.
+    let chars = |n: u32| u64::from(n) * 4 + 4;
+    let bounded = |most: u64| match most {
+        0..=32 => most,
+        33..=999 => 32 + (most - 32) / 2,
+        _ => 32 + (1000 - 32) / 2,
+    };
+    let numeric = |p: u64| bounded(8 + (p.div_ceil(4) + 1) * 2);
+    match t {
+        Some(T::Boolean | T::Char) => 1,
+        Some(T::Int2) => 2,
+        Some(T::Int4 | T::Oid | T::Xid | T::Cid | T::Reg(..) | T::Float4 | T::Date) => 4,
+        Some(T::Macaddr | T::Tid) => 6,
+        Some(
+            T::Int8
+            | T::Xid8
+            | T::PgLsn
+            | T::Float8
+            | T::Timestamptz
+            | T::TimestamptzRounded(_)
+            | T::Timestamp(_)
+            | T::Time(_)
+            | T::Money(_)
+            | T::Macaddr8
+            | T::Oid8,
+        ) => 8,
+        Some(T::Timetz(_)) => 12,
+        Some(T::Uuid | T::Interval { .. } | T::Geometric(G::Point)) => 16,
+        Some(T::Geometric(G::Line | G::Circle)) => 24,
+        Some(T::Name) => 64,
+        Some(T::Text(Some(n)) | T::Bpchar(Some(n))) if n != T::VARCHAR => bounded(chars(n)),
+        Some(T::Numeric { precision, .. }) => numeric(u64::from(precision)),
+        Some(T::NumericText(Some((p, _)))) => numeric(u64::from(p)),
+        Some(T::Bit(n) | T::Varbit(Some(n))) => bounded(8 + u64::from(n).div_ceil(8)),
+        _ => 32,
+    }
+}
+
 /// A question on one table priced from its directory, as EXPLAIN without ANALYZE prints it.
 fn priced_lines(r: &mut dyn Runs, sql: &str, e: &Explain, lines: &mut Vec<String>) -> Result<()> {
-    let p = r.priced(sql).map_err(|why| {
-        Error::new(format!(
+    // A question PostgreSQL refuses is refused in its words; one the snail does not price, in its own.
+    let p = r.priced(sql).map_err(|why| match why.sqlstate() {
+        Some(_) => why,
+        None => Error::new(format!(
             "EXPLAIN without ANALYZE prices a question on one table from its directory alone: \
              {why}; EXPLAIN ANALYZE runs it and prints its round"
-        ))
+        )),
     })?;
     lines.push(format!(
         "Snail round along {}: {} to {} rows, about {}",
@@ -368,8 +665,14 @@ pub(super) fn explain(r: &mut dyn Runs, e: &Explain) -> Result<super::Done> {
         }
         let mut lines = Vec::new();
         let began = std::time::Instant::now();
+        if !e.analyze {
+            folded(r, &e.statement)?;
+        }
         match (e.analyze, question) {
-            (false, true) => priced_lines(r, &e.statement, e, &mut lines)?,
+            (false, true) => match no_table(&e.statement, e) {
+                Some(line) => lines.push(line),
+                None => priced_lines(r, &e.statement, e, &mut lines)?,
+            },
             (false, false) => {
                 let (verb, table, question) = written_question(r, &first, &e.statement)?;
                 lines.push(format!("Snail write: {verb} on {table}"));

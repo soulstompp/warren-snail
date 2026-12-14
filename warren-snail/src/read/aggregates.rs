@@ -110,6 +110,13 @@ pub(super) enum Agg {
         form: std::rc::Rc<super::handed::Function>,
         rows: Vec<Vec<Value>>,
     },
+    /// An aggregate of the file's: its functions, its state over the rows so far, and the clock
+    /// its statement reads.
+    Own {
+        form: std::rc::Rc<super::own::folding::Folding>,
+        state: super::own::folding::State,
+        now: i64,
+    },
 }
 
 impl Agg {
@@ -176,6 +183,12 @@ impl Agg {
         })
     }
 
+    /// An aggregate of the file's before its first row.
+    pub(super) fn own(form: std::rc::Rc<super::own::folding::Folding>, now: i64) -> Agg {
+        let state = form.start();
+        Agg::Own { form, state, now }
+    }
+
     /// Whether it keeps the rows it is given until its group ends.
     pub(super) fn keeps_rows(&self) -> bool {
         matches!(
@@ -191,6 +204,7 @@ impl Agg {
     /// Whether it folds a NULL in as a value, as array_agg does.
     pub(super) fn keeps_nulls(&self) -> bool {
         matches!(self, Agg::Collect { .. } | Agg::Json(_)) || matches!(self, Agg::Handed { .. })
+            || matches!(self, Agg::Own { .. })
     }
 
     /// Its direct arguments, the first time they are given.
@@ -200,9 +214,16 @@ impl Agg {
         }
     }
 
-    /// Folds in one row's arguments, each compared under the collation `under` gives it.
-    pub(super) fn add(&mut self, args: &[Value], under: &[Option<Casing>]) -> Result<()> {
+    /// Folds in one row's arguments, each compared under the collation `under` gives it; an
+    /// aggregate of the file's calls its functions in the round `reads` reads.
+    pub(super) fn add(
+        &mut self,
+        args: &[Value],
+        under: &[Option<Casing>],
+        reads: Option<&dyn super::relations::Reads>,
+    ) -> Result<()> {
         match self {
+            Agg::Own { form, state, now } => return form.add(state, args, *now, reads),
             Agg::Handed { form, rows } => {
                 rows.push(super::handed::fold_row(form, args)?);
                 return Ok(());
@@ -337,17 +358,19 @@ impl Agg {
             | Agg::Concat(_)
             | Agg::Collect { .. }
             | Agg::Json(_)
-            | Agg::Handed { .. } => {
+            | Agg::Handed { .. }
+            | Agg::Own { .. } => {
                 unreachable!()
             }
         }
         Ok(())
     }
 
-    /// Its answer over the rows folded.
-    pub(super) fn value(&self) -> Result<Value> {
+    /// Its answer over the rows folded, in the round `reads` reads.
+    pub(super) fn value(&self, reads: Option<&dyn super::relations::Reads>) -> Result<Value> {
         Ok(match self {
             Agg::Handed { form, rows } => super::handed::folded(form, rows)?,
+            Agg::Own { form, state, now } => form.value(state, *now, reads)?,
             Agg::Spread {
                 n,
                 sum,

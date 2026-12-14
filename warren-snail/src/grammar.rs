@@ -110,9 +110,10 @@ macro_rules! postgresql_otherwise {
     };
 }
 
-/// PostgreSQL's dialect, with the one reading it lacks: a COLLATE after an operator that binds
-/// tighter (`x::text COLLATE "C"`, `a[1] COLLATE "C"`), which PostgreSQL's grammar reads and its
-/// dialect in sqlparser refuses. Every statement PostgreSQL's dialect reads it reads the same.
+/// PostgreSQL's dialect, with the two readings it lacks: a COLLATE after an operator that binds
+/// tighter (`x::text COLLATE "C"`, `a[1] COLLATE "C"`), and an IN list whose first expression is a
+/// subquery (`x IN ((SELECT 1), 2)`), which PostgreSQL's grammar reads and its dialect in sqlparser
+/// refuses. Every statement PostgreSQL's dialect reads it reads the same.
 #[derive(Debug)]
 pub(crate) struct Postgres;
 
@@ -123,12 +124,115 @@ impl Dialect for Postgres {
     postgresql_otherwise!();
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, ParserError>> {
+        let other = self.prec_value(Precedence::PgOther);
+        if parser.peek_token_ref().token == Token::DoubleExclamationMark {
+            return Some(Ok(other));
+        }
         PostgreSqlDialect {}.get_next_precedence(parser)
     }
 
     fn parse_infix(&self, parser: &mut Parser, expr: &Expr, _precedence: u8) -> Option<Parsed> {
-        collated(parser, expr)
+        // `!!` between two operands, an operator of its symbol, as PostgreSQL's lexer reads it;
+        // before one alone it is tsquery's.
+        if parser.peek_token_ref().token == Token::DoubleExclamationMark {
+            parser.next_token();
+            let right = parser.parse_subexpr(self.prec_value(Precedence::PgOther));
+            return Some(right.map(|right| Expr::BinaryOp {
+                left: Box::new(expr.clone()),
+                op: BinaryOperator::Custom("!!".into()),
+                right: Box::new(right),
+            }));
+        }
+        listed(parser, expr).or_else(|| collated(parser, expr))
     }
+
+    // An operator of a symbol of its own before its operand, read as the symbol's prefix to it.
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Parsed> {
+        if let Some(p) = qualified_prefix(self, parser) {
+            return Some(p);
+        }
+        let Token::CustomBinaryOperator(s) = &parser.peek_token_ref().token else {
+            return None;
+        };
+        let prefix = sqlparser::ast::Ident::new(s.clone());
+        parser.next_token();
+        let operand = parser.parse_subexpr(self.prec_value(Precedence::PgOther));
+        Some(operand.map(|value| Expr::Prefixed {
+            prefix,
+            value: Box::new(value),
+        }))
+    }
+}
+
+/// An IN whose parentheses open on another, read as PostgreSQL's grammar reads it: a subquery
+/// where the whole is one question in parentheses (`select_with_parens`), the parentheses round it
+/// let go; otherwise a list of expressions, its first one in parentheses. PostgreSQL's dialect reads
+/// that first one as the subquery and refuses the comma after it.
+fn listed(parser: &mut Parser, expr: &Expr) -> Option<Parsed> {
+    let word = |p: &Parser, n: usize, k: Keyword| {
+        matches!(&p.peek_nth_token_ref(n).token, Token::Word(w) if w.keyword == k)
+    };
+    let negated = word(parser, 0, Keyword::NOT);
+    let at = usize::from(negated);
+    if !word(parser, at, Keyword::IN)
+        || parser.peek_nth_token_ref(at + 1).token != Token::LParen
+        || parser.peek_nth_token_ref(at + 2).token != Token::LParen
+    {
+        return None;
+    }
+    for _ in 0..at + 2 {
+        parser.next_token();
+    }
+    let whole = parser.maybe_parse(|p| {
+        let q = p.parse_query()?;
+        p.expect_token(&Token::RParen)?;
+        Ok(q)
+    });
+    Some(match whole {
+        Err(e) => Err(e),
+        Ok(Some(mut q)) => {
+            while let sqlparser::ast::SetExpr::Query(inner) = &*q.body {
+                // A bare question's parentheses let go; an ORDER BY, a LIMIT, a FETCH or a lock
+                // written after them taken onto a question holding none of its own but an ORDER BY,
+                // as PostgreSQL's grammar takes them.
+                let bare = q.with.is_none()
+                    && q.order_by.is_none()
+                    && q.limit_clause.is_none()
+                    && q.fetch.is_none()
+                    && q.locks.is_empty();
+                let onto = q.with.is_none()
+                    && inner.limit_clause.is_none()
+                    && inner.fetch.is_none()
+                    && inner.locks.is_empty()
+                    && (q.order_by.is_none() || inner.order_by.is_none());
+                if bare {
+                    q = inner.clone();
+                } else if onto {
+                    let mut i = inner.clone();
+                    i.order_by = q.order_by.take().or(i.order_by.take());
+                    i.limit_clause = q.limit_clause.take();
+                    i.fetch = q.fetch.take();
+                    i.locks = std::mem::take(&mut q.locks);
+                    q = i;
+                } else {
+                    break;
+                }
+            }
+            Ok(Expr::InSubquery {
+                expr: Box::new(expr.clone()),
+                subquery: q,
+                negated,
+            })
+        }
+        Ok(None) => parser.parse_comma_separated(Parser::parse_expr).and_then(|list| {
+            parser.expect_token(&Token::RParen)?;
+            Ok(Expr::InList {
+                expr: Box::new(expr.clone()),
+                list,
+                negated,
+            })
+        }),
+    })
 }
 
 /// A COLLATE met where an operand is read on: its operand in parentheses, so that its printing reads
@@ -230,6 +334,9 @@ impl Dialect for Grammar {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Parsed> {
+        if let Some(p) = qualified_prefix(self, parser) {
+            return Some(p);
+        }
         let op = match parser.peek_token_ref().token {
             Token::Minus => return Some(self.sign(parser, UnaryOperator::Minus)),
             Token::Plus => return Some(self.sign(parser, UnaryOperator::Plus)),
@@ -243,6 +350,19 @@ impl Dialect for Grammar {
             Token::AtAt => UnaryOperator::DoubleAt,
             Token::QuestionMarkDash => UnaryOperator::QuestionDash,
             Token::QuestionPipe => UnaryOperator::QuestionPipe,
+            // An operator of a symbol of its own, before its operand: read as the symbol's prefix
+            // to its operand, a file's operator calling it.
+            Token::CustomBinaryOperator(ref s) => {
+                let prefix = sqlparser::ast::Ident::new(s.clone());
+                parser.next_token();
+                let operand = parser
+                    .parse_subexpr(self.prec_value(Precedence::PgOther))
+                    .map(|x| self.operand(x));
+                return Some(operand.map(|value| Expr::Prefixed {
+                    prefix,
+                    value: Box::new(value),
+                }));
+            }
             _ => return None,
         };
         Some(self.prefix(parser, op))
@@ -342,6 +462,7 @@ pub(crate) fn expression(e: Expr) -> Expr {
             Parser::new(&grammar)
                 .with_tokens_with_locations(t)
                 .parse_expr()
+                .map(crate::read::image::balanced)
         })
         .unwrap_or(e)
 }
@@ -353,7 +474,7 @@ pub(crate) fn expression_of(tokens: &[Token]) -> Option<Expr> {
         ..Grammar::default()
     };
     let mut p = Parser::new(&grammar).with_tokens(tokens.to_vec());
-    let e = p.parse_expr().ok()?;
+    let e = crate::read::image::balanced(p.parse_expr().ok()?);
     (p.index() >= tokens.len()).then_some(e)
 }
 
@@ -375,4 +496,47 @@ fn parsed(
     Parser::new(grammar)
         .with_tokens_with_locations(tokens)
         .parse_statements()
+        .map(|s| s.into_iter().map(crate::read::image::balanced).collect())
+}
+
+/// A prefix operator named by its schema, `OPERATOR(s.%%) x`, read as PostgreSQL's grammar reads
+/// `qual_Op`: the operator's name, written so, as its prefix to its operand. None where the words
+/// are no such operator.
+fn qualified_prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Parsed> {
+    let is_word = |t: &Token, k: Keyword| matches!(t, Token::Word(w) if w.keyword == k && w.quote_style.is_none());
+    if !is_word(&parser.peek_token_ref().token, Keyword::OPERATOR)
+        || parser.peek_nth_token_ref(1).token != Token::LParen
+    {
+        return None;
+    }
+    let mut name = String::new();
+    let mut n = 2;
+    loop {
+        match &parser.peek_nth_token_ref(n).token {
+            Token::RParen => break,
+            Token::Word(w) if matches!(parser.peek_nth_token_ref(n + 1).token, Token::Period) => {
+                name.push_str(&w.value);
+                name.push('.');
+                n += 2;
+            }
+            Token::EOF | Token::Whitespace(_) => return None,
+            t => {
+                name.push_str(&t.to_string());
+                n += 1;
+            }
+        }
+    }
+    let symbol = name.rsplit('.').next().unwrap_or("");
+    if symbol.is_empty() || !symbol.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c)) {
+        return None;
+    }
+    for _ in 0..=n {
+        parser.next_token();
+    }
+    let prefix = sqlparser::ast::Ident::new(format!("OPERATOR({name})"));
+    let operand = parser.parse_subexpr(dialect.prec_value(Precedence::PgOther));
+    Some(operand.map(|value| Expr::Prefixed {
+        prefix,
+        value: Box::new(value),
+    }))
 }

@@ -304,6 +304,60 @@ fn temp_views_sequences_and_indexes_are_made_and_what_crosses_to_the_file_is_ref
     assert_eq!(printed(&mut w, "SELECT pg_temp.tf(1)"), ["101"]);
 }
 
+#[test]
+fn a_temp_table_is_made_like_a_table_of_the_snail_and_none_of_the_snail_like_a_temp_one() {
+    // Each answered or refused as PostgreSQL 18.6 did on 28818 (2026-12-04), R263: a TEMP table
+    // LIKE a table of the snail copies it as 18.6 copies it, INCLUDING ALL its keys and indexes; a
+    // table of the snail LIKE a TEMP one is refused by name, where 18.6 makes it.
+    let ddl = format!("{DDL}\nCREATE UNIQUE INDEX a_ln ON a (lower(name));");
+    let path = written_apart("temp-like", &[ddl.as_str()]).remove(0);
+    let mut w = Snail::open_writing(&path).unwrap();
+    ran(&mut w, "CREATE TEMP TABLE t2 (LIKE a)");
+    ran(&mut w, "INSERT INTO t2 VALUES (1, 2, 'x'), (2, NULL, NULL)");
+    assert_eq!(printed(&mut w, "SELECT * FROM t2 ORDER BY id"), ["1|2|x", "2||"]);
+    assert_eq!(
+        printed(
+            &mut w,
+            "SELECT attname, format_type(atttypid, atttypmod), attnotnull FROM pg_attribute \
+             WHERE attrelid = 't2'::regclass AND attnum > 0 ORDER BY attnum"
+        ),
+        ["id|integer|t", "g|integer|f", "name|text|f"]
+    );
+    let (code, words) = refused(&mut w, "INSERT INTO t2 VALUES (NULL, 1, 'y')");
+    assert_eq!(code.as_deref(), Some("23502"), "{words}");
+    assert!(words.starts_with(
+        "null value in column \"id\" of relation \"t2\" violates not-null constraint"
+    ), "{words}");
+    ran(&mut w, "INSERT INTO t2 VALUES (1, 3, 'z')");
+    assert_eq!(printed(&mut w, "SELECT count(*) FROM t2"), ["3"]);
+    ran(&mut w, "CREATE TEMP TABLE t3 (LIKE a INCLUDING ALL)");
+    ran(&mut w, "INSERT INTO t3 VALUES (1, 2, 'x')");
+    for (st, constraint) in [
+        ("INSERT INTO t3 VALUES (1, 3, 'y')", "t3_pkey"),
+        ("INSERT INTO t3 VALUES (2, 3, 'X')", "t3_lower_idx"),
+    ] {
+        let (code, words) = refused(&mut w, st);
+        assert_eq!(code.as_deref(), Some("23505"), "{st}: {words}");
+        assert!(words.starts_with(&format!(
+            "duplicate key value violates unique constraint \"{constraint}\""
+        )), "{st}: {words}");
+    }
+    assert_eq!(printed(&mut w, "SELECT count(*) FROM t3"), ["1"]);
+    assert_eq!(
+        refused(&mut w, "CREATE TEMP TABLE t4 (w int, LIKE b)"),
+        (Some("42701".into()), "column \"w\" specified more than once".into())
+    );
+    ran(&mut w, "CREATE TEMP TABLE t6 (LIKE b EXCLUDING ALL, z text DEFAULT 'q')");
+    ran(&mut w, "INSERT INTO t6 (id) VALUES (7)");
+    assert_eq!(printed(&mut w, "SELECT * FROM t6"), ["7|||q"]);
+    ran(&mut w, "CREATE TEMP TABLE tt (a int NOT NULL, b text)");
+    let (_, words) = refused(&mut w, "CREATE TABLE q (LIKE tt)");
+    assert!(words.contains("it names tt, a TEMP object of the session's"), "{words}");
+    ran(&mut w, "CREATE TEMP TABLE t5 (LIKE tt)");
+    ran(&mut w, "INSERT INTO t5 VALUES (1, 'a')");
+    assert_eq!(printed(&mut w, "SELECT * FROM t5"), ["1|a"]);
+}
+
 /// A materialized view over a TEMP table or a TEMP view is refused as 18.6 refuses it (0A000,
 /// `analyze.c:3206`), nothing made; over the file's tables it is made.
 #[test]
@@ -412,4 +466,102 @@ fn snails_opened_together_make_one_temp_snail_beside_them() {
         printed(&mut w, "SELECT count(*) FROM pg_class WHERE relnamespace = pg_my_temp_schema()"),
         ["1"]
     );
+}
+
+#[test]
+fn a_temp_index_s_definition_names_the_session_s_temp_schema_as_pg_temp() {
+    let mut w = session("temp-indexdef");
+    ran(&mut w, "CREATE TEMP TABLE x9 (id int PRIMARY KEY, a text)");
+    ran(&mut w, "CREATE INDEX x9_a ON x9 (a)");
+    assert_eq!(
+        printed(&mut w, "SELECT indexdef FROM pg_indexes WHERE tablename = 'x9' ORDER BY indexname"),
+        [
+            "CREATE INDEX x9_a ON pg_temp.x9 USING btree (a)",
+            "CREATE UNIQUE INDEX x9_pkey ON pg_temp.x9 USING btree (id)"
+        ]
+    );
+    assert_eq!(
+        printed(&mut w, "SELECT pg_get_indexdef('x9_a'::regclass)"),
+        ["CREATE INDEX x9_a ON pg_temp.x9 USING btree (a)"]
+    );
+    assert_eq!(
+        printed(&mut w, "SELECT pg_get_indexdef('x9_a'::regclass, 0, true)"),
+        ["CREATE INDEX x9_a ON x9 USING btree (a)"]
+    );
+}
+
+// A function's body names `a` bare: called in a FROM, it reads the relation the call's search path
+// finds, another snail's or the session's TEMP table, as 18.6 reads it at each call (2026-12-14,
+// `tmp/p35l/t451.sql`, answers `t451.pg`, `public` there `p`).
+#[test]
+fn a_call_in_from_reads_the_relation_its_path_finds_in_another_snail_or_temp() {
+    let mut w = writing_together(
+        "temp-from-call",
+        &[DDL, "CREATE SCHEMA s; CREATE TABLE s.a (id integer PRIMARY KEY, g integer)"],
+    );
+    ran(&mut w, "INSERT INTO a VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')");
+    ran(&mut w, "INSERT INTO s.a VALUES (1, 40), (2, 50)");
+    for st in [
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT g FROM a ORDER BY id'",
+        "CREATE FUNCTION fs() RETURNS SETOF int LANGUAGE sql AS 'SELECT g FROM a ORDER BY id'",
+        "CREATE FUNCTION fst() RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT g FROM a ORDER BY id'",
+    ] {
+        ran(&mut w, st);
+    }
+    assert_eq!(printed(&mut w, "SELECT * FROM fs()"), ["10", "20", "30"]);
+    ran(&mut w, "SET search_path = s, public");
+    assert_eq!(printed(&mut w, "SELECT f()"), ["40"]);
+    for st in ["SELECT * FROM fs()", "SELECT * FROM fst()", "SELECT x FROM fst() x"] {
+        assert_eq!(printed(&mut w, st), ["40", "50"], "{st}");
+    }
+    assert_eq!(printed(&mut w, "SELECT * FROM public.fs() WHERE fs > 40"), ["50"]);
+    ran(&mut w, "SET search_path = public");
+    assert_eq!(printed(&mut w, "SELECT * FROM fst()"), ["10", "20", "30"]);
+    ran(&mut w, "CREATE TEMP TABLE a (id int, g numeric)");
+    ran(&mut w, "INSERT INTO a VALUES (1, 5.7), (2, 6.2)");
+    assert_eq!(printed(&mut w, "SELECT f()"), ["6"]);
+    for st in ["SELECT * FROM fs()", "SELECT * FROM fst()", "SELECT x FROM fst() x"] {
+        assert_eq!(printed(&mut w, st), ["6", "6"], "{st}");
+    }
+    ran(&mut w, "DROP TABLE a");
+    assert_eq!(printed(&mut w, "SELECT * FROM fst()"), ["10", "20", "30"]);
+}
+
+// A checked body over `a` bare, the call's path finding another snail's or the session's TEMP `a`
+// of a text column: refused as 18.6's planner refuses it as it inlines the call, a body in a select
+// list as it reads it again, one in a FROM held to what it returns (2026-12-14,
+// `tmp/p35l/t450.sql`, answers `t450.pg`, `public` there `p`).
+#[test]
+fn a_checked_body_is_read_again_where_its_path_finds_another_snail_s_or_a_temp_relation() {
+    let mut w = writing_together(
+        "temp-body-again",
+        &[DDL, "CREATE SCHEMA s; CREATE TABLE s.a (id integer PRIMARY KEY, g text)"],
+    );
+    ran(&mut w, "INSERT INTO a VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')");
+    ran(&mut w, "INSERT INTO s.a VALUES (1, '5')");
+    ran(&mut w, "CREATE FUNCTION h() RETURNS int LANGUAGE sql AS 'SELECT g + 1 FROM a ORDER BY id'");
+    ran(
+        &mut w,
+        "CREATE FUNCTION fst() RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT g FROM a ORDER BY id'",
+    );
+    assert_eq!(printed(&mut w, "SELECT h()"), ["11"]);
+    assert_eq!(printed(&mut w, "SELECT * FROM fst()"), ["10", "20", "30"]);
+    let operator = "operator does not exist: text + integer\nLINE 1: SELECT g + 1 FROM a ORDER BY id\n\
+                    \x20                ^\nHINT:  No operator matches the given name and argument \
+                    types. You might need to add explicit type casts.\nQUERY:  SELECT g + 1 FROM a \
+                    ORDER BY id\nCONTEXT:  SQL function \"h\" during inlining";
+    let returned = "return type mismatch in function declared to return integer\nDETAIL:  Actual \
+                    return type is text.\nCONTEXT:  SQL function \"fst\" during inlining";
+    let both = |w: &mut warren_snail::read::Snails| {
+        assert_eq!(refused(w, "SELECT h()"), (Some("42883".into()), operator.into()));
+        assert_eq!(refused(w, "SELECT * FROM fst()"), (Some("42P13".into()), returned.into()));
+    };
+    ran(&mut w, "SET search_path = s, public");
+    both(&mut w);
+    ran(&mut w, "SET search_path = public");
+    ran(&mut w, "CREATE TEMP TABLE a (id int, g text)");
+    ran(&mut w, "INSERT INTO a VALUES (1, '7')");
+    both(&mut w);
+    ran(&mut w, "DROP TABLE a");
+    assert_eq!(printed(&mut w, "SELECT h()"), ["11"]);
 }

@@ -25,6 +25,7 @@ use analyze::{Analyzer, Column, Context, Form, Node};
 use cat::Cat;
 use print::Printer;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 thread_local! {
@@ -70,6 +71,9 @@ pub(crate) fn is_deparser(name: &str) -> bool {
             | "pg_get_viewdef"
             | "pg_get_ruledef"
             | "pg_get_triggerdef"
+            | "pg_get_partkeydef"
+            | "pg_get_statisticsobjdef"
+            | "pg_get_statisticsobjdef_columns"
     ) || funcs::is_function_printer(name)
 }
 
@@ -132,6 +136,14 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let colno = args.get(1).and_then(Value::text).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
             let pretty = args.get(2).and_then(truth_of).unwrap_or(false);
             defs::indexdef(&cat, oid, colno.max(0) as usize, pretty)?
+        }
+        "pg_get_statisticsobjdef" | "pg_get_statisticsobjdef_columns" => {
+            let oid = args.first().and_then(oid_of).unwrap_or(0);
+            defs::statisticsdef(&cat, oid, name.ends_with("_columns"))?
+        }
+        "pg_get_partkeydef" => {
+            let oid = args.first().and_then(oid_of).unwrap_or(0);
+            defs::partkeydef(&cat, oid)?
         }
         "pg_get_ruledef" => {
             let oid = args.first().and_then(oid_of).unwrap_or(0);
@@ -325,6 +337,7 @@ pub(crate) fn constant_text(cat: &Cat, lit: &str, ty: u32, typmod: i32) -> Resul
     let e = sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
         .try_with_sql(&sql)
         .and_then(|mut p| p.parse_expr())
+        .map(crate::read::image::balanced)
         .map_err(|err| Error::new(format!("{sql}: {err}")))?;
     let casings = crate::read::pipeline::Casings::of_file(cat.catalog.monetary, cat.catalog.text_search);
     match crate::read::pipeline::eval_on(&e, &[], &[], cat.release, &casings)? {
@@ -339,6 +352,7 @@ pub(crate) fn parse_expr(text: &str) -> Result<sqlparser::ast::Expr> {
     sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
         .try_with_sql(&spelled)
         .and_then(|mut p| p.parse_expr())
+        .map(crate::read::image::balanced)
         .map_err(|err| Error::new(format!("{text}: {err}")))
 }
 
@@ -438,6 +452,35 @@ fn tree_of(cat: &Cat, handle: &str) -> Result<(Node, u32)> {
             let n = if kind == "indexprs" { exprs } else { pred };
             Ok((n.ok_or_else(bad)?, rel))
         }
+        // A policy's USING and its WITH CHECK, over its table.
+        "polqual" | "polwithcheck" => {
+            let Some(Object::Policy(t, n)) = catalog.oids.object(oid) else {
+                return Err(bad());
+            };
+            let p = catalog.policies.iter().find(|p| full(&p.table) == *t && p.name == *n).ok_or_else(bad)?;
+            let text = if kind == "polqual" { &p.using } else { &p.check };
+            let node = crate::ddl::policies::condition_tree(catalog, &p.table, text.as_ref().ok_or_else(bad)?)?;
+            Ok((node, catalog.oids.of(&Object::Class(t.clone())).unwrap_or(0)))
+        }
+        // A publication's WHERE over its table.
+        "prqual" => {
+            let Some(Object::PublicationRel(p, t)) = catalog.oids.object(oid) else {
+                return Err(bad());
+            };
+            let p = catalog.publications.iter().find(|x| x.name == *p).ok_or_else(bad)?;
+            let x = p.tables.iter().find(|x| x.table == *t).ok_or_else(bad)?;
+            let node = crate::ddl::policies::condition_tree(catalog, &x.table, x.filter.as_ref().ok_or_else(bad)?)?;
+            Ok((node, catalog.oids.of(&Object::Class(full(t))).unwrap_or(0)))
+        }
+        // A trigger's WHEN, over its relation as `old` and as `new`.
+        "tgqual" => {
+            let Some(Object::Trigger(t, n, crate::oids::trigger::USER)) = catalog.oids.object(oid) else {
+                return Err(bad());
+            };
+            let x = catalog.triggers.iter().find(|x| full(&x.table) == *t && x.name == *n).ok_or_else(bad)?;
+            let node = crate::ddl::triggers::when_tree(catalog, &x.table, x.when.as_ref().ok_or_else(bad)?)?;
+            Ok((node, catalog.oids.of(&Object::Class(t.clone())).unwrap_or(0)))
+        }
         _ => Err(bad()),
     }
 }
@@ -447,7 +490,7 @@ pub(crate) fn function_of(catalog: &Catalog, oid: u32) -> Option<&crate::catalog
     match catalog.oids.object(oid)? {
         Object::Proc(n, args) => catalog.functions.iter().find(|f| {
             full(&f.name) == *n
-                && f.args.iter().map(|t| t.pg_name()).collect::<Vec<_>>().join(",") == *args
+                && f.arg_types_named().join(",") == *args
         }),
         _ => None,
     }
@@ -501,15 +544,26 @@ pub(crate) fn stored_tree(cat: &Cat, kind: &str, oid: u32, part: i64) -> Result<
 
 /// pg_get_expr: the tree a handle names, printed with its columns named by `relid`'s.
 fn expr_of(cat: &Cat, handle: &str, relid: u32, pretty: bool) -> Result<Option<String>> {
+    if let Some(b) = bound_of(cat, handle) {
+        return Ok(Some(b));
+    }
+    if let Some(oid) = handle.strip_prefix("snail:partexprs:").and_then(|r| r.split(':').next()?.parse().ok()) {
+        return defs::partexprs(cat, oid);
+    }
     let (node, _) = tree_of(cat, handle)?;
     let relations = if relid != 0 {
+        let mut other = false;
+        node.walk(&mut |n| other |= matches!(n, Node::Var { rel, up: 0, .. } if *rel != 1));
+        if other {
+            return Err(Error::coded("22023", "expression contains variables of more than one relation"));
+        }
         match names_of(cat.catalog, relid) {
             Some(names) => vec![(names, None)],
             None => return Ok(None),
         }
     } else {
         if node.has_vars() {
-            return Err(Error::new("expression contains variables"));
+            return Err(Error::coded("22023", "expression contains variables"));
         }
         Vec::new()
     };
@@ -522,8 +576,66 @@ fn expr_of(cat: &Cat, handle: &str, relid: u32, pretty: bool) -> Result<Option<S
         relations,
         q: Default::default(),
     };
+    if let Some((names, _)) = p.relations.first() {
+        p.q.ns = reading(cat, &node, relid, names.clone());
+    }
     p.expr(&node, false)?;
     Ok(Some(p.buf))
+}
+
+/// deparse_context_for: the relation a tree holding a subquery is printed over, so that a column
+/// of it read inside the subquery prints by the relation's name; none for a tree holding none.
+fn reading(cat: &Cat, node: &Node, relid: u32, names: Vec<String>) -> Vec<Rc<viewdef::Dpns>> {
+    let mut sub = false;
+    node.walk(&mut |n| sub |= matches!(n, Node::SubLink { .. }));
+    let Some(Object::Class(f)) = cat.catalog.oids.object(relid).filter(|_| sub) else {
+        return Vec::new();
+    };
+    let (schema, name) = crate::oids::parts(f);
+    let q = query::Query {
+        rtable: vec![query::Rte {
+            kind: query::RteKind::Relation {
+                name: name.to_string(),
+                namespace: query::namespace_oid(cat, schema),
+                columns: names.clone(),
+                only: false,
+            },
+            alias: Some(query::Alias {
+                name: name.to_string(),
+                cols: Vec::new(),
+            }),
+            ename: name.to_string(),
+            ecols: names,
+            in_from: true,
+            lateral: false,
+        }],
+        from: vec![query::Jt::Ref(1)],
+        ..Default::default()
+    };
+    vec![Rc::new(viewdef::Dpns::of(Rc::new(q), &[]))]
+}
+
+/// A policy's condition printed plain over its table, as pg_get_expr prints it: what it keeps once a
+/// column it reads is renamed.
+pub(crate) fn condition_text(cat: &Cat, key: &str, condition: &str) -> Result<String> {
+    let node = crate::ddl::policies::condition_tree(cat.catalog, key, condition)?;
+    let f = full(key);
+    let relid = cat.catalog.oids.of(&Object::Class(f.clone())).unwrap_or(0);
+    let (schema, name) = crate::oids::parts(&f);
+    let own = names_of(cat.catalog, relid).unwrap_or_default();
+    let names = viewdef::renamed(name, query::namespace_oid(cat, schema), &own);
+    let mut p = Printer {
+        cat,
+        paren: false,
+        indent: true,
+        level: 0,
+        buf: String::new(),
+        relations: vec![(names, None)],
+        q: Default::default(),
+    };
+    p.q.ns = reading(cat, &node, relid, own);
+    p.expr(&node, false)?;
+    Ok(p.buf)
 }
 
 /// The text a parse tree's handle prints, as pg_get_expr prints it: what pg_type's typdefault
@@ -534,7 +646,7 @@ pub(crate) fn text_of_tree(catalog: &Catalog, handle: &str, relid: u32, pretty: 
 }
 
 /// The relation a deparser's first argument names: an OID, or a name as text, qualified or found
-/// on the search path (pg_catalog, then public).
+/// along the search path.
 fn view_oid(catalog: &Catalog, v: &Value) -> Result<Option<u32>> {
     if let Some(oid) = oid_of(v) {
         return Ok(Some(oid));
@@ -559,7 +671,11 @@ fn view_oid(catalog: &Catalog, v: &Value) -> Result<Option<u32>> {
             .and_then(|r| r.get("oid").cloned().flatten()?.parse::<u32>().ok())
     };
     let found = match parts.as_slice() {
-        [n] => built_in(11, n).or_else(|| catalog.oids.of(&Object::Class(full(n)))),
+        [n] => match catalog.relation_found(n) {
+            Some(crate::path::Found::Own(key)) => catalog.oids.of(&Object::Class(full(&key))),
+            Some(crate::path::Found::Release(r)) => built_in(11, &r),
+            None => built_in(11, n),
+        },
         [s, n] => match s.as_str() {
             "pg_catalog" => built_in(11, n),
             "information_schema" => {
@@ -573,4 +689,84 @@ fn view_oid(catalog: &Catalog, v: &Value) -> Result<Option<u32>> {
     found
         .map(Some)
         .ok_or_else(|| Error::new(format!("relation \"{text}\" does not exist")))
+}
+
+/// A partition's bound by the handle its relpartbound carries, as pg_get_expr prints it; none for
+/// any other handle.
+fn bound_of(cat: &Cat, handle: &str) -> Option<String> {
+    let rest = handle.strip_prefix("snail:partbound:")?;
+    let oid: u32 = rest.split(':').next()?.parse().ok()?;
+    let t = table_of(cat.catalog, oid)?;
+    let (parent, bound) = cat.catalog.hierarchy.bound(&t.name)?;
+    let p = cat.catalog.hierarchy.partitioned(parent)?;
+    Some(partition_bound(cat.catalog, p, bound))
+}
+
+/// A partition's bound as 18.6's get_rule_expr prints a PartitionBoundSpec.
+pub(crate) fn partition_bound(
+    catalog: &Catalog,
+    p: &crate::hierarchy::Partitioned,
+    bound: &crate::hierarchy::Bound,
+) -> String {
+    use crate::hierarchy::Bound;
+    match bound {
+        Bound::Default => "DEFAULT".to_string(),
+        Bound::Hash { modulus, remainder } => {
+            format!("FOR VALUES WITH (modulus {modulus}, remainder {remainder})")
+        }
+        Bound::List(values) => {
+            let ty = p.keys.first().map(|k| k.ty).unwrap_or(crate::catalog::ColumnType::Int4);
+            let shown: Vec<String> =
+                values.iter().map(|v| bound_value(catalog, ty, v.as_deref())).collect();
+            format!("FOR VALUES IN ({})", shown.join(", "))
+        }
+        Bound::Range { from, to } => format!(
+            "FOR VALUES FROM {} TO {}",
+            range_bound(catalog, p, from),
+            range_bound(catalog, p, to)
+        ),
+    }
+}
+
+/// A range partition's FROM or TO as 18.6's get_range_partbound_string prints it.
+pub(crate) fn range_bound(
+    catalog: &Catalog,
+    p: &crate::hierarchy::Partitioned,
+    datums: &[crate::hierarchy::Datum],
+) -> String {
+    use crate::hierarchy::Datum;
+    let shown: Vec<String> = datums
+        .iter()
+        .zip(&p.keys)
+        .map(|(d, k)| match d {
+            Datum::MinValue => "MINVALUE".to_string(),
+            Datum::MaxValue => "MAXVALUE".to_string(),
+            Datum::Value(v) => bound_value(catalog, k.ty, Some(v)),
+        })
+        .collect();
+    format!("({})", shown.join(", "))
+}
+
+/// A bound's value of type `ty` as get_const_expr prints it with no type shown, its type's output
+/// written under the session's zone; NULL for none.
+pub(crate) fn bound_value(catalog: &Catalog, ty: crate::catalog::ColumnType, value: Option<&str>) -> String {
+    let cat = Cat::of(catalog);
+    let oid = crate::pgcatalog::type_oid_of(catalog, ty, None);
+    let typmod = crate::pgcatalog::typmod_of(ty);
+    let node = Node::Const {
+        ty: oid,
+        typmod,
+        text: value.map(|v| constant_text(&cat, v, oid, typmod).unwrap_or_else(|_| v.to_string())),
+    };
+    let mut p = Printer {
+        cat: &cat,
+        paren: false,
+        indent: false,
+        level: 0,
+        buf: String::new(),
+        relations: Vec::new(),
+        q: Default::default(),
+    };
+    p.constant(&node, -1);
+    p.buf
 }

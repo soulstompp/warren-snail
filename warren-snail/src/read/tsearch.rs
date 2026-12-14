@@ -1,6 +1,6 @@
 //! The functions of text search a pipeline answers by name, over `crate::tsearch`: those of
-//! tsvector and tsquery, and those that read a configuration, named beside the text or the file's
-//! `default_text_search_config`, under `simple` and `english`.
+//! tsvector and tsquery, and those that read a configuration, named beside the text or the one
+//! `default_text_search_config` sets, under `simple`, `english` and the file's own.
 
 use super::pipeline::{composed, Value};
 use crate::catalog::ColumnType;
@@ -15,20 +15,14 @@ const TSQUERY: ColumnType = ColumnType::Textual(Textual::Tsquery);
 const TEXT: ColumnType = ColumnType::Text(None);
 
 /// The set-returning functions of text search.
-pub(super) const SETS: [&str; 3] = ["ts_parse", "ts_token_type", "ts_debug"];
+pub(super) const SETS: [&str; 4] = ["ts_parse", "ts_token_type", "ts_debug", "ts_stat"];
 
-/// The functions of text search that read what the snail does not: a query run by its text.
+/// The functions of text search that read what the snail does not.
 fn unread(name: &str, args: &[Option<ColumnType>]) -> Option<Error> {
     let json = args
         .iter()
         .any(|t| matches!(t, Some(ColumnType::Textual(Textual::Json | Textual::Jsonb))));
     match name {
-        "ts_stat" => Some(Error::new(
-            "ts_stat runs a query by its text: it is not read",
-        )),
-        "ts_rewrite" if args.len() == 2 => Some(Error::new(
-            "ts_rewrite of a query's text runs it: it is not read",
-        )),
         "json_to_tsvector" | "jsonb_to_tsvector" => {
             Some(Error::new(format!("{name} is not read yet")))
         }
@@ -50,7 +44,8 @@ fn names_none(name: &str, types: &[Option<ColumnType>]) -> bool {
     }
 }
 
-/// A call's arguments, the file's configuration before them where it names none.
+/// A call's arguments, the configuration `default_text_search_config` sets before them where it
+/// names none.
 pub(super) fn named_setting(
     name: &str,
     given: Vec<(Value, bool)>,
@@ -63,12 +58,26 @@ pub(super) fn named_setting(
     if !names_none(name, &types) {
         return Ok(given);
     }
-    let config = Value::Text(casings.text_search()?.config().to_string().into());
+    let config = Value::Text(current(casings)?.into());
     Ok(std::iter::once((config, true)).chain(given).collect())
 }
 
-/// `get_current_ts_config`, and `current_setting` and `set_config` of `default_text_search_config`:
-/// the file's, a value set to another refused by name. None where a call is none of them.
+/// The configuration a call naming none reads: the one the session's `default_text_search_config`
+/// sets, the file's where it sets none.
+pub(super) fn current(casings: &super::pipeline::Casings) -> Result<String> {
+    let set = match super::settings::handed("default_text_search_config") {
+        Some(set) => set,
+        None => ts::set_now(),
+    };
+    match set {
+        Some(set) => Ok(set),
+        None => Ok(casings.text_search()?.name().to_string()),
+    }
+}
+
+/// `get_current_ts_config`, `current_setting` of `default_text_search_config`, and its
+/// `set_config` where the session's settings are not handed to the statement: a value set to
+/// another refused by name. None where a call is none of them.
 pub(super) fn setting(
     name: &str,
     given: &[(Value, bool)],
@@ -80,29 +89,25 @@ pub(super) fn setting(
     };
     Ok(Some(match name {
         "get_current_ts_config" if given.is_empty() => {
-            Value::Text(casings.text_search()?.config().to_string().into())
+            Value::Text(ts::config_shown(&current(casings)?)?.into())
         }
-        "current_setting" if of_setting() => {
-            Value::Text(casings.text_search()?.name().to_string().into())
-        }
-        "set_config" if of_setting() => {
-            let file = casings.text_search()?;
+        "current_setting" if of_setting() => Value::Text(current(casings)?.into()),
+        "set_config"
+            if of_setting() && super::settings::handed("default_text_search_config").is_none() =>
+        {
+            let now = current(casings)?;
             match named(1) {
-                Some(value) if ts::TextSearch::open(&value).is_ok_and(|t| t == file) => {
-                    Value::Text(file.name().to_string().into())
-                }
+                Some(value) if ts::setting_of(&value)? == now => Value::Text(now.into()),
                 Some(value) => {
                     return Err(Error::new(format!(
-                        "set_config: setting \"default_text_search_config\" to \"{value}\": the \
-                         snail answers under default_text_search_config {} only",
-                        file.name()
+                        "set_config: setting \"default_text_search_config\" to \"{value}\" here: \
+                         the statement answers under default_text_search_config {now} only"
                     )))
                 }
                 None => {
                     return Err(Error::new(format!(
-                        "set_config: resetting \"default_text_search_config\" takes the server's \
-                         default, and the snail answers under default_text_search_config {} only",
-                        file.name()
+                        "set_config: resetting \"default_text_search_config\" here: the \
+                         statement answers under default_text_search_config {now} only"
                     )))
                 }
             }
@@ -127,6 +132,11 @@ fn record(name: &str) -> ColumnType {
             ("weights", text_array),
         ]),
         "ts_parse" => f(&[("tokid", ColumnType::Int4), ("token", TEXT)]),
+        "ts_stat" => f(&[
+            ("word", TEXT),
+            ("ndoc", ColumnType::Int4),
+            ("nentry", ColumnType::Int4),
+        ]),
         "ts_token_type" => f(&[
             ("tokid", ColumnType::Int4),
             ("alias", TEXT),
@@ -174,7 +184,7 @@ pub(super) fn typed(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Op
         | "phraseto_tsquery"
         | "websearch_to_tsquery" => TSQUERY,
         "ts_rank" | "ts_rank_cd" => ColumnType::Float4,
-        "ts_parse" | "ts_token_type" | "ts_debug" => record(name),
+        "ts_parse" | "ts_token_type" | "ts_debug" | "ts_stat" => record(name),
         _ => return Ok(None),
     })))
 }
@@ -459,4 +469,190 @@ pub(super) fn sets(name: &str, args: &[(Value, bool)]) -> Result<Option<Vec<Valu
             )))
         }
     }))
+}
+
+/// Whether a question calls a function of text search that runs a question by its text: ts_stat,
+/// and ts_rewrite of two arguments.
+pub(super) fn runs_text(q: &sqlparser::ast::Query) -> bool {
+    use sqlparser::ast::{Expr, FunctionArguments};
+    let text = q.to_string();
+    if super::relations::words(&text).iter().any(|w| w == "ts_stat") {
+        return true;
+    }
+    sqlparser::ast::visit_expressions(q, |e| match e {
+        Expr::Function(f)
+            if crate::catalog::object_name(&f.name).rsplit('.').next() == Some("ts_rewrite")
+                && matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 2) =>
+        {
+            std::ops::ControlFlow::Break(())
+        }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// The rows of a question a call runs by its text, with its columns' types: read on the round under
+/// way, as a function's body is; refused where it writes, as 18.6 runs it read only. A text of
+/// several statements is run a statement at a time where `several` (18.6's SPI_execute), the last
+/// one's rows answered, and refused in 18.6's words where the call opens it as a cursor.
+#[allow(clippy::type_complexity)]
+pub(super) fn ran(
+    text: &str,
+    reads: Option<&dyn super::relations::Reads>,
+    several: bool,
+) -> Result<(Vec<Option<ColumnType>>, Vec<Vec<Value>>)> {
+    let Some(reads) = reads else {
+        return Err(Error::new(
+            "a question run by its text is read only where its statement reads relations",
+        ));
+    };
+    let catalog = reads.catalog();
+    let scanned = super::spelled::scanned(text, catalog.release)?;
+    let spelled = super::spelled::spelled(&scanned)?;
+    let parsed = super::image::parse_sql(&spelled).map_err(syntax)?;
+    if parsed.len() > 1 && !several {
+        return Err(Error::coded("42P11", "cannot open multi-query plan as cursor"));
+    }
+    let mut answer = (Vec::new(), Vec::new());
+    for s in &parsed {
+        answer = ran_one(reads, s)?;
+    }
+    Ok(answer)
+}
+
+/// One statement of a text a call runs, read on the round under way.
+#[allow(clippy::type_complexity)]
+fn ran_one(
+    reads: &dyn super::relations::Reads,
+    s: &sqlparser::ast::Statement,
+) -> Result<(Vec<Option<ColumnType>>, Vec<Vec<Value>>)> {
+    use sqlparser::ast::Statement;
+    let catalog = reads.catalog();
+    let q = match s {
+        Statement::Query(q) => q,
+        s => {
+            let verb = s.to_string();
+            let verb = verb.split_whitespace().next().unwrap_or_default().to_uppercase();
+            return Err(Error::coded(
+                "0A000",
+                format!("{verb} is not allowed in a non-volatile function"),
+            ));
+        }
+    };
+    let q = super::pipeline::windows::written(&super::spelled::between_written(q))?;
+    let q = super::computed(catalog, &q)?.unwrap_or(q);
+    super::relations::every_row_typed(reads, &q)
+}
+
+/// A question's text its parser refuses, in 18.6's words: the word it stopped at, or its end.
+fn syntax(e: Error) -> Error {
+    let Some((_, found)) = e.0.split_once(", found: ") else {
+        return e;
+    };
+    let found = found.rsplit_once(" at Line: ").map_or(found, |(t, _)| t);
+    Error::coded(
+        "42601",
+        match found {
+            "EOF" => "syntax error at end of input".to_string(),
+            t => format!("syntax error at or near \"{t}\""),
+        },
+    )
+}
+
+/// A weight's bit in ts_stat's mask, as its second argument names it.
+fn weight_bit(c: char) -> u8 {
+    match c {
+        'A' | 'a' => 8,
+        'B' | 'b' => 4,
+        'C' | 'c' => 2,
+        'D' | 'd' => 1,
+        _ => 0,
+    }
+}
+
+/// ts_stat: each lexeme of the tsvectors its question gives, how many hold it and how many times,
+/// counting only positions of the weights named where its second argument names any; greatest
+/// first by its bytes, as 18.6 reads its tree.
+pub(super) fn stat(
+    args: &[(Value, bool)],
+    reads: Option<&dyn super::relations::Reads>,
+) -> Result<Vec<Value>> {
+    if args.iter().any(|(v, _)| v.is_null()) {
+        return Ok(Vec::new());
+    }
+    let mask = args.get(1).map_or(0, |(w, _)| {
+        w.text().unwrap_or_default().chars().fold(0, |m, c| m | weight_bit(c))
+    });
+    let (types, rows) = ran(&args[0].0.text().unwrap_or_default(), reads, false)?;
+    if types.len() != 1 || types[0] != Some(TSVECTOR) {
+        return Err(Error::coded(
+            "22023",
+            "ts_stat query must return one tsvector column",
+        ));
+    }
+    let mut words: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
+    for r in rows {
+        let Some(v) = r.into_iter().next().filter(|v| !v.is_null()) else {
+            continue;
+        };
+        for u in ts::unnest(&held(&v, false, Textual::Tsvector)?) {
+            let n = match (&u.positions, &u.weights) {
+                (None, _) => i64::from(mask == 0),
+                (Some(p), _) if mask == 0 => p.len() as i64,
+                (Some(_), w) => w
+                    .iter()
+                    .flatten()
+                    .filter(|w| mask & weight_bit(w.chars().next().unwrap_or('D')) != 0)
+                    .count() as i64,
+            };
+            if n > 0 {
+                let e = words.entry(u.lexeme).or_default();
+                e.0 += 1;
+                e.1 += n;
+            }
+        }
+    }
+    let int = |x: i64| Item::Scalar(Datum::Int(x));
+    Ok(words
+        .into_iter()
+        .rev()
+        .map(|(w, (docs, entries))| {
+            let items = vec![Item::Scalar(Datum::Text(w)), int(docs), int(entries)];
+            composed(record("ts_stat"), Item::Record(items))
+        })
+        .collect())
+}
+
+/// ts_rewrite over a question run by its text: each row's target replaced by its substitute in
+/// turn (`ts_rewrite_rows`), a row holding a NULL passed over; none where the call is no such one.
+pub(super) fn rewritten_by(
+    name: &str,
+    args: &[(Value, bool)],
+    reads: Option<&dyn super::relations::Reads>,
+) -> Result<Option<Value>> {
+    if name != "ts_rewrite" || args.len() != 2 {
+        return Ok(None);
+    }
+    if args.iter().any(|(v, _)| v.is_null()) {
+        return Ok(Some(Value::Null));
+    }
+    let query = held(&args[0].0, args[0].1, Textual::Tsquery)?;
+    let (types, rows) = ran(&args[1].0.text().unwrap_or_default(), reads, false)?;
+    if types.len() != 2 || types.iter().any(|t| *t != Some(TSQUERY)) {
+        return Err(Error::coded(
+            "22023",
+            "ts_rewrite query must return two tsquery columns",
+        ));
+    }
+    let mut pairs = Vec::new();
+    for r in rows {
+        let (Some(t), Some(s)) = (
+            r.first().filter(|v| !v.is_null()),
+            r.get(1).filter(|v| !v.is_null()),
+        ) else {
+            continue;
+        };
+        pairs.push((held(t, false, Textual::Tsquery)?, held(s, false, Textual::Tsquery)?));
+    }
+    Ok(Some(Value::Typed(TSQUERY, ts::ts_rewrite_rows(&query, &pairs)?)))
 }

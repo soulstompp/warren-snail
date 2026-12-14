@@ -6,6 +6,7 @@
 //! up to its top, and the commit is the root.
 
 use super::fill;
+use super::fired::{self, Event, Timing};
 use super::foreign::Touched;
 use super::statement::{self, Datum, Fill, Row, Source, Statement};
 use super::{Snail, Wasted};
@@ -36,6 +37,11 @@ use arrow::array::{
 };
 use parquet::data_type::ByteArray;
 use std::collections::{BTreeMap, HashMap};
+
+mod keyed;
+mod unapplied;
+
+use unapplied::{Returns, Unapplied};
 
 /// What a statement did.
 #[derive(Clone, Debug, Default)]
@@ -79,13 +85,17 @@ pub(super) enum Waiting {
     Try,
 }
 
-/// How a block's rows are written: its effects on it as it stands; the block rewritten in order; or
-/// its effects on the version a transaction of one snapshot reads, which only that transaction reads.
+/// How a block's rows are written: its effects on it as it stands; the block rewritten in order;
+/// its effects on the version a transaction of one snapshot reads, which only that transaction reads;
+/// a block that version holds, as its commit names it, rewritten only where its cut asks it; or
+/// only whether its effects share a unique order's key, nothing written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Writing {
     Effects,
     Rewritten,
     Beside,
+    Settled,
+    Keys,
 }
 
 /// One row's change on a table.
@@ -97,18 +107,19 @@ pub(super) enum Change {
 }
 
 /// A write inside WITH's changes to one table, held unapplied, with the blocks its finder found
-/// their rows in.
-pub(super) type Held = (usize, Vec<Change>, Option<Vec<(Row, u32)>>);
+/// their rows in, and whether it had a finder.
+pub(super) type Held = (usize, Unapplied, bool);
 
 /// One row's change on one order: its key there, the values the order holds, for a row replaced, the
 /// key of the row that replaced it, and whether it lands a key in its block: a row inserted, or one
-/// written by an UPDATE not in place.
+/// written by an UPDATE not in place; and the place of its change among the statement's.
 pub(super) struct Effect {
     pub(super) key: Vec<KeyValue>,
     pub(super) values: Vec<Datum>,
     pub(super) delete: bool,
     pub(super) chain: Option<Vec<KeyValue>>,
     pub(super) lands: bool,
+    pub(super) made: usize,
 }
 
 /// A block a transaction began from, by its first key and its page map then, and the entries that
@@ -123,6 +134,17 @@ pub(super) struct Rebased {
 }
 
 impl Rebased {
+    /// A block a transaction began from, by its first key and its page map then, with the entries
+    /// that stand for it now.
+    pub(super) fn new(first: Vec<KeyValue>, child: Extent, entries: Vec<Entry>) -> Rebased {
+        Rebased {
+            first,
+            child,
+            entries,
+            head: None,
+        }
+    }
+
     /// The block's first key as it began from it.
     pub(super) fn first_key(&self) -> &[KeyValue] {
         &self.first
@@ -133,6 +155,9 @@ impl Rebased {
         &self.entries
     }
 }
+
+/// The file as a write began: the root it read and what a transaction of one snapshot had changed.
+pub(super) type Began = (Root, BTreeMap<String, super::beside::OwnRows>);
 
 /// What a statement under way had staged when it began, the root it read with its writes in place,
 /// what a transaction of one snapshot had changed (which its commit writes) and the tables changed
@@ -202,6 +227,22 @@ pub(super) struct Declared {
     /// The tables it laid out again over the rows they held, each with its orders as the newest
     /// root named them then: its commit lays them out over no other rows.
     relaid: Vec<(String, Vec<(String, String, Extent)>)>,
+    /// The sequences it renamed that the root it began on holds, each by its name there and as it
+    /// now stands: their draws move them there under the old, and its commit carries them under
+    /// the new.
+    renamed_sequences: Vec<(String, String)>,
+}
+
+/// The values the session holds of each sequence in `moved` held under its other name.
+pub(super) fn held_as(
+    handed: &mut std::collections::HashMap<String, std::collections::VecDeque<i64>>,
+    moved: Vec<(String, String)>,
+) {
+    let taken: Vec<_> = moved
+        .into_iter()
+        .filter_map(|(from, to)| handed.remove(&from).map(|h| (to, h)))
+        .collect();
+    handed.extend(taken);
 }
 
 /// The OIDs one of a transaction's own statements took from the file's counter: its place among
@@ -214,6 +255,53 @@ pub(super) struct Took {
 }
 
 impl Declared {
+    /// The sequences a transaction renamed that the session holds values of under another name
+    /// than where it stood at a savepoint (`at`), or before it began: each by its name now and its
+    /// name there.
+    pub(super) fn renamed_back(now: Option<&Declared>, at: Option<&Declared>) -> Vec<(String, String)> {
+        let named = |d: Option<&Declared>, root: &str| {
+            d.and_then(|d| d.renamed_sequences.iter().find(|(r, _)| r == root))
+                .map_or(root.to_string(), |(_, n)| n.clone())
+        };
+        let mut roots: Vec<&String> = Vec::new();
+        for d in now.iter().chain(at.iter()) {
+            for (r, _) in &d.renamed_sequences {
+                if !roots.contains(&r) {
+                    roots.push(r);
+                }
+            }
+        }
+        roots
+            .into_iter()
+            .map(|r| (named(now, r), named(at, r)))
+            .filter(|(n, a)| n != a)
+            .collect()
+    }
+
+    /// What a transaction declared as it stood at a savepoint (`at`), each sequence it had already
+    /// restarted or written afresh there standing where it stands `now`, as PostgreSQL's draws on
+    /// a relfilenode outlive ROLLBACK TO; with the sequences restarted or written afresh since,
+    /// whose values the session holds are let go.
+    pub(super) fn back_to(
+        now: Option<&Declared>,
+        mut at: Option<Declared>,
+    ) -> (Option<Declared>, Vec<String>) {
+        let Some(now) = now else {
+            return (at, Vec::new());
+        };
+        let mut let_go = Vec::new();
+        for r in &now.resets {
+            match at.as_mut().filter(|a| a.resets.contains(r)) {
+                Some(a) => {
+                    a.restarted.retain(|x| x.0 != *r);
+                    a.restarted.extend(now.restarted.iter().filter(|x| x.0 == *r).cloned());
+                }
+                None => let_go.push(r.clone()),
+            }
+        }
+        (at, let_go)
+    }
+
     /// An order of the root it began on by the table and name it now stands under.
     fn moved_to(&self, table: String, order: String) -> (String, String) {
         match self.moved.iter().find(|(from, _)| from.0 == table && from.1 == order) {
@@ -467,6 +555,181 @@ fn changed_key(table: &Table, row: &Row) -> Vec<Datum> {
     }
 }
 
+/// An UPDATE's or a DELETE's finder's answer as it first found it, kept while the statement may
+/// run again: run again, the rows of the keys `changed` names are read again on the newest root by
+/// their keys, the rest kept as found.
+pub(super) struct FoundAnswer {
+    table: usize,
+    batch: Option<RecordBatch>,
+    changed: Option<std::collections::HashSet<Vec<Datum>>>,
+    /// Where the statement's staged pages began: read again in place only while it has staged none.
+    staged: u64,
+    /// The newest root it was read again on in place, the first generation held beside it.
+    renewed: Option<(Root, Option<std::fs::File>)>,
+    /// The newest root it reads again on, where a commit met it.
+    newest: Option<Root>,
+    /// The root it first found its rows on, where a commit met it.
+    first: Option<Root>,
+    /// The rows read again that the commit changed.
+    again: Option<ReadAgain>,
+    /// Whether the statement draws from a sequence.
+    draws: bool,
+}
+
+/// The rows a commit changed of those a statement read again after it: their keys, their versions
+/// as first found in the order found, and the newest root. A call of the file's VOLATILE functions
+/// reads the newest root for those rows alone, and a statement that draws draws for their first
+/// versions too.
+#[derive(Clone)]
+pub(super) struct ReadAgain {
+    keys: std::collections::HashSet<Vec<Datum>>,
+    firsts: Vec<(Vec<Datum>, Row)>,
+    newest: Root,
+    first: Root,
+}
+
+/// Whether a statement's finder's answer may be kept as it first found it: an UPDATE or a DELETE
+/// of one table, through a view or not, its RETURNING beside it, whose table's order is unique on
+/// columns NOT NULL, so that a key lies in one block, which calls no body of the file's that writes.
+fn keeps_its_answer(catalog: &Catalog, st: &Statement, text: &str) -> Option<usize> {
+    let st = match st {
+        Statement::Returning { write, .. } => write.as_ref(),
+        st => st,
+    };
+    let st = match st {
+        Statement::Checked { write, .. } => write.as_ref(),
+        st => st,
+    };
+    let (Statement::Update { table, .. }
+    | Statement::Set { table, .. }
+    | Statement::Delete { table, .. }) = st
+    else {
+        return None;
+    };
+    let t = &catalog.tables[*table];
+    let ordered = t.orders.iter().find(|o| o.table_order)?;
+    let keyed = ordered.unique
+        && ordered
+            .levels
+            .iter()
+            .all(|l| matches!(l, Level::Column(c) if t.columns[*c].not_null));
+    if !keyed || unique_key(t).is_none() || catalog.hierarchy.partitioned(&t.name).is_some() {
+        return None;
+    }
+    // An UPDATE that may change a key, whose rows' locks are each decided as the row is written,
+    // names none before it writes them.
+    let set: Vec<usize> = match st {
+        Statement::Update { sets, .. } => sets.iter().map(|(c, _)| *c).collect(),
+        Statement::Set { sets, .. } => sets.iter().map(|(c, _)| *c).collect(),
+        _ => Vec::new(),
+    };
+    if !set.is_empty()
+        && super::locking::update_lock_fixed(catalog, t, &set).is_none()
+        && super::locking::sets_a_key(t, &set)
+    {
+        return None;
+    }
+    // A table under another is written by ONLY, which the parse for its calls reads without.
+    let parsed = super::image::parse_sql(text)
+        .or_else(|_| super::image::parse_sql(&text.replacen(" ONLY ", " ", 1)))
+        .ok()?;
+    let written = parsed.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ");
+    (!super::own::calls_volatile(catalog, &parsed)
+        || !super::own::writing::calls_writing(catalog, &written))
+    .then_some(*table)
+}
+
+/// Whether a finder's question reads its table alone: a FROM's or USING's relations beside it meet
+/// a row more than once, which only the ctid tells apart.
+fn reads_its_table_alone(find: &str) -> bool {
+    use sqlparser::ast::{SetExpr, Statement as Sql};
+    match super::image::parse_sql(find).as_deref() {
+        Ok([Sql::Query(q)]) => {
+            matches!(q.body.as_ref(), SetExpr::Select(s) if s.from.len() == 1 && s.from[0].joins.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// A finder's question kept to the rows of `keys`, by its table's unique key.
+fn narrowed(t: &Table, find: &str, keys: &std::collections::HashSet<Vec<Datum>>) -> Result<String> {
+    use sqlparser::ast::{BinaryOperator, Expr, SetExpr, Statement as Sql};
+    let columns = unique_key(t).ok_or_else(|| Error::new(format!("{}: no unique key", t.name)))?;
+    let (_, by) = finder_relation(find)?;
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let one = |k: &Vec<Datum>| {
+        columns
+            .iter()
+            .zip(k)
+            .map(|(&c, d)| {
+                let col = &t.columns[c];
+                format!(
+                    "{}.{} = {}",
+                    quoted(&by),
+                    quoted(&col.name),
+                    super::foreign::literal(d, col.ty)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+    let condition = keys
+        .iter()
+        .map(|k| format!("({})", one(k)))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let condition = super::image::parse_expr(&condition)?;
+    let mut parsed = super::image::parse_sql(find)?;
+    let [Sql::Query(q)] = parsed.as_mut_slice() else {
+        return Err(Error::new("an UPDATE names a table"));
+    };
+    let SetExpr::Select(s) = q.body.as_mut() else {
+        return Err(Error::new("an UPDATE names a table"));
+    };
+    s.selection = Some(match s.selection.take() {
+        Some(w) => Expr::BinaryOp {
+            left: Box::new(Expr::Nested(Box::new(w))),
+            op: BinaryOperator::And,
+            right: Box::new(Expr::Nested(Box::new(condition))),
+        },
+        None => condition,
+    });
+    Ok(parsed[0].to_string())
+}
+
+/// A finder's answer as first found, each row of a key in `changed` replaced in its place by the
+/// rows `again` holds of that key.
+fn merged(
+    t: &Table,
+    first: &RecordBatch,
+    again: Option<&RecordBatch>,
+    changed: &std::collections::HashSet<Vec<Datum>>,
+) -> Result<RecordBatch> {
+    let arrow_error = |e: arrow::error::ArrowError| Error::new(e.to_string());
+    let firsts = found_rows(t, &stored_of(t, first)?)?;
+    let n = first.num_rows() as u32;
+    let mut of_key: HashMap<Vec<Datum>, Vec<u32>> = HashMap::new();
+    let all = match again.filter(|a| a.num_rows() > 0) {
+        Some(a) => {
+            for (i, r) in found_rows(t, &stored_of(t, a)?)?.iter().enumerate() {
+                of_key.entry(changed_key(t, r)).or_default().push(n + i as u32);
+            }
+            arrow::compute::concat_batches(&first.schema(), [first, a]).map_err(arrow_error)?
+        }
+        None => first.clone(),
+    };
+    let mut taken = Vec::with_capacity(firsts.len());
+    for (i, r) in firsts.iter().enumerate() {
+        let k = changed_key(t, r);
+        match changed.contains(&k) {
+            false => taken.push(i as u32),
+            true => taken.extend(of_key.remove(&k).unwrap_or_default()),
+        }
+    }
+    arrow::compute::take_record_batch(&all, &arrow::array::UInt32Array::from(taken))
+        .map_err(arrow_error)
+}
+
 /// A row's key on an order of `table`.
 pub(super) fn key_of(table: &Table, order: &Order, row: &Row) -> Result<Vec<KeyValue>> {
     order
@@ -588,6 +851,41 @@ fn from_columns(catalog: &Catalog, s: &sqlparser::ast::Select) -> Vec<super::typ
                     let n = a.columns.get(k).map_or(n, |c| crate::catalog::ident(&c.name));
                     columns.push((Some(by.clone()), n, ty));
                 }
+                continue;
+            }
+            // A function's one column, of the type its call is, by the name its alias gives it.
+            if let TableFactor::Table {
+                name,
+                alias,
+                args: Some(a),
+                with_ordinality: false,
+                ..
+            } = f
+            {
+                if alias.as_ref().is_some_and(|a| a.columns.len() > 1) {
+                    continue;
+                }
+                let call = super::relations::called_with(name, a.args.clone());
+                let ty = super::typed::Typing {
+                    columns: &columns,
+                    release: catalog.release,
+                    types: Default::default(),
+                }
+                .type_of(&call)
+                .ok()
+                .flatten()
+                .map(super::typed::unmodified);
+                if matches!(ty, Some(ColumnType::Composed(_))) {
+                    continue;
+                }
+                let n = crate::catalog::object_name(name);
+                let bare = n.rsplit('.').next().unwrap_or(&n).to_string();
+                let by = alias.as_ref().map_or(bare, |a| crate::catalog::ident(&a.name));
+                let column = alias
+                    .as_ref()
+                    .and_then(|a| a.columns.first())
+                    .map_or(by.clone(), |c| crate::catalog::ident(&c.name));
+                columns.push((Some(by), column, ty));
                 continue;
             }
             let TableFactor::Table { name, alias, .. } = f else {
@@ -739,6 +1037,27 @@ fn finder_relation(find: &str) -> Result<(String, String)> {
         }
     }
     Err(Error::new("an UPDATE names a table"))
+}
+
+/// The place PostgreSQL puts a row into a table's index `o` at, among its others: by the index's
+/// OID, the first made first; an order with none last.
+pub(super) fn index_made(catalog: &Catalog, table: &Table, o: usize) -> u32 {
+    let index = crate::path::key(crate::path::parts(&table.name).0, &table.orders[o].name);
+    let class = crate::oids::Object::Class(crate::oids::full(&index));
+    catalog.oids.of(&class).unwrap_or(u32::MAX)
+}
+
+/// A table's rows from the values an order holds of each, its other columns NULL.
+fn held_rows<'a>(table: &Table, order: &Order, held: impl Iterator<Item = &'a [Datum]> + Clone) -> Rows {
+    let mut rows = Rows {
+        columns: table.columns.iter().map(|c| Values::new(c.ty)).collect(),
+    };
+    for (c, values) in rows.columns.iter_mut().enumerate() {
+        for r in held.clone() {
+            push(values, order.slot(c).map_or(&Datum::Null, |s| &r[s]));
+        }
+    }
+    rows
 }
 
 /// The orders a declaration renamed, each by its table and name in `from` and in `to`: an index
@@ -1160,6 +1479,9 @@ pub(super) struct Returning {
     items: Vec<sqlparser::ast::SelectItem>,
     in_making: bool,
     batches: std::cell::RefCell<Vec<RecordBatch>>,
+    /// What its sequence calls came to as it was read, where it is read once more as the commit
+    /// lays its rows out.
+    drawn: std::cell::RefCell<Vec<i64>>,
 }
 
 /// The type of each column of a question's answer, as the snail answers a column of that type;
@@ -1220,6 +1542,23 @@ fn answered(fill: &[Fill]) -> Vec<(usize, usize)> {
 thread_local! {
     /// Whether the INSERT under way says OVERRIDING SYSTEM VALUE.
     static OVERRIDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While a write's RETURNING runs, each subquery of it reading nothing of its row made once, by
+    /// its text: the value it made, and the name its item takes.
+    static ONCE: std::cell::RefCell<Option<Vec<(String, String, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Puts back the subqueries a RETURNING made once as they were before a write's RETURNING began.
+struct MadeOnce(Option<Vec<(String, String, String)>>);
+
+impl Drop for MadeOnce {
+    fn drop(&mut self) {
+        ONCE.with(|o| *o.borrow_mut() = self.0.take());
+    }
+}
+
+fn made_once() -> MadeOnce {
+    MadeOnce(ONCE.with(|o| o.replace(Some(Vec::new()))))
 }
 
 /// Puts back what OVERRIDING was before a write set it.
@@ -1241,19 +1580,29 @@ fn given_refused<'a>(t: &Table, rows: impl Iterator<Item = &'a Vec<Fill>>) -> Re
             let always = col.identity.as_ref().is_some_and(|i| i.always) && !overriding;
             if (col.generated.is_some() || always) && !matches!(f, Fill::Default | Fill::Drawn(_))
             {
-                let why = match col.generated.is_some() {
-                    true => "a generated column",
-                    false => "an identity column defined as GENERATED ALWAYS",
+                let hint = match col.generated.is_some() {
+                    true => "",
+                    false => "\nHINT:  Use OVERRIDING SYSTEM VALUE to override.",
                 };
                 return Err(Error::new(format!(
-                    "cannot insert a non-DEFAULT value into column \"{0}\": Column \"{0}\" is \
-                     {why}.",
-                    col.name
+                    "cannot insert a non-DEFAULT value into column \"{}\"{}{hint}",
+                    col.name,
+                    default_only(col)
                 )));
             }
         }
     }
     Ok(())
+}
+
+/// PostgreSQL's DETAIL under a value given to a column only its DEFAULT may fill: a generated
+/// column, or an identity GENERATED ALWAYS.
+fn default_only(col: &crate::catalog::Column) -> String {
+    let why = match col.generated.is_some() {
+        true => "a generated column",
+        false => "an identity column defined as GENERATED ALWAYS",
+    };
+    format!("\nDETAIL:  Column \"{}\" is {why}.", col.name)
 }
 
 /// How many rows take each column's DEFAULT drawn for the statement, none drawn by a question.
@@ -1398,11 +1747,116 @@ fn constrained(domains: &[crate::catalog::Domain], name: &str) -> bool {
     })
 }
 
+/// Each composite both catalogs declare: for each of its fields now, the place its attribute held
+/// before, none for one added since.
+fn attributes_carried(was: &Catalog, now: &Catalog) -> HashMap<String, Vec<Option<usize>>> {
+    use crate::catalog::{number_past, TypeKind};
+    now.types
+        .iter()
+        .filter_map(|t| {
+            let TypeKind::Composite { fields } = &t.kind else {
+                return None;
+            };
+            let old = was.types.iter().find(|x| x.name == t.name)?;
+            let TypeKind::Composite { fields: before } = &old.kind else {
+                return None;
+            };
+            let carried = (0..fields.len())
+                .map(|i| {
+                    let n = number_past(&t.dropped, i);
+                    (0..before.len()).find(|&j| number_past(&old.dropped, j) == n)
+                })
+                .collect();
+            Some((t.name.clone(), carried))
+        })
+        .collect()
+}
+
+/// A value of `from` as `to` holds it, where the two differ by a composite's attributes: each field
+/// a composite keeps carried by `carried`, one it adds NULL, one it drops left out; inside an array
+/// or another composite alike.
+fn item_carried(
+    item: &crate::composed::Item,
+    from: ColumnType,
+    to: ColumnType,
+    carried: &HashMap<String, Vec<Option<usize>>>,
+) -> crate::composed::Item {
+    use crate::composed::{Composed, Item};
+    let (ColumnType::Composed(f), ColumnType::Composed(t)) = (from, to) else {
+        return item.clone();
+    };
+    if from == to {
+        return item.clone();
+    }
+    match (f.def(), t.def(), item) {
+        (Composed::Array { element: fe, .. }, Composed::Array { element: te, .. }, Item::Array { elements, dims, lower }) => {
+            Item::Array {
+                elements: elements.iter().map(|e| item_carried(e, *fe, *te, carried)).collect(),
+                dims: dims.clone(),
+                lower: lower.clone(),
+            }
+        }
+        (Composed::Record { name, fields: ff }, Composed::Record { fields: tf, .. }, Item::Record(values)) => {
+            let by = carried.get(name);
+            Item::Record(
+                tf.iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let j = match by {
+                            Some(m) => m.get(i).copied().flatten(),
+                            None => Some(i),
+                        };
+                        j.and_then(|j| Some((values.get(j)?, ff.get(j)?)))
+                            .map_or(Item::Null, |(v, g)| item_carried(v, g.ty, f.ty, carried))
+                    })
+                    .collect(),
+            )
+        }
+        _ => item.clone(),
+    }
+}
+
 /// The columns of `t` that `x`, the same table as a snapshot holds it, does not: those added since.
 fn added_since(x: &Table, t: &Table) -> Vec<usize> {
     (0..t.own_columns().len())
         .filter(|&c| x.numbered(t.number(c)).is_none())
         .collect()
+}
+
+/// Whether a declaration writes each row of a table again, `x` as it stood and `t` as `catalog`
+/// declares it, as 18.6's ALTER TABLE does: a column added whose rows each take a value of their
+/// own (an identity, a serial, a stored generation, a constrained domain, a volatile DEFAULT), or
+/// one whose new type or USING writes its values again (`retyped`).
+fn rewritten(
+    catalog: &Catalog,
+    x: &Table,
+    t: &Table,
+    retyped: Option<&(String, String, Option<String>)>,
+) -> bool {
+    let rewrites = added_since(x, t).into_iter().any(|c| {
+        let col = &t.columns[c];
+        col.identity.is_some()
+            || sequence_of(catalog, col).is_some()
+            || col.generated.as_ref().is_some_and(|g| g.stored)
+            || col.domain.as_deref().is_some_and(|d| constrained(&catalog.domains, d))
+            || volatile_default(col, t.release)
+    });
+    let retypes = (0..t.columns.len()).any(|c| {
+        x.numbered(t.number(c)).is_some_and(|f| {
+            crate::ddl::rewrites(x.columns[f].ty, t.columns[c].ty)
+                || regenerated(&x.columns[f], &t.columns[c])
+        })
+    }) || retyped.is_some_and(|(k, _, u)| *k == t.name && u.is_some());
+    rewrites || retypes
+}
+
+/// Whether a stored generated column's expression changed, so that each row's value is
+/// computed again.
+fn regenerated(was: &crate::catalog::Column, now: &crate::catalog::Column) -> bool {
+    match (&was.generated, &now.generated) {
+        (Some(a), Some(b)) => a.stored && b.stored && a.expr != b.expr,
+        _ => false,
+    }
 }
 
 /// Whether a column's DEFAULT calls a volatile function, so that 18.6 writes each row's own.
@@ -1429,31 +1883,41 @@ fn missing_carried(from: &Catalog, to: &Catalog) -> Vec<(String, u32, Vec<u8>)> 
 }
 
 /// A unique key's refusal as a declaration that lays out rows gives it: 18.6's words for an index
-/// made over rows two of which share its key.
+/// made over rows two of which share its key, no key shown where the table's policies hide its rows.
 fn created_unique(e: Error) -> Error {
     let words = e.to_string();
     if let Some(rest) = words.strip_prefix("conflicting key value violates exclusion constraint ") {
+        let rest = match rest.strip_suffix("\nDETAIL:  Key conflicts with existing key.") {
+            Some(name) => format!("{name}\nDETAIL:  Key conflicts exist."),
+            None => rest.replace(" conflicts with existing key ", " conflicts with key "),
+        };
         return Error::coded("23P01", format!("could not create exclusion constraint {rest}"));
     }
     let Some(rest) = words.strip_prefix("duplicate key value violates unique constraint \"") else {
         return e;
     };
-    let Some((name, detail)) = rest.split_once("\": ") else {
+    if let Some(name) = rest.strip_suffix('"').filter(|n| !n.contains("\"\nDETAIL:  ")) {
+        return Error::coded(
+            "23505",
+            format!("could not create unique index \"{name}\"\nDETAIL:  Duplicate keys exist."),
+        );
+    }
+    let Some((name, detail)) = rest.split_once("\"\nDETAIL:  ") else {
         return e;
     };
     let key = detail.strip_suffix(" already exists.").unwrap_or(detail);
     Error::coded(
         "23505",
-        format!("could not create unique index \"{name}\": {key} is duplicated."),
+        format!("could not create unique index \"{name}\"\nDETAIL:  {key} is duplicated."),
     )
 }
 
 /// A snapshot's rows of `x` as `t` holds them: each column `t` keeps the value of the column of its
-/// number, every column added since NULL, a virtual one NULL.
+/// number, every column added since NULL, a virtual one NULL, the arrival number `x` kept or NULL.
 fn carried_through(x: &Table, t: &Table, rows: &[Row]) -> Vec<Row> {
     let from: Vec<Option<usize>> = (0..t.columns.len())
         .map(|c| match t.columns[c].is_arrival() {
-            true => Some(x.columns.len() - 1),
+            true => x.arrival(),
             false if t.columns[c].is_virtual() => None,
             false => x.numbered(t.number(c)),
         })
@@ -1477,6 +1941,23 @@ fn sees_its_write(catalog: &Catalog, rows: &[(Vec<Fill>, Option<String>)]) -> bo
         .collect::<Result<_>>()
         .unwrap_or_default();
     super::own::sees_its_write(catalog, &parsed)
+}
+
+/// Whether a call of the file's functions anything in `v` holds may read `t`'s rows, and so see a
+/// row the write inserted or deleted before it: one reaching a body that names the table under a
+/// VOLATILE call, or that may read any of its columns.
+fn may_read_rows<V: sqlparser::ast::Visit>(catalog: &Catalog, v: &V, t: &Table) -> bool {
+    let all: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+    sqlparser::ast::visit_expressions(v, |e| match e {
+        sqlparser::ast::Expr::Function(_)
+            if super::own::reads_written(catalog, e, &t.name).is_some()
+                || super::own::may_read_columns(catalog, e, &t.name, &all) =>
+        {
+            std::ops::ControlFlow::Break(())
+        }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// The rows a statement found, each value in the form its table holds it: an answer gives a numeric
@@ -1582,6 +2063,242 @@ fn met_once(table: &Table, batch: &RecordBatch) -> Result<Vec<usize>> {
         }
     }
     Ok(met)
+}
+
+/// Where the rows a write's RETURNING reads the `ctid` of lie: found as the write began, each row's
+/// text and table to its places; left, found once the write has written them; or held unapplied
+/// as its RETURNING is read, where no place is yet known.
+enum Places {
+    Found(RowPlaces),
+    Left,
+    Held,
+    /// Read once more where the commit lays its rows out: as its rows are written, its sequence
+    /// calls are recorded and its places not read.
+    Drawn,
+}
+
+/// Each row of a table, by the table it lies in and its columns' text, to the places it lies at, in
+/// the order they are read.
+type RowPlaces = std::collections::HashMap<(i64, Vec<Option<String>>), Vec<i64>>;
+
+thread_local! {
+    /// The places of the write in hand's rows, where its RETURNING reads their `ctid`.
+    static PLACES: std::cell::RefCell<Option<Places>> = const { std::cell::RefCell::new(None) };
+    /// The places the write in hand's rows lay at as it began, where its RETURNING reads `old.ctid`.
+    static OLD_PLACES: std::cell::RefCell<Option<RowPlaces>> = const { std::cell::RefCell::new(None) };
+    /// The staged pages of the blocks the write in hand rewrote that its new blocks no longer name,
+    /// while it keeps them.
+    static REPLACING: std::cell::RefCell<Option<Vec<Extent>>> = const { std::cell::RefCell::new(None) };
+    /// Where the outermost statement under way began to stage its pages.
+    static STATEMENT_STAGED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Whether the write in hand stages its rows on the blocks it first found them in, for the calls
+    /// of rows a commit that met it did not change.
+    static FIRST_FOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The place among the statement's changes of the row a block's write refused last, for a key a
+    /// unique order holds.
+    static SHARED_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// A FROM's or USING's values a write's RETURNING read as its rows were written, where it reads
+    /// its list once more where the commit lays them out.
+    static DRAWN_FROM: std::cell::RefCell<std::collections::VecDeque<Vec<super::Value>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// The write in hand staging on the blocks it first found its rows in while the guard says so.
+struct FirstFound(());
+
+impl FirstFound {
+    fn begin() -> FirstFound {
+        FIRST_FOUND.with(|f| f.set(false));
+        FirstFound(())
+    }
+
+    fn on(&self, first: bool) {
+        FIRST_FOUND.with(|f| f.set(first));
+    }
+}
+
+impl Drop for FirstFound {
+    fn drop(&mut self) {
+        FIRST_FOUND.with(|f| f.set(false));
+    }
+}
+
+/// The staged pages the blocks a write rewrites stood on, kept while the guard stands.
+struct Replacing(());
+
+impl Replacing {
+    fn begin() -> Replacing {
+        REPLACING.with(|r| *r.borrow_mut() = Some(Vec::new()));
+        Replacing(())
+    }
+
+    fn end(self) -> Vec<Extent> {
+        REPLACING.with(|r| r.borrow_mut().take()).unwrap_or_default()
+    }
+}
+
+impl Drop for Replacing {
+    fn drop(&mut self) {
+        REPLACING.with(|r| r.borrow_mut().take());
+    }
+}
+
+/// Where the outermost statement under way began to stage, while no statement or reading calling a
+/// body stands around the write in hand.
+fn statement_staged() -> Option<u64> {
+    STATEMENT_STAGED
+        .with(|s| s.get())
+        .filter(|_| super::own::writing::outermost())
+}
+
+/// Where a statement began to stage its pages, kept while the guard stands, the outer value put
+/// back after it.
+struct StatementStaged(Option<u64>);
+
+impl StatementStaged {
+    fn begin(at: Option<u64>) -> StatementStaged {
+        StatementStaged(STATEMENT_STAGED.with(|s| s.replace(at)))
+    }
+}
+
+impl Drop for StatementStaged {
+    fn drop(&mut self) {
+        STATEMENT_STAGED.with(|s| s.set(self.0));
+    }
+}
+
+/// Whether the write in hand keeps the staged pages its rewritten blocks stood on.
+fn replacing() -> bool {
+    REPLACING.with(|r| r.borrow().is_some())
+}
+
+/// Of a block's pages, those staged, kept for the write in hand.
+fn replaced(extents: impl Iterator<Item = Extent>) {
+    REPLACING.with(|r| {
+        if let Some(v) = r.borrow_mut().as_mut() {
+            v.extend(extents.filter(|e| e.start >= STAGED));
+        }
+    });
+}
+
+/// A statement alone's RETURNING whose list reads `ctid`: its write, the name it reads its table by,
+/// its list, the rows it changed and its FROM's values for them, kept to be read once its
+/// commit has laid its rows out.
+struct Relaid {
+    write: Statement,
+    alias: String,
+    items: Vec<sqlparser::ast::SelectItem>,
+    kept: Vec<Change>,
+    from: KeptFrom,
+    old: Option<RowPlaces>,
+    /// What its sequence calls came to as its rows were written, answered again.
+    drawn: Vec<i64>,
+}
+
+/// Whether a RETURNING list reads the place its rows lie at as the write leaves them: `ctid` bare
+/// or by any name but `old`, where its table is not read by `alias` `old`.
+fn reads_ctid(items: &[sqlparser::ast::SelectItem], alias: &str) -> bool {
+    reads_ctid_by(items, |q| q != Some("old") || alias == "old")
+}
+
+/// Whether a RETURNING list reads `old.ctid`, the place each row lay at as the write began, where
+/// its table is not read by `alias` `old`.
+fn reads_old_ctid(items: &[sqlparser::ast::SelectItem], alias: &str) -> bool {
+    alias != "old" && reads_ctid_by(items, |q| q == Some("old"))
+}
+
+/// Whether a RETURNING list reads `ctid`, bare or by a name `by` takes; a bare `ctid` inside a
+/// subquery is its own relation's.
+fn reads_ctid_by(items: &[sqlparser::ast::SelectItem], by: impl Fn(Option<&str>) -> bool) -> bool {
+    use sqlparser::ast::{Expr, Query, SelectItem, Visit, Visitor};
+    use std::ops::ControlFlow;
+    struct Reads<F> {
+        by: F,
+        depth: usize,
+    }
+    impl<F: Fn(Option<&str>) -> bool> Visitor for Reads<F> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, x: &Expr) -> ControlFlow<()> {
+            match x {
+                Expr::Identifier(c)
+                    if self.depth == 0 && crate::catalog::ident(c) == "ctid" && (self.by)(None) =>
+                {
+                    ControlFlow::Break(())
+                }
+                Expr::CompoundIdentifier(p)
+                    if p.len() == 2
+                        && crate::catalog::ident(&p[1]) == "ctid"
+                        && (self.by)(Some(&crate::catalog::ident(&p[0]))) =>
+                {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    let mut reads = Reads { by, depth: 0 };
+    items.iter().any(|i| match i {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            e.visit(&mut reads).is_break()
+        }
+        _ => false,
+    })
+}
+
+/// Whether a RETURNING list holds an entry whose draw turns on `ctid`: a draw beside it under a
+/// CASE, a COALESCE or NULLIF, or on one side of an AND or an OR whose other side reads `ctid`, that
+/// may be made or left by the row's place.
+fn draw_turns_on_ctid(items: &[sqlparser::ast::SelectItem], alias: &str) -> bool {
+    use sqlparser::ast::{BinaryOperator, Expr, SelectItem};
+    use std::ops::ControlFlow;
+    let reads = |e: &Expr| reads_ctid(&[SelectItem::UnnamedExpr(e.clone())], alias);
+    let draws = |e: &Expr| {
+        sqlparser::ast::visit_expressions(e, |x| match super::pipeline::draws(x) {
+            false => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        })
+        .is_break()
+    };
+    let turns = |e: &Expr| -> bool {
+        let parts: Vec<&Expr> = match e {
+            Expr::Case { .. } => vec![e],
+            Expr::BinaryOp {
+                op: BinaryOperator::And | BinaryOperator::Or,
+                left,
+                right,
+            } => return (reads(left) && draws(right)) || (reads(right) && draws(left)),
+            Expr::Function(f) => {
+                let n = crate::catalog::object_name(&f.name).to_ascii_lowercase();
+                match n.rsplit('.').next() == Some("coalesce") || n.rsplit('.').next() == Some("nullif") {
+                    true => vec![e],
+                    false => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        parts.into_iter().any(|p| reads(p) && draws(p))
+    };
+    items.iter().any(|i| match i {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            sqlparser::ast::visit_expressions(e, |x| match turns(x) {
+                false => ControlFlow::Continue(()),
+                _ => ControlFlow::Break(()),
+            })
+            .is_break()
+        }
+        _ => false,
+    })
 }
 
 /// What marks the fields a write's rows hold `old`'s and `new`'s columns in: names no statement can
@@ -1693,6 +2410,35 @@ fn kept_name(side: Option<&str>, c: &str) -> String {
     }
 }
 
+/// Each expression of `e`, inner before outer, with how many subqueries deep it lies.
+fn each_expr_deep(e: &mut sqlparser::ast::Expr, f: impl FnMut(&mut sqlparser::ast::Expr, usize)) {
+    use sqlparser::ast::{Expr, Query, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+    struct Deep<F> {
+        f: F,
+        depth: usize,
+    }
+    impl<F: FnMut(&mut Expr, usize)> VisitorMut for Deep<F> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            (self.f)(e, self.depth);
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = e.visit(&mut Deep { f, depth: 0 });
+}
+
 /// A name quoted as SQL writes one.
 fn quoted(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
@@ -1747,9 +2493,67 @@ fn returning_list(
             )));
         }
     }
+    // A name a column of the table or of a relation of its FROM bears.
+    let named = |n: &str| {
+        t.columns.iter().any(|c| c.name == n) || from.iter().any(|(_, cols)| cols.iter().any(|(c, _)| c == n))
+    };
+    // The whole row of `old` or `new`, of the table's own row type, NULL where that side holds none.
+    let whole = |side: &str| -> Option<Expr> {
+        let fields = t
+            .own_columns()
+            .iter()
+            .map(|c| format!("{}.{}", quoted(alias), quoted(&kept_name(Some(side), &c.name))))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let row = format!("ROW({fields})::{}", crate::path::spelled(&t.name));
+        let there = format!("{}.{}", quoted(alias), quoted(&kept_name(Some(side), "")));
+        super::image::parse_expr(&format!("CASE WHEN {there} THEN {row} END")).ok()
+    };
+    // The whole row as the write left it (as it found it, for a DELETE), of the table's row type.
+    let written = || -> Option<Expr> {
+        let fields = t
+            .own_columns()
+            .iter()
+            .map(|c| format!("{}.{}", quoted(alias), quoted(&c.name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        super::image::parse_expr(&format!("ROW({fields})::{}", crate::path::spelled(&t.name))).ok()
+    };
     let rewritten = |e: &Expr| -> String {
         let mut e = e.clone();
-        let _ = sqlparser::ast::visit_expressions_mut(&mut e, |x| {
+        each_expr_deep(&mut e, |x, depth| {
+            // `old` or `new` bare, where no column bears the name, that side's whole row; the
+            // table's name, the row the write left.
+            if let Expr::Identifier(c) = &*x {
+                let row = match side_of(c) {
+                    Some(side) if depth == 0 && !named(&ident(c)) => whole(side),
+                    None if depth == 0 && ident(c) == alias && !named(alias) => written(),
+                    _ => None,
+                };
+                if let Some(row) = row {
+                    *x = Expr::Nested(Box::new(row));
+                    return;
+                }
+            }
+            // `tableoid`, the table each row lies in, and `ctid`, the place it lies at; bare, a
+            // subquery's own relation's inside it.
+            let system = match &*x {
+                Expr::Identifier(c) if depth == 0 => Some(ident(c)),
+                Expr::CompoundIdentifier(p) if p.len() == 2 && ident(&p[0]) == alias => Some(ident(&p[1])),
+                _ => None,
+            };
+            let system = match system.as_deref() {
+                Some("tableoid") => Some(crate::hierarchy::TABLEOID),
+                Some("ctid") => Some(crate::hierarchy::CTID),
+                _ => None,
+            };
+            if let Some(system) = system {
+                *x = Expr::CompoundIdentifier(vec![
+                    Ident::with_quote('"', alias),
+                    Ident::with_quote('"', system),
+                ]);
+                return;
+            }
             if let Expr::CompoundIdentifier(parts) = x {
                 match parts.as_slice() {
                     [q, c] => {
@@ -1763,7 +2567,6 @@ fn returning_list(
                     _ => {}
                 }
             }
-            std::ops::ControlFlow::<()>::Continue(())
         });
         e.to_string()
     };
@@ -2048,7 +2851,9 @@ fn check(table: &Table, row: &Row) -> Result<()> {
 /// end alone.
 struct RowKeys {
     orders: Vec<(usize, Vec<usize>)>,
-    seen: Vec<std::collections::HashSet<Vec<KeyValue>>>,
+    /// Each order's keys the statement wrote, with each row's values of them where the order
+    /// holds a level under `record_image_ops`.
+    seen: Vec<std::collections::HashMap<Vec<KeyValue>, Vec<Vec<Datum>>>>,
     /// Whether the table holds a row, so that a key may be held already.
     held: bool,
 }
@@ -2056,8 +2861,10 @@ struct RowKeys {
 impl RowKeys {
     /// The keys checked as a statement's rows are made, none where `keyed` is not.
     fn of(snail: &Snail, t: &Table, keyed: bool) -> Result<RowKeys> {
-        let orders: Vec<(usize, Vec<usize>)> = match keyed {
+        let mut orders: Vec<(usize, Vec<usize>)> = match keyed {
             false => Vec::new(),
+            // A partitioned table's keys are each partition's, held where its rows are routed.
+            true if snail.catalog.hierarchy.partitioned(&t.name).is_some() => Vec::new(),
             true => t
                 .orders
                 .iter()
@@ -2070,6 +2877,8 @@ impl RowKeys {
                 .map(|(i, o)| (i, o.levels.iter().map(|l| l.column()).collect()))
                 .collect(),
         };
+        // A row meets its keys as PostgreSQL puts it into its indexes, the first made first.
+        orders.sort_by_key(|(i, _)| index_made(&snail.catalog, t, *i));
         let held = match orders.is_empty() {
             true => false,
             false => {
@@ -2092,9 +2901,17 @@ impl RowKeys {
             if order.nulls_distinct && k.iter().any(KeyValue::is_null) {
                 continue;
             }
+            let imaged: Vec<bool> = order.opclasses.iter().map(|o| o == "record_image_ops").collect();
             let values: Vec<Datum> = columns.iter().map(|&c| row[c].clone()).collect();
-            let shared = !seen.insert(k)
-                || self.held && !snail.rows_where(ti, columns, &values, false)?.is_empty();
+            let imaged_order = crate::write::imaged(order);
+            let before = seen.entry(k).or_default();
+            let written = match imaged_order {
+                false => !before.is_empty(),
+                true => before.iter().any(|x| crate::write::images_same(t, order, x, &values)),
+            };
+            before.push(if imaged_order { values.clone() } else { Vec::new() });
+            let shared = written
+                || self.held && !snail.rows_imaged(ti, columns, &values, false, &imaged)?.is_empty();
             if shared {
                 return Err(crate::write::key_shared(t, order, &values));
             }
@@ -2511,8 +3328,36 @@ impl super::pulled::Making for Changing {
                                 true => fill::by_its_name(t, &e, &found.by),
                                 false => super::spelled::expr_written(&e),
                             };
-                            let typed = fill::set_typed(t, &e, &found.by)?;
-                            fill::set_to(t, &o, *c, &e, &found.by, &typed)?
+                            match (text.contains(ASKED), &found.asked) {
+                                // Beside the finder's answers its row reads by their places.
+                                (true, Some((types, values))) => {
+                                    let beside: Vec<(String, ColumnType)> = types
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(k, ty)| (format!("{ASKED}{k}"), *ty))
+                                        .collect();
+                                    let read: Vec<super::Value> = values[i]
+                                        .iter()
+                                        .zip(types)
+                                        .map(|(d, &ty)| fill::value_of(d, ty))
+                                        .collect();
+                                    let typed = fill::set_typed_beside(t, &e, &found.by, &beside)?;
+                                    fill::set_to_reading(
+                                        t,
+                                        &o,
+                                        *c,
+                                        &e,
+                                        &found.by,
+                                        &typed,
+                                        snail,
+                                        (&beside, &read),
+                                    )?
+                                }
+                                _ => {
+                                    let typed = fill::set_typed(t, &e, &found.by)?;
+                                    fill::set_to(t, &o, *c, &e, &found.by, &typed)?
+                                }
+                            }
                         }
                         Fill::Answer(k) => {
                             let (types, values) =
@@ -2538,6 +3383,7 @@ impl super::pulled::Making for Changing {
                 }
                 fill::generate(t, &mut n)?;
                 fill::check_domains_reading(&snail.catalog.domains, t, &n, Some(snail))?;
+                snail.bounds_held(t, &[&n])?;
                 fill::check_reading(t, &n, Some(snail))?;
                 fill::without_overlaps(t, &n)?;
                 Change::Replace(o, n)
@@ -2578,6 +3424,40 @@ impl Snail {
     /// its question makes is made as `made` makes it, a materialized view's rows made again as
     /// `refreshed` makes them, a MERGE run as `merged` runs it, and a CALL as `called` runs it.
     fn executed_given(&mut self, sql: &str, params: &[Option<String>]) -> Result<Done> {
+        // Each table's row type, as the statement's expressions read it by the table's name.
+        let _rows = super::handed::rows_of(&self.catalog);
+        let _shown = self.showing(sql);
+        // A WITH holding a write below the top level, refused before any table is read through,
+        // its names found along the session's search path.
+        {
+            let _zoned = self.in_zone();
+            super::statement::nested_writes_refused(&self.catalog, sql)?;
+        }
+        // Each name found along the session's search path.
+        let (through, split) = {
+            let _zoned = self.in_zone();
+            let merge = sql.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("merge"));
+            match crate::hierarchy::with_per_table(&self.catalog, sql) {
+                // A WITH's UPDATE or DELETE of a table heading others, one on each table under it.
+                Some((roots, written)) => (None, Some((roots, vec![written]))),
+                // A MERGE's writes and its questions, each read through as it is made (`merged`).
+                None if merge => (None, None),
+                None => {
+                    let through = crate::hierarchy::through_split(&self.catalog, sql)?;
+                    let split = crate::hierarchy::per_table(
+                        &self.catalog,
+                        through.as_deref().unwrap_or(sql),
+                    )
+                    .map(|(root, statements)| (vec![root], statements));
+                    (through, split)
+                }
+            }
+        };
+        let sql = through.as_deref().unwrap_or(sql);
+        // An UPDATE or a DELETE of a table heading others runs on each table under it.
+        if let Some((roots, statements)) = split {
+            return self.written_per_table(&roots, statements, params);
+        }
         // The session's TEMP objects lie in a snail of their own, which a statement making the
         // first of them makes: from then on its statements run across this one and it.
         if self.across.is_some() || self.makes_temp(sql) {
@@ -2602,10 +3482,59 @@ impl Snail {
             }
             return done;
         }
-        if let Some(merged) = super::merged::read(&self.catalog, sql)? {
+        // Its target found along the session's search path.
+        let merged = {
+            let _zoned = self.in_zone();
+            super::merged::read(&self.catalog, sql)?
+        };
+        if let Some(merged) = merged {
             return self.merged(merged, params);
         }
-        let mut done = self.executed_with(sql, params)?;
+        // A write its rules act on, rewritten by them.
+        let replica = self.replica_role();
+        let read = {
+            let _zoned = self.in_zone();
+            super::ruled::read(&self.catalog, sql, replica)
+        };
+        let ruled = match read {
+            Err(e) if self.begun.is_some() && !self.aborted && self.ruling.is_empty() => {
+                self.failed()?;
+                return Err(e);
+            }
+            r => r?,
+        };
+        if let Some(r) = ruled {
+            return self.ruled(r, params);
+        }
+        // A WITH whose writes rules act on, each rewritten by them.
+        match self.ruled_with(sql, params) {
+            Err(e) if self.begun.is_some() && !self.aborted && self.ruling.is_empty() => {
+                self.failed()?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+            Ok(Some(done)) => return Ok(done),
+            Ok(None) => {}
+        }
+        // A write on a view its INSTEAD OF triggers take.
+        let instead = {
+            let _zoned = self.in_zone();
+            super::ruled::instead(&self.catalog, sql)
+        };
+        let instead = match instead {
+            Err(e) if self.begun.is_some() && !self.aborted && self.ruling.is_empty() => {
+                self.failed()?;
+                return Err(e);
+            }
+            r => r?,
+        };
+        if let Some(r) = instead {
+            return self.instead_fired(r, params);
+        }
+        let mut done = {
+            let _ruling = crate::ddl::rules::ruling(replica, false);
+            self.executed_with(sql, params)?
+        };
         let warned = super::spelled::precisions_reduced(&self.catalog.functions, sql);
         done.notices.splice(0..0, warned);
         Ok(done)
@@ -2620,6 +3549,7 @@ impl Snail {
             ));
         }
         self.pulled = false;
+        let _writing = super::own::writing::writing(true);
         // The clock now() reads is the transaction's, begun at BEGIN or with a statement alone, and
         // so is a literal's `now` from the statement's first word.
         let at = wall_micros();
@@ -2647,8 +3577,10 @@ impl Snail {
         let _own = super::own::holding(&self.catalog);
         let _clocked = crate::scalars::clocked(self.clock.0, self.clock.1);
         let _zoned = self.in_zone();
+        let _securing = super::policed::securing(self.row_security());
         let _named = crate::oids::named(self.catalog.oids.clone());
         let _deparsing = crate::deparse::holding(&self.catalog, sql);
+        let _configs = crate::tsearch::holding(&self.catalog.ts_configs);
         let _standing =
             super::sequences::standing(&self.catalog, sql, || self.sequences_newest())?;
         let _drawing = super::prng::lending(&self.drawing);
@@ -2712,6 +3644,7 @@ impl Snail {
                     self.abandon()?;
                     self.aborted = false;
                     self.ended(false);
+                    self.let_go_ended()?;
                     return Ok(Done {
                         statement: "ROLLBACK",
                         generation: self.root.generation,
@@ -2725,10 +3658,31 @@ impl Snail {
             }
         }
         if let Statement::Question { .. } = st {
+            // One calling a body that writes runs as the transaction's, its calls' writes staged.
+            if super::own::writing::calls_writing(&self.catalog, text) {
+                return self.answered_writing(sql, params);
+            }
             return self.answered(sql, params);
         }
         if let Statement::Session(said) = st {
             return self.said(said, sql);
+        }
+        // One whose own expressions call a body that writes runs each call as the transaction's own
+        // as it reaches it.
+        if !super::own::writing::calling()
+            && matches!(
+                st,
+                Statement::Insert { .. }
+                    | Statement::Update { .. }
+                    | Statement::Delete { .. }
+                    | Statement::Set { .. }
+                    | Statement::Returning { .. }
+                    | Statement::Checked { .. }
+                    | Statement::Writes { .. }
+            )
+            && super::own::writing::calls_writing(&self.catalog, text)
+        {
+            return self.written_calling(sql, params);
         }
         // A write reading a materialized view whose rows are not made is refused before it runs.
         if !matches!(st, Statement::Declare { .. } | Statement::Truncate { .. }) {
@@ -2788,10 +3742,19 @@ impl Snail {
                 return Err(e);
             }
             self.held = begun;
-        } else if self.begun.is_none() && self.rounds > 0 {
+        } else if self.begun.is_none() {
             self.renew()?;
         } else if self.begun.is_some() && writes && !self.held {
-            self.renew_in_transaction()?;
+            // A table under a split statement reads on the root its first table read.
+            match self.split.clone().flatten() {
+                Some(root) => self.split_on(&root)?,
+                None => {
+                    self.renew_in_transaction()?;
+                }
+            }
+            if matches!(self.split, Some(None)) {
+                self.split = Some(Some(self.root.clone()));
+            }
             // At REPEATABLE READ, the generation the first read takes is the transaction's.
             self.held = self.levels.repeatable(true)
                 && !matches!(
@@ -2819,6 +3782,9 @@ impl Snail {
         };
         let _prepared = super::prepared::viewing(&self.session.prepared);
         let viewing = super::settings::viewing(self.settings_view());
+        // A statement alone's RETURNING whose list reads `ctid`, read once its commit lays
+        // its rows out.
+        let mut relaid = None;
         let changed = match st {
             Statement::Setting { .. } => false,
             Statement::Begin
@@ -2942,6 +3908,9 @@ impl Snail {
                 }
                 self.touched = Touched::default();
                 let mark = self.mark();
+                // A page it stages and replaces itself is dropped as it is replaced.
+                let _staging =
+                    StatementStaged::begin(super::own::writing::outermost().then_some(mark.staged));
                 // The rows the statement found when it began, which it keeps to if it runs again.
                 let mut found = None;
                 // A statement that calls the sequence functions runs on a tab, as does an INSERT
@@ -2973,6 +3942,27 @@ impl Snail {
                         .unwrap_or_default(),
                     false => Vec::new(),
                 };
+                // Read again where it met another writer's commit: the newest root, as it holds
+                // the tables the statement writes.
+                let mut newest: Option<Root> = None;
+                let mut _kept = None;
+                self.wrote.clear();
+                // Its finder's answer kept as it first found it, where it may be: run again, only
+                // the rows a commit met are read again.
+                self.found_answer = (!drawn)
+                    .then(|| keeps_its_answer(&self.catalog, &st, text))
+                    .flatten()
+                    .map(|table| FoundAnswer {
+                        table,
+                        batch: None,
+                        changed: None,
+                        staged: mark.staged,
+                        renewed: None,
+                        newest: None,
+                        first: None,
+                        again: None,
+                        draws: runs.is_some(),
+                    });
                 loop {
                     self.stale = false;
                     self.drawing.put_back(began);
@@ -2994,38 +3984,113 @@ impl Snail {
                             }
                         }
                     }
-                    // Its foreign keys are checked as it ends, their actions written first.
-                    let written =
-                        self.write_rows(st.clone(), &mut done, &mut found)
-                            .and_then(|changed| match self.stale {
-                                true => Ok(changed),
-                                false => self
+                    // Its foreign keys are checked as it ends, their actions written first; its
+                    // statement's triggers fired as it begins and as it ends, after its rows'.
+                    self.fired = None;
+                    self.truncating = false;
+                    self.locks_fixed = None;
+                    let written = self
+                        .statement_fired(&st, Timing::Before)
+                        .and_then(|_| self.write_rows(st.clone(), &mut done, &mut found))
+                        .inspect(|_| {
+                            // Read again in place on the newest root: its checks read it as a run
+                            // again would.
+                            let renewed = match self.stale {
+                                true => None,
+                                false => self.found_answer.as_mut().and_then(|f| f.renewed.take()),
+                            };
+                            if let Some((root, held)) = renewed {
+                                newest = Some(root);
+                                _kept = _kept.take().or(held);
+                            }
+                        })
+                        .and_then(|changed| match self.stale {
+                            true => Ok(changed),
+                            false => {
+                                // Its checks and its triggers read the newest committed rows, as
+                                // 18.6's do, then its RETURNING the rows as it found them.
+                                let found_as = newest.as_ref().map(|root| {
+                                    let found_as = self.root.clone();
+                                    self.read_as_written(root);
+                                    found_as
+                                });
+                                let checked = self
                                     .exclusions_checked()
                                     .and_then(|fresh| match fresh {
                                         true => self.keys_at_statement_end(),
                                         false => Ok(false),
                                     })
-                                    .map(|_| changed),
-                            });
+                                    .and_then(|_| match self.stale {
+                                        true => Ok(()),
+                                        false => self.fired_at_end(&st),
+                                    })
+                                    .map(|_| changed);
+                                if let Some(found_as) = found_as.filter(|_| !self.stale) {
+                                    self.read_as_written(&found_as);
+                                }
+                                checked
+                            }
+                        });
                     // A write's RETURNING, read over the rows it changed as it ran last.
+                    relaid = None;
                     let returned = match (&written, &st) {
                         (Ok(_), Statement::Returning { write, alias, items }) if !self.stale => {
                             let kept = self.kept.take().unwrap_or_default();
                             // Read on each row as it was written, where the write took its rows
                             // one at a time.
-                            let batches = self
+                            let (batches, drawn) = self
                                 .returning
                                 .take()
-                                .map(|r| r.batches.into_inner())
+                                .map(|r| (r.batches.into_inner(), r.drawn.into_inner()))
                                 .unwrap_or_default();
-                            Some(match batches.is_empty() {
-                                false => one_batch(&batches),
-                                true => self.returned(write, alias, items, kept),
-                            })
+                            let left = PLACES.with(|p| matches!(*p.borrow(), Some(Places::Left)));
+                            let unplaced = PLACES.with(|p| matches!(*p.borrow(), Some(Places::Drawn)));
+                            match batches.is_empty() {
+                                // A write alone that draws reads its list once more where its
+                                // commit lays its rows out, each call answered as it first came.
+                                // A FROM's or USING's values beside its rows as they first came.
+                                false if unplaced => {
+                                    let from = (
+                                        self.kept_from.borrow().0.clone(),
+                                        DRAWN_FROM.with(|d| std::mem::take(&mut *d.borrow_mut())),
+                                    );
+                                    relaid = Some(Relaid {
+                                        write: (**write).clone(),
+                                        alias: alias.clone(),
+                                        items: items.clone(),
+                                        kept,
+                                        from,
+                                        old: OLD_PLACES.with(|p| p.borrow().clone()),
+                                        drawn,
+                                    });
+                                    None
+                                }
+                                false => Some(one_batch(&batches)),
+                                // A write alone whose list reads `ctid` reads it once, where its
+                                // commit lays its rows out.
+                                true if left && self.begun.is_none() => {
+                                    relaid = Some(Relaid {
+                                        write: (**write).clone(),
+                                        alias: alias.clone(),
+                                        items: items.clone(),
+                                        kept,
+                                        from: self.kept_from.borrow().clone(),
+                                        old: OLD_PLACES.with(|p| p.borrow().clone()),
+                                        drawn: Vec::new(),
+                                    });
+                                    None
+                                }
+                                true => {
+                                    let _once = made_once();
+                                    Some(self.returned(write, alias, items, kept))
+                                }
+                            }
                         }
                         _ => None,
                     };
                     self.returning = None;
+                    PLACES.with(|p| p.borrow_mut().take());
+                    OLD_PLACES.with(|p| p.borrow_mut().take());
                     let tab = tabbing.map(super::sequences::Tabbing::ended);
                     if let (Some(r), Some(tab)) = (runs.as_mut(), tab) {
                         if !(self.stale && written.is_ok()) {
@@ -3033,6 +4098,12 @@ impl Snail {
                                 // Run again on the same root, it finds the same rows and makes
                                 // them again over what its calls came to.
                                 self.back_to(&mark);
+                                // Where its finder read again in place after a commit met it, on
+                                // the newest root, the relations it only reads as it found them.
+                                if let Some(root) = &newest {
+                                    self.root = root.clone();
+                                    self.read_as_written(&mark.root);
+                                }
                                 self.kept = None;
                                 found = None;
                                 if let Err(e) = self.replay_run(r, &tab) {
@@ -3043,6 +4114,9 @@ impl Snail {
                             }
                             self.took_tab(tab);
                         }
+                    }
+                    if let Some(root) = newest.take().filter(|_| !self.stale) {
+                        self.read_as_written(&root);
                     }
                     match written {
                         Ok(_) if self.stale => {
@@ -3059,10 +4133,55 @@ impl Snail {
                                 return Err(super::beside::concurrent_update());
                             }
                             let named = self.root.catalog_named();
+                            let first = self.root.clone();
+                            if _kept.is_none() {
+                                // Held already where its finder read it again in place.
+                                _kept = match self.found_answer.as_mut().and_then(|f| f.renewed.take()) {
+                                    Some((_, held)) => held,
+                                    None => self.reader.generation_kept()?,
+                                };
+                            }
                             if self.begun.is_some() {
                                 self.renew_in_transaction()?;
                             } else {
                                 self.renew()?;
+                            }
+                            // A relation it only reads is read as it found it, as 18.6 reads the
+                            // rows a write joins to a row it reads again.
+                            if self.root.catalog_named() == named {
+                                newest = Some(self.root.clone());
+                                self.read_as_written(&first);
+                                // Its answer as found kept but for the rows in the blocks the
+                                // commit wrote.
+                                let changed = match self.found_answer.take() {
+                                    Some(FoundAnswer {
+                                        table,
+                                        batch: Some(b),
+                                        staged,
+                                        draws,
+                                        ..
+                                    }) => match self.changed_in_blocks(table, &first, &self.root.clone(), &b) {
+                                        Ok(c) => c.map(|c| FoundAnswer {
+                                            table,
+                                            batch: Some(b),
+                                            changed: Some(c),
+                                            staged,
+                                            renewed: None,
+                                            newest: newest.clone(),
+                                            first: Some(first.clone()),
+                                            again: None,
+                                            draws,
+                                        }),
+                                        Err(e) => {
+                                            self.failed()?;
+                                            return Err(e);
+                                        }
+                                    },
+                                    _ => None,
+                                };
+                                self.found_answer = changed;
+                            } else {
+                                self.found_answer = None;
                             }
                             // Where another writer's DDL moved the catalog, it is read again on
                             // the catalog as committed, finding its rows afresh.
@@ -3085,9 +4204,11 @@ impl Snail {
                                 }
                                 None => {}
                             }
+                            self.found_answer = None;
                             break changed;
                         }
                         Err(e) => {
+                            self.found_answer = None;
                             self.kept = None;
                             // A statement alone reads on as its round began: a declaration's root,
                             // which names the pages it staged, goes with them.
@@ -3102,11 +4223,27 @@ impl Snail {
             }
         };
         // What set_config set as the statement ran stands for the session once it has.
+        self.met_kept(viewing.met());
         for (name, taken, local) in viewing.changed() {
             self.take_setting(&name, taken, local)?;
         }
         if let Some((_, any)) = self.begun.as_mut() {
             *any |= changed;
+            // A statement that writes in a transaction prunes what reads found wasted since.
+            if changed {
+                match self.prune_unpruned() {
+                    Ok(pruned) => done.blocks_pruned = pruned,
+                    Err(e) => {
+                        self.failed()?;
+                        return Err(e);
+                    }
+                }
+            }
+            // The pages it replaced go, but where a statement or a reading it stands in may read
+            // them again.
+            if super::own::writing::outermost() {
+                self.reader.drop_replaced(self.savepoint_staged());
+            }
         } else if changed || self.serial_records()? {
             // A commit that writes prunes what reads outside a transaction found wasted since.
             if changed {
@@ -3118,20 +4255,41 @@ impl Snail {
                     }
                 }
             }
-            self.commit()?;
+            if let Some(b) = self.commit_reading(relaid)? {
+                done.answer = Some(b);
+            }
         } else {
+            // A write alone that changed no row reads its RETURNING over none.
+            let returned = relaid.map(|r| self.relaid(r)).transpose();
             // A statement alone, or a transaction's end, that wrote nothing lets go of what it
             // locked, tested first at SERIALIZABLE.
             let tested = self.serial_tested_alone();
             self.let_go_blocks()?;
             self.serial_end()?;
             tested?;
+            if let Some(b) = returned? {
+                done.answer = Some(b);
+            }
         }
+        self.let_go_ended()?;
         done.generation = self.root.generation;
         done.pages_read = self.reader.pages_read() - read0;
         done.pages_written = self.written() - written0;
         done.pages_reused = self.reused - reused0;
         Ok(done)
+    }
+
+    /// A session's transaction ended, one it began or its statement's own, or a statement of a
+    /// transaction that holds no snapshot between its statements (at READ COMMITTED, or before its
+    /// first read) that has written nothing: the generation its round holds let go, where no
+    /// statement stands around it, as 18.6's session then holds back no one's dead rows.
+    pub(super) fn let_go_ended(&mut self) -> Result<()> {
+        let wrote = !self.rebased.is_empty() || self.declared.is_some();
+        let between = self.begun.is_none() || (!self.held && !wrote);
+        if between && super::own::writing::outermost() && self.ruling.is_empty() {
+            self.reader.let_go_round()?;
+        }
+        Ok(())
     }
 
     /// Begins a transaction that reads one snapshot, as REPEATABLE READ does, on the root `other`
@@ -3162,6 +4320,7 @@ impl Snail {
                 return Err(e);
             }
         };
+        self.let_go_ended()?;
         Ok(Done {
             statement: "SELECT",
             rows: batch.num_rows() as u64,
@@ -3281,13 +4440,49 @@ impl Snail {
                 let t = self.catalog.tables[table].clone();
                 self.computed_typed(&t, &rows)?;
                 let one = rows.len() == 1;
+                // Where no RETURNING reads each row as it is written, no row draws a sequence, and
+                // no call writes or may read the table, nor a CHECK or domain reads each row as it
+                // is written: the rows held a chunk at a time, as an UPDATE's are, and put together.
+                let room = self.reader.room();
+                let chunked = self.returning.is_none()
+                    && !super::sequences::on_tab()
+                    && self.defaults_drawn(&t, rows.iter().map(|(r, _)| r))?.is_none()
+                    && !rows.iter().filter_map(|(_, q)| q.as_deref()).any(|q| {
+                        super::own::writing::calls_writing(&self.catalog, q)
+                            || super::image::parse_sql(q)
+                                .map_or(true, |p| may_read_rows(&self.catalog, &p, &t))
+                    })
+                    && !t
+                        .checks
+                        .iter()
+                        .any(|k| k.enforced && super::own::reads_relations(&self.catalog, &k.expr))
+                    && t.columns.iter().all(|c| c.domain.is_none());
+                let _round = chunked.then(|| self.entered_round(&room));
+                let chunk = chunked.then(|| crate::room::HeldIn::new(room));
+                let mut held = Vec::new();
                 let mut all = Vec::new();
                 for row in rows {
-                    let made = self.computed(table, vec![row], one, true)?;
+                    let made = self.calling(|s| s.computed(table, vec![row.clone()], one, true))?;
                     for r in &made {
-                        self.put_each(table, vec![Change::Insert(r.clone())], done)?;
+                        let change = Change::Insert(r.clone());
+                        let Some(c) = &chunk else {
+                            self.put_each(table, vec![change], done)?;
+                            continue;
+                        };
+                        let w = unapplied::change_bytes(&change);
+                        held.push(change);
+                        if !c.fits(w) {
+                            c.more(w);
+                            if super::spill::CHUNK <= c.holds() {
+                                self.put_each(table, std::mem::take(&mut held), done)?;
+                                c.less(c.holds());
+                            }
+                        }
                     }
                     all.extend(made);
+                }
+                if !held.is_empty() {
+                    self.put_each(table, held, done)?;
                 }
                 done.rows = all.len() as u64;
                 *found = Some(all);
@@ -3322,10 +4517,7 @@ impl Snail {
                     unreachable!("ON CONFLICT is an INSERT's")
                 };
                 let rows = self.proposed(table, source, found, false)?;
-                let changes = self.conflicted(table, &alias, arbiter, update.as_ref(), rows)?;
-                done.rows = changes.len() as u64;
-                self.keep(&changes);
-                (done.rewritten, done.orders) = self.put(table, changes)?;
+                self.conflicted(table, &alias, arbiter, update.as_ref(), rows, done)?;
                 done.rows > 0
             }
             Statement::Update { table, find, sets } => {
@@ -3338,15 +4530,23 @@ impl Snail {
             Statement::Set { table, find, sets } => self.set(table, find, sets, done, found)?,
             // The write's changes to its own table kept for its RETURNING, afresh each time it runs.
             Statement::Returning { write, alias, items } => {
+                if draw_turns_on_ctid(&items, &alias) {
+                    return Err(Error::new(
+                        "a RETURNING entry whose draw turns on ctid is not read: a row's place is \
+                         known only once the write's draws are made",
+                    ));
+                }
                 self.kept = Some(Vec::new());
                 *self.kept_from.get_mut() = Default::default();
+                DRAWN_FROM.with(|d| d.borrow_mut().clear());
                 // A list calling the file's VOLATILE functions that read relations is read on each
                 // row as it is written. In a statement that draws, each row's is read before the
                 // next row is made: an INSERT's as the row is made; ON CONFLICT's over the rows it
                 // wrote.
                 let sees = super::own::sees_its_write(&self.catalog, &items);
                 let pulled = self.pulled && !on_conflict(&write);
-                let inserts = matches!(write.written(), Statement::Insert { .. });
+                // ON CONFLICT's is read over the rows it wrote, never as each row is proposed.
+                let inserts = matches!(write.written(), Statement::Insert { .. }) && !on_conflict(&write);
                 // A list holding a subquery reads the statement's snapshot, as 18.6's does: the
                 // write's changes held unapplied until it is read, where nothing of the write reads
                 // its own rows.
@@ -3362,13 +4562,51 @@ impl Snail {
                     && !sees
                     && self.dry.is_none()
                     && !self.reads_its_write(&write);
-                self.returning = (sees || pulled).then(|| Returning {
+                // A subquery reading nothing of its row is made once, where the first row's
+                // RETURNING stands; one reading a sequence then reads it after that row's draws.
+                let drawn = subqueries
+                    .iter()
+                    .any(|q| super::sequences::reads_standing(&self.catalog, &q.to_string()));
+                let _once = made_once();
+                self.returning = (sees || pulled || drawn).then(|| Returning {
                     write: (*write).clone(),
                     alias: alias.clone(),
                     items: items.clone(),
-                    in_making: pulled && !sees && inserts,
+                    in_making: (pulled || drawn) && !sees && inserts,
                     batches: Default::default(),
+                    drawn: Default::default(),
                 });
+                // Where the rows whose ctid it reads lie: a DELETE's where it finds them, as it
+                // begins; an INSERT's or an UPDATE's where they land, once it has written them.
+                let placed = match reads_ctid(&items, &alias) {
+                    false => None,
+                    true => Some(match write.written() {
+                        Statement::Delete { table, .. } => {
+                            Places::Found(self.places(&self.catalog.tables[*table])?)
+                        }
+                        _ if !snapshot && self.returning.is_none() => Places::Left,
+                        // A write alone that draws reads it once more where its commit lays its
+                        // rows out, its draws answered as they first came.
+                        _ if !snapshot && !sees && !drawn && pulled && self.begun.is_none() => {
+                            Places::Drawn
+                        }
+                        _ => Places::Held,
+                    }),
+                };
+                // Where the rows whose `old.ctid` it reads lie as it begins.
+                let old_placed = match (reads_old_ctid(&items, &alias), &placed) {
+                    (false, _) => None,
+                    (true, Some(Places::Found(m))) => Some(m.clone()),
+                    (true, _) => match write.written() {
+                        Statement::Insert { table, .. }
+                        | Statement::Set { table, .. }
+                        | Statement::Update { table, .. }
+                        | Statement::Delete { table, .. } => Some(self.places(&self.catalog.tables[*table])?),
+                        _ => None,
+                    },
+                };
+                PLACES.with(|p| *p.borrow_mut() = placed);
+                OLD_PLACES.with(|p| *p.borrow_mut() = old_placed);
                 if !snapshot {
                     return self.write_rows(*write, done, found);
                 }
@@ -3386,10 +4624,11 @@ impl Snail {
                         items: items.clone(),
                         in_making: false,
                         batches: std::cell::RefCell::new(vec![b]),
+                        drawn: Default::default(),
                     });
                 }
-                for (table, changes, at) in held {
-                    let (rewritten, orders) = self.apply_found(table, changes, at)?;
+                for h in held {
+                    let (rewritten, orders) = self.apply_held(h)?;
                     done.rewritten += rewritten;
                     done.orders = done.orders.max(orders);
                 }
@@ -3409,9 +4648,10 @@ impl Snail {
                     .iter()
                     .map(|(v, c)| Ok((v.clone(), super::image::parse_expr(c)?)))
                     .collect::<Result<Vec<_>>>()?;
-                self.checking = Some((*table, conditions));
+                let began = (self.root.clone(), self.own.clone());
+                let outer = self.checking.replace((*table, conditions, began));
                 let wrote = self.write_rows(*write, done, found);
-                self.checking = None;
+                self.checking = outer;
                 wrote?
             }
             Statement::Delete { table, find } => {
@@ -3422,7 +4662,10 @@ impl Snail {
                     Some((f, late)) => (f, late),
                     None => (find, Vec::new()),
                 };
-                let (batch, _) = self.answer(&find, None)?;
+                let batch = self.finder_answer(table, &find, true)?;
+                if self.stale {
+                    return Ok(false);
+                }
                 // The values of its USING's relations its RETURNING reads, each row's kept
                 // beside its change.
                 let from = from_found(&self.catalog, &find, &batch)?;
@@ -3446,18 +4689,55 @@ impl Snail {
                 if !late.is_empty() || self.returning.is_some() {
                     let (_, by) = finder_relation(&find)?;
                     done.rows = 0;
+                    // Where no RETURNING reads each row as it is deleted, and no call of its WHERE
+                    // writes, is met by a commit or may read the table: the rows held a chunk at a
+                    // time, as an UPDATE's are, and put together.
+                    let room = self.reader.room();
+                    let chunked = self.returning.is_none()
+                        && self.found_answer.as_ref().is_none_or(|f| f.table != table)
+                        && !late.iter().any(|e| {
+                            let q = format!("SELECT {e}");
+                            super::own::writing::calls_writing(&self.catalog, &q)
+                                || may_read_rows(&self.catalog, e, &t)
+                        });
+                    let _round = chunked.then(|| self.entered_round(&room));
+                    let chunk = chunked.then(|| crate::room::HeldIn::new(room));
+                    let (mut held, mut held_at) = (Vec::new(), Vec::new());
                     for (i, o) in old.into_iter().enumerate() {
-                        if !late.is_empty() && !self.holds_each(&t, &o, &late, &by)? {
+                        if !late.is_empty() && !self.calling(|s| s.holds_each(&t, &o, &late, &by))? {
                             continue;
                         }
-                        self.found_at = at.as_ref().map(|a| vec![a[i].clone()]);
+                        self.deleted_fired(&t, &o)?;
                         if let Some((_, values)) = &from {
                             self.kept_from.get_mut().1.push_back(values[met[i]].clone());
                         }
-                        self.put_each(table, vec![Change::Delete(o)], done)?;
                         done.rows += 1;
+                        let Some(c) = &chunk else {
+                            self.found_at = at.as_ref().map(|a| vec![a[i].clone()]);
+                            self.put_each(table, vec![Change::Delete(o)], done)?;
+                            continue;
+                        };
+                        let change = Change::Delete(o);
+                        let w = unapplied::change_bytes(&change);
+                        held_at.extend(at.as_ref().map(|a| a[i].clone()));
+                        held.push(change);
+                        if !c.fits(w) {
+                            c.more(w);
+                            if super::spill::CHUNK <= c.holds() {
+                                self.found_at = at.as_ref().map(|_| std::mem::take(&mut held_at));
+                                self.put_each(table, std::mem::take(&mut held), done)?;
+                                c.less(c.holds());
+                            }
+                        }
+                    }
+                    if !held.is_empty() {
+                        self.found_at = at.as_ref().map(|_| held_at);
+                        self.put_each(table, held, done)?;
                     }
                     return Ok(done.rows > 0);
+                }
+                for o in &old {
+                    self.deleted_fired(&t, o)?;
                 }
                 if let Some((_, values)) = &from {
                     let kept = &mut self.kept_from.get_mut().1;
@@ -3477,10 +4757,7 @@ impl Snail {
             } => self.truncate(&tables, named, restart, done)?,
             Statement::Declare { ddl, .. } => {
                 let said = self.declare(&ddl)?;
-                done.notices.extend(said.into_iter().map(|n| match n.starts_with("WARNING:  ") {
-                    true => n,
-                    false => format!("NOTICE:  {n}"),
-                }));
+                done.notices.extend(noticed(&said));
                 true
             }
             Statement::Constraints { names, deferred } => {
@@ -3513,18 +4790,18 @@ impl Snail {
         restart: bool,
         done: &mut Done,
     ) -> Result<bool> {
-        for &t in &tables[named..] {
-            let name = crate::path::parts(&self.catalog.tables[t].name).1;
-            done.notices
-                .push(format!("NOTICE:  truncate cascades to table \"{name}\""));
-        }
         let mut waited = false;
-        for &t in tables {
+        for (i, &t) in tables.iter().enumerate() {
             waited |= self.lock_table(t, super::tablelock::Mode::AccessExclusive, false)?;
             let name = self.catalog.tables[t].name.clone();
+            if i >= named {
+                let bare = crate::path::parts(&name).1;
+                done.notices
+                    .push(format!("NOTICE:  truncate cascades to table \"{bare}\""));
+            }
             let full = crate::oids::Object::Class(crate::oids::full(&name));
             if let Some(oid) = self.catalog.oids.of(&full) {
-                self.unused("TRUNCATE", oid, &name)?;
+                self.unused("TRUNCATE", oid, &name).map_err(|e| e.after(&done.notices))?;
             }
         }
         // Its locks taken after a wait, it reads the newest root, so that every row a writer it
@@ -3554,7 +4831,10 @@ impl Snail {
         let mut changed = false;
         for &t in tables {
             let find = statement::every_row(&self.catalog.tables[t]);
-            changed |= self.write_rows(Statement::Delete { table: t, find }, done, &mut None)?;
+            self.truncating = true;
+            let deleted = self.write_rows(Statement::Delete { table: t, find }, done, &mut None);
+            self.truncating = false;
+            changed |= deleted?;
             if self.stale {
                 return Ok(changed);
             }
@@ -3790,6 +5070,7 @@ impl Snail {
                                 ),
                             });
                         }
+                        self.clustered_unused(&table.name)?;
                         // The index declared the table's order, as ALTER TABLE … CLUSTER ON
                         // declares it.
                         let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
@@ -3801,6 +5082,7 @@ impl Snail {
                     }
                     _ => {}
                 }
+                self.clustered_unused(&table.name)?;
                 pruned.push(t);
             }
         }
@@ -3861,13 +5143,17 @@ impl Snail {
         found: &mut Option<Vec<Row>>,
     ) -> Result<bool> {
         let t = self.catalog.tables[table].clone();
+        self.setting = sets.iter().map(|(c, _)| *c).collect();
+        self.locks_fixed = super::locking::update_lock_fixed(&self.catalog, &t, &self.setting)
+            .map(|strong| (table, strong));
         for (c, f) in &sets {
             let col = &t.columns[*c];
             let always = col.identity.as_ref().is_some_and(|i| i.always);
             if (col.generated.is_some() || always) && !matches!(f, Fill::Default) {
                 return Err(Error::new(format!(
-                    "column \"{}\" can only be updated to DEFAULT",
-                    col.name
+                    "column \"{}\" can only be updated to DEFAULT{}",
+                    col.name,
+                    default_only(col)
                 )));
             }
         }
@@ -3945,7 +5231,10 @@ impl Snail {
             Some((f, late)) => (f, late),
             None => (find, Vec::new()),
         };
-        let (batch, _) = self.answer(&find, None)?;
+        let batch = self.finder_answer(table, &find, self.locks_fixed == Some((table, true)))?;
+        if self.stale {
+            return Ok(false);
+        }
         // The values of its FROM's relations its RETURNING reads, each row's kept beside its change.
         let from = from_found(&self.catalog, &find, &batch)?;
         if let Some((layout, _)) = &from {
@@ -3993,17 +5282,116 @@ impl Snail {
             .collect();
         self.reads_its_writes(&t, old.len(), defaults.iter().map(|&c| (c, old.len())))?;
         let mut drawn = self.draws(&t, defaults.iter().map(|&c| (c, old.len())))?;
-        // Values read through the file's volatile functions alone, each such call's statement
-        // seeing the rows written before its own: each row written as its values are made.
-        let stepwise = computed
+        // Values read through the file's functions whose bodies read relations, each call's
+        // statement asked as the row comes to it; through a VOLATILE one, each such call's
+        // statement seeing the rows written before its own: each row written as its values are
+        // made.
+        let reading = computed
             .iter()
-            .any(|(_, e)| super::own::reads_relations(&self.catalog, e))
+            .any(|(_, e)| super::own::reads_relations(&self.catalog, e));
+        // Values read beside the finder's answers, each its row's, as the row is written.
+        let asked_beside: Vec<bool> =
+            computed.iter().map(|(_, e)| e.to_string().contains(ASKED)).collect();
+        let stepwise = computed.iter().any(|(_, e)| {
+            super::own::reads_relations(&self.catalog, e)
+                && super::own::calls_volatile(&self.catalog, e)
+        })
             || !late.is_empty()
             || self.returning.is_some();
+        let set: Vec<usize> = sets.iter().map(|(c, _)| *c).collect();
+        let replica = self.replica_role();
         let mut changes = Vec::with_capacity(old.len());
         let mut left = 0;
+        // Met by a commit, the rows it changed call the file's VOLATILE functions on the newest
+        // root, every other row on the root the statement found them on; where the statement
+        // draws, each of those rows' first versions draws first, in its place, as found.
+        let (read_again, spends) = match self.found_answer.as_ref().filter(|f| f.table == table) {
+            Some(f) => (f.again.clone(), f.draws),
+            None => (None, false),
+        };
+        let mut firsts = read_again
+            .iter()
+            .flat_map(|a| a.firsts.iter())
+            .filter(|_| spends && beside.is_empty())
+            .peekable();
+        // Met by a commit, a call reading the table written sees it, for a row the commit did not
+        // change, as first found with the rows the statement wrote before it; for a row it changed,
+        // as the newest root holds it with them.
+        let flips = read_again
+            .as_ref()
+            .filter(|_| stepwise && reading && blocks.is_none())
+            .filter(|_| {
+                computed
+                    .iter()
+                    .map(|(_, e)| e)
+                    .chain(late.iter())
+                    .any(|e| super::own::reads_written(&self.catalog, e, &t.name).is_some())
+            })
+            .cloned();
+        let laying = flips
+            .as_ref()
+            .map(|_| (self.mark(), self.queue, self.fired.clone()));
+        let first_found = FirstFound::begin();
+        let mut on_first = false;
+        let mut applied: Vec<Change> = Vec::new();
+        // Row by row, where no RETURNING, call reading the table met by a commit, call that writes,
+        // CHECK or domain reads each row as it is written: the rows' changes held in the
+        // statement's round a chunk at a time, as ON CONFLICT's, and put together, the held ones put
+        // first wherever a row's calls, or its WHERE's, may read a column they changed.
+        let room = self.reader.room();
+        let chunked = stepwise
+            && self.returning.is_none()
+            && flips.is_none()
+            && !computed
+                .iter()
+                .map(|(_, e)| e)
+                .chain(late.iter())
+                .any(|e| super::own::writing::calls_writing(&self.catalog, &format!("SELECT {e}")))
+            && !t
+                .checks
+                .iter()
+                .any(|k| k.enforced && super::own::reads_relations(&self.catalog, &k.expr))
+            && t.columns.iter().all(|c| c.domain.is_none());
+        let _round = chunked.then(|| self.entered_round(&room));
+        let chunk = chunked.then(|| crate::room::HeldIn::new(room));
+        let mut held_changed: Vec<String> = Vec::new();
+        let (mut sees_held, mut full) = (false, false);
         for (o, i) in old {
-            if !late.is_empty() && !self.holds_each(&t, &o, &late, &by)? {
+            if sees_held || full {
+                let row = std::mem::take(&mut changes);
+                self.found_at = at.as_mut().map(std::mem::take);
+                self.put_each(table, row, done)?;
+                chunk.iter().for_each(|c| c.less(c.holds()));
+                (held_changed, sees_held, full) = (Vec::new(), false, false);
+            }
+            let key = changed_key(&t, &o);
+            if firsts.peek().is_some() && read_again.as_ref().is_some_and(|a| a.keys.contains(&key)) {
+                for (k, f) in firsts.by_ref() {
+                    self.drawn_for(&t, f, &sets, &computed, &by, &typed, reading)?;
+                    if *k == key {
+                        break;
+                    }
+                }
+            }
+            if let (Some(a), Some(laying)) = (&flips, &laying) {
+                let first = !a.keys.contains(&key);
+                if first != on_first {
+                    self.laid_again(table, laying, a, first, &applied, &first_found)?;
+                    on_first = first;
+                }
+            }
+            let found_as = match &read_again {
+                Some(a) if stepwise && reading && a.keys.contains(&key) => {
+                    let found_as = self.root.clone();
+                    self.read_as_written(&a.newest);
+                    Some(found_as)
+                }
+                _ => None,
+            };
+            if !late.is_empty() && !self.calling(|s| s.holds_each(&t, &o, &late, &by))? {
+                if let Some(found_as) = &found_as {
+                    self.read_as_written(found_as);
+                }
                 left += 1;
                 continue;
             }
@@ -4016,7 +5404,7 @@ impl Snail {
                             .iter()
                             .position(|(k, _)| k == c)
                             .expect("an expression");
-                        match stepwise {
+                        match reading || asked_beside[at] {
                             true => {
                                 let read: Vec<super::Value> = match &asked {
                                     Some((types, values)) if !beside.is_empty() => values[i]
@@ -4026,16 +5414,18 @@ impl Snail {
                                         .collect(),
                                     _ => Vec::new(),
                                 };
-                                fill::set_to_reading(
-                                    &t,
-                                    &o,
-                                    *c,
-                                    &computed[at].1,
-                                    &by,
-                                    &typed[at],
-                                    &*self,
-                                    (&beside, &read),
-                                )?
+                                self.calling(|s| {
+                                    fill::set_to_reading(
+                                        &t,
+                                        &o,
+                                        *c,
+                                        &computed[at].1,
+                                        &by,
+                                        &typed[at],
+                                        &*s,
+                                        (&beside, &read),
+                                    )
+                                })?
                             }
                             false => fill::set_to(&t, &o, *c, &computed[at].1, &by, &typed[at])?,
                         }
@@ -4055,30 +5445,165 @@ impl Snail {
                     _ => self.default_of(&t, *c, &mut drawn)?,
                 };
             }
+            if let Some(found_as) = &found_as {
+                self.read_as_written(found_as);
+            }
+            // Its BEFORE UPDATE triggers, a row one suppresses left unwritten.
+            let Some(mut n) =
+                fired::before_row(&self.catalog, &t, Event::Update, Some(&o), n, &set, replica)?
+            else {
+                left += 1;
+                continue;
+            };
             fill::generate(&t, &mut n)?;
             fill::check_domains_reading(&self.catalog.domains, &t, &n, Some(self))?;
-            fill::check_reading(&t, &n, Some(self))?;
-            fill::without_overlaps(&t, &n)?;
+            // A row an UPDATE through its partitioned table moves out is checked where it is moved;
+            // one an UPDATE of a partition keeps is held to its bound before its CHECKs.
+            if !self.leaves_bound(&t, &n)? {
+                self.bounds_held(&t, &[&n])?;
+                fill::check_reading(&t, &n, Some(self))?;
+                fill::without_overlaps(&t, &n)?;
+            }
             if let (Some(at), Some(b)) = (at.as_mut(), blocks.as_ref()) {
                 at.push((o.clone(), b[i]));
             }
             if let Some((_, values)) = &from {
                 self.kept_from.get_mut().1.push_back(values[i].clone());
             }
+            if let Some(c) = &chunk {
+                let w = unapplied::change_bytes(&Change::Replace(o.clone(), n.clone()));
+                if !c.fits(w) {
+                    c.more(w);
+                    full = super::spill::CHUNK <= c.holds();
+                }
+                // The columns the held rows changed, and whether a later row's calls may read one.
+                let grew = t.columns.iter().zip(o.iter().zip(&n)).fold(false, |grew, (col, (a, b))| {
+                    let moved = a != b && !held_changed.contains(&col.name);
+                    if moved {
+                        held_changed.push(col.name.clone());
+                    }
+                    grew || moved
+                });
+                if grew {
+                    sees_held = computed.iter().map(|(_, e)| e).chain(late.iter()).any(|e| {
+                        super::own::may_read_columns(&self.catalog, e, &t.name, &held_changed)
+                    });
+                }
+            }
             changes.push(Change::Replace(o, n));
-            if stepwise {
+            if stepwise && !chunked {
                 let row = std::mem::take(&mut changes);
                 self.found_at = at.as_mut().map(std::mem::take);
-                self.put_each(table, row, done)?;
+                if flips.is_some() {
+                    applied.extend(row.iter().cloned());
+                }
+                first_found.on(on_first);
+                let put = self.put_each(table, row, done);
+                first_found.on(false);
+                put?;
             }
         }
+        if let (Some(a), Some(laying), true) = (&flips, &laying, on_first) {
+            self.laid_again(table, laying, a, false, &applied, &first_found)?;
+        }
+        drop(first_found);
+        for (_, f) in firsts {
+            self.drawn_for(&t, f, &sets, &computed, &by, &typed, reading)?;
+        }
         done.rows -= left;
-        if !stepwise {
+        if chunked && !changes.is_empty() {
+            self.found_at = at;
+            self.put_each(table, changes, done)?;
+        } else if !stepwise {
             self.keep(&changes);
             self.found_at = at;
             (done.rewritten, done.orders) = self.put(table, changes)?;
         }
         Ok(done.rows > 0)
+    }
+
+    /// An UPDATE's expressions made on a row's version as first found and let go: what they draw
+    /// is drawn.
+    #[allow(clippy::too_many_arguments)]
+    fn drawn_for(
+        &mut self,
+        t: &Table,
+        row: &Row,
+        sets: &[(usize, Fill)],
+        computed: &[(usize, sqlparser::ast::Expr)],
+        by: &str,
+        typed: &[super::typed::Types],
+        reading: bool,
+    ) -> Result<()> {
+        for (c, f) in sets {
+            if !matches!(f, Fill::Expression(_)) {
+                continue;
+            }
+            let at = computed
+                .iter()
+                .position(|(k, _)| k == c)
+                .expect("an expression");
+            match reading {
+                true => {
+                    self.calling(|s| {
+                        fill::set_to_reading(t, row, *c, &computed[at].1, by, &typed[at], &*s, (&[], &[]))
+                    })?;
+                }
+                false => {
+                    fill::set_to(t, row, *c, &computed[at].1, by, &typed[at])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A write met by a commit laid again from where it began to write its rows: on the blocks it
+    /// first found them in (`first`), each row the commit changed taken in its first version, or on
+    /// the newest root's; its rows written so far put there again.
+    fn laid_again(
+        &mut self,
+        table: usize,
+        (mark, queue, fired): &(Mark, u64, Option<(Error, u64)>),
+        again: &ReadAgain,
+        first: bool,
+        applied: &[Change],
+        first_found: &FirstFound,
+    ) -> Result<()> {
+        self.back_to(mark);
+        self.queue = *queue;
+        self.fired = fired.clone();
+        let t = self.catalog.tables[table].clone();
+        let changes: Vec<Change> = match first {
+            true => {
+                for (n, o, top) in &mut self.root.orders {
+                    let was = again.first.orders.iter().find(|(rn, ro, _)| rn == n && ro == o);
+                    if let Some((_, _, at)) = was.filter(|_| *n == t.name) {
+                        *top = *at;
+                    }
+                }
+                let firsts: HashMap<&Vec<Datum>, &Row> =
+                    again.firsts.iter().map(|(k, r)| (k, r)).collect();
+                applied
+                    .iter()
+                    .map(|c| match c {
+                        Change::Replace(o, n) => match firsts.get(&changed_key(&t, o)) {
+                            Some(f) => Change::Replace((*f).clone(), n.clone()),
+                            None => c.clone(),
+                        },
+                        c => c.clone(),
+                    })
+                    .collect()
+            }
+            false => applied.to_vec(),
+        };
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.found_at = None;
+        first_found.on(first);
+        let put = self.put(table, changes);
+        first_found.on(false);
+        put.map(|_| ())
     }
 
     /// Keeps a write's changes to its own table where its statement returns rows of them.
@@ -4120,7 +5645,9 @@ impl Snail {
         let Some(r) = self.returning.as_ref().filter(|r| !r.in_making) else {
             return Ok(());
         };
+        let recording = super::sequences::recording();
         let b = self.returned(&r.write, &r.alias, &r.items, changes.to_vec())?;
+        r.drawn.borrow_mut().extend(recording.taken());
         r.batches.borrow_mut().push(b);
         Ok(())
     }
@@ -4131,7 +5658,9 @@ impl Snail {
         let Some(r) = self.returning.as_ref().filter(|r| r.in_making) else {
             return Ok(());
         };
+        let recording = super::sequences::recording();
         let b = self.returned(&r.write, &r.alias, &r.items, vec![Change::Insert(row.clone())])?;
+        r.drawn.borrow_mut().extend(recording.taken());
         r.batches.borrow_mut().push(b);
         Ok(())
     }
@@ -4190,6 +5719,26 @@ impl Snail {
             .join(", ");
         // In a statement that draws, each row's keys checked before it is written.
         let mut keys = RowKeys::of(&*self, &t, self.pulled)?;
+        // Where no RETURNING reads each row as it is written, nothing draws, and no late item writes
+        // or may read the table, nor a CHECK or domain reads each row as it is written: the rows
+        // held a chunk at a time, as a VALUES list's are, and put together.
+        let room = self.reader.room();
+        let chunked = self.returning.is_none()
+            && !self.pulled
+            && !super::sequences::on_tab()
+            && self.defaults_drawn(&t, std::iter::once(&fill))?.is_none()
+            && !late.iter().any(|(_, e)| {
+                super::own::writing::calls_writing(&self.catalog, &format!("SELECT {e}"))
+                    || may_read_rows(&self.catalog, e, &t)
+            })
+            && !t
+                .checks
+                .iter()
+                .any(|k| k.enforced && super::own::reads_relations(&self.catalog, &k.expr))
+            && t.columns.iter().all(|c| c.domain.is_none());
+        let _round = chunked.then(|| self.entered_round(&room));
+        let chunk = chunked.then(|| crate::room::HeldIn::new(room));
+        let mut held = Vec::new();
         let mut all = Vec::new();
         let read = LateRead {
             list,
@@ -4200,12 +5749,28 @@ impl Snail {
             width,
         };
         for row in rows_of(&batch)? {
-            let (a, tys) = self.late_row(&read, &row)?;
+            let (a, tys) = self.calling(|s| s.late_row(&read, &row))?;
             let mut drawn = self.draws(&t, defaults_taken(&t, std::iter::once(&fill)))?;
             let made = self.row_filled(&t, fill.clone(), &a, &tys, &mut drawn)?;
             keys.check(&*self, table, &t, &made)?;
-            self.put_each(table, vec![Change::Insert(made.clone())], done)?;
-            all.push(made);
+            all.push(made.clone());
+            let change = Change::Insert(made);
+            let Some(c) = &chunk else {
+                self.put_each(table, vec![change], done)?;
+                continue;
+            };
+            let w = unapplied::change_bytes(&change);
+            held.push(change);
+            if !c.fits(w) {
+                c.more(w);
+                if super::spill::CHUNK <= c.holds() {
+                    self.put_each(table, std::mem::take(&mut held), done)?;
+                    c.less(c.holds());
+                }
+            }
+        }
+        if !held.is_empty() {
+            self.put_each(table, held, done)?;
         }
         done.rows = all.len() as u64;
         *found = Some(all);
@@ -4422,6 +5987,7 @@ impl Snail {
             let mut drawn = defaults.row(&fill, &mut |s| self.draw(s, 1).map(|v| v[0]))?;
             let row = self.row_filled(&t, fill.clone(), &a, &types, &mut drawn)?;
             keys.check(&*self, table, &t, &row)?;
+            self.return_made(&row)?;
             out.push(row);
         }
         if let Err(e) = made {
@@ -4520,24 +6086,29 @@ impl Snail {
     }
 
     /// An INSERT … ON CONFLICT's changes, as PostgreSQL makes them row by row: a proposed row
-    /// looked up on its arbiter among the rows the statement wrote and the rows held; inserted where
-    /// none holds its key; where one does, passed over by DO NOTHING, or set by DO UPDATE over the
-    /// row held and EXCLUDED, the proposed one, where its WHERE holds. A row the statement wrote
-    /// met again by DO UPDATE is refused.
+    /// looked up on its arbiters, in turn, among the rows the statement wrote and the rows held;
+    /// inserted where none holds its key; where one does, passed over by DO NOTHING, or set by DO
+    /// UPDATE over the row held and EXCLUDED, the proposed one, where its WHERE holds. A row the
+    /// statement wrote met again by DO UPDATE is refused. Each row is written before the next is
+    /// looked up, the rows written before it found in place, but where the write is held unapplied
+    /// (in WITH) or routed to its partition: there its changes are written together at the end.
     fn conflicted(
         &mut self,
         table: usize,
         alias: &str,
-        arbiter: Option<usize>,
-        update: Option<&(Vec<(usize, Fill)>, Option<String>)>,
+        arbiter: Option<Vec<usize>>,
+        update: Option<&(Vec<(usize, Fill)>, Option<String>, Vec<String>)>,
         rows: Vec<Row>,
-    ) -> Result<Vec<Change>> {
+        done: &mut Done,
+    ) -> Result<()> {
         let t = self.catalog.tables[table].clone();
+        self.held_in.clear();
+        self.setting = update.map(|u| u.0.iter().map(|(c, _)| *c).collect()).unwrap_or_default();
+        // A row DO UPDATE meets is locked as 18.6 locks it before its WHERE, once for the statement.
+        self.locks_fixed = update.map(|_| (table, super::locking::sets_a_key(&t, &self.setting)));
         let orders: Vec<usize> = match arbiter {
-            Some(o) => vec![o],
-            None => (0..t.orders.len())
-                .filter(|&o| t.orders[o].unique && t.orders[o].predicate.is_none())
-                .collect(),
+            Some(o) => o,
+            None => (0..t.orders.len()).filter(|&o| t.orders[o].unique).collect(),
         };
         // A key of an order, none where it holds a NULL its order keeps distinct.
         let key = |r: &Row, o: &Order| -> Option<Vec<Datum>> {
@@ -4546,43 +6117,116 @@ impl Snail {
         };
         let mut sets: Vec<(usize, Fill, Option<sqlparser::ast::Expr>)> = Vec::new();
         let mut selection = None;
-        if let Some((given, w)) = update {
+        // Each list's sub-SELECT, and the types its fields are read as, each held to its column
+        // before any row, as PostgreSQL's parser holds them.
+        let mut lists: Vec<sqlparser::ast::Expr> = Vec::new();
+        let mut fields: HashMap<usize, Vec<ColumnType>> = HashMap::new();
+        if let Some((given, w, asked)) = update {
+            lists = asked.iter().map(|q| Ok(super::image::parse_expr(q)?)).collect::<Result<_>>()?;
             for (c, f) in given {
                 let col = &t.columns[*c];
                 let always = col.identity.as_ref().is_some_and(|i| i.always);
                 if (col.generated.is_some() || always) && !matches!(f, Fill::Default) {
                     return Err(Error::new(format!(
-                        "column \"{}\" can only be updated to DEFAULT",
-                        col.name
+                        "column \"{}\" can only be updated to DEFAULT{}",
+                        col.name,
+                        default_only(col)
                     )));
+                }
+                if let Fill::Field(k, j, ty) = f {
+                    if let Some(from) = ty.filter(|&t| !assignable(t, col.ty)) {
+                        return Err(Error::new(format!(
+                            "column \"{}\" is of type {} but expression is of type {}{NOT_ASSIGNED}",
+                            col.name,
+                            super::typed::type_name(col.ty),
+                            super::typed::type_name(from)
+                        )));
+                    }
+                    let row = fields.entry(*k).or_default();
+                    if row.len() <= *j {
+                        row.resize(*j + 1, col.ty);
+                    }
+                    row[*j] = ty.unwrap_or(col.ty);
                 }
                 let e = match f {
                     Fill::Expression(text) => Some(super::image::parse_expr(text)?),
-                    Fill::Literal(_) | Fill::Default => None,
+                    Fill::Literal(_) | Fill::Default | Fill::Field(..) => None,
                     _ => return Err(Error::new("DEFAULT in ON CONFLICT DO UPDATE is not written")),
                 };
                 sets.push((*c, f.clone(), e));
             }
             selection = w.as_deref().map(super::image::parse_expr).transpose()?;
         }
+        // A partial arbiter holds the rows its predicate admits, and meets a proposed row only where
+        // it admits that row too.
+        let predicates = orders
+            .iter()
+            .map(|&o| super::partial::Predicate::of(&self.catalog, &t, &t.orders[o]))
+            .collect::<Result<Vec<_>>>()?;
+        let routed = self.catalog.hierarchy.partitioned(&t.name).is_some();
+        let by_row = self.dry.is_none() && !routed;
+        // Row by row, the table locked before the first row is written, so a statement read again
+        // for a lock it waited on has written none.
+        if by_row
+            && update.is_some()
+            && self.lock_table(table, super::tablelock::Mode::RowExclusive, false)?
+            && self.catalog_moved(&self.reader.peek_root()?)
+        {
+            self.stale = true;
+            return Ok(());
+        }
+        // Row by row, the file as the write began, by which a row found is known as one the
+        // statement wrote; and the rows DO UPDATE set to what they held, which it cannot tell so.
+        let mut began = by_row.then(|| (self.root.clone(), self.own.clone()));
+        let mut same: Vec<Row> = Vec::new();
         let mut changes = Vec::new();
         let mut written: Vec<Row> = Vec::new();
         let mut replaced: Vec<Row> = Vec::new();
+        // Row by row, a chunk of rows at a time: their changes held in the statement's round while it
+        // has room and up to a chunk past it, each row's lookup a round within it, and written before
+        // the next row is looked up.
+        let room = self.reader.room();
+        let _round = by_row.then(|| self.entered_round(&room));
+        let chunk = by_row.then(|| crate::room::HeldIn::new(room));
+        let (mut counted, mut full) = (0, false);
         for r in rows {
+            if full {
+                self.put_chunk(table, std::mem::take(&mut changes), done)?;
+                (written, replaced) = (Vec::new(), Vec::new());
+                chunk.iter().for_each(|c| c.less(c.holds()));
+                (counted, full) = (0, false);
+            }
             let mut hit: Option<Option<Row>> = None;
-            for &oi in &orders {
+            for (&oi, p) in orders.iter().zip(&predicates) {
                 let o = &t.orders[oi];
-                let Some(k) = key(&r, o) else {
+                let admitted = |row: &Row| p.as_ref().is_none_or(|p| p.admits(&t, row));
+                let Some(k) = key(&r, o).filter(|_| admitted(&r)) else {
                     continue;
                 };
-                if written.iter().any(|w| key(w, o).as_ref() == Some(&k)) {
+                // Under record_image_ops, one key where the fields' images are.
+                let one = |w: &Row| match crate::write::imaged(o) {
+                    true => key(w, o).is_some_and(|x| crate::write::images_same(&t, o, &x, &k)),
+                    false => key(w, o).as_ref() == Some(&k),
+                };
+                if written.iter().any(|w| admitted(w) && one(w)) {
                     hit = Some(None);
                     break;
                 }
                 let columns: Vec<usize> = o.levels.iter().map(|l| l.column()).collect();
-                let held = self.rows_where(table, &columns, &k, false)?;
-                if let Some(h) = held.into_iter().find(|h| !replaced.contains(h)) {
-                    hit = Some(Some(h));
+                // A partitioned table's row is held in the partition it is routed to.
+                let imaged: Vec<bool> = o.opclasses.iter().map(|x| x == "record_image_ops").collect();
+                let held = match routed {
+                    true => self.held_routed(&t, &columns, &r, &k)?,
+                    false => self.rows_imaged(table, &columns, &k, false, &imaged)?,
+                };
+                if let Some(h) = held.into_iter().find(|h| !replaced.contains(h) && admitted(h)) {
+                    let ours = match began.as_mut() {
+                        Some(b) => {
+                            same.contains(&h) || !self.held_as_began(b, table, &columns, &k, &imaged, &h)?
+                        }
+                        None => false,
+                    };
+                    hit = Some((!ours).then_some(h));
                     break;
                 }
             }
@@ -4598,6 +6242,21 @@ impl Snail {
                     ))
                 }
                 (Some(Some(h)), Some(_)) => {
+                    // The row held is locked before its WHERE is read, in the statement's one
+                    // strength, as 18.6 locks it, its table's lock first; a partition's row is named
+                    // by its partition, as it is written.
+                    if !routed
+                        && !by_row
+                        && self.lock_table(table, super::tablelock::Mode::RowExclusive, false)?
+                        && self.catalog_moved(&self.reader.peek_root()?)
+                    {
+                        self.stale = true;
+                        return Ok(());
+                    }
+                    if !routed {
+                        let strong = self.locks_fixed == Some((table, true));
+                        self.name_rows(table, &[(&h, strong)])?;
+                    }
                     if let Some(w) = &selection {
                         let holds = match held_subquery(w) {
                             true => self.on_conflict_asked(&t, &h, &r, w, alias)?,
@@ -4607,6 +6266,7 @@ impl Snail {
                             continue;
                         }
                     }
+                    self.checks_held(table, &[(&h, super::policed::MET)])?;
                     let mut n = h.clone();
                     // Each DEFAULT drawn for the row it sets, as the row comes to it.
                     let defaults: Vec<usize> = sets
@@ -4615,10 +6275,20 @@ impl Snail {
                         .map(|(c, _, _)| *c)
                         .collect();
                     let mut drawn = self.draws(&t, defaults.iter().map(|&c| (c, 1)))?;
+                    let mut rows_asked: Vec<Option<Datum>> = vec![None; lists.len()];
                     for (c, f, e) in &sets {
                         n[*c] = match (f, e) {
                             (Fill::Literal(d), _) => d.clone(),
                             (Fill::Default, _) => self.default_of(&t, *c, &mut drawn)?,
+                            (Fill::Field(k, j, _), _) => {
+                                if rows_asked[*k].is_none() {
+                                    rows_asked[*k] =
+                                        Some(self.on_conflict_row(&t, &h, &r, &lists[*k], alias)?);
+                                }
+                                let col = &t.columns[*c];
+                                let (types, row) = (&fields[k], rows_asked[*k].as_ref().expect("asked"));
+                                fill::assign(field_of(types, row, *j)?, types[*j], col.ty, &col.name)?
+                            }
                             (_, Some(e)) if held_subquery(e) => {
                                 let col = &t.columns[*c];
                                 let v = self.on_conflict_asked(&t, &h, &r, e, alias)?;
@@ -4628,17 +6298,82 @@ impl Snail {
                             _ => unreachable!("a value or an expression"),
                         };
                     }
+                    // Its BEFORE UPDATE triggers, a row one suppresses left as it is.
+                    let set: Vec<usize> =
+                        update.map(|u| u.0.iter().map(|(c, _)| *c).collect()).unwrap_or_default();
+                    let replica = self.replica_role();
+                    let Some(mut n) =
+                        fired::before_row(&self.catalog, &t, Event::Update, Some(&h), n, &set, replica)?
+                    else {
+                        continue;
+                    };
                     fill::generate(&t, &mut n)?;
                     fill::check_domains_reading(&self.catalog.domains, &t, &n, Some(self))?;
-                    fill::check_reading(&t, &n, Some(self))?;
-                    fill::without_overlaps(&t, &n)?;
+                    // A partitioned table's row is checked in its partition; a partition's, held
+                    // within its bound before its CHECKs.
+                    if self.catalog.hierarchy.partitioned(&t.name).is_none() {
+                        if self.outside_bound(&t, &n)? {
+                            return Err(super::placed::moved_on_conflict());
+                        }
+                        fill::check_reading(&t, &n, Some(self))?;
+                        fill::without_overlaps(&t, &n)?;
+                    }
+                    if by_row && n == h {
+                        same.push(n.clone());
+                    }
                     replaced.push(h.clone());
                     written.push(n.clone());
                     changes.push(Change::Replace(h, n));
                 }
             }
+            if let Some(c) = chunk.as_ref().filter(|_| changes.len() > counted) {
+                let w = unapplied::change_bytes(&changes[counted]);
+                if !c.fits(w) {
+                    c.more(w);
+                    full = c.holds() >= super::spill::CHUNK;
+                }
+                counted = changes.len();
+            }
         }
-        Ok(changes)
+        if !by_row {
+            done.rows = changes.len() as u64;
+            self.keep(&changes);
+            (done.rewritten, done.orders) = self.put(table, changes)?;
+        } else {
+            self.put_chunk(table, changes, done)?;
+        }
+        Ok(())
+    }
+
+    /// A chunk of rows' changes written as the write comes to them, kept for its RETURNING.
+    fn put_chunk(&mut self, table: usize, changes: Vec<Change>, done: &mut Done) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        done.rows += changes.len() as u64;
+        self.keep(&changes);
+        let (rewritten, orders) = self.put(table, changes)?;
+        done.rewritten += rewritten;
+        done.orders = done.orders.max(orders);
+        Ok(())
+    }
+
+    /// Whether `row` is among a table's rows holding a key as the file stood when the write began.
+    fn held_as_began(
+        &mut self,
+        began: &mut Began,
+        table: usize,
+        columns: &[usize],
+        key: &[Datum],
+        imaged: &[bool],
+        row: &Row,
+    ) -> Result<bool> {
+        std::mem::swap(&mut self.root, &mut began.0);
+        std::mem::swap(&mut self.own, &mut began.1);
+        let held = self.rows_imaged(table, columns, key, false, imaged);
+        std::mem::swap(&mut self.root, &mut began.0);
+        std::mem::swap(&mut self.own, &mut began.1);
+        Ok(held?.contains(row))
     }
 
     /// Each row a write lands in a table with no column of a B-tree numbered as it arrives: the
@@ -4678,31 +6413,187 @@ impl Snail {
         Ok(())
     }
 
+    /// A new row held to a check reading other relations, asked as a question over the row on the
+    /// file as the write began, as 18.6 runs a check's subqueries for each row it writes on the
+    /// statement's snapshot: none of the write's own rows are seen.
+    fn check_asked(
+        &mut self,
+        t: &Table,
+        row: &Row,
+        view: &str,
+        condition: &sqlparser::ast::Expr,
+        began: &mut Began,
+    ) -> Result<()> {
+        let full = fill::with_virtual(t, row)?;
+        let bare = t.name.rsplit_once('.').map_or(t.name.as_str(), |(_, n)| n);
+        let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+        let values: Vec<String> = t
+            .columns
+            .iter()
+            .zip(&full)
+            .map(|(c, d)| match fill::text_of(d, c.ty) {
+                Some(s) => format!("CAST('{}' AS {})", s.replace('\'', "''"), c.ty.pg_name()),
+                None => format!("CAST(NULL AS {})", c.ty.pg_name()),
+            })
+            .collect();
+        let names: Vec<String> = t.columns.iter().map(|c| quote(&c.name)).collect();
+        let sql = format!(
+            "SELECT ({condition}) IS TRUE FROM (VALUES ({})) AS {}({})",
+            values.join(", "),
+            quote(bare),
+            names.join(", ")
+        );
+        std::mem::swap(&mut self.root, &mut began.0);
+        std::mem::swap(&mut self.own, &mut began.1);
+        let asked = self.answer(&sql, None);
+        std::mem::swap(&mut self.root, &mut began.0);
+        std::mem::swap(&mut self.own, &mut began.1);
+        let (b, _) = asked?;
+        let held = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::BooleanArray>()
+            .is_some_and(|a| a.len() == 1 && a.value(0));
+        match held {
+            true => Ok(()),
+            false => Err(fill::check_failed(t, row, view)),
+        }
+    }
+
+    /// Rows of `table` held to the checks the write in hand carries for rows of their kind (each
+    /// `policed::holds`), as the write began reads the file.
+    fn checks_held(&mut self, table: usize, rows: &[(&Row, char)]) -> Result<()> {
+        let Some(mut checking) = self.checking.take_if(|c| c.0 == table) else {
+            return Ok(());
+        };
+        let t = self.catalog.tables[table].clone();
+        let checked = rows.iter().try_for_each(|&(row, kind)| {
+            checking
+                .1
+                .iter()
+                .filter(|(view, _)| super::policed::holds(view, kind))
+                .try_for_each(|(view, condition)| match asks_a_question(condition) {
+                    true => self.check_asked(&t, row, view, condition, &mut checking.2),
+                    false => fill::check_option(&t, row, view, condition),
+                })
+        });
+        self.checking = Some(checking);
+        checked
+    }
+
     /// A write's changes applied, or held unapplied for a write inside WITH until every write of
     /// its statement has found its rows.
     fn put(&mut self, table: usize, mut changes: Vec<Change>) -> Result<(u64, u64)> {
+        if self.catalog.hierarchy.partitioned(&self.catalog.tables[table].name).is_some() {
+            return self.put_routed(table, changes);
+        }
         self.arrived(table, &mut changes)?;
         // Each new row written through a view meets the conditions of its CHECK OPTIONs.
-        if let Some((through, conditions)) = &self.checking {
-            if *through == table {
-                let t = &self.catalog.tables[table];
-                for c in &changes {
-                    if let Change::Insert(n) | Change::Replace(_, n) = c {
-                        for (view, condition) in conditions {
-                            fill::check_option(t, n, view, condition)?;
+        let rows: Vec<(&Row, char)> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Insert(n) => Some((n, super::policed::INSERTED)),
+                Change::Replace(_, n) => Some((n, super::policed::SET)),
+                Change::Delete(_) => None,
+            })
+            .collect();
+        self.checks_held(table, &rows)?;
+        let found = self.found_at.take();
+        match self.dry.as_mut() {
+            Some(_) => {
+                // The rows it changed, left by the writes after it.
+                if let Some(seen) = self.seen_changed.as_mut() {
+                    let t = &self.catalog.tables[table];
+                    for c in &changes {
+                        if let Change::Delete(o) | Change::Replace(o, _) = c {
+                            seen.insert((table, changed_key(t, o)));
                         }
                     }
                 }
-            }
-        }
-        let found = self.found_at.take();
-        match self.dry.as_mut() {
-            Some(held) => {
-                held.push((table, changes, found));
+                let types = self.catalog.tables[table].columns.iter().map(|c| c.ty).collect();
+                let mut u = Unapplied::new(types);
+                for c in changes {
+                    u.push(unapplied::Item::Change(c))?;
+                }
+                let finder = found.is_some();
+                for (r, b) in found.into_iter().flatten() {
+                    u.push(unapplied::Item::Found(r, b))?;
+                }
+                self.dry.as_mut().expect("held").push((table, u, finder));
                 Ok((0, 0))
             }
             None => self.apply_found(table, changes, found),
         }
+    }
+
+    /// A partitioned table's new rows, each routed to the partition its keys lie in as 18.6 routes
+    /// it, then held to that partition's NOT NULLs, CHECKs and unique keys, row by row, and written
+    /// there.
+    fn put_routed(&mut self, table: usize, changes: Vec<Change>) -> Result<(u64, u64)> {
+        let root = self.catalog.tables[table].clone();
+        let mut by: Vec<(usize, Vec<Change>)> = Vec::new();
+        let mut keys: HashMap<usize, RowKeys> = HashMap::new();
+        for c in changes {
+            let (li, change) = match c {
+                Change::Insert(r) => {
+                    let (li, row) = self.routed(&root, &r)?;
+                    (li, Change::Insert(row))
+                }
+                // An ON CONFLICT DO UPDATE's, on the row it found held in its partition.
+                Change::Replace(o, n) => {
+                    let (li, held) = self
+                        .held_in
+                        .iter()
+                        .find(|(r, _, _)| *r == o)
+                        .map(|(_, li, h)| (*li, h.clone()))
+                        .ok_or_else(|| {
+                            Error::new(format!(
+                                "{}: a row changed is held in none of its partitions",
+                                root.name
+                            ))
+                        })?;
+                    (li, Change::Replace(held.clone(), self.as_held(&root, &n, li, &held)?))
+                }
+                Change::Delete(_) => {
+                    return Err(Error::new(format!(
+                        "{}: a partitioned table holds no row of its own to delete",
+                        root.name
+                    )))
+                }
+            };
+            let (Change::Insert(row) | Change::Replace(_, row)) = &change else {
+                unreachable!("a row written")
+            };
+            let row = row.clone();
+            let leaf = self.catalog.tables[li].clone();
+            fill::check_reading(&leaf, &row, Some(self))?;
+            // A new row's keys held to its partition's, a row set in place left to `put`.
+            if matches!(change, Change::Insert(_)) {
+                if !keys.contains_key(&li) {
+                    keys.insert(li, RowKeys::of(self, &leaf, true)?);
+                }
+                let mut k = keys.remove(&li).expect("its keys");
+                let checked = k.check(self, li, &leaf, &row);
+                keys.insert(li, k);
+                checked?;
+            }
+            match by.iter_mut().find(|(t, _)| *t == li) {
+                Some((_, cs)) => cs.push(change),
+                None => by.push((li, vec![change])),
+            }
+        }
+        let mut done = (0, 0);
+        for (li, cs) in by {
+            let (rewritten, orders) = self.put(li, cs)?;
+            done = (done.0 + rewritten, done.1.max(orders));
+        }
+        Ok(done)
+    }
+
+    /// A write's changes held unapplied inside WITH, applied.
+    fn apply_held(&mut self, (table, held, finder): Held) -> Result<(u64, u64)> {
+        let (changes, found) = held.taken()?;
+        self.apply_found(table, changes, finder.then_some(found))
     }
 
     /// A statement's changes applied, each row it deletes or replaces on the table's order sent to
@@ -4945,9 +6836,9 @@ impl Snail {
             }
         }
         let mut changed = false;
-        for (table, changes, found) in held {
-            changed |= !changes.is_empty();
-            let (rewritten, orders) = self.apply_found(table, changes, found)?;
+        for h in held {
+            changed |= !h.1.is_empty();
+            let (rewritten, orders) = self.apply_held(h)?;
             done.rewritten += rewritten;
             done.orders += orders;
         }
@@ -4986,6 +6877,8 @@ impl Snail {
         if self.pulled && super::sequences::on_tab() && !writing {
             return self.written_pulled(writes, question, done);
         }
+        // One round for the statement, its writes' held changes in its room.
+        let _round = self.entered_round(&self.reader.room());
         self.seen_changed = Some(Default::default());
         let wrote = self.written_whole(writes, q, writing, done);
         self.seen_changed = None;
@@ -4999,6 +6892,12 @@ impl Snail {
         let mut own = Done::default();
         self.dry = Some(Vec::new());
         let ran = match st {
+            Statement::Returning { alias, items, .. } if draw_turns_on_ctid(items, alias) => {
+                Err(Error::new(
+                    "a RETURNING entry whose draw turns on ctid is not read: a row's place is \
+                     known only once the write's draws are made",
+                ))
+            }
             Statement::Returning { write, alias, items } => {
                 self.kept = Some(Vec::new());
                 *self.kept_from.get_mut() = Default::default();
@@ -5006,12 +6905,15 @@ impl Snail {
                 let kept = self.kept.take().unwrap_or_default();
                 ran.and_then(|_| self.returned(write, alias, items, kept)).and_then(|b| {
                     // Each column's type as its list types it over its table and the relations it
-                    // was joined with, where no row it returned holds a value to type it by.
+                    // was joined with, where no row it returned holds a value to type it by, or an
+                    // integer the answer holds wider than the list states it.
                     let mut types = answer_types(&b)?;
                     let stated = self.returning_types(write, alias, items);
                     let whole = stated.len() == types.len();
                     for (k, (t, s)) in types.iter_mut().zip(stated).enumerate() {
-                        if b.num_rows() == 0 || whole && b.column(k).null_count() == b.num_rows() {
+                        let none = b.num_rows() == 0 || whole && b.column(k).null_count() == b.num_rows();
+                        let narrower = whole && t.is_integer() && s.is_some_and(|s| s.is_integer());
+                        if none || narrower {
                             *t = s.unwrap_or(*t);
                         }
                     }
@@ -5022,16 +6924,6 @@ impl Snail {
         };
         let held = self.dry.take().unwrap_or_default();
         let batch = ran?;
-        if let Some(seen) = self.seen_changed.as_mut() {
-            for (table, changes, _) in &held {
-                let t = &self.catalog.tables[*table];
-                for c in changes {
-                    if let Change::Delete(o) | Change::Replace(o, _) = c {
-                        seen.insert((*table, changed_key(t, o)));
-                    }
-                }
-            }
-        }
         Ok((held, batch, own.rows))
     }
 
@@ -5145,11 +7037,11 @@ impl Snail {
         let (first, after): (Vec<_>, Vec<_>) =
             writes.into_iter().partition(|(name, _)| read.contains(name));
         let mut held = Vec::new();
-        let mut returned: Vec<(String, Option<Returned>)> = Vec::new();
+        let mut returned: Vec<(String, Option<Returns>)> = Vec::new();
         for (name, st) in first {
             let (h, b, _) = self.written_dry(&st)?;
             held.extend(h);
-            returned.push((name, b));
+            returned.push((name, b.map(Returns::of).transpose()?));
         }
         if writing {
             // Its own write, read on the snapshot: each write's query it reads the step the
@@ -5165,17 +7057,13 @@ impl Snail {
                     kept_ctes.push(cte);
                     continue;
                 }
-                match returned.iter().find(|(n, _)| *n == name).and_then(|(_, b)| b.as_ref()) {
-                    Some((b, types)) => {
-                        let names: Vec<String> =
-                            b.schema().fields().iter().map(|f| f.name().clone()).collect();
-                        cte.query = Box::new(typed_query(&names, types)?);
+                match returned.iter_mut().find(|(n, _)| *n == name).and_then(|(_, b)| b.take()) {
+                    Some(r) => {
+                        cte.query = Box::new(typed_query(&r.names, &r.types)?);
                         cte.materialized = Some(sqlparser::ast::CteAsMaterialized::Materialized);
                         kept_ctes.push(cte);
-                        let given = super::pulled::Given(super::pulled::values_of(b)?.into_iter());
-                        let types = types.iter().map(|&t| Some(t)).collect();
-                        let step = super::pulled::Pulled::new(names, types, Box::new(given));
-                        steps.push((name, step));
+                        let types = r.types.iter().map(|&t| Some(t)).collect();
+                        steps.push((name, super::pulled::Pulled::made(r.names, types, r.rows)));
                     }
                     None if read.contains(&name) => {
                         return Err(Error::coded(
@@ -5203,15 +7091,15 @@ impl Snail {
         for (name, st) in after.into_iter().rev() {
             let (h, b, _) = self.written_dry(&st)?;
             held.extend(h);
-            returned.push((name, b));
+            returned.push((name, b.map(Returns::of).transpose()?));
         }
         if !writing {
-            self.asked_with(q, &returned, &read, done)?;
+            self.asked_with(q, returned, &read, done)?;
         }
         let mut changed = false;
-        for (table, changes, found) in held {
-            changed |= !changes.is_empty();
-            let (rewritten, orders) = self.apply_found(table, changes, found)?;
+        for h in held {
+            changed |= !h.1.is_empty();
+            let (rewritten, orders) = self.apply_held(h)?;
             done.rewritten += rewritten;
             done.orders += orders;
         }
@@ -5224,7 +7112,7 @@ impl Snail {
     fn asked_with(
         &mut self,
         mut q: Box<sqlparser::ast::Query>,
-        returned: &[(String, Option<Returned>)],
+        mut returned: Vec<(String, Option<Returns>)>,
         read: &[String],
         done: &mut Done,
     ) -> Result<()> {
@@ -5232,15 +7120,15 @@ impl Snail {
         let with = q.with.as_mut().expect("a WITH");
         let mut kept_ctes = Vec::new();
         for (k, mut cte) in std::mem::take(&mut with.cte_tables).into_iter().enumerate() {
-            let Some((name, batch)) = returned
-                .iter()
+            let Some((name, held)) = returned
+                .iter_mut()
                 .find(|(n, _)| *n == crate::catalog::ident(&cte.alias.name))
                 .filter(|_| statement::writes_query(&cte.query))
             else {
                 kept_ctes.push(cte);
                 continue;
             };
-            let Some((batch, types)) = batch else {
+            let Some(r) = held.take() else {
                 if read.iter().any(|r| r == name) {
                     return Err(Error::coded(
                         "0A000",
@@ -5249,28 +7137,26 @@ impl Snail {
                 }
                 continue;
             };
-            let schema = batch.schema();
-            let named: Vec<(&str, ColumnType)> = schema
-                .fields()
-                .iter()
-                .zip(types)
-                .map(|(f, ty)| (f.name().as_str(), *ty))
-                .collect();
+            let named: Vec<(&str, ColumnType)> =
+                r.names.iter().map(String::as_str).zip(r.types.iter().copied()).collect();
             let row = super::handed::row_type(&format!("{KEPT}with{k}"), &named);
-            let rows = rows_of(batch)?
-                .iter()
-                .map(|r| {
-                    super::Value::row(
-                        row,
-                        r.iter().zip(types).map(|(d, ty)| fill::value_of(d, *ty)).collect(),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
+            // Its rows read back each time the question reads them.
+            let rows = std::rc::Rc::new(r.rows);
+            let each = move |_: &[super::Value]| {
+                let mut out = Vec::with_capacity(rows.len());
+                rows.each_chunk(&mut |c| {
+                    for v in c {
+                        out.push(super::Value::row(row, v)?);
+                    }
+                    Ok(())
+                })?;
+                Ok(out)
+            };
             let f = format!("{KEPT}with{k}");
             super::handed::hand(
                 &mut handed,
                 &self.catalog,
-                super::handed::Function::set_returning(&f, &[], row, move |_| Ok(rows.clone())),
+                super::handed::Function::set_returning(&f, &[], row, each),
             )?;
             let body = format!("SELECT * FROM {}()", quoted(&f));
             match super::image::parse_sql(&body)?.pop() {
@@ -5288,6 +7174,86 @@ impl Snail {
         done.rows = batch.num_rows() as u64;
         done.answer = Some(batch);
         Ok(())
+    }
+
+    /// A RETURNING list with each subquery reading nothing of its row in the value it made at the
+    /// first row it was read on, as 18.6 makes such a subquery once; a subquery that reads the row
+    /// is left to each row.
+    fn made_once_in(
+        &self,
+        items: &[sqlparser::ast::SelectItem],
+    ) -> Result<Vec<sqlparser::ast::SelectItem>> {
+        use sqlparser::ast::{Expr, Ident, SelectItem};
+        if ONCE.with(|o| o.borrow().is_none()) {
+            return Ok(items.to_vec());
+        }
+        let mut subqueries = Vec::new();
+        for i in items {
+            if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = i {
+                super::pipeline::subqueries_in(e, &mut subqueries);
+            }
+        }
+        for q in subqueries {
+            let Expr::Subquery(_) = q else { continue };
+            let key = q.to_string();
+            if ONCE.with(|o| o.borrow().iter().flatten().any(|(k, ..)| *k == key)) {
+                continue;
+            }
+            // One that names its row is refused where it is asked alone.
+            let Ok((b, _)) = self.answer(&format!("SELECT {key}"), None) else {
+                continue;
+            };
+            let ty = answer_types(&b)?[0];
+            let v = rows_of(&b)?.into_iter().next().map_or(Datum::Null, |r| r[0].clone());
+            let named = super::typed::type_name(ty);
+            let value = match fill::text_of(&v, ty) {
+                Some(s) => format!("'{}'::{named}", s.replace('\'', "''")),
+                None => format!("NULL::{named}"),
+            };
+            let name = b.schema().field(0).name().clone();
+            ONCE.with(|o| o.borrow_mut().as_mut().map(|v| v.push((key, value, name))));
+        }
+        let made = ONCE.with(|o| o.borrow().clone().unwrap_or_default());
+        let value_of = |e: &Expr| -> Option<(Result<Expr>, String)> {
+            let key = e.to_string();
+            made.iter().find(|(k, ..)| *k == key).map(|(_, v, n)| {
+                let v = super::image::parse_expr(v)
+                    .map(|v| Expr::Nested(Box::new(v)))
+                    .map_err(|e| Error::new(e.to_string()));
+                (v, n.clone())
+            })
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for i in items {
+            out.push(match i {
+                SelectItem::UnnamedExpr(e @ Expr::Subquery(_)) => match value_of(e) {
+                    Some((v, name)) => SelectItem::ExprWithAlias {
+                        expr: v?,
+                        alias: Ident::with_quote('"', name),
+                    },
+                    None => i.clone(),
+                },
+                _ => {
+                    let mut i = i.clone();
+                    let mut failed = None;
+                    let _ = sqlparser::ast::visit_expressions_mut(&mut i, |e| {
+                        if let Expr::Subquery(_) = e {
+                            match value_of(e) {
+                                Some((Ok(v), _)) => *e = v,
+                                Some((Err(x), _)) => failed = Some(x),
+                                None => {}
+                            }
+                        }
+                        std::ops::ControlFlow::<()>::Continue(())
+                    });
+                    if let Some(x) = failed {
+                        return Err(x);
+                    }
+                    i
+                }
+            });
+        }
+        Ok(out)
     }
 
     /// A write's RETURNING: its list read as a question over the rows it changed, by the name
@@ -5318,7 +7284,12 @@ impl Snail {
                 true => 0,
                 false => kept.len().min(k.1.len()),
             };
-            (k.0.clone(), k.1.drain(..take).collect::<Vec<_>>().into_iter())
+            let drained = k.1.drain(..take).collect::<Vec<_>>();
+            // Read only for its draws, its FROM's values kept for its reading once more.
+            if PLACES.with(|p| matches!(*p.borrow(), Some(Places::Drawn))) {
+                DRAWN_FROM.with(|d| d.borrow_mut().extend(drained.iter().cloned()));
+            }
+            (k.0.clone(), drained.into_iter())
         };
         let from_name = |n: &str, c: &str| format!("{FROM_READ}{n}{KEPT}{c}");
         let mut fields: Vec<(String, ColumnType)> = Vec::new();
@@ -5330,6 +7301,48 @@ impl Snail {
         for (n, cols) in &from {
             fields.extend(cols.iter().map(|(c, ty)| (from_name(n, c), *ty)));
         }
+        // The table each row lies in, its `tableoid`.
+        fields.push((crate::hierarchy::TABLEOID.to_string(), ColumnType::Oid));
+        // The place each row lies at, its `ctid`, where the list reads it.
+        fields.push((crate::hierarchy::CTID.to_string(), ColumnType::Tid));
+        // The places it lay at as the write began and lies at as the write left it, `old.ctid` and
+        // `new.ctid`.
+        for side in ["old", "new"] {
+            fields.push((kept_name(Some(side), "ctid"), ColumnType::Tid));
+        }
+        // Whether the write found a row and left one, `old` and `new` there.
+        for side in ["old", "new"] {
+            fields.push((kept_name(Some(side), ""), ColumnType::Boolean));
+        }
+        // Read only for its draws, its places read once more where the commit lays them out.
+        let unplaced = PLACES.with(|p| matches!(*p.borrow(), Some(Places::Drawn)));
+        let mut places = match reads_ctid(items, alias) {
+            false => None,
+            true => match PLACES.with(|p| p.borrow_mut().take()) {
+                Some(Places::Found(m)) => Some(m),
+                Some(Places::Left) => Some(self.places(t)?),
+                Some(Places::Drawn) => None,
+                _ => {
+                    return Err(Error::new(
+                        "RETURNING ctid is not read where its write's rows are held unapplied as \
+                         it is read: a write inside WITH, or a RETURNING holding a subquery",
+                    ))
+                }
+            },
+        };
+        // Its rows' places as it began: found then, or now where its rows are held unapplied.
+        let kept_olds = OLD_PLACES.with(|p| p.borrow_mut().take());
+        let from_kept = kept_olds.is_some();
+        let mut olds = match (reads_old_ctid(items, alias), kept_olds) {
+            (true, None) if self.dry.is_some() => Some(self.places(t)?),
+            (true, None) => {
+                return Err(Error::new(
+                    "RETURNING old.ctid is not read where its write's rows are made a row at a time \
+                     inside WITH",
+                ))
+            }
+            (_, kept) => kept,
+        };
         let width = from.iter().map(|(_, c)| c.len()).sum::<usize>();
         let named: Vec<(&str, ColumnType)> = fields.iter().map(|(n, ty)| (n.as_str(), *ty)).collect();
         let row = super::handed::row_type(&format!("{KEPT}returned"), &named);
@@ -5356,8 +7369,46 @@ impl Snail {
             if !from.is_empty() {
                 v.extend(joined.next().unwrap_or_else(|| vec![super::Value::Null; width]));
             }
+            let lies = self.lies_in(t, if deleting { old } else { new })?;
+            let key = crate::scalars::unsigned_key(u64::from(lies), 32);
+            v.push(fill::value_of(&Datum::Int(key), ColumnType::Oid));
+            let at = match places.as_mut() {
+                None => None,
+                Some(m) => {
+                    let row = self.row_text(t, if deleting { old } else { new })?;
+                    m.get_mut(&(key, row)).filter(|at| !at.is_empty()).map(|at| at.remove(0))
+                }
+            };
+            let old_at = match (olds.as_mut(), old) {
+                (Some(m), Some(o)) => {
+                    let lay = self.lies_in(t, Some(o))?;
+                    let lay = crate::scalars::unsigned_key(u64::from(lay), 32);
+                    let row = self.row_text(t, Some(o))?;
+                    m.get_mut(&(lay, row)).filter(|at| !at.is_empty()).map(|at| at.remove(0))
+                }
+                _ => None,
+            };
+            let new_at = new.and(at).filter(|_| !deleting);
+            for at in [at, old_at, new_at] {
+                v.push(match at {
+                    Some(at) => fill::value_of(&Datum::Int(at), ColumnType::Tid),
+                    None => super::Value::Null,
+                });
+            }
+            v.extend([super::Value::Bool(old.is_some()), super::Value::Bool(new.is_some())]);
             rows.push(super::Value::row(row, v)?);
         }
+        // A write that returns its rows one at a time finds the next row's place where it left it.
+        PLACES.with(|p| {
+            *p.borrow_mut() = match unplaced {
+                true => Some(Places::Drawn),
+                false => places.map(Places::Found),
+            }
+        });
+        if from_kept {
+            OLD_PLACES.with(|p| *p.borrow_mut() = olds);
+        }
+        let items = &self.made_once_in(items)?;
         let list = returning_list(t, alias, items, &from)?;
         let name = format!("{KEPT}returned");
         let f = super::handed::Function::set_returning(&name, &[], row, move |_| Ok(rows.clone()));
@@ -5385,6 +7436,85 @@ impl Snail {
         Ok(batch)
     }
 
+    /// A statement alone's RETURNING whose list reads `ctid`, read whole once over the rows it
+    /// changed, each at the place the next question finds it: on the root its commit has laid out
+    /// before that root is written, or, where it changed none, on the round's own.
+    fn relaid(&self, r: Relaid) -> Result<RecordBatch> {
+        *self.kept_from.borrow_mut() = r.from;
+        PLACES.with(|p| *p.borrow_mut() = Some(Places::Left));
+        OLD_PLACES.with(|p| *p.borrow_mut() = r.old);
+        let read = {
+            let _once = made_once();
+            let _answering = super::sequences::answering(r.drawn);
+            self.returned(&r.write, &r.alias, &r.items, r.kept)
+        };
+        PLACES.with(|p| p.borrow_mut().take());
+        OLD_PLACES.with(|p| p.borrow_mut().take());
+        read
+    }
+
+    /// Each row of a table as the file holds it now, by the table it lies in and its columns' text,
+    /// to the places it lies at, in the order they are read.
+    fn places(
+        &self,
+        t: &Table,
+    ) -> Result<std::collections::HashMap<(i64, Vec<Option<String>>), Vec<i64>>> {
+        let columns: String = t
+            .columns
+            .iter()
+            .map(|c| format!(", CAST({} AS text)", quoted(&c.name)))
+            .collect();
+        let (b, _) = self.answer(
+            &format!("SELECT ctid, tableoid{columns} FROM {}", crate::path::spelled(&t.name)),
+            None,
+        )?;
+        let mut out: std::collections::HashMap<_, Vec<i64>> = Default::default();
+        for r in 0..b.num_rows() {
+            let at = crate::scalars::scalar_key_at(ColumnType::Tid, b.column(0).as_ref(), r);
+            let lies = crate::scalars::scalar_key_at(ColumnType::Oid, b.column(1).as_ref(), r);
+            let (Some(at), Some(lies)) = (at, lies) else {
+                continue;
+            };
+            let text = (2..b.num_columns())
+                .map(|c| {
+                    let a = b.column(c);
+                    match a.is_null(r) {
+                        true => Ok(None),
+                        false => arrow::util::display::array_value_to_string(a.as_ref(), r).map(Some),
+                    }
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out.entry((lies, text)).or_default().push(at);
+        }
+        Ok(out)
+    }
+
+    /// A row's columns' text, as `places` reads them, its virtual columns among them.
+    fn row_text(&self, t: &Table, row: Option<&Row>) -> Result<Vec<Option<String>>> {
+        let Some(row) = row else {
+            return Ok(Vec::new());
+        };
+        Ok(fill::with_virtual(t, row)?
+            .iter()
+            .zip(&t.columns)
+            .map(|(d, c)| fill::text_of(d, c.ty))
+            .collect())
+    }
+
+    /// A list's sub-SELECT in ON CONFLICT DO UPDATE asked as `on_conflict_asked` asks a value: its
+    /// one row's value as the answer holds it, NULL where it gives none.
+    fn on_conflict_row(
+        &self,
+        t: &Table,
+        held: &Row,
+        proposed: &Row,
+        e: &sqlparser::ast::Expr,
+        alias: &str,
+    ) -> Result<Datum> {
+        let (_, rows) = self.on_conflict_answer(t, held, proposed, e, alias)?;
+        Ok(rows.first().map_or(Datum::Null, |r| r[0].clone()))
+    }
+
     /// An ON CONFLICT DO UPDATE's value or condition that holds a subquery, asked as a question over
     /// the row held, by the name the table goes by, and the row proposed, as `excluded`.
     fn on_conflict_asked(
@@ -5395,6 +7525,22 @@ impl Snail {
         e: &sqlparser::ast::Expr,
         alias: &str,
     ) -> Result<super::Value> {
+        let (types, rows) = self.on_conflict_answer(t, held, proposed, e, alias)?;
+        Ok(match rows.first() {
+            Some(r) => fill::value_of(&r[0], types[0]),
+            None => super::Value::Null,
+        })
+    }
+
+    /// `on_conflict_asked`'s question, its answer's types and rows.
+    fn on_conflict_answer(
+        &self,
+        t: &Table,
+        held: &Row,
+        proposed: &Row,
+        e: &sqlparser::ast::Expr,
+        alias: &str,
+    ) -> Result<(Vec<ColumnType>, Vec<Vec<Datum>>)> {
         let named: Vec<(&str, ColumnType)> =
             t.columns.iter().map(|c| (c.name.as_str(), c.ty)).collect();
         let mut handed = self.functions.clone();
@@ -5417,11 +7563,7 @@ impl Snail {
         let _held = super::handed::holding(&handed);
         let e = fill::by_its_name(t, e, alias);
         let (batch, _) = self.answer(&format!("SELECT ({e}) FROM {}", from.join(", ")), None)?;
-        let (types, rows) = (answer_types(&batch)?, rows_of(&batch)?);
-        Ok(match rows.first() {
-            Some(r) => fill::value_of(&r[0], types[0]),
-            None => super::Value::Null,
-        })
+        Ok((answer_types(&batch)?, rows_of(&batch)?))
     }
 
     /// The rows an INSERT gives, each cell a value or its column's DEFAULT: the DEFAULTs filled,
@@ -5666,11 +7808,165 @@ impl Snail {
                 _ => self.default_of(t, c, drawn)?,
             });
         }
+        // Its BEFORE INSERT triggers; a partitioned table's row meets its partition's.
+        row = self.inserted_fired(t, row)?;
         fill::generate(t, &mut row)?;
         fill::check_domains_reading(&self.catalog.domains, t, &row, Some(self))?;
-        fill::check_reading(t, &row, Some(self))?;
+        // A row of a partitioned table is checked in the partition it is routed to; one written
+        // into a partition, held to its bound after its CHECKs.
+        if self.catalog.hierarchy.partitioned(&t.name).is_none() {
+            fill::check_reading(t, &row, Some(self))?;
+            self.bounds_held(t, &[&row])?;
+        }
         fill::without_overlaps(t, &row)?;
         Ok(row)
+    }
+
+    /// A row a DELETE takes met by the table's BEFORE DELETE triggers, none of which a TRUNCATE
+    /// fires.
+    fn deleted_fired(&self, t: &Table, old: &Row) -> Result<()> {
+        let replica = self.replica_role();
+        if self.truncating || !fired::holds_any(&self.catalog, t, replica) {
+            return Ok(());
+        }
+        fired::before_row(&self.catalog, t, Event::Delete, Some(old), old.clone(), &[], replica)?;
+        Ok(())
+    }
+
+    /// The statement's triggers at one time, each table it writes in turn: an INSERT's, an
+    /// UPDATE's (ON CONFLICT DO UPDATE's after its INSERT's), a DELETE's, a TRUNCATE's, each
+    /// write of a WITH.
+    fn statement_fired(&self, st: &Statement, timing: Timing) -> Result<()> {
+        let replica = self.replica_role();
+        let mut events: Vec<(usize, Event, Vec<usize>)> = Vec::new();
+        fn of(st: &Statement, events: &mut Vec<(usize, Event, Vec<usize>)>) {
+            match st {
+                Statement::Insert { table, .. } => events.push((*table, Event::Insert, Vec::new())),
+                Statement::Update { table, sets, .. } => {
+                    events.push((*table, Event::Update, sets.iter().map(|(c, _)| *c).collect()))
+                }
+                Statement::Set { table, sets, .. } => {
+                    events.push((*table, Event::Update, sets.iter().map(|(c, _)| *c).collect()))
+                }
+                Statement::Delete { table, .. } => events.push((*table, Event::Delete, Vec::new())),
+                Statement::Truncate { tables, .. } => {
+                    events.extend(tables.iter().map(|&t| (t, Event::Truncate, Vec::new())))
+                }
+                Statement::Returning { write, .. } | Statement::Checked { write, .. } => {
+                    of(write, events)
+                }
+                Statement::OnConflict { insert, update, .. } => {
+                    of(insert, events);
+                    if let (Statement::Insert { table, .. }, Some(u)) = (&**insert, update) {
+                        events.push((*table, Event::Update, u.0.iter().map(|(c, _)| *c).collect()));
+                    }
+                }
+                Statement::Writes { writes, .. } => {
+                    for (_, w) in writes {
+                        of(w, events);
+                    }
+                }
+                _ => {}
+            }
+        }
+        of(st, &mut events);
+        for (ti, event, set) in events {
+            let t = &self.catalog.tables[ti];
+            if fired::holds_any(&self.catalog, t, replica) {
+                fired::statement(&self.catalog, t, event, timing, &set, replica)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A table's changes queued for their AFTER events, each in its place: the foreign keys they
+    /// touch, the EXCLUDE strands they write, and the AFTER ROW triggers they fire.
+    pub(super) fn queued(&mut self, ti: usize, changes: &[Change]) -> Result<()> {
+        let from = self.queue;
+        self.queue += changes.len() as u64;
+        self.touch(ti, changes, from);
+        self.touch_exclusions(ti, changes);
+        self.after_fired(ti, changes, from)
+    }
+
+    /// The AFTER ROW triggers a table's changes fire, each change in its place in the queue from
+    /// `from` on: the first refusal kept for the statement's end, or, a constraint trigger's
+    /// deferred, for the commit, with the place before which the keys' checks fire before it (a
+    /// key's trigger fires before a trigger named after it, as 18.6 orders a row's by name).
+    fn after_fired(&mut self, ti: usize, changes: &[Change], from: u64) -> Result<()> {
+        let replica = self.replica_role();
+        let t = &self.catalog.tables[ti];
+        if self.truncating || self.committing || !fired::holds_any(&self.catalog, t, replica) {
+            return Ok(());
+        }
+        for (q, c) in (from..).zip(changes) {
+            let (event, old, new) = match c {
+                Change::Insert(n) => (Event::Insert, None, Some(n)),
+                Change::Delete(o) => (Event::Delete, Some(o), None),
+                Change::Replace(o, n) => (Event::Update, Some(o), Some(n)),
+            };
+            let Some((e, deferrable, name)) =
+                fired::after_row(&self.catalog, t, event, (old, new), &self.setting, replica)?
+            else {
+                continue;
+            };
+            let place = q + u64::from(name.as_str() > "RI_ConstraintTrigger");
+            let deferred = deferrable.as_ref().is_some_and(|(name, initially)| {
+                let key = (t.name.clone(), name.clone());
+                self.begun.is_some() && *self.pending.trigger_modes.get(&key).unwrap_or(initially)
+            });
+            let at = deferrable.map(|(name, _)| (t.name.clone(), name));
+            match deferred {
+                true => self.pending.fired.push((e, at, place)),
+                false if self.fired.is_none() => self.fired = Some((e, place)),
+                false => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a statement ends: the first AFTER ROW trigger its rows fired refused, then its AFTER
+    /// statement triggers fired.
+    fn fired_at_end(&mut self, st: &Statement) -> Result<()> {
+        if let Some((e, _)) = self.fired.take() {
+            return Err(e);
+        }
+        self.statement_fired(st, Timing::After)
+    }
+
+    /// A new row as the table's BEFORE INSERT triggers hand it on.
+    fn inserted_fired(&self, t: &Table, row: Row) -> Result<Row> {
+        let replica = self.replica_role();
+        let suppressed = || Error::new("a BEFORE INSERT trigger suppressed its row");
+        if self.catalog.hierarchy.partitioned(&t.name).is_none() {
+            if !fired::holds_any(&self.catalog, t, replica) {
+                return Ok(row);
+            }
+            return fired::before_row(&self.catalog, t, Event::Insert, None, row, &[], replica)?
+                .ok_or_else(suppressed);
+        }
+        // A partitioned table's row meets the triggers of the partition it is routed to, its
+        // columns found there by their names.
+        // A row routed nowhere is refused where it is put, in its place among the checks.
+        if self.catalog.triggers.is_empty() {
+            return Ok(row);
+        }
+        let Ok((li, held)) = self.routed(t, &row) else {
+            return Ok(row);
+        };
+        let leaf = &self.catalog.tables[li];
+        if !fired::holds_any(&self.catalog, leaf, replica) {
+            return Ok(row);
+        }
+        let met = fired::before_row(&self.catalog, leaf, Event::Insert, None, held, &[], replica)?
+            .ok_or_else(suppressed)?;
+        let mut out = row;
+        for (c, col) in t.columns.iter().enumerate() {
+            if let Some(l) = leaf.columns.iter().position(|x| x.name == col.name) {
+                out[c] = met[l].clone();
+            }
+        }
+        Ok(out)
     }
 
     /// The values each column's sequence hands out for the statement, drawn at once: `counts` the
@@ -5764,7 +8060,15 @@ impl Snail {
     /// values at a time drawn at the root's turn, never given back.
     fn draw(&mut self, name: &str, n: usize) -> Result<Vec<i64>> {
         match self.draw_upto(name, n)? {
-            (values, None) => Ok(values),
+            (values, None) => {
+                // What reads it as a relation after reads where the draw left it.
+                if super::sequences::standing_held() {
+                    if let Some(at) = self.sequences_newest()?.get(name) {
+                        super::sequences::stands_at(name, *at);
+                    }
+                }
+                Ok(values)
+            }
             (_, Some(refused)) => Err(Error::new(refused)),
         }
     }
@@ -5778,21 +8082,33 @@ impl Snail {
             .sequence(name)
             .cloned()
             .ok_or_else(|| Error::new(format!("relation \"{name}\" does not exist")))?;
-        // One the transaction restarted hands its values out from where the restart left it,
-        // held in the transaction until its commit writes where it stands, as PostgreSQL's
-        // restart draws on a new relfilenode its rollback lets go.
+        // One the transaction restarted, or wrote afresh, hands its values out from where that
+        // left it, held in the transaction until its commit writes where it stands, as
+        // PostgreSQL's ALTER SEQUENCE draws on a new relfilenode its rollback lets go: those the
+        // session holds of it first, then a run of CACHE values at a time.
         if let Some(d) = self.declared.as_mut().filter(|d| d.resets.iter().any(|r| r == name)) {
             let mut at = d
                 .restarted
                 .iter()
                 .find(|x| x.0 == name)
                 .map_or((s.last_value, s.is_called, 0), |x| (x.1, x.2, x.3));
+            let held = self.handed.entry(name.to_string()).or_default();
             let (mut out, mut refused) = (Vec::with_capacity(n), None);
             while out.len() < n {
+                match held.pop_front() {
+                    Some(v) => out.push(v),
+                    None => break,
+                }
+            }
+            while out.len() < n {
                 match super::sequences::next(&s, (at.0, at.1)) {
-                    Ok(v) => {
-                        out.push(v);
-                        at = (v, true, super::sequences::logged(&s, at.1, at.2, v));
+                    Ok(first) => {
+                        let run = super::sequences::run_from(&s, first);
+                        let log = super::sequences::logged(&s, at.1, at.2, first);
+                        at = (*run.last().expect("a run holds its first value"), true, log);
+                        let used = (n - out.len()).min(run.len());
+                        out.extend_from_slice(&run[..used]);
+                        held.extend(run[used..].iter().copied());
                     }
                     Err(e) if out.is_empty() => return Err(Error::new(e)),
                     Err(e) => {
@@ -5805,7 +8121,7 @@ impl Snail {
             d.restarted.push((name.to_string(), at.0, at.1, at.2));
             if let Some(&last) = out.last() {
                 let oid = super::sequences::sequence_oid(&self.catalog, name).unwrap_or(0);
-                self.drawn.drew(name, oid, last);
+                self.drawn.drew(oid, last);
             }
             return Ok((out, refused));
         }
@@ -5843,28 +8159,26 @@ impl Snail {
         }
         if let Some(&v) = out.last() {
             let oid = super::sequences::sequence_oid(&self.catalog, name).unwrap_or(0);
-            self.drawn.drew(name, oid, v);
+            self.drawn.drew(oid, v);
         }
         Ok((out, refused))
     }
 
     /// setval at the root's turn, a commit of its own never rolled back: the sequence stands on
     /// `v`, handed out where `called`, and the values it handed this writer are thrown away.
-    fn set_sequence(&mut self, name: &str, v: i64, called: bool) -> Result<()> {
-        if self
-            .declared
-            .as_ref()
-            .is_some_and(|d| d.resets.iter().any(|r| r == name))
-        {
-            return Err(Error::new(format!(
-                "{name} is declared in this transaction, and is set once it is committed"
-            )));
+    pub(super) fn set_sequence(&mut self, name: &str, v: i64, called: bool) -> Result<()> {
+        // One the transaction restarted or wrote afresh is set there, as its draws are.
+        if let Some(d) = self.declared.as_mut().filter(|d| d.resets.iter().any(|r| r == name)) {
+            d.restarted.retain(|x| x.0 != name);
+            d.restarted.push((name.to_string(), v, called, 0));
+        } else {
+            let at_root = self.named_at_root(name);
+            self.at_sequences_turn(|states| {
+                states.retain(|x| x.0 != at_root);
+                states.push((at_root, v, called, 0));
+                Ok(())
+            })?;
         }
-        self.at_sequences_turn(|states| {
-            states.retain(|x| x.0 != name);
-            states.push((name.to_string(), v, called, 0));
-            Ok(())
-        })?;
         self.handed.remove(name);
         if let Some(d) = self.declared.as_mut() {
             d.relogged.retain(|r| r != name);
@@ -5929,7 +8243,7 @@ impl Snail {
 
     /// `n` values of a sequence drawn for a replay, at once; where it runs out first, those drawn
     /// before its end stand, with the words it was refused in.
-    fn drawn_on_file(&mut self, s: &str, n: usize) -> Result<(Vec<i64>, Option<String>)> {
+    pub(super) fn drawn_on_file(&mut self, s: &str, n: usize) -> Result<(Vec<i64>, Option<String>)> {
         self.draw_upto(s, n)
     }
 
@@ -5958,7 +8272,8 @@ impl Snail {
     /// The tab a run of the statement is lent: what the session holds, and what the replays so
     /// far came to.
     pub(super) fn tab_for(&self, r: &Runs) -> super::sequences::Tabbing {
-        let read_only = self.writer.is_none() || self.levels.read_only(self.begun.is_some());
+        let read_only = (self.writer.is_none() && !super::own::writing::beside_a_writer())
+            || self.levels.read_only(self.begun.is_some());
         super::sequences::tabbing(super::sequences::Tab::lent(super::sequences::Lent {
             drawn: r.start.clone(),
             held: &self.handed,
@@ -5995,6 +8310,15 @@ impl Snail {
         Ok(self.restarts_in_place(self.reader.sequence_states(&newest)?))
     }
 
+    /// The name the root the transaction began on holds a sequence by, where it renamed it since.
+    fn named_at_root(&self, name: &str) -> String {
+        self.declared
+            .iter()
+            .flat_map(|d| &d.renamed_sequences)
+            .find(|(_, now)| now == name)
+            .map_or(name.to_string(), |(at, _)| at.clone())
+    }
+
     /// Where each sequence stands as `states` gives it, one the transaction under way restarted
     /// where its restart and the values it handed out since leave it, one it gave an option that
     /// sets `log_cnt` to 0 with its `log_cnt` 0.
@@ -6004,8 +8328,16 @@ impl Snail {
     ) -> std::collections::HashMap<String, (i64, bool, i64)> {
         let declared = self.declared.as_ref();
         let reset = |n: &str| declared.is_some_and(|d| d.resets.iter().any(|r| r == n));
+        // One it renamed stands where the root holds it by its old name.
+        let now = |n: String| match declared
+            .and_then(|d| d.renamed_sequences.iter().find(|(at, _)| *at == n))
+        {
+            Some((_, now)) => now.clone(),
+            None => n,
+        };
         let mut out: std::collections::HashMap<String, (i64, bool, i64)> = states
             .into_iter()
+            .map(|(n, v, c, l)| (now(n), v, c, l))
             .filter(|(n, ..)| !reset(n))
             .map(|(n, v, c, l)| (n, (v, c, l)))
             .collect();
@@ -6053,10 +8385,11 @@ impl Snail {
             .declared
             .as_ref()
             .is_some_and(|d| d.relogged.contains(&s.name));
+        let at_root = self.named_at_root(&s.name);
         let advanced = self.at_sequences_turn(|states| {
             let (mut last, mut called, mut log) = states
                 .iter()
-                .find(|x| x.0 == s.name)
+                .find(|x| x.0 == at_root)
                 .map(|x| (x.1, x.2, x.3))
                 .unwrap_or((s.last_value, s.is_called, 0));
             if relogged {
@@ -6080,8 +8413,8 @@ impl Snail {
                     }
                 }
             }
-            states.retain(|x| x.0 != s.name);
-            states.push((s.name.clone(), last, true, log));
+            states.retain(|x| x.0 != at_root);
+            states.push((at_root, last, true, log));
             Ok((out, ended))
         })?;
         if let Some(d) = self.declared.as_mut() {
@@ -6152,6 +8485,265 @@ impl Snail {
         let first = taken?;
         given?;
         Ok(first)
+    }
+
+    /// An UPDATE's or a DELETE's finder's answer: where the statement keeps it, as first found;
+    /// run again after a commit met it, the rows in the blocks that commit wrote read again by
+    /// their keys on the newest root, the rest as first found, each in its place.
+    fn finder_answer(&mut self, table: usize, find: &str, strong: bool) -> Result<RecordBatch> {
+        let kept = match self.found_answer.take() {
+            Some(k) if k.table == table => k,
+            other => {
+                self.found_answer = other;
+                return Ok(self.answer(find, None)?.0);
+            }
+        };
+        // Run again over its calls' replays, the rows it read again after a commit kept as read.
+        if let (Some(b), None, Some(_)) = (&kept.batch, &kept.changed, &kept.again) {
+            let b = b.clone();
+            self.found_answer = Some(kept);
+            return Ok(b);
+        }
+        let t = self.catalog.tables[table].clone();
+        // Its rows by their keys alone: a key lies in one block, so no ctid is needed to find it.
+        // Read beside a FROM's or USING's relations, or asking values of its rows, its answer keeps
+        // those values and its ctid.
+        let stored = t.columns.iter().filter(|c| !c.is_virtual()).count();
+        let alone = reads_its_table_alone(find);
+        let own = |b: RecordBatch| -> Result<RecordBatch> {
+            let ctid = alone
+                && b.num_columns() == stored + 1
+                && matches!(b.column(stored).data_type(), arrow::datatypes::DataType::Struct(f)
+                    if f.iter().any(|f| f.name() == "block"));
+            match ctid {
+                true => b
+                    .project(&(0..stored).collect::<Vec<_>>())
+                    .map_err(|e| Error::new(e.to_string())),
+                false => Ok(b),
+            }
+        };
+        let (staged, renewed, draws) = (kept.staged, kept.renewed, kept.draws);
+        let first_root = kept.first.clone();
+        let newest = kept
+            .newest
+            .or_else(|| renewed.as_ref().map(|(root, _)| root.clone()));
+        let first_found = kept.changed.is_none();
+        let mut read_again = None;
+        let batch = match (kept.batch, kept.changed) {
+            (Some(first), Some(changed)) => {
+                let again = match changed.is_empty() {
+                    true => None,
+                    false => Some(own(self.answer(&narrowed(&t, find, &changed)?, None)?.0)?),
+                };
+                // Under a partitioned table, a row gone that an UPDATE took to another partition is
+                // refused, as 18.6 refuses to lock it.
+                if self.catalog.hierarchy.bound(&t.name).is_some() {
+                    let kept: std::collections::HashSet<Vec<Datum>> = match &again {
+                        Some(a) => found_rows(&t, &stored_of(&t, a)?)?
+                            .iter()
+                            .map(|r| changed_key(&t, r))
+                            .collect(),
+                        None => Default::default(),
+                    };
+                    let gone: Vec<Row> = found_rows(&t, &stored_of(&t, &first)?)?
+                        .into_iter()
+                        .filter(|r| {
+                            let k = changed_key(&t, r);
+                            changed.contains(&k) && !kept.contains(&k)
+                        })
+                        .collect();
+                    if !gone.is_empty() && self.moved_since(table, &gone)? {
+                        return Err(super::placed::moved_concurrently());
+                    }
+                }
+                // Of the rows read again, those the commit changed.
+                if let (Some(root), Some(first_root)) = (&newest, first_root) {
+                    let mut firsts: Vec<(Vec<Datum>, Row)> = found_rows(&t, &stored_of(&t, &first)?)?
+                        .into_iter()
+                        .map(|r| (changed_key(&t, &r), r))
+                        .filter(|(k, _)| changed.contains(k))
+                        .collect();
+                    if let Some(a) = &again {
+                        let now: HashMap<Vec<Datum>, Row> = found_rows(&t, &stored_of(&t, a)?)?
+                            .into_iter()
+                            .map(|r| (changed_key(&t, &r), r))
+                            .collect();
+                        firsts.retain(|(k, r)| now.get(k) != Some(r));
+                    }
+                    read_again = Some(ReadAgain {
+                        keys: firsts.iter().map(|(k, _)| k.clone()).collect(),
+                        firsts,
+                        newest: root.clone(),
+                        first: first_root,
+                    });
+                }
+                merged(&t, &first, again.as_ref(), &changed)?
+            }
+            _ => own(self.answer(find, None)?.0)?,
+        };
+        self.found_answer = Some(FoundAnswer {
+            table,
+            batch: Some(batch.clone()),
+            changed: None,
+            staged,
+            renewed,
+            newest: None,
+            first: None,
+            again: read_again,
+            draws,
+        });
+        // Found the first time, its rows' blocks are locked at once, as 18.6 locks each row it
+        // changes; where a commit wrote one since its root, and the statement has staged nothing,
+        // the rows of those blocks are read again by key on the newest root, here, and the
+        // statement goes on from them, never run again.
+        if !first_found || batch.num_rows() == 0 || self.held || self.reader.staged_mark() != staged
+        {
+            return Ok(batch);
+        }
+        if self.found_blocks_locked(table, &batch, strong)? {
+            return Ok(batch);
+        }
+        let first = self.root.clone();
+        let held = self.reader.generation_kept()?;
+        if self.begun.is_some() {
+            self.renew_in_transaction()?;
+        } else {
+            self.renew()?;
+        }
+        let now = self.root.clone();
+        let changed = match now.catalog_named() == first.catalog_named() {
+            true => self.changed_in_blocks(table, &first, &now, &batch)?,
+            false => None,
+        };
+        // Where it cannot, it runs again as a whole, the first generation held for it.
+        let Some(changed) = changed else {
+            self.stale = true;
+            if let Some(f) = self.found_answer.as_mut() {
+                f.renewed = Some((first, held));
+            }
+            return Ok(batch);
+        };
+        // A relation it only reads is read as it found it.
+        self.read_as_written(&first);
+        self.found_answer = Some(FoundAnswer {
+            table,
+            batch: Some(batch),
+            changed: Some(changed),
+            staged,
+            renewed: Some((now, held)),
+            newest: None,
+            first: Some(first),
+            again: None,
+            draws,
+        });
+        self.finder_answer(table, find, strong)
+    }
+
+    /// Locks the blocks of the table's order the rows of a finder's answer lie in, its table's lock
+    /// and its rows' first, as the write takes them: `strong` where they are locked as rows whose key
+    /// changes, once for the statement. False where a commit wrote one of them since the root the
+    /// statement reads, or moved the catalog while it waited for the table.
+    fn found_blocks_locked(&mut self, ti: usize, batch: &RecordBatch, strong: bool) -> Result<bool> {
+        let waited = self.lock_table(ti, super::tablelock::Mode::RowExclusive, false)?;
+        if waited && self.catalog_moved(&self.reader.peek_root()?) {
+            return Ok(false);
+        }
+        let table = self.catalog.tables[ti].clone();
+        let Some(oi) = table.orders.iter().position(|o| o.table_order) else {
+            return Ok(true);
+        };
+        let order = &table.orders[oi];
+        let Some(at) = self
+            .root
+            .orders
+            .iter()
+            .position(|(t, o, _)| *t == table.name && *o == order.name)
+        else {
+            return Ok(true);
+        };
+        let (head, entries) = crate::write::top_read(
+            &table,
+            order,
+            &self.reader.read_extent(self.root.orders[at].2)?,
+        )?;
+        if entries.is_empty() {
+            return Ok(true);
+        }
+        let mut top = Node {
+            entries,
+            height: head.height,
+            kids: BTreeMap::new(),
+            at: Extent::default(),
+        };
+        let rows = found_rows(&table, &stored_of(&table, batch)?)?;
+        let named: Vec<(&Row, bool)> = rows.iter().map(|r| (r, strong)).collect();
+        self.name_rows(ti, &named)?;
+        let mut paths = std::collections::BTreeSet::new();
+        for row in &rows {
+            let mut path = Vec::new();
+            self.locate(&mut top, &head, &key_of(&table, order, row)?, &mut path)?;
+            paths.insert(path);
+        }
+        let blocks: Vec<Entry> = paths.iter().map(|p| entry_at(&top, p).clone()).collect();
+        self.lock_blocks(ti, oi, blocks, Waiting::Wait)
+    }
+
+    /// The keys of the rows of a finder's answer kept as found that lie in a block of their
+    /// table's order `now` names otherwise than `first` did; none where the order is
+    /// not named in both.
+    fn changed_in_blocks(
+        &self,
+        ti: usize,
+        first: &Root,
+        now: &Root,
+        batch: &RecordBatch,
+    ) -> Result<Option<std::collections::HashSet<Vec<Datum>>>> {
+        let table = self.catalog.tables[ti].clone();
+        let Some(order) = table.orders.iter().find(|o| o.table_order) else {
+            return Ok(None);
+        };
+        let top_of = |root: &Root| -> Result<Option<(Head, Node)>> {
+            let Some(at) = root
+                .orders
+                .iter()
+                .position(|(t, o, _)| *t == table.name && *o == order.name)
+            else {
+                return Ok(None);
+            };
+            let (head, entries) = crate::write::top_read(
+                &table,
+                order,
+                &self.reader.read_extent(root.orders[at].2)?,
+            )?;
+            let height = head.height;
+            Ok((!entries.is_empty()).then(|| {
+                (
+                    head,
+                    Node {
+                        entries,
+                        height,
+                        kids: BTreeMap::new(),
+                        at: Extent::default(),
+                    },
+                )
+            }))
+        };
+        let (Some((was_head, mut was)), Some((now_head, mut now))) =
+            (top_of(first)?, top_of(now)?)
+        else {
+            return Ok(None);
+        };
+        let mut changed = std::collections::HashSet::new();
+        for row in found_rows(&table, &stored_of(&table, batch)?)? {
+            let key = key_of(&table, order, &row)?;
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            self.locate(&mut was, &was_head, &key, &mut a)?;
+            self.locate(&mut now, &now_head, &key, &mut b)?;
+            if entry_at(&was, &a).child != entry_at(&now, &b).child {
+                changed.insert(changed_key(&table, &row));
+            }
+        }
+        Ok(Some(changed))
     }
 
     /// The rows an UPDATE or a DELETE finds, by their places in `now`: the first time, every one,
@@ -6305,13 +8897,35 @@ impl Snail {
         Ok(self.reader.pages_read() - before)
     }
 
+    /// What a statement on a table under a split statement reads: the newest root, its round still
+    /// holding the generation the split began on, with the transaction's own changes in place, and
+    /// every order of a table it has not written as `split`, the root the split's first table read,
+    /// holds it.
+    fn split_on(&mut self, split: &Root) -> Result<()> {
+        let newest = self.reader.peek_root()?;
+        self.in_transaction_on(newest)?;
+        if split.catalog_named() != self.root.catalog_named() {
+            return Ok(());
+        }
+        let written: std::collections::HashSet<String> =
+            self.rebased.keys().map(|(t, _)| self.catalog.tables[*t].name.clone()).collect();
+        for (t, o, top) in self.root.orders.iter_mut().filter(|(t, _, _)| !written.contains(t)) {
+            if let Some((_, _, was)) = split.orders.iter().find(|(st, so, _)| st == t && so == o) {
+                self.split_tops |= *top != *was;
+                *top = *was;
+            }
+        }
+        Ok(())
+    }
+
     /// What a statement of a transaction reads on `root`: the transaction's own changes in place of
     /// the blocks it changed. A transaction that declared reads the catalog as committed with its
     /// own statements declared on it (`declared_on`).
     pub(super) fn in_transaction_on(&mut self, mut root: Root) -> Result<()> {
-        if root.turn == self.root.turn {
+        if root.turn == self.root.turn && !self.split_tops {
             return Ok(());
         }
+        self.split_tops = false;
         if self.declared.is_some() {
             self.declared_on(&mut root)?;
         } else if self.catalog_moved(&root) {
@@ -6341,9 +8955,14 @@ impl Snail {
                 at: Extent::default(),
             };
             let mut replaced: BTreeMap<Vec<usize>, Vec<Entry>> = BTreeMap::new();
+            // An order a declaration wrote every block of again under a new head (`keyed`): read
+            // under the head it holds, built under the new.
+            let mut built: Option<Head> = None;
             for b in blocks {
-                if let Some(first) = &b.head {
-                    head = first.clone();
+                match (&b.head, b.child == Extent::default()) {
+                    (Some(first), true) => head = first.clone(),
+                    (Some(first), false) => built = Some(first.clone()),
+                    (None, _) => {}
                 }
                 if b.child == Extent::default() {
                     top.entries = b.entries;
@@ -6360,6 +8979,7 @@ impl Snail {
                 }
                 replaced.insert(path, b.entries);
             }
+            let head = built.unwrap_or(head);
             settle(
                 &mut top,
                 &mut Vec::new(),
@@ -6391,6 +9011,14 @@ impl Snail {
         self.modes.clear();
         self.seen = None;
         let laid = self.snapshot_catalog.take().is_some();
+        // The values the session holds of a sequence restarted or written afresh are let go with
+        // it, as PostgreSQL's session lets go those of a relfilenode no longer the sequence's.
+        for r in self.declared.iter().flat_map(|d| &d.resets) {
+            self.handed.remove(r);
+        }
+        // Those of a sequence it renamed are held under the name it goes back to.
+        let back = Declared::renamed_back(self.declared.as_ref(), None);
+        held_as(&mut self.handed, back);
         if self.declared.take().is_some() || laid {
             self.catalog = Snail::catalog(&self.reader, &self.root)?;
         }
@@ -6486,18 +9114,25 @@ impl Snail {
     }
 
     pub(super) fn written(&self) -> u64 {
-        self.writer.as_ref().map_or(0, Writer::pages_written)
+        self.writer.as_ref().map_or(0, Writer::pages_written) + self.reader.staged_filed()
     }
 
     /// Commits what the statement, or the transaction, staged: each block it wrote spliced into the
     /// newest directory in place of the block it began from, its staged pages written into the file,
     /// the directory pages above them afresh, then the root.
     pub(super) fn commit(&mut self) -> Result<()> {
+        self.commit_reading(None).map(|_| ())
+    }
+
+    /// The commit, a write alone's RETURNING read over the rows it changed once the commit's pages
+    /// are laid out and before its root is written, so that an error there leaves it uncommitted.
+    fn commit_reading(&mut self, relaid: Option<Relaid>) -> Result<Option<RecordBatch>> {
         let mut w = self.writer.take().expect("a snail open to write");
         let turn = lock::take_root_turn(w.file());
+        let mut returned = None;
         let committed = turn
             .and_then(|_| self.serial_tested())
-            .and_then(|_| self.commit_with(&mut w));
+            .and_then(|_| self.commit_returning(&mut w, relaid, &mut returned));
         let given = lock::give_root_turn(w.file());
         self.writer = Some(w);
         match committed {
@@ -6509,14 +9144,38 @@ impl Snail {
             }
         }
         given?;
-        self.abandon()
+        self.abandon()?;
+        Ok(returned)
     }
 
     /// The commit, at the root's turn: it begins from the newest root.
     pub(super) fn commit_with(&mut self, w: &mut Writer) -> Result<Root> {
+        self.commit_returning(w, None, &mut None)
+    }
+
+    /// The commit, at the root's turn, a write alone's RETURNING read into `returned` on the root
+    /// its pages make before that root is written.
+    fn commit_returning(
+        &mut self,
+        w: &mut Writer,
+        relaid: Option<Relaid>,
+        returned: &mut Option<RecordBatch>,
+    ) -> Result<Root> {
         // A transaction's root carries its host's tag; a take lands at once.
         let advance = self.is_take();
         let mut root = self.commit_pages(w, &[])?;
+        if let Some(r) = relaid {
+            match self.on_root(&root, |s| s.relaid(r)) {
+                Ok(b) => *returned = Some(b),
+                Err(e) => {
+                    // The pages it wrote, which no root names, held no longer.
+                    for (start, pages) in w.runs_written() {
+                        self.reader.forget(start, pages);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         root.host = match w.host_tag() {
             Some(_) if advance => Some(crate::carry::AT_ONCE),
             tag => tag,
@@ -6524,6 +9183,15 @@ impl Snail {
         // The root goes into the copy that does not hold the root it begins from.
         w.commit_into(&mut root, 1 - self.reader.root_copy())?;
         Ok(root)
+    }
+
+    /// `read` answered on `root`, one a commit has laid out and not yet written, as the next
+    /// round will read it; the round's own root back after it.
+    fn on_root<T>(&mut self, root: &Root, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let was = std::mem::replace(&mut self.root, root.clone());
+        let read = read(self);
+        self.root = was;
+        read
     }
 
     /// Whether the root written now is a take, no commit: a sequence's move, OIDs taken, or the
@@ -6584,6 +9252,7 @@ impl Snail {
         }
         root.host = None;
         w.begin_commit(&root);
+        w.fence()?;
         let turn = root.turn + 1;
         let take = self.is_take();
         // Where the root is a take's: its owed runs name what it wrote before them, and the root
@@ -6717,9 +9386,16 @@ impl Snail {
                 .put_catalog(&mut root, d.ddl.as_bytes(), turn, w, &mut gone)?;
             root.monetary = crate::file::monetary_of(&self.catalog, &root.monetary);
             root.missing = self.catalog.missing.clone();
-            let moved = !d.resets.is_empty() || !d.relogged.is_empty();
+            let moved = !d.resets.is_empty()
+                || !d.relogged.is_empty()
+                || !d.renamed_sequences.is_empty();
             if moved && (root.sequences.bytes > 0 || !d.restarted.is_empty()) {
                 let mut states = self.reader.sequence_states(&root)?;
+                for s in &mut states {
+                    if let Some((_, now)) = d.renamed_sequences.iter().find(|(at, _)| *at == s.0) {
+                        s.0 = now.clone();
+                    }
+                }
                 states.retain(|s| !d.resets.contains(&s.0));
                 states.extend(d.restarted.iter().cloned());
                 for s in states.iter_mut().filter(|s| d.relogged.contains(&s.0)) {
@@ -6794,14 +9470,19 @@ impl Snail {
                 at: Extent::default(),
             };
             let mut replaced: BTreeMap<Vec<usize>, Vec<Entry>> = BTreeMap::new();
+            // An order a declaration wrote every block of again under a new head (`keyed`): read
+            // under the head it holds, built under the new.
+            let mut built: Option<Head> = None;
             for b in blocks {
-                if let Some(first) = &b.head {
-                    head = first.clone();
+                match (&b.head, b.child == Extent::default()) {
+                    (Some(first), true) => head = first.clone(),
+                    (Some(first), false) => built = Some(first.clone()),
+                    (None, _) => {}
                 }
                 let (entries, held): (Vec<Entry>, Vec<Vec<Extent>>) = b
                     .entries
                     .into_iter()
-                    .map(|e| self.relocate(w, &head, e, &mut maps))
+                    .map(|e| self.relocate(w, &head, e, &mut maps, turn))
                     .collect::<Result<Vec<_>>>()?
                     .into_iter()
                     .unzip();
@@ -6855,6 +9536,7 @@ impl Snail {
                 }
                 replaced.insert(path, entries);
             }
+            let head = built.unwrap_or(head);
             settle(&mut top, &mut Vec::new(), &replaced, w, &mut gone, &head)?;
             gone.push(root.orders[at].2);
             let (bytes, _) = build_from(head, top.entries, top.height, &mut |x| w.place(x))?;
@@ -6889,6 +9571,33 @@ impl Snail {
             root.takes = 0;
             root.generation += 1;
         }
+        // The runs taken for the staged pages: the pages its blocks stand in named, the rest free; a
+        // run another writer took that a commit passed over, free once that writer let it go.
+        let (own, named) = self.reader.staged_runs();
+        let mut unheld: Vec<(u64, u64)> = Vec::new();
+        let mut lent = Vec::new();
+        for &(s, n) in &root.lent {
+            for (s, n) in crate::file::gaps(s, s + n, &own) {
+                match lock::pages_taken(w.file(), s, n)? {
+                    true => lent.push((s, n)),
+                    false => unheld.push((s, n)),
+                }
+            }
+        }
+        for &(s, n) in &own {
+            unheld.extend(crate::file::gaps(s, s + n, &named));
+            w.cover(s + n);
+        }
+        if w.is_carried() {
+            let mut pages = Vec::new();
+            for &(s, n) in &named {
+                let bytes = self.reader.read(s, n)?;
+                for (i, page) in bytes.chunks(crate::cut::PAGE).enumerate() {
+                    pages.push((s + i as u64, page.to_vec()));
+                }
+            }
+            w.carries_also(pages);
+        }
         spent.sort_unstable();
         // The free map as it stands now: the runs left free, those still waiting, and the pages
         // this generation stops naming, tagged with it.
@@ -6901,6 +9610,11 @@ impl Snail {
                 tag: 0,
             })
             .chain(waiting)
+            .chain(unheld.iter().map(|&(start, pages)| Run {
+                start,
+                pages,
+                tag: 0,
+            }))
             .chain(gone.iter().map(|e| Run {
                 start: e.start,
                 pages: e.pages().max(1),
@@ -6920,6 +9634,25 @@ impl Snail {
         } else {
             w.place_end(&encode_free(&runs, &spent))?
         };
+        // The runs other writers took that this commit passed over, and the pages its free map passed
+        // over, lent until each is let go; the commit's last page past every run it passed into.
+        let began = w.began();
+        let mut end = w.next();
+        let others: Vec<(u64, u64)> = w
+            .fences()
+            .iter()
+            .flat_map(|&(s, n)| crate::file::gaps(s, s + n, &own))
+            .collect();
+        for &(s, n) in &others {
+            if s >= began && s < end {
+                end = end.max(s + n);
+                lent.push((s, n));
+            }
+        }
+        lent.extend(w.take_passed());
+        w.cover(end);
+        root.lent = lent;
+        self.reader.sync_staged()?;
         for (start, pages) in w.taken() {
             self.reused += pages;
             root.reused.push((turn, start, pages));
@@ -7028,29 +9761,36 @@ impl Snail {
         head: &Head,
         mut e: Entry,
         maps: &mut MapPages,
+        turn: u64,
     ) -> Result<(Entry, Vec<Extent>)> {
         if e.child.start < STAGED {
             let held = self.extents(head, &e)?;
             return Ok((e, held));
         }
         let mut map = read_map(&self.reader, &e, &head.level_text)?;
+        // The rows it left dead die at the commit's turn, named now.
+        let named = map.died.contains(&crate::directory::THIS_COMMIT);
+        for d in map.died.iter_mut().filter(|d| **d == crate::directory::THIS_COMMIT) {
+            *d = turn;
+        }
         let whole = map.columns.iter().all(|c| {
             c.dictionary.is_none_or(|d| d.start >= STAGED)
                 && c.pages.iter().all(|p| p.at.start >= STAGED)
+        }) && !map.columns.iter().any(|c| {
+            c.dictionary.into_iter().chain(c.pages.iter().map(|p| p.at)).any(|x| self.reader.is_filed(x))
         });
         if whole {
-            // A block written whole lies in one run, in one file, its page map first and its columns
-            // after it, as a write lays a block out, the map alone at the run's start.
+            // A block written whole lies in one file, its columns in one run, as a write lays a
+            // block out: its page map packed with the commit's other maps where the snail packs them,
+            // else alone at the run's start.
             let bytes = map.encode().len();
-            let map_pages = bytes.div_ceil(crate::cut::PAGE).max(1) as u64;
             let data: u64 = map
                 .columns
                 .iter()
                 .flat_map(|c| c.dictionary.into_iter().chain(c.pages.iter().map(|p| p.at)))
                 .map(|x| x.pages().max(1))
                 .sum();
-            let start = w.reserve(map_pages + data);
-            let mut at = start + map_pages;
+            let (child, mut at) = maps.place(w, bytes, data, true)?;
             let mut copy = |x: Extent| -> Result<Extent> {
                 w.write_at(at, &self.reader.read_extent(x)?)?;
                 let moved = Extent {
@@ -7074,20 +9814,27 @@ impl Snail {
                     "a page map changed its size when its block moved",
                 ));
             }
-            w.write_at(start, &encoded)?;
-            e.child = map_child(start, 0, bytes);
-            let held = std::iter::once(e.map_run().0)
-                .chain(
-                    map.columns
-                        .iter()
-                        .flat_map(|c| c.dictionary.into_iter().chain(c.pages.iter().map(|p| p.at))),
-                )
+            maps.write(w, child, &encoded)?;
+            e.child = child;
+            let held = map
+                .columns
+                .iter()
+                .flat_map(|c| c.dictionary.into_iter().chain(c.pages.iter().map(|p| p.at)))
+                .chain((e.map_run().1 == 0).then(|| e.map_run().0))
                 .collect();
             return Ok((e, held));
         }
+        // A map the clock sweep sent once every page it names lay in the file names them there, and
+        // stands where it lies, unless the commit names its deaths' turn in it.
+        let (run, at) = e.map_run();
+        let stands = at == 0 && !named && self.reader.staged_map_stands(run);
         let mut copy = |x: Extent| -> Result<Extent> {
             if x.start < STAGED {
                 Ok(x)
+            } else if let Some(at) = self.reader.staged_in_file(x) {
+                Ok(at)
+            } else if stands {
+                Err(Error::new("a page map sent names a page that is not in the file"))
             } else {
                 w.place(&self.reader.read_extent(x)?)
             }
@@ -7099,6 +9846,20 @@ impl Snail {
             for p in &mut c.pages {
                 p.at = copy(p.at)?;
             }
+        }
+        if stands {
+            let lies = self
+                .reader
+                .staged_in_file(run)
+                .ok_or_else(|| Error::new("a page map sent is not in the file"))?;
+            e.child = map_child(lies.start, 0, run.bytes as usize);
+            let held = map
+                .columns
+                .iter()
+                .flat_map(|c| c.dictionary.into_iter().chain(c.pages.iter().map(|p| p.at)))
+                .chain(std::iter::once(lies))
+                .collect();
+            return Ok((e, held));
         }
         let encoded = map.encode();
         let (child, _) = maps.place(w, encoded.len(), 0, false)?;
@@ -7144,10 +9905,25 @@ impl Snail {
         }
     }
 
+    /// Reads each table the statement under way has not written on `root`'s orders, those it wrote
+    /// on the root it reads.
+    pub(super) fn read_as_written(&mut self, root: &Root) {
+        for (t, o, top) in &mut self.root.orders {
+            if self.wrote.contains(t) {
+                continue;
+            }
+            if let Some((_, _, at)) = root.orders.iter().find(|(rt, ro, _)| rt == t && ro == o) {
+                *top = *at;
+            }
+        }
+    }
+
     /// Applies one statement's changes to every order of a table. Returns the blocks rewritten in
     /// order, and the orders written.
     pub(super) fn apply(&mut self, ti: usize, changes: Vec<Change>) -> Result<(u64, u64)> {
         let table = self.catalog.tables[ti].clone();
+        self.wrote.insert(table.name.clone());
+        let changes = self.moved_out(&table, changes)?;
         for c in &changes {
             match c {
                 Change::Insert(r) | Change::Replace(_, r) => {
@@ -7156,11 +9932,24 @@ impl Snail {
                 Change::Delete(_) => {}
             }
         }
+        // A row written into a partition lies within its bound.
+        let written: Vec<&Row> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Insert(r) | Change::Replace(_, r) => Some(r),
+                Change::Delete(_) => None,
+            })
+            .collect();
+        self.bounds_held(&table, &written)?;
         // The rows it deletes or replaces, named before any block is locked.
         let named: Vec<(&Row, bool)> = changes
             .iter()
             .filter_map(|c| match c {
-                Change::Replace(o, n) => Some((o, super::locking::key_changed(&table, o, n))),
+                Change::Replace(o, n) => Some((
+                    o,
+                    self.locks_fixed == Some((ti, true))
+                        || super::locking::key_changed(&table, o, n),
+                )),
                 Change::Delete(r) => Some((r, true)),
                 Change::Insert(_) => None,
             })
@@ -7180,16 +9969,23 @@ impl Snail {
             return self.apply_beside(ti, &table, changes);
         }
         let mut stage = self.reader.stage();
-        let applied: Vec<u64> = (0..table.orders.len())
-            .map(|oi| self.apply_order(&mut stage, ti, &table, oi, &changes))
-            .collect::<Result<Vec<Option<u64>>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut applied: Vec<u64> = Vec::new();
+        for oi in 0..table.orders.len() {
+            SHARED_AT.with(|s| s.set(None));
+            match self.apply_order(&mut stage, ti, &table, oi, &changes) {
+                Ok(a) => applied.extend(a),
+                // A key a unique order holds: the statement names the first row it refuses.
+                Err(e) => match SHARED_AT.with(|s| s.take()) {
+                    Some(at) => {
+                        return Err(self.shared_across(&mut stage, &table, oi, (at, e), &changes)?)
+                    }
+                    None => return Err(e),
+                },
+            }
+        }
         let (rewritten, orders) = self.apply_to_strands(&table, &changes)?;
         if !self.stale {
-            self.touch(ti, &changes);
-            self.touch_exclusions(ti, &changes);
+            self.queued(ti, &changes)?;
         }
         Ok((
             applied.iter().sum::<u64>() + rewritten,
@@ -7211,25 +10007,25 @@ impl Snail {
             |r: &Row| -> Vec<Datum> { order.columns.iter().map(|&c| r[c].clone()).collect() };
         let predicate = super::partial::Predicate::of(&self.catalog, table, order)?;
         let admits = |r: &Row| predicate.as_ref().is_none_or(|p| p.admits(table, r));
-        let routed: Vec<Change>;
-        let changes = if predicate.is_some() {
-            routed = changes
-                .iter()
-                .filter_map(|c| match c {
-                    Change::Insert(r) | Change::Delete(r) if !admits(r) => None,
+        // Each change by its place among the statement's.
+        let changes: Vec<(usize, std::borrow::Cow<Change>)> = changes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let routed = match c {
+                    _ if predicate.is_none() => std::borrow::Cow::Borrowed(c),
+                    Change::Insert(r) | Change::Delete(r) if !admits(r) => return None,
                     Change::Replace(o, n) => match (admits(o), admits(n)) {
-                        (true, true) => Some(c.clone()),
-                        (true, false) => Some(Change::Delete(o.clone())),
-                        (false, true) => Some(Change::Insert(n.clone())),
-                        (false, false) => None,
+                        (true, true) => std::borrow::Cow::Borrowed(c),
+                        (true, false) => std::borrow::Cow::Owned(Change::Delete(o.clone())),
+                        (false, true) => std::borrow::Cow::Owned(Change::Insert(n.clone())),
+                        (false, false) => return None,
                     },
-                    c => Some(c.clone()),
-                })
-                .collect();
-            routed.as_slice()
-        } else {
-            changes
-        };
+                    c => std::borrow::Cow::Borrowed(c),
+                };
+                Some((i, routed))
+            })
+            .collect();
         // A row replaced in place, as 18.6's UPDATE is HOT where its page has room: its key on the
         // table's order the same, and every strand holding the same values of it.
         let in_place = |o: &Row, n: &Row| -> Result<bool> {
@@ -7249,21 +10045,29 @@ impl Snail {
             Ok(true)
         };
         let mut effects = Vec::new();
-        for c in changes {
-            match c {
+        for (made, c) in &changes {
+            let made = *made;
+            match c.as_ref() {
                 Change::Insert(r) => effects.push(Effect {
                     key: key_of(table, order, r)?,
                     values: held(r),
                     delete: false,
                     chain: None,
                     lands: true,
+                    made,
                 }),
                 Change::Delete(r) => effects.push(Effect {
                     key: key_of(table, order, r)?,
                     values: held(r),
                     delete: true,
-                    chain: None,
+                    // A row an UPDATE took to another partition names none in its place.
+                    chain: self
+                        .moved_from
+                        .iter()
+                        .any(|(t, m)| *t == table.name && m == r)
+                        .then(Vec::new),
                     lands: false,
+                    made,
                 }),
                 Change::Replace(o, n) => {
                     if super::image::held_alike(&held(o), &held(n)) {
@@ -7276,6 +10080,7 @@ impl Snail {
                         delete: true,
                         chain: Some(to.clone()),
                         lands: false,
+                        made,
                     });
                     effects.push(Effect {
                         key: to,
@@ -7283,6 +10088,7 @@ impl Snail {
                         delete: false,
                         chain: None,
                         lands: !order.table_order || !in_place(o, n)?,
+                        made,
                     });
                 }
             }
@@ -7293,7 +10099,7 @@ impl Snail {
     /// What a write of one order marks for a serializable round: each block it changes, by its byte;
     /// on the table's own order, each row's key it changes; and each block a key lands in, a block the
     /// transaction already staged by the block it began from.
-    fn written_of(
+    pub(super) fn written_of(
         &self,
         ti: usize,
         oi: usize,
@@ -7355,6 +10161,31 @@ impl Snail {
         if effects.is_empty() {
             return Ok(None);
         }
+        // At a transaction of one snapshot's commit, the blocks of its version nobody wrote
+        // meanwhile are named as it staged them, and only the rest routed.
+        let effects = match self.committing {
+            true => match self.named_as_staged(w, ti, table, oi, effects)? {
+                Ok(done) => return Ok(done),
+                Err(effects) => effects,
+            },
+            false => effects,
+        };
+        self.apply_effects(w, ti, table, oi, effects)
+    }
+
+    /// One order's effects routed to their blocks, each block written afresh, then the directory
+    /// above them up to a new top. Returns the blocks rewritten in order.
+    pub(super) fn apply_effects(
+        &mut self,
+        w: &mut dyn Place,
+        ti: usize,
+        table: &Table,
+        oi: usize,
+        effects: Vec<Effect>,
+    ) -> Result<Option<u64>> {
+        let order = &table.orders[oi];
+        // In a transaction of one snapshot the root it began its own rows on names its staged pages.
+        let replacing = self.own_from.is_none().then(Replacing::begin);
         let at = self
             .root
             .orders
@@ -7400,8 +10231,9 @@ impl Snail {
                     .collect();
             }
             self.mark_wrote(ti, oi, &written)?;
+            let made: Vec<usize> = effects.iter().map(|e| e.made).collect();
             let rows: Vec<Vec<Datum>> = effects.into_iter().map(|e| e.values).collect();
-            let (entries, first) = self.written_in_order(w, table, order, rows)?;
+            let (entries, first) = self.written_in_order(w, table, order, rows, &made)?;
             top.entries = entries;
             top.height = 1;
             head = first;
@@ -7447,9 +10279,10 @@ impl Snail {
                 return Ok(None);
             }
             self.mark_wrote(ti, oi, &written)?;
-            for (path, effects) in by_block {
+            let mut by_block = by_block.into_iter();
+            while let Some((path, effects)) = by_block.next() {
                 let entry = entry_at(&top, &path).clone();
-                let (new, rewrote) = self.write_block_afresh(
+                let wrote = self.write_block_afresh(
                     w,
                     table,
                     order,
@@ -7457,18 +10290,143 @@ impl Snail {
                     &entry,
                     effects,
                     Writing::Effects,
-                )?;
+                );
+                let (new, rewrote) = match wrote {
+                    Ok(wrote) => wrote,
+                    // A key a unique order holds: the blocks after it read for the first row the
+                    // statement made that it refuses.
+                    Err(e) => {
+                        let Some(at) = SHARED_AT.with(|s| s.get()) else {
+                            return Err(e);
+                        };
+                        let later = self.keys_first(w, table, order, &head, &top, by_block, at)?;
+                        let (at, e) = later.unwrap_or((at, e));
+                        SHARED_AT.with(|s| s.set(Some(at)));
+                        return Err(e);
+                    }
+                };
                 pruned += rewrote as u64;
                 self.rebase((ti, oi), &entry, &new)?;
                 replaced.insert(path, new);
             }
         }
         let mut path = Vec::new();
-        settle(&mut top, &mut path, &replaced, w, &mut Vec::new(), &head)?;
+        let mut gone = Vec::new();
+        settle(&mut top, &mut path, &replaced, w, &mut gone, &head)?;
         let (bytes, _) = build_from(head, top.entries, top.height, &mut |b| w.place(b))?;
         let extent = w.place(&bytes)?;
-        self.root.orders[at].2 = extent;
+        gone.push(std::mem::replace(&mut self.root.orders[at].2, extent));
+        // The staged pages it no longer names: those the outermost statement staged itself dropped
+        // now, the rest as it ends.
+        if let Some(r) = replacing {
+            gone.extend(r.end());
+            self.reader.staged_replaced_from(&gone, statement_staged());
+        }
         Ok(Some(pruned))
+    }
+
+    /// Of the blocks given, those holding a row the statement made before the change `at`, read for
+    /// their keys alone: the first such row whose key a unique order holds, by its place, with its
+    /// refusal.
+    #[allow(clippy::too_many_arguments)]
+    fn keys_first(
+        &self,
+        w: &mut dyn Place,
+        table: &Table,
+        order: &Order,
+        head: &Head,
+        top: &Node,
+        blocks: impl Iterator<Item = (Vec<usize>, Vec<Effect>)>,
+        mut at: usize,
+    ) -> Result<Option<(usize, Error)>> {
+        let mut first = None;
+        for (path, effects) in blocks {
+            if !effects.iter().any(|e| !e.delete && e.made < at) {
+                continue;
+            }
+            SHARED_AT.with(|s| s.set(None));
+            let entry = entry_at(top, &path).clone();
+            let Err(e) =
+                self.write_block_afresh(w, table, order, head, &entry, effects, Writing::Keys)
+            else {
+                continue;
+            };
+            match SHARED_AT.with(|s| s.take()) {
+                Some(m) if m < at => {
+                    at = m;
+                    first = Some((m, e));
+                }
+                Some(_) => {}
+                None => return Err(e),
+            }
+        }
+        Ok(first)
+    }
+
+    /// A statement's changes refused on the order `oi` for the key of its change `at`: each unique
+    /// order after it, which no row reached, read for its keys alone, of the rows made before `at`, and
+    /// of `at`'s where its index was made before; the first refused named, as PostgreSQL puts each row
+    /// into its indexes in turn, the first made first.
+    fn shared_across(
+        &self,
+        w: &mut dyn Place,
+        table: &Table,
+        oi: usize,
+        shared: (usize, Error),
+        changes: &[Change],
+    ) -> Result<Error> {
+        let made_at = |o: usize| index_made(&self.catalog, table, o);
+        let (mut at, mut on, mut first) = (shared.0, oi, shared.1);
+        for (o, order) in table.orders.iter().enumerate().skip(oi + 1) {
+            if !order.unique {
+                continue;
+            }
+            let below = at + usize::from(made_at(o) < made_at(on));
+            let effects: Vec<Effect> = self
+                .effects_on(table, order, changes)?
+                .into_iter()
+                .filter(|e| e.delete || e.made < below)
+                .collect();
+            if !effects.iter().any(|e| !e.delete) {
+                continue;
+            }
+            let held = self
+                .root
+                .orders
+                .iter()
+                .find(|(t, n, _)| *t == table.name && *n == order.name)
+                .ok_or_else(|| {
+                    Error::new(format!("{}: the root names no {}", table.name, order.name))
+                })?;
+            let (head, entries) =
+                crate::write::top_read(table, order, &self.reader.read_extent(held.2)?)?;
+            let met = if entries.is_empty() {
+                // An empty order: the rows the statement brings, against each other.
+                let brought: Vec<&Effect> = effects.iter().filter(|e| !e.delete).collect();
+                let rows = held_rows(table, order, brought.iter().map(|e| e.values.as_slice()));
+                crate::write::laid_out_or_shared(table, order, &rows, None)?
+                    .err()
+                    .map(|r| (brought[r].made, crate::write::key_shared_by(table, order, &rows, r)))
+            } else {
+                let mut top = Node {
+                    entries,
+                    height: head.height,
+                    kids: BTreeMap::new(),
+                    at: Extent::default(),
+                };
+                let mut by_block: BTreeMap<Vec<usize>, Vec<Effect>> = BTreeMap::new();
+                for e in effects {
+                    let mut path = Vec::new();
+                    self.locate(&mut top, &head, &e.key, &mut path)?;
+                    by_block.entry(path).or_default().push(e);
+                }
+                self.keys_first(w, table, order, &head, &top, by_block.into_iter(), below)?
+            };
+            if let Some((m, e)) = met {
+                (at, on, first) = (m, o, e);
+            }
+        }
+        Ok(first)
     }
 
     /// Locks the blocks a statement changes before it reads them: each block the transaction began
@@ -7482,6 +10440,7 @@ impl Snail {
         blocks: Vec<Entry>,
         waiting: Waiting,
     ) -> Result<bool> {
+        self.wrote.insert(self.catalog.tables[ti].name.clone());
         let key = self.lock_key(ti);
         let mut want: Vec<(u64, Entry)> = blocks
             .into_iter()
@@ -7504,6 +10463,13 @@ impl Snail {
             }
             got.push(*b);
             self.locks.insert(*b);
+        }
+        // Blocks it held locked already were the newest under the root it reads, and nobody has
+        // written them since: no root is read again for them.
+        // Blocks staged on as first found are never the commit's: no root is read again for them.
+        if got.is_empty() || FIRST_FOUND.with(|f| f.get()) {
+            self.locks.extend(got);
+            return Ok(true);
         }
         self.locks.extend(got);
         // Each block, under its lock, is the block the newest root names at its first key.
@@ -7738,12 +10704,14 @@ impl Snail {
         Ok(live)
     }
 
-    /// What a round found wasted, as it ends: in a transaction, pruned within it; outside one, kept
-    /// for the writer's next commit that writes, the round committing nothing. Returns the blocks
-    /// pruned and the pages written.
+    /// What a round found wasted, as it ends: kept for the writer's next statement that writes, in a
+    /// transaction, or its next commit that writes outside one, so that a read moves no row; the
+    /// round committing nothing. Returns the blocks pruned and the pages written.
     pub(super) fn round_wasted(&mut self, wasted: Vec<Wasted>) -> Result<(u64, u64)> {
-        if self.begun.is_some() {
-            return self.prune(wasted);
+        // A reading of a statement calling a body that writes reads an older generation than the
+        // one its calls staged: nothing it found is pruned over theirs.
+        if super::own::writing::reading() {
+            return Ok((0, 0));
         }
         // A snail marked a replica is pruned by its applier's reads alone.
         if self.writes_marked(&self.root).is_err() {
@@ -7872,9 +10840,7 @@ impl Snail {
                 });
                 if staged
                     && unique_key(&table).is_none()
-                    && !read_map(&self.reader, &entry, &head.level_text)?
-                        .chains
-                        .is_empty()
+                    && read_map(&self.reader, &entry, &head.level_text)?.chained()
                 {
                     continue;
                 }
@@ -7954,7 +10920,8 @@ impl Snail {
     /// last rows; or the block rewritten in order, where `writing` asks it, where it would hold more
     /// rows than a row group, or where rows come and the cut of its rows would make it more than one
     /// block. On the version a transaction of one snapshot reads, its rows stay after the block's
-    /// last, whatever its cut, and the newest version alone says whether a unique key is shared.
+    /// last, whatever its cut, and the newest version alone says whether a unique key is shared; at
+    /// its commit, a block of that version is cut where its rows after its last would cut it.
     /// Returns the entries that stand for it now, and whether it was rewritten.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_block_afresh(
@@ -7968,6 +10935,17 @@ impl Snail {
         writing: Writing,
     ) -> Result<(Vec<Entry>, bool)> {
         let mut map = read_map(&self.reader, entry, &head.level_text)?;
+        // The block's staged pages, where the write in hand keeps those it stops naming.
+        let was: Vec<Extent> = match replacing() && entry.child.start >= STAGED {
+            true => {
+                let (run, at) = entry.map_run();
+                let pages = map.columns.iter().flat_map(|c| {
+                    c.dictionary.into_iter().chain(c.pages.iter().map(|p| p.at))
+                });
+                (at == 0).then_some(run).into_iter().chain(pages).collect()
+            }
+            false => Vec::new(),
+        };
         let positions = map.rows() as usize;
         let leaves = order.leaves(table);
         let descs = leaf_descriptors(table, order)?;
@@ -7986,28 +10964,37 @@ impl Snail {
             .collect();
         let mut gone: Vec<(usize, Vec<Datum>)> = Vec::new();
         let mut added: Vec<(Vec<KeyValue>, Vec<Datum>)> = Vec::new();
+        let mut made: Vec<usize> = Vec::new();
         for e in effects {
             if e.delete {
-                let p = (0..positions)
-                    .find(|&p| !dead.contains(&(p as u32)) && holds(p, &e.values))
-                    .ok_or_else(|| {
-                        // A commit's rows, found on its snapshot, met one changed since by a writer
-                        // it did not wait for.
-                        if self.committing {
-                            return super::beside::concurrent_update();
-                        }
-                        Error::new(format!(
-                            "{}: a row the statement found is not in {}",
-                            table.name, order.name
-                        ))
-                    })?;
+                let found = (0..positions)
+                    .find(|&p| !dead.contains(&(p as u32)) && holds(p, &e.values));
+                // Read for its keys alone, a block is given the rows a statement takes by their keys.
+                if found.is_none() && writing == Writing::Keys {
+                    continue;
+                }
+                let p = found.ok_or_else(|| {
+                    // A commit's rows, found on its snapshot, met one changed since by a writer it
+                    // did not wait for.
+                    if self.committing {
+                        return super::beside::concurrent_update();
+                    }
+                    Error::new(format!(
+                        "{}: a row the statement found is not in {}",
+                        table.name, order.name
+                    ))
+                })?;
                 dead.insert(p as u32);
-                if let Some(to) = e.chain {
-                    map.chains.push((p as u32, to));
+                match e.chain {
+                    // A replacement holding the dead row's own key is named by the row's columns.
+                    Some(to) if to == e.key => map.own_chains.push(p as u32),
+                    Some(to) => map.chains.push((p as u32, to)),
+                    None => {}
                 }
                 gone.push((p, e.values));
             } else {
                 added.push((e.key, e.values));
+                made.push(e.made);
             }
         }
         // The block's live rows, and the new ones. Where rows come, they are laid out as a write lays
@@ -8040,15 +11027,23 @@ impl Snail {
             rows
         };
         let mut rows = None;
-        let split = !added.is_empty() && writing != Writing::Beside && {
+        let grown = !added.is_empty()
+            || (writing == Writing::Settled && (map.sorted as usize) < positions);
+        let split = grown && writing != Writing::Beside && {
             let r = rows_now();
-            let cut = laid_out(table, order, &r, Some(&head.level_text))?
-                .blocks
-                .len()
-                > 1;
+            let laid = crate::write::laid_out_or_shared(table, order, &r, Some(&head.level_text))?;
+            let laid = laid.map_err(|at| {
+                // The live rows come first: the row refused is one the statement brought.
+                let brought = at.checked_sub(r.len() - added.len()).and_then(|a| made.get(a));
+                SHARED_AT.with(|s| s.set(brought.copied()));
+                crate::write::key_shared_by(table, order, &r, at)
+            })?;
             rows = Some(r);
-            cut
+            laid.blocks.len() > 1
         };
+        if writing == Writing::Keys {
+            return Ok((Vec::new(), false));
+        }
         if writing == Writing::Rewritten
             || split
             || (writing != Writing::Beside && positions + added.len() > ROW_GROUP_ROWS)
@@ -8066,7 +11061,11 @@ impl Snail {
             if let Some(first) = written.first_mut() {
                 first.shared = entry.shared;
             }
+            replaced(was.into_iter());
             return Ok((written, true));
+        }
+        if writing == Writing::Settled {
+            return Ok((vec![entry.clone()], false));
         }
         // The new rows go after the block's last, into its tail: plain pages of one disk page, each
         // written afresh as rows come, the k-page pages before them left as they lie.
@@ -8197,7 +11196,23 @@ impl Snail {
         }
         // The page map and the entry as they stand now.
         let mut entry = entry.clone();
+        // Each dead row with the turn it died at: a row this write leaves dead at its commit's, named
+        // when it commits, one dead before at the turn its map kept.
+        let deaths: HashMap<u32, u64> = map.dead.iter().copied().zip(map.died.iter().copied()).collect();
+        let now: std::collections::HashSet<u32> = gone.iter().map(|(p, _)| *p as u32).collect();
         map.dead = dead.iter().copied().collect();
+        map.own_chains.sort_unstable();
+        map.died = map
+            .dead
+            .iter()
+            .map(|p| match now.contains(p) {
+                true => crate::directory::THIS_COMMIT,
+                false => deaths.get(p).copied().unwrap_or(0),
+            })
+            .collect();
+        if map.died.iter().all(|&d| d == 0) {
+            map.died.clear();
+        }
         // Where no row of the block held a value of a column, live or dead, its least and greatest
         // mean nothing yet.
         let valueless: Vec<bool> = entry
@@ -8331,6 +11346,13 @@ impl Snail {
         }
         entry.tails = tails;
         entry.child = w.place(&map.encode())?;
+        let kept: std::collections::HashSet<u64> = map
+            .columns
+            .iter()
+            .flat_map(|c| c.dictionary.into_iter().chain(c.pages.iter().map(|p| p.at)))
+            .map(|e| e.start)
+            .collect();
+        replaced(was.into_iter().filter(|e| !kept.contains(&e.start)));
         Ok((vec![entry], false))
     }
 
@@ -8386,23 +11408,21 @@ impl Snail {
     }
 
     /// The rows an empty order is given, as its first blocks, and the head they give the order: its
-    /// units and its text levels' sublevels, as a snail written from them would hold.
+    /// units and its text levels' sublevels, as a snail written from them would hold. `made` gives
+    /// each row's place among the statement's changes, where a statement brings them.
     pub(super) fn written_in_order(
         &self,
         w: &mut dyn Place,
         table: &Table,
         order: &Order,
         held: Vec<Vec<Datum>>,
+        made: &[usize],
     ) -> Result<(Vec<Entry>, Head)> {
-        let mut rows = Rows {
-            columns: table.columns.iter().map(|c| Values::new(c.ty)).collect(),
-        };
-        for (c, values) in rows.columns.iter_mut().enumerate() {
-            for r in &held {
-                push(values, order.slot(c).map_or(&Datum::Null, |s| &r[s]));
-            }
-        }
-        let laid = laid_out(table, order, &rows, None)?;
+        let rows = held_rows(table, order, held.iter().map(Vec::as_slice));
+        let laid = crate::write::laid_out_or_shared(table, order, &rows, None)?.map_err(|at| {
+            SHARED_AT.with(|s| s.set(made.get(at).copied()));
+            crate::write::key_shared_by(table, order, &rows, at)
+        })?;
         let head = head_of(table, order, &laid, held.len());
         let mut written = self.blocks_written(w, table, order, &head, &rows)?;
         crate::directory::separate(&mut written, &head.level_text, None, None);
@@ -8497,6 +11517,12 @@ impl Snail {
     /// type or function of `waited` its new objects depend on: refused, as PostgreSQL refuses it
     /// once it holds the lock, where that writer's end took one out.
     fn declare_after(&mut self, ddl: &str, waited: &[crate::oids::Object]) -> Result<Vec<String>> {
+        if self.begun.is_some() && crate::ddl::detaches_concurrently(ddl) {
+            return Err(Error::coded(
+                "25001",
+                "ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a transaction block",
+            ));
+        }
         // Its names are looked up, and its relations made, on the catalog as committed now: where
         // another writer's commit moved it past the catalog the transaction declares on, the
         // transaction's own statements are declared again on it first.
@@ -8529,11 +11555,19 @@ impl Snail {
         // else of the statement is read.
         self.named_unused(ddl)?;
         let from = newest.catalog_named();
+        // A routine's custom settings spelled as the session first met them, those it meets here
+        // met from now on; each SET … FROM CURRENT the session's value now.
+        let view = self.settings_view();
+        let current = |name: &str, _: &crate::ddl::Before| super::settings::current_shown(&view, name);
+        let spelled = crate::ddl::settings_spelled(ddl, &mut self.session.met, Some(&current))?;
+        let ddl = spelled.as_ref();
         // Joined to the kept text's last statement ended, as psql ends a file's last statement.
         let base = format!("{}\n", crate::ddl::ended(&self.catalog.ddl)?.trim_end());
-        let text = format!("{base}{ddl};\n");
+        let on = self.session.settings.all().get("check_function_bodies").is_none_or(|v| v != "off");
+        let (as_kept, before) = crate::ddl::kept_statement(ddl, on)?;
+        let text = format!("{base}{as_kept}");
         let kept = Catalog::statements_in(&self.catalog.ddl)?;
-        let its_place = kept;
+        let its_place = kept + before;
         let (release, monetary) = (self.root.release, self.root.monetary.clone());
         let searched = self.root.text_search().to_string();
         let prepared = |catalog: &mut Catalog| -> Result<()> {
@@ -8550,9 +11584,28 @@ impl Snail {
             .to_string();
         // The statements before it keep the OIDs they were given; it goes on from them for now.
         let record = self.catalog.oids.departures();
-        let (mut catalog, said) = match Catalog::parse_declared(&text, kept, &record) {
+        // What an ALTER of a routine met stands for the session, read or refused.
+        let alters = crate::ddl::routine_alters();
+        let _checked = crate::ddl::bodies_checked(on);
+        let parsed = Catalog::parse_declared(&text, kept, &record);
+        self.met_kept(alters.met());
+        let (mut catalog, said) = match parsed {
             Ok(read) => read,
-            Err(e) => return Err(self.reached_holding_rows(e, &newest)?),
+            Err(e) => {
+                // A DROP refused under RESTRICT for what depends on it locks what its CASCADE
+                // would take out, as 18.6 locks each dependent as its walk reaches it; where that
+                // waited for another writer's, it begins again on the catalog that writer's end
+                // leaves, and names every dependent standing then.
+                if let Some(cascaded) = cascaded(&stated, &e) {
+                    if let Ok((mut c, _)) = Catalog::parse_declared(&format!("{base}{cascaded}"), kept, &record) {
+                        prepared(&mut c)?;
+                        if self.depended_locked(&c)?.is_some() {
+                            return self.declare_after(ddl, waited);
+                        }
+                    }
+                }
+                return Err(self.reached_holding_rows(e, &newest)?);
+            }
         };
         prepared(&mut catalog)?;
         // The relations it reads are locked as PostgreSQL's parse analysis locks them; where it
@@ -8576,8 +11629,10 @@ impl Snail {
         if self.names_taken(&catalog, from)? {
             return self.declare_after(ddl, waited);
         }
-        // What it takes out, refused where a cursor still reads it or a check of it is pending.
-        self.dropped_unused(&catalog)?;
+        // What it takes out, refused where a cursor still reads it or a check of it is pending, after
+        // what its CASCADE said.
+        self.dropped_unused(&catalog).map_err(|e| e.after(&noticed(&said)))?;
+        self.referenced_unused(ddl).map_err(|e| e.after(&noticed(&said)))?;
         // The orders it renamed, each keeping its pages under its new name.
         let moved = orders_renamed(&self.catalog, &catalog);
         let was_named = |t: &str, o: &str| -> (String, String) {
@@ -8620,7 +11675,7 @@ impl Snail {
                     && o.columns
                         .iter()
                         .zip(&t.columns)
-                        .all(|(a, b)| a.ty == b.ty && a.not_null == b.not_null)
+                        .all(|(a, b)| a.ty == b.ty && a.not_null == b.not_null && !regenerated(a, b))
             }) && retyped.as_ref().is_none_or(|(k, _, _)| *k != t.name);
             if let (false, Some(o)) = (columns_same, old) {
                 reshaped.push((t.name.clone(), o.clone()));
@@ -8673,10 +11728,17 @@ impl Snail {
                     if o.checks.iter().any(|x| x.name == k.name && x.valid) {
                         continue;
                     }
-                    let columns = t
+                    // A column added or dropped lays a table holding rows out again, so one not laid
+                    // out holds none; its columns are read by their old names under their new.
+                    if o.columns.len() != t.columns.len() {
+                        continue;
+                    }
+                    let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+                    let columns = o
                         .columns
                         .iter()
-                        .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
+                        .zip(&t.columns)
+                        .map(|(a, b)| format!("{} AS {}", quoted(&a.name), quoted(&b.name)))
                         .collect::<Vec<_>>()
                         .join(", ");
                     let q = format!(
@@ -8699,14 +11761,78 @@ impl Snail {
                 }
             }
         }
-        // Each table laid out again: its rows read.
+        self.partitions_checked(&catalog)?;
+        // A table whose change is a column an index keeps its expression in, added or taken out, is
+        // laid along its blocks: its order and the strands it keeps stand, those it makes made.
+        let mut along: Vec<String> = Vec::new();
+        for (name, x, _) in &relaid {
+            let Some(t) = catalog.table(name) else { continue };
+            if self.lays_along(&catalog, x, t, &newest)? {
+                for o in &t.orders {
+                    let m = (t.name.clone(), o.name.clone());
+                    if o.table_order || x.orders.iter().any(|y| y.name == o.name) {
+                        made.retain(|k| *k != m);
+                        kept.push(m);
+                    }
+                }
+                along.push(name.clone());
+            }
+        }
+        // Each table laid out again: its rows read; of one laid along, only where it makes a strand.
+        // Those a transaction of one snapshot lays again for its commit, by its table.
+        let mut committed: HashMap<String, Vec<Row>> = HashMap::new();
         for r in relaid.iter_mut() {
-            r.2 = self.relaid_rows(&r.1, &newest)?;
+            let makes = catalog.table(&r.0).is_some_and(|t| {
+                t.orders.iter().any(|o| !r.1.orders.iter().any(|y| y.name == o.name))
+            });
+            if along.contains(&r.0) && !makes {
+                continue;
+            }
+            let rewrites = catalog
+                .table(&r.0)
+                .is_some_and(|t| rewritten(&catalog, &r.1, t, retyped.as_ref()));
+            let (read, again) = self.relaid_rows(&r.1, &newest, along.contains(&r.0), rewrites)?;
+            r.2 = read;
+            if let Some(again) = again {
+                committed.insert(r.0.clone(), again);
+            }
+        }
+        // A composite's attributes changed: each value of it carried to its fields now, by their
+        // attribute numbers, the table as it stood taking its columns' types now.
+        if ddl.trim_start().get(..10).is_some_and(|h| h.eq_ignore_ascii_case("ALTER TYPE")) {
+            let carried = attributes_carried(&self.catalog, &catalog);
+            for (name, x, rows) in relaid.iter_mut() {
+                let Some(t) = catalog.tables.iter().find(|t| t.name == *name) else {
+                    continue;
+                };
+                let mut at = 0;
+                for c in 0..x.columns.len() {
+                    if x.columns[c].is_virtual() {
+                        continue;
+                    }
+                    at += 1;
+                    let was = x.columns[c].ty;
+                    let Some(now) = t.numbered(x.number(c)).map(|i| t.columns[i].ty) else {
+                        continue;
+                    };
+                    if was == now {
+                        continue;
+                    }
+                    let again = committed.get_mut(name.as_str()).into_iter().flatten();
+                    for r in rows.iter_mut().chain(again) {
+                        if let Some(Datum::Compound(v)) = r.get(at - 1) {
+                            let item = item_carried(&v.item, was, now, &carried);
+                            r[at - 1] = Datum::Compound(std::sync::Arc::new(crate::composed::Compound::new(now, item)));
+                        }
+                    }
+                    x.columns[c].ty = now;
+                }
+            }
         }
         // A table laid out again has every order made again, and every order of its strands.
         for t in &catalog.tables {
             let of = t.elements_of.as_deref().unwrap_or(&t.name);
-            if relaid.iter().any(|(n, _, _)| n == of) {
+            if relaid.iter().any(|(n, _, _)| n == of) && !along.iter().any(|a| a == of) {
                 for o in &t.orders {
                     let m = (t.name.clone(), o.name.clone());
                     kept.retain(|k| *k != m);
@@ -8759,7 +11885,7 @@ impl Snail {
                 let place = match self.declared.as_ref() {
                     Some(d) => Catalog::statements_in(&d.own)?,
                     None => 0,
-                };
+                } + before;
                 let on = catalog.oids.going_on_at(its_place - place);
                 let first = self.at_oids_turn(run.n, from, on)?;
                 if first != run.first {
@@ -8808,13 +11934,24 @@ impl Snail {
         self.root.orders = orders;
         // A sequence made or restarted stands where its DDL leaves it, whatever the file kept: one
         // an ALTER SEQUENCE restarts at the value its DDL stood at before among them.
-        let restarted = crate::ddl::restarted(ddl).and_then(|n| catalog.relation_key(&n));
+        let restarted = crate::ddl::restarted(ddl, &catalog);
+        // A sequence renamed keeps where it stands under its new name.
+        let renamed = crate::ddl::renamed_relation(ddl).and_then(|(n, to)| {
+            let from = self.catalog.relation_key(&n)?;
+            self.catalog.sequence(&from)?;
+            let to = crate::path::key(crate::path::parts(&from).0, &to);
+            catalog.sequence(&to).map(|_| (from, to))
+        });
+        let was = |n: &str| match &renamed {
+            Some((from, to)) if to == n => from.clone(),
+            _ => n.to_string(),
+        };
         let resets: Vec<String> = catalog
             .sequences
             .iter()
             .filter(|s| {
                 restarted.as_deref() == Some(s.name.as_str())
-                    || self.catalog.sequence(&s.name).is_none_or(|o| {
+                    || self.catalog.sequence(&was(&s.name)).is_none_or(|o| {
                         (o.last_value, o.is_called) != (s.last_value, s.is_called)
                     })
             })
@@ -8825,15 +11962,32 @@ impl Snail {
                     .sequences
                     .iter()
                     .filter(|s| catalog.sequence(&s.name).is_none())
+                    .filter(|s| renamed.as_ref().is_none_or(|(from, _)| *from != s.name))
                     .map(|s| s.name.clone()),
             )
             .collect();
         // One an ALTER SEQUENCE gives an option that sets its log_cnt to 0 stands where it stood.
-        let relogged = crate::ddl::relogged(ddl).and_then(|(n, by_as)| {
-            let key = catalog.relation_key(&n)?;
+        let relogged = crate::ddl::relogged(ddl, &catalog).and_then(|(key, by_as)| {
             let o = self.catalog.sequence(&key)?;
             (!by_as || o.max == o.ty.max() || o.min == o.ty.min()).then_some(key)
         });
+        // One an ALTER SEQUENCE writes afresh without restarting it is held in the transaction
+        // from where it stands, as a restarted one is, its values drawn since let go with it; and
+        // any option lets go the values the session holds of it.
+        let altered = crate::ddl::altered(ddl, &catalog);
+        let afresh = match &altered {
+            Some((n, true)) if !resets.contains(n) => {
+                let stands = self.sequences_newest()?.get(n).copied();
+                let o = self.catalog.sequence(n);
+                stands
+                    .or_else(|| o.map(|o| (o.last_value, o.is_called, 0)))
+                    .map(|(v, c, l)| (n.clone(), v, c, l))
+            }
+            _ => None,
+        };
+        if let Some((n, _)) = &altered {
+            self.handed.remove(n);
+        }
         // The orders a DROP took out: of a table it dropped, or an index it took with it.
         let mut taken_out: Vec<(String, String)> = Vec::new();
         for t in &self.catalog.tables {
@@ -8882,6 +12036,12 @@ impl Snail {
         let (had_objects, objects_now) = (objects(&self.catalog), objects(&catalog));
         catalog.missing = missing_carried(&self.catalog, &catalog);
         self.renumbered(&catalog);
+        // The values the session holds of a sequence renamed are held under its new name.
+        if let Some((from, to)) = &renamed {
+            if let Some(held) = self.handed.remove(from) {
+                self.handed.insert(to.clone(), held);
+            }
+        }
         self.sequences_redeclared(&catalog);
         self.catalog = catalog;
         let d = self.declared.get_or_insert(Declared {
@@ -8899,12 +12059,33 @@ impl Snail {
             given: Vec::new(),
             moved: Vec::new(),
             relaid: Vec::new(),
+            renamed_sequences: Vec::new(),
         });
         d.given.extend(took);
         for r in resets {
             d.restarted.retain(|s| s.0 != r);
             if !d.resets.contains(&r) {
                 d.resets.push(r);
+            }
+        }
+        if let Some(s) = afresh.filter(|s| !d.resets.contains(&s.0)) {
+            d.resets.push(s.0.clone());
+            d.restarted.push(s);
+        }
+        if let Some((from, to)) = renamed {
+            for r in d.resets.iter_mut().chain(d.relogged.iter_mut()).filter(|r| **r == from) {
+                *r = to.clone();
+            }
+            for s in d.restarted.iter_mut().filter(|s| s.0 == from) {
+                s.0 = to.clone();
+            }
+            // One the root it began on holds is drawn there by the name the root holds it by.
+            if !d.resets.contains(&to) {
+                match d.renamed_sequences.iter_mut().find(|(_, now)| *now == from) {
+                    Some(r) => r.1 = to,
+                    None => d.renamed_sequences.push((from, to)),
+                }
+                d.renamed_sequences.retain(|(at, now)| at != now);
             }
         }
         if let Some(n) = relogged {
@@ -8968,10 +12149,18 @@ impl Snail {
         }
         // Each table laid out again: its rows written into the orders made again, each column it
         // adds given its missing value first.
+        // A table's row type, which an index keeping its whole row casts to, and the functions over
+        // it, as they stand now.
+        let _rows = super::handed::rows_of(&self.catalog);
+        let _functions = super::own::holding(&self.catalog);
         let laid = self.missing_made(&reshaped, retyped.as_ref()).and_then(|_| {
             relaid
                 .into_iter()
-                .try_for_each(|(name, x, rows)| self.relay(&name, &x, rows, retyped.as_ref()))
+                .try_for_each(|(name, x, rows)| match (along.contains(&name), committed.remove(&name)) {
+                    (true, _) => self.lay_along(&name, &x, rows),
+                    (false, Some(again)) => self.relay_twice(&name, &x, rows, again, retyped.as_ref()),
+                    (false, None) => self.relay(&name, &x, rows, retyped.as_ref()),
+                })
         });
         if let Err(e) = laid {
             let (mark, catalog, declared, handed) = as_found.expect("a state kept");
@@ -9065,7 +12254,7 @@ impl Snail {
     /// or the one a transaction that declared declared on, its round renews before the statement
     /// is read.
     fn renewed_where_declared_since(&mut self) -> Result<()> {
-        if self.held || (self.begun.is_none() && self.rounds == 0) {
+        if self.held {
             return Ok(());
         }
         let read = self
@@ -9183,7 +12372,7 @@ impl Snail {
                     .into_iter()
                     .map(|e| e.values)
                     .collect();
-                let (entries, head) = self.written_in_order(&mut stage, &t, o, held)?;
+                let (entries, head) = self.written_in_order(&mut stage, &t, o, held, &[])?;
                 let (bytes, _) = build_from(head, entries, 1, &mut |b| stage.place(b))?;
                 let top = stage.place(&bytes)?;
                 if let Some(named) = self
@@ -9470,30 +12659,34 @@ impl Snail {
     }
 
     /// Whether another writer committed rows of a table the declaration lays out again since the
-    /// statement read it, the declaration now holding its lock: an order of it the newest root names
-    /// otherwise than the statement's root. Its rows are then read on the newest root, as 18.6
-    /// reads the rows of the writer it waited for; refused where the transaction holds one snapshot
-    /// or wrote a block of the table, whose rows the newest root does not hold.
+    /// statement read it, the declaration now holding its lock (`written_since`). Its rows are then
+    /// read on the newest root, as 18.6 reads the rows of the writer it waited for; refused where
+    /// a transaction reading each statement's own root wrote a block of the table, whose rows the
+    /// newest root does not hold.
     fn relaid_unread(&self, table: &Table, newest: &Root) -> Result<bool> {
         let ti = self.catalog.tables.iter().position(|x| x.name == table.name);
         let wrote = ti.is_some_and(|ti| self.rebased.keys().any(|(a, _)| *a == ti));
-        let since = newest
-            .orders
-            .iter()
-            .filter(|(t, _, _)| *t == table.name)
-            .any(|(t, o, e)| {
-                let read = self.root.orders.iter().find(|(a, b, _)| a == t && b == o);
-                read.is_none_or(|(_, _, r)| r != e)
-            });
-        if since && (self.held || wrote) {
+        let since = self.written_since(table, newest)?;
+        if since && wrote && !self.held {
             return Err(super::beside::concurrent_update());
         }
         Ok(since)
     }
 
     /// A table's live rows for the relay: as the statement reads them, or on the newest root where
-    /// another writer committed rows of it since (`relaid_unread`).
-    fn relaid_rows(&mut self, table: &Table, newest: &Root) -> Result<Vec<Row>> {
+    /// another writer committed rows of it since (`relaid_unread`). A transaction of one snapshot
+    /// reads them as its snapshot does where the table is laid `along` its blocks, which it lays
+    /// again on the newest root for its commit (`lay_along`). Laid out again whole, it reads the
+    /// newest root's rows with its own changes in place where the declaration `rewrites` each row;
+    /// else its snapshot's, the newest root's with its own changes given beside them for its
+    /// commit (`relay_twice`).
+    fn relaid_rows(
+        &mut self,
+        table: &Table,
+        newest: &Root,
+        along: bool,
+        rewrites: bool,
+    ) -> Result<(Vec<Row>, Option<Vec<Row>>)> {
         let since = self.relaid_unread(table, newest)?;
         let xi = self
             .catalog
@@ -9501,9 +12694,17 @@ impl Snail {
             .iter()
             .position(|x| x.name == table.name)
             .expect("a table laid out again stands");
-        match since {
-            true => self.on_newest(|s| s.rows_where(xi, &[], &[], false)),
-            false => self.rows_where(xi, &[], &[], false),
+        if since && !self.held {
+            return Ok((self.on_newest(|s| s.rows_where(xi, &[], &[], false))?, None));
+        }
+        let read = self.rows_where(xi, &[], &[], false)?;
+        if !since || along {
+            return Ok((read, None));
+        }
+        let committed = self.newest_with_own(xi, &read)?;
+        match rewrites {
+            true => Ok((committed, None)),
+            false => Ok((read, Some(committed))),
         }
     }
 
@@ -9521,24 +12722,11 @@ impl Snail {
             let Some(t) = self.catalog.table(name).cloned() else {
                 continue;
             };
-            let added = added_since(x, &t);
-            let rewrites = added.iter().any(|&c| {
-                let col = &t.columns[c];
-                col.identity.is_some()
-                    || sequence_of(&self.catalog, col).is_some()
-                    || col.generated.as_ref().is_some_and(|g| g.stored)
-                    || col.domain.as_deref().is_some_and(|d| constrained(&self.catalog.domains, d))
-                    || volatile_default(col, t.release)
-            });
-            let retypes = (0..t.columns.len()).any(|c| {
-                x.numbered(t.number(c))
-                    .is_some_and(|f| crate::ddl::rewrites(x.columns[f].ty, t.columns[c].ty))
-            }) || retyped.is_some_and(|(k, _, u)| k == name && u.is_some());
-            if rewrites || retypes {
+            if rewritten(&self.catalog, x, &t, retyped) {
                 self.catalog.missing.retain(|(n, _, _)| n != name);
                 continue;
             }
-            for c in added.into_iter().filter(|&c| t.columns[c].generated.is_none()) {
+            for c in added_since(x, &t).into_iter().filter(|&c| t.columns[c].generated.is_none()) {
                 let v = self.default_of(&t, c, &mut HashMap::new())?;
                 if v == Datum::Null {
                     continue;
@@ -9590,7 +12778,8 @@ impl Snail {
         // stood.
         let mut retypes: Vec<(usize, usize, Option<sqlparser::ast::Expr>)> = Vec::new();
         for (c, col) in t.columns.iter().enumerate() {
-            if col.is_arrival() || col.is_virtual() {
+            // A column an index keeps is made again from its generation below, of its type now.
+            if col.is_arrival() || col.is_virtual() || col.is_keyed() {
                 continue;
             }
             let Some(from) = x.numbered(t.number(c)) else {
@@ -9617,6 +12806,12 @@ impl Snail {
             false => rows.clone(),
         };
         let mut rows = carried_through(x, &t, &rows);
+        // A table laid out along its arrival only now: its rows numbered in the order they stood.
+        if let (Some(a), None) = (t.arrival(), x.arrival()) {
+            for (n, r) in rows.iter_mut().enumerate() {
+                r[a] = Datum::Int(n as i64 + 1);
+            }
+        }
         for (r, old) in rows.iter_mut().zip(&was) {
             for (c, from, using) in &retypes {
                 r[*c] = fill::retyped(x, old, *from, using.as_ref(), &t.columns[*c])?;
@@ -9780,4 +12975,44 @@ pub(super) fn settle(
         }
     }
     Ok(())
+}
+
+/// A DROP TYPE, DROP DOMAIN or DROP FUNCTION refused under RESTRICT for what depends on it, written
+/// with CASCADE.
+fn cascaded(stated: &str, e: &Error) -> Option<String> {
+    if !e.to_string().contains("because other objects depend on it") {
+        return None;
+    }
+    let s = stated.trim_end().trim_end_matches(';').trim_end();
+    let upper = s.to_ascii_uppercase();
+    let dropping = ["DROP TYPE", "DROP DOMAIN", "DROP FUNCTION"].iter().any(|w| upper.starts_with(w));
+    if !dropping || upper.ends_with("CASCADE") {
+        return None;
+    }
+    let s = match upper.ends_with(" RESTRICT") {
+        true => s[..s.len() - "RESTRICT".len()].trim_end(),
+        false => s,
+    };
+    Some(format!("{s} CASCADE;\n"))
+}
+
+/// What a declaration said, each a line as PostgreSQL's client prints its WARNING or NOTICE.
+fn noticed(said: &[String]) -> Vec<String> {
+    said.iter()
+        .map(|n| match n.starts_with("WARNING:  ") {
+            true => n.clone(),
+            false => format!("NOTICE:  {n}"),
+        })
+        .collect()
+}
+
+/// Whether a check reads another relation: a subquery in it.
+fn asks_a_question(condition: &sqlparser::ast::Expr) -> bool {
+    let mut found = false;
+    let _ = sqlparser::ast::visit_expressions(condition, |e| {
+        use sqlparser::ast::Expr;
+        found |= matches!(e, Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. });
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    found
 }

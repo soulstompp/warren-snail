@@ -21,6 +21,11 @@ const D: i32 = 17616;
 const LEVELS: [&str; 2] = ["REPEATABLE READ", "SERIALIZABLE"];
 
 fn made(name: &str) -> PathBuf {
+    made_of(name, ROWS)
+}
+
+/// A snail of `rows` rows, every sixteenth id from 0, 1,024 a block.
+fn made_of(name: &str, rows: i32) -> PathBuf {
     let path = tmp(&format!("beside-{name}.snail"));
     let catalog = Catalog::parse(DDL).unwrap();
     let table = catalog.table("s.t").unwrap();
@@ -29,7 +34,7 @@ fn made(name: &str) -> PathBuf {
         .iter()
         .map(|c| {
             let mut v = Values::new(c.ty);
-            for i in 0..ROWS {
+            for i in 0..rows {
                 push_datum(
                     &mut v,
                     &warren_snail::composed::scalar_in(c.ty, &(i * 16).to_string()).unwrap(),
@@ -413,7 +418,7 @@ fn a_key_another_committed_since_is_refused_and_one_it_deleted_since_is_free() {
     );
     assert!(
         e.contains("duplicate key value violates unique constraint")
-            && e.ends_with(&format!(": Key (id)=({key}) already exists.")),
+            && e.ends_with(&format!("\nDETAIL:  Key (id)=({key}) already exists.")),
         "{e}"
     );
     run(&mut a, "ROLLBACK");
@@ -697,6 +702,50 @@ fn a_commit_that_cuts_the_newest_block_cuts_it_and_the_version_it_read_stays_unc
     run(&mut a, "COMMIT");
     assert_eq!(blocks_of(&path, "t_pkey"), [1024, 1024, 1024]);
     assert_eq!(after(&path).0, 3072);
+}
+
+/// A transaction of one snapshot that wrote a row in each of sixteen blocks, with no other writer
+/// meanwhile or against another's row in the fourth: what its commit reads, writes and holds.
+fn sixteen_blocks(level: &str, met: bool) -> (Done, (u64, u64)) {
+    let path = made_of(&format!("sixteen-{}-{met}", level.len()), 16 * 1024);
+    assert_eq!(blocks_of(&path, "t_pkey").len(), 16);
+    let (mut a, mut b) = (open(&path), open(&path));
+    run(&mut a, &format!("BEGIN ISOLATION LEVEL {level}"));
+    run(&mut a, "UPDATE s.t SET v = v + 1 WHERE id % 16384 = 16");
+    if met {
+        run(&mut b, "UPDATE s.t SET v = 7 WHERE id = 49184");
+    }
+    let done = run(&mut a, "COMMIT");
+    let held = a.held_most();
+    let mut r = Snail::open(&path).unwrap();
+    assert_eq!(
+        count(&mut r, "SELECT sum(t.v) FROM s.t t WHERE t.id % 16384 = 16"),
+        16 * 17 + 16384 * 120,
+        "{level} {met}"
+    );
+    assert_eq!(
+        count(&mut r, "SELECT sum(t.v) FROM s.t t WHERE t.id = 49184"),
+        if met { 7 } else { 49184 },
+    );
+    assert_eq!(after(&path).0, 16 * 1024);
+    (done, held)
+}
+
+#[test]
+fn a_one_snapshot_commit_writes_again_only_the_blocks_another_wrote_meanwhile() {
+    for level in LEVELS {
+        let mut written = Vec::new();
+        for met in [false, true] {
+            let (done, (staged, _)) = sixteen_blocks(level, met);
+            // The blocks it staged are the commit's own, held once: no second copy of them is
+            // made at the commit.
+            assert!(staged < 256 * 1024, "{level} met {met}: {staged} staged");
+            assert_eq!(done.rewritten, 0, "{level} met {met}");
+            written.push(done.pages_written);
+        }
+        // Another's block met costs no page more to write.
+        assert_eq!(written[0], written[1], "{level}");
+    }
 }
 
 #[test]
@@ -991,7 +1040,7 @@ fn at_read_committed_a_transaction_after_its_own_ddl_reads_each_statement_on_the
         (checked.sqlstate(), checked.to_string().as_str()),
         (
             Some("23514"),
-            "new row for relation \"u2\" violates check constraint \"u2_c\": Failing row contains (0)."
+            "new row for relation \"u2\" violates check constraint \"u2_c\"\nDETAIL:  Failing row contains (0)."
         )
     );
     run(&mut a, "ROLLBACK TO q");

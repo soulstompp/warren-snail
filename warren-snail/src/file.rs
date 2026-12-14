@@ -9,6 +9,7 @@ use crate::{Error, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -148,6 +149,9 @@ pub struct Root {
     /// The runs of pages the takes since the generation's commit wrote, which its next commit
     /// carries with its own.
     pub owed: Extent,
+    /// The runs of pages below its last that writers still running took for their staged pages,
+    /// which a commit passed over: free once the writer that took one has let it go.
+    pub lent: Vec<(u64, u64)>,
     pub pages: u64,
     /// The pages each file holds.
     pub span: u64,
@@ -626,7 +630,8 @@ impl Root {
             + u8::from(searched) * 8
             + u8::from(self.next_oid > 0) * 16
             + u8::from(self.oids.bytes > 0) * 32
-            + u8::from(self.takes > 0) * 64;
+            + u8::from(self.takes > 0) * 64
+            + u8::from(!self.lent.is_empty()) * 128;
         match &self.pending {
             None => o.u8(records),
             Some(p) => {
@@ -653,6 +658,13 @@ impl Root {
         if self.takes > 0 {
             o.u64(self.takes);
             o.extent(self.owed);
+        }
+        if !self.lent.is_empty() {
+            o.u32(self.lent.len() as u32);
+            for &(s, n) in &self.lent {
+                o.u64(s);
+                o.u64(n);
+            }
         }
         // A root marked a replica carries its source, then whether its host tagged it.
         match &self.replica {
@@ -733,7 +745,7 @@ impl Root {
         } else {
             String::new()
         };
-        let ((decided, pending, serial, clock, text_search), (next_oid, oids, takes, owed)) = if !ended(&i) {
+        let ((decided, pending, serial, clock, text_search), (next_oid, oids, takes, owed, lent)) = if !ended(&i) {
             let n = i.u32().ok()? as usize;
             let mut decided = Vec::with_capacity(n.min(256));
             for _ in 0..n {
@@ -782,14 +794,25 @@ impl Root {
                 0 => (0, Extent::default()),
                 _ => (i.u64().ok()?, i.extent().ok()?),
             };
+            let lent = match marks & 128 {
+                0 => Vec::new(),
+                _ => {
+                    let n = i.u32().ok()? as usize;
+                    let mut lent = Vec::with_capacity(n.min(256));
+                    for _ in 0..n {
+                        lent.push((i.u64().ok()?, i.u64().ok()?));
+                    }
+                    lent
+                }
+            };
             (
                 (decided, pending, serial, clock, text_search),
-                (next_oid, oids, takes, owed),
+                (next_oid, oids, takes, owed, lent),
             )
         } else {
             (
                 (Vec::new(), None, Extent::default(), 0, String::new()),
-                (0, Extent::default(), 0, Extent::default()),
+                (0, Extent::default(), 0, Extent::default(), Vec::new()),
             )
         };
         // A root its host tagged carries the tag last; one marked a replica carries its source,
@@ -816,6 +839,7 @@ impl Root {
             turn,
             takes,
             owed,
+            lent,
             pages,
             span,
             catalog,
@@ -876,6 +900,19 @@ pub trait Place {
     /// Writes bytes at a page already reserved, padded to whole pages.
     fn write_at(&mut self, start: u64, bytes: &[u8]) -> Result<()>;
 
+    /// Writes a block's column pages at pages already reserved: pages a commit names where they lie,
+    /// where it writes a page map, a directory or a top anew.
+    fn write_lying_at(&mut self, start: u64, bytes: &[u8]) -> Result<()> {
+        self.write_at(start, bytes)
+    }
+
+    /// Writes a block's page map at pages already reserved, `marks` where in it each of its pages'
+    /// extents is written.
+    fn write_map_at(&mut self, start: u64, bytes: &[u8], marks: &[usize]) -> Result<()> {
+        let _ = marks;
+        self.write_at(start, bytes)
+    }
+
     /// Whether a run of `pages` reserved next lies in the file that holds `page`.
     fn lies_with(&self, page: u64, pages: u64) -> bool {
         let _ = (page, pages);
@@ -893,14 +930,292 @@ pub trait Place {
     }
 }
 
-/// The pages a statement, or a transaction, has made and not yet committed.
+/// The pages a statement, or a transaction, has made and not yet committed: in memory while they fit
+/// its room, the rest in pages of the file it took for them, which no root names until its commit.
 #[derive(Default)]
 pub struct Staged {
-    pages: BTreeMap<u64, Vec<u8>>,
+    pages: BTreeMap<u64, InMemory>,
     next: u64,
+    /// The most pages held in memory at once, since the snail opened.
+    most: u64,
+    /// The pages written to the file, since the snail opened.
+    filed_ever: u64,
+    /// The room its pages in memory count in, and the snail's path and span, once a page is staged.
+    room: Option<Rc<crate::room::Room>>,
+    at: Option<(PathBuf, u64)>,
+    /// Each staged page written to the file, by its page there.
+    filed: BTreeMap<u64, u64>,
+    taken: Option<Taken>,
+    /// The pages the statement under way stands in for with pages of its own, dropped as it ends.
+    replaced: BTreeSet<u64>,
+    /// Where the clock sweep goes on from among the pages in memory.
+    hand: u64,
+    /// Each page map of one page in memory, by its page: where in it each of its pages' extents is
+    /// written.
+    marks: BTreeMap<u64, Vec<usize>>,
+    /// Each page map sent to the file naming its pages where they lie there: where in it each
+    /// extent is written, and the staged page it names.
+    sent_maps: BTreeMap<u64, Vec<(usize, u64)>>,
 }
 
-/// A place that stages pages in a reader's memory.
+/// A staged page held in memory, the uses it counts for the clock sweep, and whether its commit
+/// names it where it lies.
+struct InMemory {
+    page: Vec<u8>,
+    uses: u8,
+    lies: bool,
+}
+
+/// The most uses a staged page in memory counts.
+const MOST_USES: u8 = 5;
+
+impl InMemory {
+    fn new(page: Vec<u8>, lies: bool) -> InMemory {
+        InMemory { page, uses: 1, lies }
+    }
+
+    fn used(&mut self) {
+        self.uses = (self.uses + 1).min(MOST_USES);
+    }
+}
+
+/// The runs of the file's pages a statement or a transaction took for its staged pages, held by a
+/// lock of its own file until it ends; where the next page goes; and the runs its commit names.
+struct Taken {
+    files: Files,
+    runs: Vec<(u64, u64)>,
+    at: u64,
+    left: u64,
+    named: Vec<(u64, u64)>,
+}
+
+/// The pages a run of staged pages takes in the file at once, at least.
+const TAKEN_RUN: u64 = 64;
+
+impl Staged {
+    fn let_go(&mut self) {
+        if let Some(r) = &self.room {
+            r.unstage(self.pages.len() as u64 * PAGE as u64);
+        }
+    }
+
+    /// Drops the pages from `from` on, in memory and in the file.
+    fn drop_from(&mut self, from: u64) {
+        let gone = self.pages.split_off(&from);
+        if let Some(r) = &self.room {
+            r.unstage(gone.len() as u64 * PAGE as u64);
+        }
+        self.filed.split_off(&from);
+        self.marks.split_off(&from);
+        self.sent_maps.split_off(&from);
+        self.replaced.clear();
+    }
+
+    /// Holds a new page: in memory where the room has room for it, pages going to the file by the
+    /// clock sweep to make it; in the file where the sweep finds none to send.
+    fn hold_new(&mut self, n: u64, page: Vec<u8>, lies: bool) -> Result<()> {
+        let Some(room) = self.room.clone() else {
+            self.pages.insert(n, InMemory::new(page, lies));
+            return Ok(());
+        };
+        loop {
+            if room.stage(PAGE as u64) {
+                self.pages.insert(n, InMemory::new(page, lies));
+                return Ok(());
+            }
+            let Some(going) = self.sweep() else {
+                break;
+            };
+            let Some(at) = self.file_page()? else {
+                // No page of the file can be taken now: held in memory, past the room.
+                room.stage_anyway(PAGE as u64);
+                self.pages.insert(n, InMemory::new(page, lies));
+                return Ok(());
+            };
+            let p = self.pages.remove(&going).unwrap();
+            let page = self.sent(going, p.page);
+            self.write_filed(at, &page)?;
+            self.filed.insert(going, at);
+            room.unstage(PAGE as u64);
+        }
+        match self.file_page()? {
+            Some(at) => {
+                self.write_filed(at, &page)?;
+                self.filed.insert(n, at);
+            }
+            None => {
+                room.stage_anyway(PAGE as u64);
+                self.pages.insert(n, InMemory::new(page, lies));
+            }
+        }
+        Ok(())
+    }
+
+    /// The page in memory the clock sweep sends to the file: the hand goes round the pages from
+    /// where it stands, lowering the uses of each it passes and stopping at the first with none,
+    /// passing over as they stand those the statement under way replaced and those its commit
+    /// writes anew, a page map among them until every page it names lies in the file. None where it
+    /// passes over every page.
+    fn sweep(&mut self) -> Option<u64> {
+        let mut tries = self.pages.len();
+        while tries > 0 {
+            let (&at, _) = self.pages.range(self.hand..).next().or_else(|| self.pages.iter().next())?;
+            self.hand = at + 1;
+            let p = &self.pages[&at];
+            let sendable = p.lies || self.names_filed(at, &p.page).is_some();
+            if !sendable || self.replaced.contains(&at) {
+                tries -= 1;
+                continue;
+            }
+            let p = self.pages.get_mut(&at).unwrap();
+            if p.uses == 0 {
+                return Some(at);
+            }
+            p.uses -= 1;
+            tries = self.pages.len();
+        }
+        None
+    }
+
+    /// Of a page map in memory, each extent it names, where it is written in the map and where its
+    /// pages lie in the file, one after another: none unless every one lies there.
+    fn names_filed(&self, n: u64, page: &[u8]) -> Option<Vec<(usize, u64, u64)>> {
+        self.marks
+            .get(&n)?
+            .iter()
+            .map(|&off| {
+                let start = u64::from_le_bytes(page[off..off + 8].try_into().unwrap());
+                let bytes = u64::from_le_bytes(page[off + 8..off + 16].try_into().unwrap());
+                let first = *self.filed.get(&start)?;
+                let pages = bytes.div_ceil(PAGE as u64).max(1);
+                (1..pages)
+                    .all(|i| self.filed.get(&(start + i)) == Some(&(first + i)))
+                    .then_some((off, start, first))
+            })
+            .collect()
+    }
+
+    /// A page in memory as it goes to the file: a page map naming each of its pages where it lies
+    /// there, the staged pages it named kept to give it back as staged.
+    fn sent(&mut self, n: u64, mut page: Vec<u8>) -> Vec<u8> {
+        if let Some(names) = self.names_filed(n, &page) {
+            for &(off, _, first) in &names {
+                page[off..off + 8].copy_from_slice(&first.to_le_bytes());
+            }
+            self.sent_maps
+                .insert(n, names.into_iter().map(|(off, start, _)| (off, start)).collect());
+        }
+        self.marks.remove(&n);
+        page
+    }
+
+    fn write_filed(&mut self, at: u64, page: &[u8]) -> Result<()> {
+        let t = self.taken.as_ref().expect("pages taken before one is written");
+        t.files.write_at(page, at)?;
+        self.filed_ever += 1;
+        Ok(())
+    }
+
+    /// The next page taken for staged pages, a run taken where none is left: under this file's
+    /// turn where this thread holds it; none while it holds only another file's, whose commit takes
+    /// the pages past that file's last itself.
+    fn file_page(&mut self) -> Result<Option<u64>> {
+        if self.taken.as_ref().is_none_or(|t| t.left == 0) {
+            let turned = crate::lock::in_root_turn();
+            let Some((path, span)) = self.at.clone() else {
+                return Ok(None);
+            };
+            if self.taken.is_none() {
+                let Ok(files) = Files::open(&path, true, false) else {
+                    self.at = None;
+                    return Ok(None);
+                };
+                files.span.set(span);
+                self.taken = Some(Taken {
+                    files,
+                    runs: Vec::new(),
+                    at: 0,
+                    left: 0,
+                    named: Vec::new(),
+                });
+            }
+            let t = self.taken.as_mut().unwrap();
+            if turned {
+                if !crate::lock::holds_root_turn_of(&t.files.first) {
+                    return Ok(None);
+                }
+                t.take_run(TAKEN_RUN)?;
+            } else {
+                let turn = crate::lock::take_root_turn(&t.files.first);
+                let took = turn.and_then(|_| t.take_run(TAKEN_RUN));
+                let given = crate::lock::give_root_turn(&t.files.first);
+                took?;
+                given?;
+            }
+        }
+        let t = self.taken.as_mut().unwrap();
+        let at = t.at;
+        t.at += 1;
+        t.left -= 1;
+        Ok(Some(at))
+    }
+}
+
+impl Taken {
+    /// At the root's turn: a run of `pages` past the newest root's last page and past every run
+    /// another writer took, in one file, held by a lock until the statement or transaction ends.
+    fn take_run(&mut self, pages: u64) -> Result<()> {
+        let mut both = vec![0u8; 2 * PAGE];
+        self.files.first.read_exact_at(&mut both, 0)?;
+        let root = newer(&both)?;
+        let span = self.files.span.get();
+        let mut fences = crate::lock::taken_runs(&self.files.first)?;
+        fences.extend(self.runs.iter().copied());
+        let (start, at) = past_fences(root.pages, pages, span, &fences);
+        crate::lock::take_pages(&self.files.first, start, at + pages - start)?;
+        self.runs.push((start, at + pages - start));
+        (self.at, self.left) = (at, pages);
+        Ok(())
+    }
+}
+
+/// Where a run of `pages` from `from` lies past every run of `fences` and in one file of `span`
+/// pages: the first page it takes, the pages a file's end passes over among them, and where its
+/// pages begin.
+fn past_fences(from: u64, pages: u64, span: u64, fences: &[(u64, u64)]) -> (u64, u64) {
+    let in_one = |at: u64| span == 0 || pages > span || at / span == (at + pages - 1) / span;
+    let mut start = from;
+    loop {
+        let at = match in_one(start) {
+            true => start,
+            false => (start / span + 1) * span,
+        };
+        match fences.iter().find(|&&(s, n)| s < at + pages && start < s + n) {
+            Some(&(s, n)) => start = start.max(s + n),
+            None => return (start, at),
+        }
+    }
+}
+
+/// The runs of pages from `from` to `to` that no run of `fences` holds.
+pub(crate) fn gaps(from: u64, to: u64, fences: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut at = from;
+    let mut sorted: Vec<(u64, u64)> = fences.iter().copied().filter(|&(s, n)| s < to && from < s + n).collect();
+    sorted.sort_unstable();
+    for (s, n) in sorted {
+        if s > at {
+            out.push((at, s - at));
+        }
+        at = at.max(s + n);
+    }
+    if at < to {
+        out.push((at, to - at));
+    }
+    out
+}
+
+/// A place that stages pages in a reader's memory, and past its room in the file.
 pub struct Stage(Rc<RefCell<Staged>>);
 
 impl Place for Stage {
@@ -912,15 +1227,45 @@ impl Place for Stage {
     }
 
     fn write_at(&mut self, start: u64, bytes: &[u8]) -> Result<()> {
+        self.staged_at(start, bytes, false)
+    }
+
+    fn write_lying_at(&mut self, start: u64, bytes: &[u8]) -> Result<()> {
+        self.staged_at(start, bytes, true)
+    }
+
+    fn write_map_at(&mut self, start: u64, bytes: &[u8], marks: &[usize]) -> Result<()> {
+        self.staged_at(start, bytes, false)?;
         let mut s = self.0.borrow_mut();
-        for (i, chunk) in bytes.chunks(PAGE).enumerate() {
-            let mut page = chunk.to_vec();
+        if bytes.len() <= PAGE && s.pages.contains_key(&start) {
+            s.marks.insert(start, marks.to_vec());
+        }
+        Ok(())
+    }
+}
+
+impl Stage {
+    fn staged_at(&mut self, start: u64, bytes: &[u8], lies: bool) -> Result<()> {
+        let mut s = self.0.borrow_mut();
+        let mut chunks: Vec<Vec<u8>> = bytes.chunks(PAGE).map(<[u8]>::to_vec).collect();
+        if chunks.is_empty() {
+            chunks.push(Vec::new());
+        }
+        for (i, mut page) in chunks.into_iter().enumerate() {
             page.resize(PAGE, 0);
-            s.pages.insert(start + i as u64, page);
+            let n = start + i as u64;
+            s.marks.remove(&n);
+            s.sent_maps.remove(&n);
+            if let Some(p) = s.pages.get_mut(&n) {
+                p.page = page;
+                p.used();
+            } else if let Some(&at) = s.filed.get(&n) {
+                s.write_filed(at, &page)?;
+            } else {
+                s.hold_new(n, page, lies)?;
+            }
         }
-        if bytes.is_empty() {
-            s.pages.insert(start, vec![0u8; PAGE]);
-        }
+        s.most = s.most.max(s.pages.len() as u64);
         Ok(())
     }
 }
@@ -1059,7 +1404,8 @@ pub(crate) fn path_of(path: &Path, n: u64) -> PathBuf {
 pub struct Reader {
     files: Files,
     pages: Cell<u64>,
-    /// The turn of the root last read, which the reader's round holds.
+    /// The turn of the root last read, its own or the newest peeked at: the held pages reused up to
+    /// it are dropped.
     turn: Cell<u64>,
     round: Cell<Option<u64>>,
     staged: Rc<RefCell<Staged>>,
@@ -1076,7 +1422,7 @@ pub struct Reader {
     /// does not see.
     unseen: Cell<Option<u64>>,
     #[cfg(feature = "standalone")]
-    held: RefCell<Held>,
+    held: Rc<RefCell<Held>>,
     hits: Cell<u64>,
     tag: Cell<u32>,
     /// The room of the reader's rounds, which keeps the pages a round has read for its later reads,
@@ -1118,7 +1464,7 @@ impl Reader {
             waiting: Cell::new(None),
             unseen: Cell::new(None),
             #[cfg(feature = "standalone")]
-            held: RefCell::new(Held::new(0)),
+            held: Rc::new(RefCell::new(Held::new(0))),
             hits: Cell::new(0),
             tag: Cell::new(NO_TAG),
             room: RefCell::new(crate::room::Room::new(Default::default())),
@@ -1134,6 +1480,60 @@ impl Reader {
         *r.held.borrow_mut() = Held::new(pages);
         r.held.borrow_mut().begin_round();
         Ok(r)
+    }
+
+    /// A reader of the same file beside this one, sharing its staged pages, the pages it holds and
+    /// its room.
+    pub(crate) fn beside(&self) -> Result<Reader> {
+        let path = match self.files.path.exists() {
+            true => self.files.path.clone(),
+            false => PathBuf::from(format!("/proc/self/fd/{}", self.files.first.as_raw_fd())),
+        };
+        let mut r = Reader::open(&path)?;
+        r.files.span.set(self.files.span.get());
+        r.staged = self.staged.clone();
+        #[cfg(feature = "standalone")]
+        {
+            r.held = self.held.clone();
+        }
+        *r.room.borrow_mut() = self.room();
+        r.turn.set(self.turn.get());
+        r.copy.set(self.copy.get());
+        *r.judge.borrow_mut() = self.judge.borrow().clone();
+        Ok(r)
+    }
+
+    /// Lets go of the generation the reader's round holds, the round over and none begun: no page
+    /// it names is kept for it, and the next round reads the newest root.
+    pub(crate) fn let_go_round(&self) -> Result<()> {
+        match self.round.take() {
+            Some(turn) => crate::lock::let_go_generation(&self.files.first, turn),
+            None => Ok(()),
+        }
+    }
+
+    /// The generation the reader's round holds, held by a lock of its own until the file it returns
+    /// is dropped: no page it names is freed while a statement reads it past its round.
+    pub(crate) fn generation_kept(&self) -> Result<Option<File>> {
+        let Some(turn) = self.round.get() else {
+            return Ok(None);
+        };
+        let path = match self.files.path.exists() {
+            true => self.files.path.clone(),
+            false => PathBuf::from(format!("/proc/self/fd/{}", self.files.first.as_raw_fd())),
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        crate::lock::hold_generation(&file, turn)?;
+        Ok(Some(file))
+    }
+
+    /// The pages a reader beside this one read from the file and found held, counted as its own.
+    pub(crate) fn counted_beside(&self, beside: &Reader) {
+        self.pages.set(self.pages.get() + beside.pages.get());
+        self.hits.set(self.hits.get() + beside.hits.get());
     }
 
     /// The pages read from the file.
@@ -1157,6 +1557,12 @@ impl Reader {
         *self.room.borrow_mut() = room;
     }
 
+    /// Whether a staged page of `e` lies in the file.
+    pub(crate) fn is_filed(&self, e: Extent) -> bool {
+        let s = self.staged.borrow();
+        (e.start..e.start + e.pages().max(1)).any(|n| s.filed.contains_key(&n))
+    }
+
     /// The room of the round under way, where it is the reader's.
     fn round_room(&self) -> Option<Rc<crate::room::Room>> {
         crate::room::current().filter(|r| Rc::ptr_eq(r, &self.room.borrow()))
@@ -1164,12 +1570,79 @@ impl Reader {
 
     /// A place that stages pages in this reader's memory, where its reads find them.
     pub fn stage(&self) -> Stage {
+        {
+            let mut s = self.staged.borrow_mut();
+            if s.room.is_none() {
+                s.room = Some(self.room());
+                // A file no path names any longer, as a session's TEMP file, is opened again by its
+                // descriptor.
+                let path = match self.files.path.exists() {
+                    true => self.files.path.clone(),
+                    false => PathBuf::from(format!("/proc/self/fd/{}", self.files.first.as_raw_fd())),
+                };
+                s.at = Some((path, self.files.span.get()));
+            }
+        }
         Stage(self.staged.clone())
     }
 
-    /// Drops every page staged.
+    /// Drops every page staged, and lets go of the pages of the file it took for them.
     pub fn clear_staged(&self) {
-        *self.staged.borrow_mut() = Staged::default();
+        let mut s = self.staged.borrow_mut();
+        s.let_go();
+        *s = Staged {
+            most: s.most,
+            filed_ever: s.filed_ever,
+            ..Staged::default()
+        };
+    }
+
+    /// The most bytes of staged pages held in memory at once, since the snail opened.
+    pub fn staged_most(&self) -> u64 {
+        self.staged.borrow().most * PAGE as u64
+    }
+
+    /// The staged pages written to the file, since the snail opened.
+    pub(crate) fn staged_filed(&self) -> u64 {
+        self.staged.borrow().filed_ever
+    }
+
+    /// Where the staged pages of `e` lie in the file, where each lies there, one after another:
+    /// named from now on as the commit's.
+    pub(crate) fn staged_in_file(&self, e: Extent) -> Option<Extent> {
+        let mut s = self.staged.borrow_mut();
+        let first = *s.filed.get(&e.start)?;
+        let pages = e.pages().max(1);
+        if !(1..pages).all(|i| s.filed.get(&(e.start + i)) == Some(&(first + i))) {
+            return None;
+        }
+        s.taken.as_mut()?.named.push((first, pages));
+        Some(Extent {
+            start: first,
+            bytes: e.bytes,
+        })
+    }
+
+    /// Whether the staged page map of one page at `run` lies in the file naming its pages where they
+    /// lie there, as the clock sweep sent it: the commit names it where it lies.
+    pub(crate) fn staged_map_stands(&self, run: Extent) -> bool {
+        run.pages() <= 1 && self.staged.borrow().sent_maps.contains_key(&run.start)
+    }
+
+    /// The runs of the file's pages taken for staged pages, and of them the runs the commit names.
+    pub(crate) fn staged_runs(&self) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        let s = self.staged.borrow();
+        s.taken
+            .as_ref()
+            .map_or_else(Default::default, |t| (t.runs.clone(), t.named.clone()))
+    }
+
+    /// The staged pages written to the file reach the disk.
+    pub(crate) fn sync_staged(&self) -> Result<()> {
+        match &self.staged.borrow().taken {
+            Some(t) => t.files.sync(),
+            None => Ok(()),
+        }
     }
 
     /// Where the pages staged so far end, for `staged_back_to`.
@@ -1181,30 +1654,93 @@ impl Reader {
     /// statement run again stages them.
     pub(crate) fn staged_back_to(&self, mark: u64) {
         let mut s = self.staged.borrow_mut();
-        s.pages.split_off(&(STAGED + mark));
+        s.drop_from(STAGED + mark);
         s.next = mark;
     }
 
     /// Drops the pages staged since `mark`, as a savepoint rolled back drops them: the pages staged
     /// after them never take their numbers.
     pub(crate) fn staged_drop_since(&self, mark: u64) {
-        self.staged.borrow_mut().pages.split_off(&(STAGED + mark));
+        self.staged.borrow_mut().drop_from(STAGED + mark);
+    }
+
+    /// The staged pages of `extents` the statement under way stands in for with pages of its own:
+    /// the last to go to the file past the room, and dropped as it ends.
+    pub(crate) fn staged_replaced(&self, extents: &[Extent]) {
+        self.staged_replaced_from(extents, None)
+    }
+
+    /// The staged pages of `extents` the statement under way stands in for with pages of its own:
+    /// those staged since `at_once` dropped now, in memory and in the file, never written; the rest
+    /// the last to go to the file past the room, and dropped as it ends.
+    pub(crate) fn staged_replaced_from(&self, extents: &[Extent], at_once: Option<u64>) {
+        let mut s = self.staged.borrow_mut();
+        let mut gone = 0;
+        for e in extents.iter().filter(|e| e.start >= STAGED) {
+            for n in e.start..e.start + e.pages().max(1) {
+                match at_once.is_some_and(|m| n >= STAGED + m) {
+                    true => {
+                        gone += u64::from(s.pages.remove(&n).is_some());
+                        s.filed.remove(&n);
+                        s.marks.remove(&n);
+                        s.sent_maps.remove(&n);
+                    }
+                    false => {
+                        s.replaced.insert(n);
+                    }
+                }
+            }
+        }
+        if let Some(r) = s.room.as_ref().filter(|_| gone > 0) {
+            r.unstage(gone * PAGE as u64);
+        }
+    }
+
+    /// The statement under way ended: the pages it replaced that were staged since `mark` dropped,
+    /// in memory and in the file, never written; those before it kept for the savepoint that names
+    /// them.
+    pub(crate) fn drop_replaced(&self, mark: u64) {
+        let mut s = self.staged.borrow_mut();
+        let replaced = std::mem::take(&mut s.replaced);
+        let mut gone = 0;
+        for n in replaced.range(STAGED + mark..) {
+            gone += u64::from(s.pages.remove(n).is_some());
+            s.filed.remove(n);
+            s.marks.remove(n);
+            s.sent_maps.remove(n);
+        }
+        if let Some(r) = &s.room {
+            r.unstage(gone * PAGE as u64);
+        }
     }
 
     pub fn read(&self, start: u64, pages: u64) -> Result<Vec<u8>> {
         crate::read::settings::in_time()?;
         let mut buf = vec![0u8; pages as usize * PAGE];
         if start >= STAGED {
-            // Pages staged in memory: read from no file, so counted as found held.
-            let staged = self.staged.borrow();
+            // Pages staged: those in memory counted as found held, those in the pages of the file
+            // taken for them as read from the file.
+            let mut staged = self.staged.borrow_mut();
+            let staged = &mut *staged;
             for i in 0..pages {
-                let page = staged
-                    .pages
-                    .get(&(start + i))
-                    .ok_or_else(|| Error::new("a page staged is missing"))?;
-                buf[i as usize * PAGE..(i as usize + 1) * PAGE].copy_from_slice(page);
+                let into = &mut buf[i as usize * PAGE..(i as usize + 1) * PAGE];
+                let n = start + i;
+                match (staged.pages.get_mut(&n), staged.filed.get(&n), &staged.taken) {
+                    (Some(held), _, _) => {
+                        into.copy_from_slice(&held.page);
+                        held.used();
+                        self.hits.set(self.hits.get() + 1);
+                    }
+                    (None, Some(&at), Some(t)) => {
+                        t.files.read_at(into, at)?;
+                        for &(off, start) in staged.sent_maps.get(&n).into_iter().flatten() {
+                            into[off..off + 8].copy_from_slice(&start.to_le_bytes());
+                        }
+                        self.pages.set(self.pages.get() + 1);
+                    }
+                    _ => return Err(Error::new("a page staged is missing")),
+                }
             }
-            self.hits.set(self.hits.get() + pages);
             return Ok(buf);
         }
         // A page is found held between rounds, or kept by the round under way; the rest are read,
@@ -1273,6 +1809,11 @@ impl Reader {
         kept
     }
 
+    /// Whether a page is one staged and held in memory; one staged past the room lies in the file.
+    fn staged_held(&self, n: u64) -> bool {
+        n >= STAGED && self.staged.borrow().pages.contains_key(&n)
+    }
+
     /// Of these pages, those held, their use left as it was.
     pub fn held_among(&self, pages: impl Iterator<Item = u64>) -> u64 {
         let room = self.round_room();
@@ -1284,7 +1825,7 @@ impl Reader {
         #[cfg(not(feature = "standalone"))]
         let between = |_: u64| false;
         pages
-            .filter(|&n| n >= STAGED || between(n) || kept(n))
+            .filter(|&n| self.staged_held(n) || between(n) || kept(n))
             .count() as u64
     }
 
@@ -1302,7 +1843,7 @@ impl Reader {
         #[cfg(not(feature = "standalone"))]
         let between = |_: u64| false;
         pages
-            .filter(|&n| n >= STAGED || (n >= ROOT_PAGES && (between(n) || kept(n))))
+            .filter(|&n| self.staged_held(n) || (n >= ROOT_PAGES && (between(n) || kept(n))))
             .count() as u64
     }
 
@@ -1367,6 +1908,7 @@ impl Reader {
         self.files.span.set(root.span);
         self.forget_reused(&root);
         let root = self.expanded(root)?;
+        self.turn.set(root.turn);
         *self.spare.borrow_mut() = pending.map(|p| self.expanded(p)).transpose()?;
         self.copy.set(copy);
         self.waiting.set(waiting);
@@ -1961,6 +2503,11 @@ pub struct Writer {
     carried: BTreeMap<u64, Vec<u8>>,
     /// The runs of pages the commit under way has written, its root's copy aside.
     runs: Vec<(u64, u64)>,
+    /// The runs other writers took for their staged pages, which the commit passes over; the last
+    /// page the root it began from names; and the pages its free map passed over.
+    fences: Vec<(u64, u64)>,
+    began: u64,
+    passed: Vec<(u64, u64)>,
 }
 
 impl Writer {
@@ -1998,6 +2545,9 @@ impl Writer {
             host: None,
             carried: BTreeMap::new(),
             runs: Vec::new(),
+            fences: Vec::new(),
+            began: 2,
+            passed: Vec::new(),
         })
     }
 
@@ -2019,6 +2569,9 @@ impl Writer {
                 host: None,
                 carried: BTreeMap::new(),
                 runs: Vec::new(),
+                fences: Vec::new(),
+                began: root.pages,
+                passed: Vec::new(),
             },
             root,
         ))
@@ -2043,6 +2596,9 @@ impl Writer {
     /// of.
     pub fn begin_commit(&mut self, root: &Root) {
         self.next = root.pages;
+        self.began = root.pages;
+        self.fences.clear();
+        self.passed.clear();
         self.free.clear();
         self.taken.clear();
         self.carried.clear();
@@ -2107,6 +2663,32 @@ impl Writer {
         (at / span + 1) * span
     }
 
+    /// Reads the runs other writers took for their staged pages, at the root's turn, which the
+    /// commit passes over.
+    pub(crate) fn fence(&mut self) -> Result<()> {
+        self.fences = crate::lock::taken_runs(&self.files.first)?;
+        Ok(())
+    }
+
+    /// The runs other writers took, as `fence` read them; the last page the root the commit began
+    /// from names; and the pages its free map passed over, taken.
+    pub(crate) fn fences(&self) -> &[(u64, u64)] {
+        &self.fences
+    }
+
+    pub(crate) fn began(&self) -> u64 {
+        self.began
+    }
+
+    pub(crate) fn take_passed(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.passed)
+    }
+
+    /// The commit's last page at least `end`.
+    pub(crate) fn cover(&mut self, end: u64) {
+        self.next = self.next.max(end);
+    }
+
     /// Gives the writer free runs to take pages from, first, before the file's last.
     pub fn use_free(&mut self, runs: Vec<(u64, u64)>) {
         self.free = runs;
@@ -2137,17 +2719,16 @@ impl Writer {
         if let Some(at) = self.free.iter().find_map(|&r| self.fits(r, pages)) {
             return at;
         }
-        if self.in_one_file(self.next, pages) {
-            self.next
-        } else {
-            self.next_file(self.next)
-        }
+        past_fences(self.next, pages, self.files.span.get(), &self.fences).1
     }
 
     /// Writes bytes past the file's last page, never into a free run.
     pub fn place_end(&mut self, bytes: &[u8]) -> Result<Extent> {
-        let start = self.next;
-        self.next += (bytes.len().div_ceil(PAGE) as u64).max(1);
+        let pages = (bytes.len().div_ceil(PAGE) as u64).max(1);
+        let (start, _) = past_fences(self.next, pages, 0, &self.fences);
+        let passed = gaps(self.next, start, &self.fences);
+        self.passed.extend(passed);
+        self.next = start + pages;
         self.write_at(start, bytes)?;
         Ok(Extent {
             start,
@@ -2180,12 +2761,9 @@ impl Place for Writer {
         }
         // Past the last page: a run that would cross into the next file starts there, and the pages
         // it passes over are free.
-        let mut at = self.next;
-        if !self.in_one_file(at, pages) {
-            let next = self.next_file(at);
-            self.free.push((at, next - at));
-            at = next;
-        }
+        let (_, at) = past_fences(self.next, pages, self.files.span.get(), &self.fences);
+        let passed = gaps(self.next, at, &self.fences);
+        self.free.extend(passed);
         self.next = at + pages;
         at
     }

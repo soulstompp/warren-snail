@@ -58,6 +58,11 @@ fn zero() -> Outcome {
     Err((Some("22012"), "division by zero".into()))
 }
 
+/// The same refusal from inside `fo.inv`, which 18.6 runs as its own statement.
+fn in_inv() -> Outcome {
+    Err((Some("22012"), "division by zero\nCONTEXT:  SQL function \"inv\" statement 1".into()))
+}
+
 fn rows(r: &[&str]) -> Outcome {
     Ok(r.iter().map(|s| s.to_string()).collect())
 }
@@ -1208,6 +1213,13 @@ fn a_set_s_rows_are_handed_on_as_they_are_made() {
                 rows(&["1", "2", "3"]),
                 None,
             ),
+            // The set's third row would divide by zero: its reader's cut, met through the WHERE,
+            // stops the set at its second, as 18.6's ProjectSet is asked for no row more.
+            (
+                "SELECT x.g FROM (SELECT 10/(3 - generate_series(1, 5)) AS g) x WHERE x.g > 0 LIMIT 2",
+                rows(&["5", "10"]),
+                None,
+            ),
         ],
     );
 }
@@ -2285,6 +2297,129 @@ fn a_semi_join_whose_subquery_its_own_conditions_shut_reads_no_row() {
     );
 }
 
+#[test]
+fn a_subquery_its_own_conditions_shut_costs_nothing_wherever_it_stands() {
+    let mut w = with_t("shut-anywhere");
+    // Under an OR, a correlated IN, an EXISTS under a LIMIT of none, an arm of a UNION ALL: the
+    // subquery its own conditions shut is priced at nothing and read before the draw beside it,
+    // which no row then reaches; 18.6's answers and the value the sequence hands next.
+    const S: &str = "SELECT k FROM fo.src s WHERE nextval('fo.q') > 0 AND";
+    let asked: [(&str, &[&str], &str); 9] = [
+        (
+            "(k > 10 OR EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b IS NULL))",
+            &[],
+            "1",
+        ),
+        ("k IN (SELECT a FROM fo.t t WHERE t.b IS NULL AND t.a = s.k)", &[], "1"),
+        (
+            "EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b IS NULL LIMIT 0)",
+            &[],
+            "1",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b IS NULL) UNION ALL SELECT 9",
+            &["9"],
+            "1",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b = 1 AND t.b = 2) \
+             UNION ALL SELECT 9",
+            &["9"],
+            "1",
+        ),
+        (
+            "(k > 2 OR EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b = 1 AND t.b = 2)) \
+             ORDER BY k",
+            &["3", "4"],
+            "3",
+        ),
+        (
+            "NOT EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND false) ORDER BY k",
+            &["1", "2", "3", "4"],
+            "5",
+        ),
+        // One its conditions do not shut, or a LIMIT of none alone, stays past the draw.
+        (
+            "(k > 2 OR EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b = 1)) ORDER BY k",
+            &["1", "2", "3", "4"],
+            "5",
+        ),
+        ("EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k LIMIT 0)", &[], "5"),
+    ];
+    for (cond, want, next) in asked {
+        let sql = format!("{S} {cond}");
+        each(
+            &mut w,
+            &[
+                (RESTART, rows(&["1"])),
+                (sql.as_str(), rows(want)),
+                ("SELECT nextval('fo.q')", rows(&[next])),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_union_all_arm_a_shut_semi_join_rules_out_reads_no_row() {
+    // As 18.6 plans the arm away (2026-12-03, `tmp/wrong30c/w74t.probe`): its answers and draws,
+    // and the arm reading no page more than one whose WHERE is FALSE, where one a semi-join not
+    // shut rules nothing out of reads its rows.
+    let path = tmp("pulled-arm-away.snail");
+    write(&path, &Catalog::parse(DDL).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "CREATE TABLE fo.t (a integer NOT NULL, b integer NOT NULL, PRIMARY KEY (a, b))",
+        "INSERT INTO fo.src SELECT g, g FROM generate_series(1, 4000) g",
+        "INSERT INTO fo.t SELECT g, g FROM generate_series(1, 4000, 2) g",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    const SHUT: &str = "EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b IS NULL)";
+    let first = format!("SELECT k FROM fo.src s WHERE nextval('fo.q') > 0 AND {SHUT} UNION ALL SELECT 9");
+    let second =
+        format!("SELECT 9 UNION ALL SELECT k FROM fo.src s WHERE k > 1 AND nextval('fo.q') > 0 AND {SHUT}");
+    let other = format!("SELECT k FROM fo.src s WHERE {SHUT} UNION ALL SELECT nextval('fo.q')");
+    let counted =
+        format!("SELECT count(*) FROM fo.src s WHERE nextval('fo.q') > 0 AND {SHUT} UNION ALL SELECT 9");
+    each(
+        &mut w,
+        &[
+            (first.as_str(), rows(&["9"])),
+            (
+                "SELECT k FROM fo.src s WHERE nextval('fo.q') > 0 \
+                 AND k IN (SELECT a FROM fo.t t WHERE t.b = 1 AND t.b = 2) UNION ALL SELECT 9",
+                rows(&["9"]),
+            ),
+            (
+                "SELECT k FROM fo.src s WHERE nextval('fo.q') > 0 \
+                 AND k = ANY (SELECT a FROM fo.t t WHERE false) UNION ALL SELECT 9",
+                rows(&["9"]),
+            ),
+            (second.as_str(), rows(&["9"])),
+            (other.as_str(), rows(&["1"])),
+            (counted.as_str(), rows(&["0", "9"])),
+            ("SELECT nextval('fo.q')", rows(&["2"])),
+        ],
+    );
+    drop(w);
+    // Each in a session of its own, so that no page is found held.
+    let pages = |sql: &str| {
+        let mut w = Snail::open_writing(&path).unwrap();
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).pages_read
+    };
+    let none = pages("SELECT k FROM fo.src s WHERE false UNION ALL SELECT 9");
+    for arm in [
+        SHUT,
+        "k IN (SELECT a FROM fo.t t WHERE t.b = 1 AND t.b = 2)",
+        "k = ANY (SELECT a FROM fo.t t WHERE false)",
+    ] {
+        let sql = format!("SELECT k FROM fo.src s WHERE {arm} UNION ALL SELECT 9");
+        assert_eq!(pages(&sql), none, "{sql}");
+    }
+    let read = pages("SELECT k FROM fo.src s WHERE EXISTS (SELECT 1 FROM fo.t t WHERE t.a = s.k AND t.b = 1) UNION ALL SELECT 9");
+    assert!(read > none, "an arm not shut read {read} pages, one shut {none}");
+}
+
 /// `fo.src` beside `fo.g`, its 262,144 rows from 1,001 on, and `fo.h`, one row more: an integer's
 /// rows of 32 bytes fit the hash memory, 8 MiB, to `fo.g`'s and pass it at `fo.h`'s.
 fn with_hashed(name: &str) -> Snail {
@@ -2404,8 +2539,8 @@ fn every_item_costing_more_than_ten_operators_is_made_past_the_sort() {
                 rows(&["1|f", "2|f"]),
             ),
             // Sorted by it, or with no LIMIT, made for every row.
-            ("SELECT k, fo.inv(k) FROM fo.src ORDER BY k", zero()),
-            ("SELECT k, fo.inv(k) FROM fo.src ORDER BY fo.inv(k) LIMIT 1", zero()),
+            ("SELECT k, fo.inv(k) FROM fo.src ORDER BY k", in_inv()),
+            ("SELECT k, fo.inv(k) FROM fo.src ORDER BY fo.inv(k) LIMIT 1", in_inv()),
         ],
     );
     // Beside a draw, made after it in each row's turn.
@@ -2611,7 +2746,7 @@ fn check_c(failing: &str) -> Outcome {
     Err((
         Some("23514"),
         format!(
-            "new row for relation \"c\" violates check constraint \"c_k_check\": Failing row \
+            "new row for relation \"c\" violates check constraint \"c_k_check\"\nDETAIL:  Failing row \
              contains ({failing})."
         ),
     ))
@@ -2877,4 +3012,185 @@ fn a_with_s_insert_from_a_question_draws_each_row_s_defaults_as_the_row_is_reach
         ),
     ];
     rolled_back(&mut w, &asked);
+}
+
+#[test]
+fn a_distinct_under_a_cut_makes_every_row_before_it_hands_one_on() {
+    let mut w = snail("distinct-cut");
+    w.execute(
+        "INSERT INTO fo.src SELECT i, CASE WHEN i = 3000 THEN 2 ELSE 10 + i % 7 END \
+         FROM generate_series(5, 4000) i",
+    )
+    .unwrap();
+    each(
+        &mut w,
+        &[
+            // The row that refuses lies blocks past the first row each keeps.
+            ("SELECT DISTINCT v, 1/(v - 2) FROM fo.src LIMIT 1", zero()),
+            ("SELECT x FROM (SELECT DISTINCT v, 1/(v - 2) AS x FROM fo.src) q LIMIT 1", zero()),
+            ("WITH q AS (SELECT DISTINCT v, 1/(v - 2) AS x FROM fo.src) SELECT x FROM q LIMIT 1", zero()),
+            ("SELECT DISTINCT v, 1/(v - 2) FROM fo.src OFFSET 3990", zero()),
+            ("SELECT DISTINCT v, 1/(v - 2) FROM fo.src GROUP BY v LIMIT 1", zero()),
+            ("SELECT DISTINCT v, 100/(count(*) - 1) FROM fo.src GROUP BY v LIMIT 1", zero()),
+            ("SELECT DISTINCT v, v / 10 FROM fo.src WHERE k < 3000 ORDER BY v LIMIT 2", rows(&["10|1", "11|1"])),
+            ("SELECT count(*) FROM (SELECT DISTINCT v, 1/(v - 2) FROM fo.src WHERE k <> 3000 LIMIT 1) q", rows(&["1"])),
+            ("SELECT DISTINCT v / 100 FROM fo.src LIMIT 1", rows(&["0"])),
+            // Along the key it leads with, each row its own run: the first kept, as 18.6 reads it.
+            ("SELECT DISTINCT k, 1/(v - 2) FROM fo.src LIMIT 1", rows(&["1|0"])),
+        ],
+    );
+}
+
+// A DISTINCT along an order leading with one of its columns reads a run of that column at a time,
+// each run sorted by its items before its rows are handed on, as 18.6's Incremental Sort hands a
+// presorted group to its Unique: 18.6's rows, a row that refuses in a run its cut never reaches
+// never made, an ORDER BY of the run's column sorting nothing, nothing written.
+#[test]
+fn a_distinct_along_its_leading_column_hands_each_run_on_sorted() {
+    let path = tmp("pulled-distinct-runs.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.p (id bigint NOT NULL, owner bigint NOT NULL, \
+               at bigint NOT NULL, PRIMARY KEY (id)); CREATE INDEX p_owner ON fo.p (owner, at) INCLUDE (id);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    Snail::open_writing(&path)
+        .unwrap()
+        .execute("INSERT INTO fo.p SELECT i, (i * 7919) % 512, 16384 - i FROM generate_series(0, 16383) i")
+        .unwrap();
+    // At 64 KiB the strand wins and the runs come along it.
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pulled-distinct-runs");
+    let _ = std::fs::create_dir_all(&dir);
+    let asked = |q: &str| {
+        let mut s = fresh(&path);
+        s.size_rounds(Sizes::of(65_536).in_dir(&dir));
+        let (b, round) = s.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        weather::exact(q, &round);
+        let rows: Vec<String> = s
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        (rows, round)
+    };
+    let (_, all) = asked("SELECT p.owner, p.id FROM fo.p p");
+    for (q, want) in [
+        ("SELECT DISTINCT p.owner, p.id % 3 FROM fo.p p LIMIT 4", vec!["0|0", "0|1", "0|2", "1|0"]),
+        ("SELECT DISTINCT p.id % 3, p.owner FROM fo.p p LIMIT 4", vec!["0|0", "1|0", "2|0", "0|1"]),
+        ("SELECT DISTINCT p.owner, p.id % 3 FROM fo.p p ORDER BY p.owner LIMIT 4", vec!["0|0", "0|1", "0|2", "1|0"]),
+        ("SELECT DISTINCT p.owner, p.id % 3 FROM fo.p p WHERE p.owner > 500 LIMIT 5", vec!["501|0", "501|1", "501|2", "502|0", "502|1"]),
+        // Owner 3's run would divide by zero.
+        ("SELECT DISTINCT p.owner, 10/(p.owner - 3) FROM fo.p p LIMIT 1", vec!["0|-3"]),
+        ("SELECT DISTINCT p.owner, 10/(p.owner - 3) FROM fo.p p ORDER BY p.owner LIMIT 1", vec!["0|-3"]),
+    ] {
+        let (got, round) = asked(q);
+        assert_eq!(got, want, "{q}");
+        assert_eq!(round.spill_pages_written, 0, "{q}: {round:?}");
+        // Its WHERE narrows no read of the strand: its pages are C265's question.
+        if !q.contains("WHERE") {
+            assert!(round.column_pages_read < all.column_pages_read, "{q}: {round:?}");
+        }
+    }
+}
+
+// A run along the strand past the room is sorted as any sort is, its rows held in the room and
+// those past it written to the round's file and read back once, as 18.6's Incremental Sort sorts a
+// group past work_mem: 18.6's rows past the room and within it, nothing written within it.
+#[test]
+fn a_distinct_s_run_past_the_room_is_sorted_and_spilled_as_any_sort() {
+    let path = tmp("pulled-distinct-run-past.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.p (id bigint NOT NULL, owner bigint NOT NULL, \
+               at bigint NOT NULL, PRIMARY KEY (id)); CREATE INDEX p_owner ON fo.p (owner, at) INCLUDE (id);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    Snail::open_writing(&path)
+        .unwrap()
+        .execute("INSERT INTO fo.p SELECT i, i % 4, 16384 - i FROM generate_series(0, 16383) i")
+        .unwrap();
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pulled-distinct-run-past");
+    let _ = std::fs::create_dir_all(&dir);
+    let asked = |q: &str, room: Option<u64>| {
+        let mut s = fresh(&path);
+        if let Some(b) = room {
+            s.size_rounds(Sizes::of(b).in_dir(&dir));
+        }
+        let (b, round) = s.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        weather::exact(q, &round);
+        let rows: Vec<String> = s
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        (rows, round, s.held_most().1)
+    };
+    let whole = "SELECT DISTINCT p.owner, p.id % 999 FROM fo.p p ORDER BY p.owner";
+    for (q, want) in [
+        ("SELECT DISTINCT p.owner, p.id % 999 FROM fo.p p ORDER BY p.owner LIMIT 3 OFFSET 1499", vec!["1|500", "1|501", "1|502"]),
+        ("SELECT DISTINCT p.owner, p.id % 999 FROM fo.p p ORDER BY p.owner LIMIT 3 OFFSET 997", vec!["0|997", "0|998", "1|0"]),
+        ("SELECT DISTINCT p.owner, p.id FROM fo.p p ORDER BY p.owner LIMIT 3 OFFSET 4095", vec!["0|16380", "1|1", "1|5"]),
+        ("SELECT DISTINCT p.owner, p.id % 999 FROM fo.p p LIMIT 2 OFFSET 2000", vec!["2|2", "2|3"]),
+    ] {
+        let (past, round, most) = asked(q, Some(65_536));
+        assert_eq!(past, want, "{q}");
+        assert!(round.spill_pages_written > 0, "{q}: {round:?}");
+        assert_eq!(round.spill_pages_read, round.spill_pages_written, "{q}: {round:?}");
+        assert!(most < 3 * 65_536, "{q}: {most}");
+        let (within, wround, _) = asked(q, None);
+        assert_eq!(within, want, "{q}");
+        assert_eq!(wround.spill_pages_written, 0, "{q}: {wround:?}");
+        assert_eq!(wround.column_pages_read, round.column_pages_read, "{q}");
+    }
+    let (past, round, most) = asked(whole, Some(65_536));
+    assert!(round.spill_pages_written > 0 && most < 3 * 65_536, "{round:?} {most}");
+    let (within, wround, _) = asked(whole, None);
+    assert_eq!(wround.spill_pages_written, 0, "{wround:?}");
+    assert_eq!(past.len(), 3996);
+    assert_eq!(past, within);
+    let mut sorted = past.clone();
+    sorted.sort_by_key(|r| {
+        let (o, m) = r.split_once('|').unwrap();
+        (o.parse::<i64>().unwrap(), m.parse::<i64>().unwrap())
+    });
+    assert_eq!(past, sorted);
+}
+
+// At the default room a DISTINCT under its cut is priced along the strand its runs come by, no
+// further than its cut's rows, as 18.6 takes its Incremental Sort under a Limit: 18.6's rows, read
+// along the strand in a few pages; an ORDER BY leading with the runs' column reads along the strand
+// leading with it; with no cut the strand is priced whole and the table's own order read.
+#[test]
+fn a_distinct_under_its_cut_reads_along_its_runs_at_the_default_room() {
+    let path = tmp("pulled-distinct-default-room.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.p (id bigint NOT NULL, owner bigint NOT NULL, \
+               at bigint NOT NULL, PRIMARY KEY (id)); CREATE INDEX p_owner ON fo.p (owner, at) INCLUDE (id);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    Snail::open_writing(&path)
+        .unwrap()
+        .execute("INSERT INTO fo.p SELECT i, (i * 7919) % 512, 16384 - i FROM generate_series(0, 16383) i")
+        .unwrap();
+    let asked = |q: &str| {
+        let mut s = fresh(&path);
+        let (b, round) = s.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        weather::exact(q, &round);
+        let rows: Vec<String> = s
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        (rows, round)
+    };
+    let (_, all) = asked("SELECT p.owner, p.id FROM fo.p p");
+    for (q, want) in [
+        ("SELECT DISTINCT p.owner, p.id % 3 FROM fo.p p LIMIT 4", vec!["0|0", "0|1", "0|2", "1|0"]),
+        ("SELECT DISTINCT p.owner FROM fo.p p LIMIT 4", vec!["0", "1", "2", "3"]),
+        ("SELECT DISTINCT p.owner, p.id FROM fo.p p ORDER BY p.owner LIMIT 3", vec!["0|0", "0|512", "0|1024"]),
+        // Owner 3's run would divide by zero.
+        ("SELECT DISTINCT p.owner, 10/(p.owner - 3) FROM fo.p p LIMIT 1", vec!["0|-3"]),
+    ] {
+        let (got, round) = asked(q);
+        assert_eq!(got, want, "{q}");
+        assert!(round.column_pages_read * 8 < all.column_pages_read, "{q}: {round:?}");
+    }
+    let (got, round) = asked("SELECT DISTINCT p.owner, p.id % 3 FROM fo.p p");
+    assert_eq!(got.len(), 1536);
+    assert_eq!(round.column_pages_read, all.column_pages_read);
 }

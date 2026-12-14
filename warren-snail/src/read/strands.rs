@@ -33,8 +33,27 @@ pub(super) enum Led {
     Partitions,
     /// Its ORDER BY holds nothing, its rows handed on as they come.
     Ordered,
-    /// Its aggregates end each group as its key changes.
-    Groups,
+    /// Its aggregates end each group as its key changes; its ORDER BY holding nothing where its
+    /// groups come in its order.
+    Groups(bool),
+    /// Its aggregates end each group as its key changes, the order read backward, its groups coming
+    /// in its ORDER BY's order; whether, read forward, its groups may still come along it, an
+    /// aggregate handed in among its items.
+    GroupsBack(bool),
+    /// Its aggregates end each group as its key changes, the order read forward, or backward where
+    /// it says so; its ORDER BY's first items, as many as it says, coming in their order, and its
+    /// groups sorted a run of those items' values at a time, as 18.6's Incremental Sort sorts them;
+    /// whether, sorted whole, its groups may still come along it read forward.
+    GroupsPart(usize, bool, bool),
+    /// Its rows, grouping none, come along an order read forward, or backward where it says so,
+    /// its ORDER BY's first items, as many as it says, coming in their order; sorted a run of those
+    /// items' values at a time, as 18.6's Incremental Sort sorts them.
+    Part(usize, bool),
+    /// Its groups' rows come along an order whose levels are its ORDER BY's first items, as many as
+    /// it says, read forward or backward where it says so: the groups of a batch of 32 rows or more
+    /// ended where a run of those items' values ends, then sorted a run at a time, as 18.6's
+    /// Incremental Sort beneath its Group sorts them.
+    GroupsIn(usize, bool),
     /// Its DISTINCT holds one run's rows at a time: a row repeats only rows of its run, the values
     /// of the items a bit each names here, which an order's leading levels give.
     Runs(u64),
@@ -48,6 +67,9 @@ pub(super) struct Wants<'q> {
     pub(super) by: Vec<&'q Expr>,
     pub(super) ordered: Vec<&'q Expr>,
     pub(super) items: Vec<usize>,
+    /// For its groups, what its ORDER BY sorts by, each ascending with its NULLs last, an ordinal or
+    /// an item's alias read as that item: none where one is otherwise.
+    pub(super) sorted: Vec<&'q Expr>,
 }
 
 /// Each ascending column of an ORDER BY, NULLs last; none where one is otherwise.
@@ -57,6 +79,59 @@ fn ascending(es: &[OrderByExpr]) -> Option<Vec<&Expr>> {
             super::ordering::ascending(&o.options).then_some(&o.expr)
         })
         .collect()
+}
+
+/// What an ORDER BY sorts by, each ascending with its NULLs last, or with `back` each descending with
+/// its NULLs first: an ordinal read as the item at its place, a name an item takes as its alias as
+/// that item; none where one is otherwise.
+fn sorted_items<'q>(s: &'q Select, os: &'q [OrderByExpr], back: bool) -> Option<Vec<&'q Expr>> {
+    os.iter()
+        .map(|o| {
+            let fits = match back {
+                false => super::ordering::ascending(&o.options),
+                true => {
+                    matches!(o.options.sort, Some(sqlparser::ast::OrderBySort::Desc))
+                        && o.options.nulls_first != Some(false)
+                }
+            };
+            if !fits {
+                return None;
+            }
+            sorted_item(s, &o.expr)
+        })
+        .collect()
+}
+
+/// What one key of an ORDER BY sorts by: an ordinal read as the item at its place, a name an item
+/// takes as its alias as that item; none for an ordinal at no expression.
+fn sorted_item<'q>(s: &'q Select, e: &'q Expr) -> Option<&'q Expr> {
+    let item = |i: &'q SelectItem| match i {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+        _ => None,
+    };
+    match e {
+        Expr::Value(v) => match &v.value {
+            sqlparser::ast::Value::Number(n, _) => {
+                let n = n.parse::<usize>().ok()?;
+                item(s.projection.get(n.checked_sub(1)?)?)
+            }
+            _ => None,
+        },
+        Expr::Identifier(id) => Some(
+            s.projection
+                .iter()
+                .find_map(|i| match i {
+                    SelectItem::ExprWithAlias { expr, alias }
+                        if crate::catalog::ident(alias) == crate::catalog::ident(id) =>
+                    {
+                        Some(expr)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(e),
+        ),
+        e => Some(e),
+    }
 }
 
 /// The windows' one PARTITION BY and ORDER BY, where every window shares them and none lies inside
@@ -97,12 +172,18 @@ fn of_windows(s: &Select) -> Option<Wants<'_>> {
         by: first.partition_by.iter().collect(),
         ordered: ascending(&first.order_by)?,
         items: Vec::new(),
+        sorted: Vec::new(),
     })
 }
 
 /// The GROUP BY's columns, and the ORDER BY of the aggregate a caller handed in among the step's
 /// items, where one is; every such aggregate sharing it.
-fn of_groups<'q>(s: &'q Select, grouping: &'q [Expr]) -> Option<Wants<'q>> {
+fn of_groups<'q>(
+    s: &'q Select,
+    grouping: &'q [Expr],
+    order: Option<&'q [OrderByExpr]>,
+    limited: bool,
+) -> Option<Wants<'q>> {
     let mut ordered: Option<Vec<&Expr>> = None;
     for item in &s.projection {
         let e = match item {
@@ -135,11 +216,58 @@ fn of_groups<'q>(s: &'q Select, grouping: &'q [Expr]) -> Option<Wants<'q>> {
             _ => ordered = Some(this),
         }
     }
+    let sorted = match order {
+        None => Some(Vec::new()),
+        Some(os) => sorted_items(s, os, false),
+    };
+    // Under a LIMIT, groups whose ORDER BY is each descending with its NULLs first come along an
+    // order read backward, where no aggregate handed in orders its rows.
+    let back = match (order, &sorted) {
+        (Some(os), None) if limited && ordered.as_ref().is_none_or(|o| o.is_empty()) => {
+            sorted_items(s, os, true)
+        }
+        _ => None,
+    };
+    if let Some(sorted) = back {
+        return Some(Wants {
+            led: Led::GroupsBack(ordered.is_some()),
+            items: Vec::new(),
+            by: grouping.iter().collect(),
+            ordered: Vec::new(),
+            sorted,
+        });
+    }
+    // Under a LIMIT, groups whose ORDER BY's first items are each ascending with their NULLs last,
+    // or each descending with their NULLs first, come along an order read forward or backward, the
+    // rest sorted a run at a time, where no aggregate handed in orders its rows; read forward and
+    // sorted whole otherwise, where groups beside an aggregate with no HAVING are.
+    if let (Some(os), None, true) = (order, &sorted, ordered.as_ref().is_none_or(|o| o.is_empty())) {
+        let part = (1..os.len()).rev().find_map(|k| {
+            [false, true]
+                .into_iter()
+                .find_map(|back| sorted_items(s, &os[..k], back).map(|sorted| (k, back, sorted)))
+        });
+        if let (Some((k, back, sorted)), true) = (part, limited) {
+            return Some(Wants {
+                led: Led::GroupsPart(k, back, ordered.is_some() && s.having.is_none()),
+                items: Vec::new(),
+                by: grouping.iter().collect(),
+                ordered: Vec::new(),
+                sorted,
+            });
+        }
+    }
+    // Groups beside no aggregate handed in, or with a HAVING, come along an order only under a
+    // LIMIT, their ORDER BY, if any, ascending.
+    if (ordered.is_none() || s.having.is_some()) && (!limited || sorted.is_none()) {
+        return None;
+    }
     Some(Wants {
-        led: Led::Groups,
+        led: Led::Groups(false),
         items: Vec::new(),
         by: grouping.iter().collect(),
-        ordered: ordered?,
+        ordered: ordered.unwrap_or_default(),
+        sorted: sorted.unwrap_or_default(),
     })
 }
 
@@ -171,6 +299,7 @@ fn of_distinct(s: &Select) -> Option<Wants<'_>> {
         by,
         ordered: Vec::new(),
         items,
+        sorted: Vec::new(),
     })
 }
 
@@ -179,7 +308,11 @@ pub(super) fn wants(q: &Query) -> Option<Wants<'_>> {
     let SetExpr::Select(s) = q.body.as_ref() else {
         return None;
     };
-    if s.from.len() != 1 || s.having.is_some() {
+    if s.from.len() != 1 {
+        return None;
+    }
+    let grouped = matches!(&s.group_by, GroupByExpr::Expressions(v, _) if !v.is_empty());
+    if s.having.is_some() && (!grouped || super::pipeline::says_distinct(s)) {
         return None;
     }
     if super::pipeline::says_distinct(s) {
@@ -191,7 +324,11 @@ pub(super) fn wants(q: &Query) -> Option<Wants<'_>> {
         _ => return None,
     };
     if !grouping.is_empty() {
-        return of_groups(s, grouping);
+        let order = match q.order_by.as_ref().map(|o| &o.kind) {
+            Some(OrderByKind::Expressions(os)) => Some(os.as_slice()),
+            _ => None,
+        };
+        return of_groups(s, grouping, order, q.limit_clause.is_some() || q.fetch.is_some());
     }
     if super::pipeline::aggregates(s) {
         return None;
@@ -209,18 +346,42 @@ pub(super) fn wants(q: &Query) -> Option<Wants<'_>> {
             _ => false,
         })
     };
-    let ordered = ascending(os)?;
-    if ordered
-        .iter()
-        .any(|e| super::pipeline::column_of(e).is_none_or(|(_, n)| aliased(&n)))
-    {
-        return None;
-    }
+    let column = |e: &Expr| super::pipeline::column_of(e).is_some_and(|(_, n)| !aliased(&n));
+    // One key alone, an ordinal or a name an item takes as its alias, reads that item.
+    let one = || {
+        sorted_items(s, os, false)
+            .filter(|o| o.len() == 1 && super::pipeline::column_of(o[0]).is_some())
+    };
+    let Some(ordered) = ascending(os).filter(|o| o.iter().all(|e| column(e))).or_else(one) else {
+        // Under a LIMIT, rows whose ORDER BY's first items are columns each ascending with their
+        // NULLs last, or each descending with their NULLs first, come along an order read forward
+        // or backward, the rest sorted a run at a time; not beside a window.
+        let limited = q.limit_clause.is_some() || q.fetch.is_some();
+        let windowed = s.projection.iter().any(|i| i.to_string().to_uppercase().contains(" OVER "));
+        if !limited || windowed {
+            return None;
+        }
+        let (k, back, ordered) = (1..os.len()).rev().find_map(|k| {
+            [false, true].into_iter().find_map(|back| {
+                let items = sorted_items(s, &os[..k], back)?;
+                let columns = items.iter().all(|e| super::pipeline::column_of(e).is_some());
+                columns.then_some((k, back, items))
+            })
+        })?;
+        return Some(Wants {
+            led: Led::Part(k, back),
+            by: Vec::new(),
+            ordered,
+            items: Vec::new(),
+            sorted: Vec::new(),
+        });
+    };
     Some(Wants {
         led: Led::Ordered,
         by: Vec::new(),
         ordered,
         items: Vec::new(),
+        sorted: Vec::new(),
     })
 }
 
@@ -261,6 +422,22 @@ pub(super) fn led_by(
 /// key a column of the table, in a level's turn, each direction and NULLs' place every one the
 /// opposite of the level's, as 18.6's plan reads such an index backward for it.
 pub(super) fn backward(q: &Query, table: &Table) -> bool {
+    table.orders.iter().any(|o| backward_on(q, table, o))
+}
+
+/// Whether a SELECT over one table sorts as its order `o` read backward, as `backward` reads it.
+pub(super) fn backward_on(q: &Query, table: &Table, o: &Order) -> bool {
+    sorted_on(q, table, o, true)
+}
+
+/// Whether a SELECT over one table sorts as its order `o` reads, each key a level's column in its
+/// turn, its direction and NULLs' place the level's.
+pub(super) fn forward_on(q: &Query, table: &Table, o: &Order) -> bool {
+    sorted_on(q, table, o, false)
+}
+
+/// Whether a SELECT over one table sorts as its order `o` read forward, or backward.
+fn sorted_on(q: &Query, table: &Table, o: &Order, backward: bool) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else {
         return false;
     };
@@ -270,39 +447,79 @@ pub(super) fn backward(q: &Query, table: &Table) -> bool {
     let Some(OrderByKind::Expressions(os)) = q.order_by.as_ref().map(|o| &o.kind) else {
         return false;
     };
-    // A name an item takes as its alias reads that item, not the column.
-    let aliased = |n: &str| {
-        s.projection.iter().any(|i| match i {
-            SelectItem::ExprWithAlias { alias, .. } => crate::catalog::ident(alias) == n,
-            _ => false,
-        })
-    };
+    // An ordinal, or a name an item takes as its alias, reads that item.
     let keys: Option<Vec<(usize, bool, bool)>> = os
         .iter()
-        .map(|o| {
-            let (_, n) = super::pipeline::column_of(&o.expr)?;
-            if aliased(&n) {
-                return None;
-            }
+        .map(|by| {
+            let (_, n) = super::pipeline::column_of(sorted_item(s, &by.expr)?)?;
             let c = table.columns.iter().position(|c| c.name == n)?;
-            let desc = super::ordering::descends(&o.options);
-            Some((c, desc, o.options.nulls_first.unwrap_or(desc)))
+            let desc = super::ordering::descends(&by.options);
+            Some((c, desc, by.options.nulls_first.unwrap_or(desc)))
         })
         .collect();
     let Some(keys) = keys.filter(|k| !k.is_empty()) else {
         return false;
     };
-    table.orders.iter().any(|o| {
-        o.method == Method::Btree
-            && o.predicate.is_none()
-            && o.levels.len() >= keys.len()
-            && keys.iter().enumerate().all(|(i, &(c, desc, first))| {
-                o.levels[i] == Level::Column(c)
-                    && desc != o.desc[i]
-                    && first != o.nulls_first[i]
-                    && !table.columns[c].collated()
-            })
-    })
+    o.method == Method::Btree
+        && o.predicate.is_none()
+        && o.levels.len() >= keys.len()
+        && keys.iter().enumerate().all(|(i, &(c, desc, first))| {
+            o.levels[i] == Level::Column(c)
+                && (desc != o.desc[i]) == backward
+                && (first != o.nulls_first[i]) == backward
+                && !table.columns[c].collated()
+        })
+}
+
+/// The rows a query's LIMIT and OFFSET, numbers both, let it read; none where it has no LIMIT.
+pub(super) fn first_rows(q: &Query) -> Option<u64> {
+    let number = |e: &Expr| match e {
+        Expr::Value(v) => match &v.value {
+            sqlparser::ast::Value::Number(n, _) => n.parse::<u64>().ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    match &q.limit_clause {
+        Some(sqlparser::ast::LimitClause::LimitOffset {
+            limit: Some(l),
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() => {
+            let skip = match offset {
+                Some(o) => number(&o.value)?,
+                None => 0,
+            };
+            number(l)?.checked_add(skip)
+        }
+        _ => None,
+    }
+}
+
+/// Another order than `own` a SELECT over one table sorts as read backward (`backward_on`), its
+/// levels ascending with NULLs last as a block's rows are sorted along it, and holding each of
+/// `stored`: the order, and the places among `stored` of the levels its ORDER BY reads.
+pub(super) fn backward_along(
+    q: &Query,
+    table: &Table,
+    own: &Order,
+    stored: &[usize],
+) -> Option<(usize, Vec<usize>, Led)> {
+    let Some(OrderByKind::Expressions(os)) = q.order_by.as_ref().map(|o| &o.kind) else {
+        return None;
+    };
+    let oi = (0..table.orders.len()).find(|&i| {
+        let o = &table.orders[i];
+        o.name != own.name
+            && backward_on(q, table, o)
+            && (0..os.len()).all(|i| !o.desc[i] && !o.nulls_first[i])
+            && stored.iter().all(|&c| o.holds(c))
+    })?;
+    let at = table.orders[oi].levels[..os.len()]
+        .iter()
+        .map(|l| stored.iter().position(|&c| *l == Level::Column(c)))
+        .collect::<Option<Vec<usize>>>()?;
+    Some((oi, at, Led::Ordered))
 }
 
 /// Whether a SELECT over one table has its windows' rows come in the order the windows read them
@@ -443,6 +660,7 @@ pub(super) fn led_in_runs(
     table: &Table,
     mine: &[(usize, usize)],
     needs: &[usize],
+    sorted: Option<usize>,
 ) -> Option<(usize, Vec<usize>, u64)> {
     let mine: Vec<(usize, usize)> = mine
         .iter()
@@ -470,7 +688,11 @@ pub(super) fn led_in_runs(
     };
     let o = (0..table.orders.len())
         .filter(|&o| usable(&table.orders[o]))
-        .max_by_key(|&o| (lead(&table.orders[o]), table.orders[o].table_order))
+        .max_by_key(|&o| {
+            let o = &table.orders[o];
+            let sorts = lead(o) > 0 && sorted.is_some_and(|c| o.levels[0] == Level::Column(c));
+            (sorts, lead(o), o.table_order)
+        })
         .filter(|&o| lead(&table.orders[o]) > 0)?;
     let k = lead(&table.orders[o]);
     let levels: Vec<usize> = table.orders[o].levels[..k].iter().map(|l| l.column()).collect();
@@ -508,7 +730,13 @@ pub(super) fn of_step(
             .zip(&w.items)
             .filter_map(|(e, &i)| column(e).map(|c| (c, i)))
             .collect();
-        let (oi, levels, items) = led_in_runs(table, &mine, stored)?;
+        // The order an ORDER BY leading with one of its columns sorts by first, as 18.6 reads it.
+        let sorted = match q.order_by.as_ref().map(|o| &o.kind) {
+            Some(OrderByKind::Expressions(os)) => ascending(&os[..os.len().min(1)])
+                .and_then(|e| e.first().and_then(column)),
+            _ => None,
+        };
+        let (oi, levels, items) = led_in_runs(table, &mine, stored, sorted)?;
         let at = levels
             .iter()
             .map(|c| stored.iter().position(|x| x == c))
@@ -516,14 +744,97 @@ pub(super) fn of_step(
         return Some((oi, at, Led::Runs(items)));
     }
     let by: Vec<usize> = w.by.iter().map(column).collect::<Option<_>>()?;
+    let by = match w.led {
+        Led::Groups(_) | Led::GroupsBack(_) | Led::GroupsPart(..) => decided(table, &by),
+        _ => by,
+    };
     let ordered: Vec<usize> = w.ordered.iter().map(column).collect::<Option<_>>()?;
-    let oi = led_by(table, &by, &ordered, stored)?;
+    let Some(oi) = led_by(table, &by, &ordered, stored) else {
+        // Groups under a LIMIT whose ORDER BY's first items, GROUP BY columns each, are an order's
+        // leading levels where no order leads with all of its GROUP BY: read along it in runs.
+        let back = match w.led {
+            Led::GroupsBack(_) => true,
+            Led::GroupsPart(_, back, _) => back,
+            _ => return None,
+        };
+        let firsts: Vec<usize> =
+            w.sorted.iter().map_while(column).take_while(|c| by.contains(c)).collect();
+        let (k, oi) = (1..=firsts.len())
+            .rev()
+            .find_map(|k| led_by(table, &[], &firsts[..k], stored).map(|o| (k, o)))?;
+        let at = table.orders[oi].levels[..k]
+            .iter()
+            .map(|l| stored.iter().position(|&c| *l == Level::Column(c)))
+            .collect::<Option<Vec<usize>>>()?;
+        return Some((oi, at, Led::GroupsIn(k, back)));
+    };
     let lead = by.len() + ordered.len();
     let at = table.orders[oi].levels[..lead]
         .iter()
         .map(|l| stored.iter().position(|&c| *l == Level::Column(c)))
         .collect::<Option<Vec<usize>>>()?;
-    Some((oi, at, w.led))
+    // Groups that come in the order its ORDER BY asks, each of its items the order's level in turn;
+    // or its first items alone, the rest sorted a run of them at a time.
+    let in_turn = w
+        .sorted
+        .iter()
+        .enumerate()
+        .take_while(|(i, e)| {
+            *i < by.len()
+                && column(e).is_some_and(|c| table.orders[oi].levels[*i] == Level::Column(c))
+        })
+        .count();
+    let given = !w.sorted.is_empty() && in_turn == w.sorted.len().min(by.len());
+    let led = match w.led {
+        Led::Groups(_) => Led::Groups(given),
+        // Read backward only where that gives its ORDER BY; else forward as before, its ORDER BY
+        // sorting.
+        Led::GroupsBack(true) if !given => Led::Groups(false),
+        Led::GroupsBack(false) if !given => return None,
+        Led::GroupsPart(_, true, _) if in_turn >= by.len() => Led::GroupsBack(false),
+        Led::GroupsPart(_, false, _) if in_turn >= by.len() => Led::Groups(true),
+        Led::GroupsPart(_, back, f) if in_turn > 0 => Led::GroupsPart(in_turn, back, f),
+        Led::GroupsPart(_, _, true) => Led::Groups(false),
+        Led::GroupsPart(..) => return None,
+        led => led,
+    };
+    Some((oi, at, led))
+}
+
+/// A GROUP BY's columns less those a unique key among them decides, as 18.6 leaves them out of its
+/// grouping: a B-tree's key of columns alone, each NOT NULL or its NULLs not distinct, checked at
+/// each statement and admitting every row, its columns fewer than the GROUP BY's; the key of fewest
+/// columns.
+pub(super) fn decided(table: &Table, by: &[usize]) -> Vec<usize> {
+    let mut held = by.to_vec();
+    held.sort_unstable();
+    held.dedup();
+    let key = table
+        .orders
+        .iter()
+        .filter(|o| {
+            o.unique
+                && o.method == Method::Btree
+                && o.predicate.is_none()
+                && o.constraint.as_ref().is_none_or(|k| !k.deferrable)
+                && !o.levels.is_empty()
+                && o.levels.len() < held.len()
+                && o.levels.iter().all(|l| match l {
+                    Level::Column(c) => {
+                        held.contains(c) && (table.columns[*c].not_null || !o.nulls_distinct)
+                    }
+                    _ => false,
+                })
+        })
+        .min_by_key(|o| o.levels.len());
+    match key {
+        Some(o) => by
+            .iter()
+            .filter(|&&c| o.levels.contains(&Level::Column(c)))
+            .copied()
+            .collect(),
+        None => by.to_vec(),
+    }
 }
 
 impl Snail {
@@ -538,6 +849,19 @@ impl Snail {
         table: &Table,
         strand: usize,
         own: Option<&str>,
+    ) -> Result<bool> {
+        self.strand_wins_for(q, table, strand, own, None)
+    }
+
+    /// Whether a strand wins as `strand_wins` prices it, where it is read no further than `first`
+    /// rows: its pages for those rows alone, at least one.
+    pub(super) fn strand_wins_for(
+        &self,
+        q: &super::question::Question,
+        table: &Table,
+        strand: usize,
+        own: Option<&str>,
+        first: Option<u64>,
     ) -> Result<bool> {
         if table.orders[strand].table_order {
             return Ok(true);
@@ -561,11 +885,13 @@ impl Snail {
         };
         let sort = past(super::pipeline::sort_held_bytes(width, width));
         let walk = match table.orders[strand].method {
-            Method::Gist | Method::Spgist => past(
-                super::nearest::ring_row_bytes(want.columns.len()) + width,
-            ),
+            Method::Gist | Method::Spgist => super::nearest::walk_spill_pages(rows, room, width),
             _ => 0,
         };
-        Ok(from_file(&by) + walk < from_file(&along) + sort)
+        let by = match first {
+            Some(k) if rows > 0 => (from_file(&by) * k.min(rows)).div_ceil(rows).max(1),
+            _ => from_file(&by),
+        };
+        Ok(by + walk < from_file(&along) + sort)
     }
 }

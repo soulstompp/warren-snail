@@ -350,3 +350,266 @@ fn a_setting_the_snail_does_not_hold_fixed_is_refused_by_name() {
         assert!(got.contains("read only under the feature zones"), "{got}");
     }
 }
+
+#[test]
+fn a_built_in_role_is_named_in_an_aclitem_and_a_regrole_as_18_6_names_it() {
+    // A built-in role's OID is the same on every server of a release; the bootstrap superuser's
+    // name is each server's own, so 10 stays its OID, as any other role does.
+    let mut snail = snail("rest-roles");
+    for (expr, theirs) in [
+        ("makeaclitem(3373, 4200, 'SELECT', false)", "pg_monitor=r/pg_signal_backend"),
+        ("makeaclitem(0, 6181, 'SELECT,INSERT', true)", "=a*r*/pg_read_all_data"),
+        ("'pg_monitor=r/pg_signal_backend'::aclitem", "pg_monitor=r/pg_signal_backend"),
+        ("'\"pg_read_all_data\"=arw*/pg_monitor'::aclitem", "pg_read_all_data=arw*/pg_monitor"),
+        ("'pg_monitor=r/pg_signal_backend'::aclitem = makeaclitem(3373, 4200, 'SELECT', false)", "true"),
+        ("3373::regrole", "pg_monitor"),
+        ("'pg_maintain'::regrole::oid", "6337"),
+        ("'pg_signal_autovacuum_worker'::regrole::oid", "6392"),
+        ("ARRAY['pg_monitor=r/pg_signal_backend'::aclitem, '=r/pg_monitor'::aclitem]", "{pg_monitor=r/pg_signal_backend,=r/pg_monitor}"),
+        ("(SELECT grantor || ' ' || grantee FROM aclexplode(ARRAY['pg_monitor=r*/pg_signal_backend'::aclitem]))", "4200 3373"),
+    ] {
+        assert_eq!(answer(&mut snail, expr, 1), theirs, "{expr}");
+    }
+    // Any other name does not exist, as 18.6 finds it: an aclitem's grantee after its privileges.
+    for (expr, theirs) in [
+        ("'nobody=r/pg_monitor'::aclitem", "ERROR: role \"nobody\" does not exist"),
+        ("'pg_monitor=r/\"No body\"'::aclitem", "ERROR: role \"No body\" does not exist"),
+        (
+            "'nobody=rz/pg_monitor'::aclitem",
+            "ERROR: invalid mode character: must be one of \"arwdDxtXUCTcsAm\"",
+        ),
+        ("'nobody'::regrole", "ERROR: role \"nobody\" does not exist"),
+    ] {
+        assert_eq!(answer(&mut snail, expr, 1), theirs, "{expr}");
+    }
+    let e = snail.ask("SELECT 'nobody'::regrole", None).unwrap_err();
+    assert_eq!(e.sqlstate(), Some("42704"));
+}
+
+#[test]
+fn to_regrole_and_pg_input_is_valid_read_a_role_without_failing_as_18_6_reads_it() {
+    // A name regrole's input refuses is NULL to to_regrole and false to pg_input_is_valid.
+    let mut snail = snail("rest-soft-roles");
+    for (expr, theirs) in [
+        ("to_regrole('pg_monitor')", "pg_monitor"),
+        ("to_regrole('nobody')", "NULL"),
+        ("to_regrole('\"Nobody\"')", "NULL"),
+        ("to_regrole('a.b')", "NULL"),
+        ("to_regrole('')", "NULL"),
+        ("to_regrole(NULL)", "NULL"),
+        ("to_regrole('3373')::oid", "3373"),
+        ("pg_input_is_valid('pg_monitor', 'regrole')", "true"),
+        ("pg_input_is_valid('nobody', 'regrole')", "false"),
+        ("pg_input_is_valid('a.b', 'regrole')", "false"),
+        ("pg_input_is_valid('42', 'pg_catalog.regrole')", "true"),
+        ("pg_input_is_valid('nobody=r/pg_monitor', 'aclitem')", "false"),
+        ("pg_input_is_valid('pg_monitor=r/nobody', 'aclitem')", "false"),
+        ("pg_input_is_valid('nobody=rz/pg_monitor', 'aclitem')", "false"),
+        ("pg_input_is_valid('pg_monitor=r/pg_signal_backend', 'aclitem')", "true"),
+        ("pg_input_is_valid(NULL, 'regrole')", "NULL"),
+    ] {
+        assert_eq!(answer(&mut snail, expr, 1), theirs, "{expr}");
+    }
+}
+
+#[test]
+fn pg_input_is_valid_reads_every_type_s_input_as_18_6_reads_it() {
+    // False where the type's input refuses the text softly; a type it cannot name, or one whose
+    // input takes nothing, refused.
+    let mut snail = snail("rest-input-valid");
+    for ddl in [
+        "CREATE TYPE s.feel AS ENUM ('sad', 'ok')",
+        "CREATE DOMAIN s.plus AS int CHECK (VALUE > 0)",
+        "CREATE TYPE s.duo AS (a int, b text)",
+    ] {
+        snail.execute(ddl).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+    }
+    let mut wrong = Vec::new();
+    for (text, ty, theirs) in [
+        ("abcd", "varchar(3)", "false"),
+        ("abc ", "varchar(3)", "true"),
+        ("abcd", "char(3)", "false"),
+        ("abc  ", "character(3)", "true"),
+        ("ab", "char", "false"),
+        ("ab", "bpchar", "true"),
+        ("101", "bit(2)", "false"),
+        ("10", "bit(3)", "false"),
+        ("101", "varbit(2)", "false"),
+        ("10", "bit", "false"),
+        ("10", "bit varying", "true"),
+        ("x10", "bit(8)", "true"),
+        ("{abcd}", "varchar(3)[]", "false"),
+        ("12.34", "numeric(3,1)", "true"),
+        ("1e5", "int4", "false"),
+        ("99999999999", "int4", "false"),
+        ("x", "int8", "false"),
+        (" 42 ", "int2", "true"),
+        ("", "int4", "false"),
+        ("", "text", "true"),
+        ("2024-02-30", "date", "false"),
+        ("2024-02-29", "date", "true"),
+        ("infinity", "date", "true"),
+        ("25:00", "time", "false"),
+        ("1 fortnight", "interval", "false"),
+        ("2024-01-01 12:00 Mars/Base", "timestamptz", "false"),
+        ("2024-01-01", "timestamp(3) with time zone", "true"),
+        ("happy", "s.feel", "false"),
+        ("ok", "s.feel", "true"),
+        ("{ok}", "s.feel[]", "true"),
+        ("-1", "s.plus", "false"),
+        ("5", "s.plus", "true"),
+        ("x", "s.plus", "false"),
+        ("{1,-1}", "s.plus[]", "false"),
+        ("{1,2}", "s.plus[]", "true"),
+        ("{{1,2},{3,NULL}}", "s.plus[]", "true"),
+        ("{1.5}", "s.plus[]", "false"),
+        ("(1,x)", "s.duo", "true"),
+        ("(x,1)", "s.duo", "false"),
+        ("{1,2", "int[]", "false"),
+        ("{1,x}", "int4[]", "false"),
+        ("[1,2)", "int4range", "true"),
+        ("[2,1)", "int4range", "false"),
+        ("{\"a\":", "json", "false"),
+        ("{\"a\":1}", "jsonb", "true"),
+        ("1.2.3.4.5", "inet", "false"),
+        ("nope", "uuid", "false"),
+        ("maybe", "boolean", "false"),
+        ("s.nope", "regclass", "false"),
+        ("nope", "regtype", "false"),
+        ("nope", "regnamespace", "false"),
+        ("(1,2", "point", "false"),
+        ("1", "pg_catalog.int4", "true"),
+        ("a", "\"char\"", "true"),
+        ("1.5", "double precision", "true"),
+        ("NaN", "real", "true"),
+        ("1e400", "float8", "false"),
+        ("\\x4", "bytea", "false"),
+        ("$1.00", "money", "true"),
+        ("12:00:00+25", "timetz", "false"),
+        ("x", "record", "false"),
+        ("1", "cstring", "true"),
+        ("1", "void", "true"),
+    ] {
+        let expr = format!("pg_input_is_valid('{}', '{}')", text.replace('\'', "''"), ty.replace('\'', "''"));
+        let ours = answer(&mut snail, &expr, 1);
+        if ours != theirs {
+            wrong.push(format!("{expr}: {ours}, 18.6 {theirs}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (expr, theirs) in [
+        (
+            "pg_input_is_valid('x', 'nosuchtype')",
+            "ERROR: type \"nosuchtype\" does not exist, among PostgreSQL 19's built-in objects and the file's own",
+        ),
+        ("pg_input_is_valid('x', '')", "ERROR: invalid type name \"\""),
+        ("pg_input_is_valid('x', 'varchar(0)')", "ERROR: length for type varchar must be at least 1"),
+        ("pg_input_is_valid('1', 'anyelement')", "ERROR: cannot accept a value of type anyelement"),
+        ("pg_input_is_valid('1', 'trigger')", "ERROR: cannot accept a value of type trigger"),
+        ("CAST('{1,2}' AS s.plus[])", "{1,2}"),
+        (
+            "CAST('{1,-1}' AS s.plus[])",
+            "ERROR: value for domain s.plus violates check constraint \"plus_check\"",
+        ),
+        ("pg_typeof('{3,4}'::s.plus[])", "s.plus[]"),
+        ("ARRAY[1,2]::s.plus[]", "{1,2}"),
+        (
+            "ARRAY[1,-2]::s.plus[]",
+            "ERROR: value for domain s.plus violates check constraint \"plus_check\"",
+        ),
+        ("('{5}'::s.plus[])[1] + 1", "6"),
+        ("pg_input_is_valid(NULL, 'int4')", "NULL"),
+        ("pg_input_is_valid('1', NULL)", "NULL"),
+    ] {
+        let ours = answer(&mut snail, expr, 1);
+        if ours != theirs {
+            wrong.push(format!("{expr}: {ours}, the snail's words {theirs}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn query_to_xml_and_its_kin_are_refused_as_the_shared_18_6_refuses_them() {
+    // The shared 18.6 is built without libxml: each refused as an unsupported XML feature where it
+    // reaches a name to write, after the question it runs, the relation or the schema it finds; a
+    // question of no rows, or of rows of no columns, written whole.
+    let mut snail = snail("rest-xml-kin");
+    let unsupported = "ERROR: unsupported XML feature";
+    let empty = "<table xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\n</table>\n";
+    let two = "<table xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\n<row>\n</row>\n\n\
+               <row>\n</row>\n\n</table>\n";
+    let forest = "<row xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns=\"urn:x\">\n\
+                  </row>\n\n";
+    for (expr, theirs) in [
+        ("query_to_xml('SELECT id FROM s.t', true, false, '')", unsupported),
+        ("query_to_xml('SELECT id FROM s.t WHERE false', true, false, '')", empty),
+        ("query_to_xml('SELECT id FROM s.t WHERE false', true, true, '')", ""),
+        (
+            "query_to_xml('SELECT id FROM s.t WHERE false', false, false, 'urn:x')",
+            "<table xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns=\"urn:x\">\n\n\
+             </table>\n",
+        ),
+        ("query_to_xml('SELECT FROM s.t WHERE id < 3', true, false, '')", two),
+        ("query_to_xml('SELECT FROM s.t WHERE id = 1', true, true, 'urn:x')", forest),
+        ("query_to_xml('SELEC 1', true, false, '')", "ERROR: syntax error at or near \"SELEC\""),
+        ("query_to_xml('SELECT 1/0', true, false, '')", "ERROR: division by zero"),
+        ("query_to_xml('', true, false, '')", "ERROR: invalid query"),
+        (
+            "query_to_xml('INSERT INTO s.t (id) VALUES (9)', true, false, '')",
+            "ERROR: INSERT is not allowed in a non-volatile function",
+        ),
+        // A text of several statements: each run in turn, the last one's rows written.
+        (
+            "query_to_xml('SELECT 1 WHERE false; SELECT', true, false, '')",
+            "<table xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\n<row>\n</row>\n\n\
+             </table>\n",
+        ),
+        ("query_to_xml('SELECT 1 AS a; SELECT 2 AS b WHERE false', true, false, '')", empty),
+        ("query_to_xml('SELECT 2 AS b; SELECT id FROM s.t', true, false, '')", unsupported),
+        ("query_to_xml('SELECT 1/0; SELECT 2 AS b', true, false, '')", "ERROR: division by zero"),
+        (
+            "query_to_xml('SELECT 2 AS b; DELETE FROM s.t', true, false, '')",
+            "ERROR: DELETE is not allowed in a non-volatile function",
+        ),
+        (
+            "query_to_xmlschema('SELECT 1 AS a; SELECT 2 AS b', true, false, '')",
+            "ERROR: cannot open multi-query plan as cursor",
+        ),
+        (
+            "query_to_xml_and_xmlschema('SELECT 1 AS a; SELECT 2 AS b', true, false, '')",
+            "ERROR: cannot open multi-query plan as cursor",
+        ),
+        ("query_to_xml(NULL, true, false, '')", "NULL"),
+        ("query_to_xml('SELECT 1', true, false, NULL)", "NULL"),
+        ("query_to_xmlschema('SELECT id FROM s.t WHERE false', true, false, '')", unsupported),
+        ("query_to_xml_and_xmlschema('SELECT FROM s.t', true, false, '')", unsupported),
+        ("query_to_xmlschema('SELEC 1', true, false, '')", "ERROR: syntax error at or near \"SELEC\""),
+        ("table_to_xml('s.t', true, false, '')", unsupported),
+        ("table_to_xmlschema('s.t', true, false, '')", unsupported),
+        ("table_to_xml_and_xmlschema('s.t', true, false, '')", unsupported),
+        (
+            "table_to_xml('s.nope', true, false, '')",
+            "ERROR: relation \"s.nope\" does not exist, among PostgreSQL 19's built-in objects and the \
+             file's own",
+        ),
+        ("schema_to_xml('s', true, false, '')", unsupported),
+        ("schema_to_xmlschema('pg_catalog', true, false, '')", unsupported),
+        ("schema_to_xml_and_xmlschema('s', true, false, '')", unsupported),
+        ("schema_to_xml('nope', true, false, '')", "ERROR: schema \"nope\" does not exist"),
+        ("database_to_xml(true, false, '')", unsupported),
+        ("database_to_xmlschema(true, false, '')", unsupported),
+        ("database_to_xml_and_xmlschema(true, false, NULL)", "NULL"),
+    ] {
+        assert_eq!(answer(&mut snail, expr, 1), theirs, "{expr}");
+    }
+    let e = snail
+        .ask("SELECT table_to_xml('s.t', true, false, '')", None)
+        .unwrap_err();
+    assert_eq!(e.sqlstate(), Some("0A000"));
+    assert_eq!(
+        e.to_string(),
+        "unsupported XML feature\nDETAIL:  This functionality requires the server to be built with \
+         libxml support."
+    );
+}

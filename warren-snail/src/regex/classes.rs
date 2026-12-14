@@ -1,5 +1,5 @@
 // Translated from PostgreSQL's regc_locale.c, whose notice is in NOTICE; this translation is under
-// GPL-3.0-or-later.
+// MIT OR Apache-2.0.
 
 //! The classes, collating elements and case counterparts (regc_locale.c): the names of ASCII's
 //! characters and of the classes, ranges with their other cases, and each class's members by the

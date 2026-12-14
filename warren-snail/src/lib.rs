@@ -22,6 +22,8 @@ pub mod geo;
 mod grammar;
 #[cfg(feature = "standalone")]
 pub mod held;
+pub mod hashed;
+pub mod hierarchy;
 pub mod inet;
 pub mod jsonb;
 pub mod jsonpath;

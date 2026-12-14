@@ -642,6 +642,12 @@ fn an_operator_a_type_has_no_form_of_is_refused_before_any_row_in_postgresql_s_w
         ("j #- k", "operator does not exist: json #- text[]"),
         ("t #> k", "operator does not exist: text #> text[]"),
         ("jb ?& t", "operator does not exist: jsonb ?& text"),
+        // A run of symbols pg_catalog holds no operator of, of its kind.
+        ("1 !=- 1", "operator does not exist: integer !=- integer"),
+        ("i8 ### 2", "operator does not exist: bigint ### integer"),
+        ("t <<<< 1.5", "operator does not exist: text <<<< numeric"),
+        ("### 2", "operator does not exist: ### integer"),
+        ("### t", "operator does not exist: ### text"),
     ] {
         for q in [
             format!("SELECT {expr} AS x FROM s.t WHERE id < 0"),
@@ -1743,8 +1749,8 @@ fn a_configuration_goes_out_and_comes_in_with_the_tables_as_lc_monetary_does() {
         "pg_catalog.english"
     );
     assert_eq!(
-        s(None, Some("pg_catalog.french")).unwrap_err(),
-        "text search configuration \"pg_catalog.french\" is not read"
+        s(None, Some("pg_catalog.polish")).unwrap_err(),
+        "text search configuration \"pg_catalog.polish\" is not read"
     );
     let e = settled_text_search(
         &[
@@ -1760,7 +1766,7 @@ fn a_configuration_goes_out_and_comes_in_with_the_tables_as_lc_monetary_does() {
 
 #[test]
 #[cfg(feature = "standalone")]
-fn a_set_of_the_file_s_configuration_does_nothing_and_of_another_is_refused_by_name() {
+fn a_set_of_default_text_search_config_stands_for_the_session_as_18_6_takes_it() {
     use warren_snail::read::Snail;
     let path = searched("set", Some("pg_catalog.english"));
     let mut snail = Snail::open_writing(&path).unwrap();
@@ -1774,42 +1780,52 @@ fn a_set_of_the_file_s_configuration_does_nothing_and_of_another_is_refused_by_n
             .execute(same)
             .unwrap_or_else(|e| panic!("{same}: {e}"));
     }
-    for other in [
-        "SET default_text_search_config = 'simple'",
-        "SET default_text_search_config = 'pg_catalog.french'",
-    ] {
-        let e = snail.execute(other).unwrap_err().to_string();
-        assert!(
-            e.contains(
-                "is refused: the snail answers under default_text_search_config pg_catalog.english"
-            ),
-            "{other}: {e}"
-        );
-    }
-    let (b, _) = snail
-        .ask(
-            "WITH w AS (SELECT id FROM s.d WHERE id = 1) SELECT \
-             set_config('default_text_search_config', 'english', false) AS x FROM w",
-            None,
-        )
+    let asked = |snail: &mut Snail, sql: &str| {
+        let (b, _) = snail.ask(sql, None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        rows(&b)
+    };
+    let (setting, starred) = (
+        "SELECT current_setting('default_text_search_config')",
+        "SELECT count(*) FROM s.d WHERE t @@ 'star'",
+    );
+    assert_eq!(asked(&mut snail, starred), strs(&["1"]));
+    snail
+        .execute("SET default_text_search_config = 'simple'")
         .unwrap();
-    assert_eq!(rows(&b), strs(&["pg_catalog.english"]));
-    let e = snail
-        .ask(
+    assert_eq!(asked(&mut snail, setting), strs(&["pg_catalog.simple"]));
+    assert_eq!(asked(&mut snail, starred), strs(&["0"]));
+    snail
+        .execute("SET default_text_search_config = 'pg_catalog.polish'")
+        .unwrap();
+    assert_eq!(asked(&mut snail, setting), strs(&["pg_catalog.polish"]));
+    let e = snail.ask(starred, None).unwrap_err().to_string();
+    assert_eq!(e, "text search configuration \"pg_catalog.polish\" is not read");
+    snail
+        .execute("SET default_text_search_config = 'simple'")
+        .unwrap();
+    assert_eq!(
+        asked(
+            &mut snail,
             "WITH w AS (SELECT id FROM s.d WHERE id = 1) SELECT \
-             set_config('default_text_search_config', 'simple', false) AS x FROM w",
-            None,
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        e.contains("the snail answers under default_text_search_config pg_catalog.english only"),
-        "{e}"
+             set_config('default_text_search_config', 'english', false) AS x FROM w"
+        ),
+        strs(&["pg_catalog.english"])
+    );
+    assert_eq!(asked(&mut snail, starred), strs(&["1"]));
+    assert_eq!(
+        asked(
+            &mut snail,
+            "WITH w AS (SELECT id FROM s.d WHERE id = 1) SELECT \
+             set_config('default_text_search_config', 'simple', false) AS x FROM w"
+        ),
+        strs(&["pg_catalog.simple"])
     );
     // A write reads under it too.
-    snail.execute("DELETE FROM s.d WHERE t @@ 'stars'").unwrap();
-    let (b, _) = snail.ask("SELECT id FROM s.d ORDER BY id", None).unwrap();
-    assert_eq!(rows(&b), strs(&["1", "2", "3"]));
+    snail.execute("DELETE FROM s.d WHERE t @@ 'star'").unwrap();
+    assert_eq!(asked(&mut snail, "SELECT count(*) FROM s.d"), strs(&["4"]));
+    snail.execute("RESET default_text_search_config").unwrap();
+    snail.execute("DELETE FROM s.d WHERE t @@ 'star'").unwrap();
+    assert_eq!(asked(&mut snail, "SELECT id FROM s.d ORDER BY id"), strs(&["1", "2", "3"]));
 }
 
 #[test]
@@ -1852,6 +1868,20 @@ fn a_call_naming_none_across_snails_of_two_configurations_is_refused_by_name() {
         )
         .unwrap();
     assert_eq!(rows(&b), strs(&["'stars':1"]));
+    // The session's setting is read where it sets one.
+    #[cfg(feature = "standalone")]
+    {
+        drop(both);
+        let mut both = Snails::open_writing(&[&a, &dir]).unwrap();
+        both.execute("SET default_text_search_config = 'english'").unwrap();
+        let (b, _) = both
+            .ask(
+                "SELECT to_tsvector(a.t)::text AS x FROM s.d a LEFT JOIN r.b b ON a.id = b.id \
+                 WHERE a.id = 4",
+            )
+            .unwrap();
+        assert_eq!(rows(&b), strs(&["'star':1"]));
+    }
 }
 
 #[test]

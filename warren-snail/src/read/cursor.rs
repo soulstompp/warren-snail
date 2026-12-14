@@ -325,7 +325,10 @@ impl Cursor {
             _ => false,
         };
         if backward && self.no_scroll {
-            return Err(Error::new("cursor can only scan forward"));
+            return Err(Error::new(
+                "cursor can only scan forward\nHINT:  Declare it with SCROLL option to enable \
+                 backward scan.",
+            ));
         }
         let clamp = |p: i64| p.clamp(0, n as i64 + 1) as usize;
         let row = |at: usize| (1..=n).contains(&at).then(|| at - 1);
@@ -434,6 +437,7 @@ impl Cursor {
         if !matches!(first.as_str(), "SELECT" | "VALUES" | "WITH" | "TABLE") {
             return Err(Error::new(format!("syntax error at or near \"{first}\"")));
         }
+        super::registered::checked_kept(catalog, &d.question)?;
         let opened = super::folded::opened(catalog, &d.question)
             .unwrap_or_else(|| super::tablelock::opened_named(catalog, &d.question));
         // A cursor on one table keeps each row's key there, for WHERE CURRENT OF: without FOR
@@ -817,6 +821,39 @@ impl Snail {
         let full = crate::oids::full(&name);
         match self.catalog.oids.of(&crate::oids::Object::Class(full)) {
             Some(oid) => self.unused(what, oid, &name),
+            None => Ok(()),
+        }
+    }
+
+    /// An ALTER TABLE's DROP CONSTRAINT of a foreign key refused where a cursor of the session still
+    /// reads the table the key references, unless that is the key's own, once the constraint is
+    /// found.
+    pub(super) fn referenced_unused(&self, ddl: &str) -> Result<()> {
+        use crate::oids::{full, Object};
+        let Some((table, dropped)) = crate::ddl::constraints_dropped(ddl) else {
+            return Ok(());
+        };
+        let Some(t) = self.catalog.table_named(&table) else {
+            return Ok(());
+        };
+        let referenced = t
+            .foreign_keys
+            .iter()
+            .filter(|k| dropped.contains(&k.name) && k.parent != t.name);
+        for k in referenced {
+            if let Some(oid) = self.catalog.oids.of(&Object::Class(full(&k.parent))) {
+                self.unused("ALTER TABLE", oid, &k.parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// CLUSTER's table refused where a cursor of the session still reads it, once its index is
+    /// found, before the index declares the table's order.
+    pub(super) fn clustered_unused(&self, table: &str) -> Result<()> {
+        use crate::oids::{full, Object};
+        match self.catalog.oids.of(&Object::Class(full(table))) {
+            Some(oid) => self.unused("CLUSTER", oid, table),
             None => Ok(()),
         }
     }

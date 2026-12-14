@@ -461,3 +461,78 @@ fn a_deferred_check_stays_queued_though_its_row_goes_until_the_commit_or_set_con
         w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 }
+
+// Each refusal of a cursor's carries 18.6's SQLSTATE beside its words (`p31/e1.sql`).
+#[test]
+fn a_cursor_s_refusals_carry_postgresql_s_sqlstates() {
+    let path = declared("codes");
+    let mut w = Snail::open_writing(&path).unwrap();
+    let k = "DECLARE k CURSOR FOR SELECT * FROM w.t FOR UPDATE";
+    for (steps, sql, code, words) in [
+        (&[][..], "DECLARE k CURSOR FOR SELECT * FROM w.t", "25P01", "DECLARE CURSOR can only be used in transaction blocks"),
+        (&["BEGIN", k][..], "UPDATE w.t SET c = 0 WHERE CURRENT OF k", "24000", "cursor \"k\" is not positioned on a row"),
+        (&["BEGIN", k, "FETCH 1 FROM k"][..], "UPDATE w.n SET a = 0 WHERE CURRENT OF k", "24000", "cursor \"k\" does not have a FOR UPDATE/SHARE reference to table \"n\""),
+        (&["BEGIN", k][..], k, "42P03", "cursor \"k\" already exists"),
+        (&["BEGIN"][..], "FETCH NEXT FROM nope", "34000", "cursor \"nope\" does not exist"),
+        (&["BEGIN"][..], "MOVE NEXT IN nope", "34000", "cursor \"nope\" does not exist"),
+        (&["BEGIN"][..], "CLOSE nope", "34000", "cursor \"nope\" does not exist"),
+        (&["BEGIN"][..], "UPDATE w.t SET c = 0 WHERE CURRENT OF nope", "34000", "cursor \"nope\" does not exist"),
+        (&["BEGIN", "DECLARE k NO SCROLL CURSOR FOR SELECT * FROM w.t", "FETCH NEXT FROM k"][..], "FETCH PRIOR FROM k", "55000", "cursor can only scan forward\nHINT:  Declare it with SCROLL option to enable backward scan."),
+        (&["BEGIN"][..], "DECLARE k CURSOR WITH HOLD FOR SELECT * FROM w.t FOR UPDATE", "0A000", "DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported"),
+        (&["BEGIN"][..], "DECLARE k SCROLL CURSOR FOR SELECT * FROM w.t FOR UPDATE", "0A000", "DECLARE SCROLL CURSOR ... FOR UPDATE is not supported"),
+    ] {
+        for s in steps {
+            w.execute(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+        }
+        let e = w.execute(sql).err().unwrap_or_else(|| panic!("{sql} was taken"));
+        assert_eq!((e.sqlstate(), e.to_string()), (Some(code), words.to_string()), "{sql}");
+        if !steps.is_empty() {
+            w.execute("ROLLBACK").unwrap();
+        }
+    }
+}
+
+// DROP CONSTRAINT of a foreign key refuses the table it references, CLUSTER the table it writes
+// afresh, each once a cursor of the session reads it; a refusal after a CASCADE keeps what the
+// CASCADE said before it (`p31/f2.sql`, 18.6).
+#[test]
+fn a_cursor_s_table_is_refused_a_dropped_key_a_cluster_and_a_cascade_after_its_notices() {
+    let path = read_by_cursors("in-use-rest");
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("CREATE INDEX c_pid ON w.c (pid)").unwrap();
+    w.execute("CREATE VIEW w.vc AS SELECT * FROM w.c").unwrap();
+    let cascade_p = "NOTICE:  drop cascades to 3 other objects\nDETAIL:  drop cascades to \
+                     constraint c_p on table w.c\ndrop cascades to view w.v\ndrop cascades to view \
+                     w.vv";
+    for (read, sql, got, said) in [
+        ("w.p", "ALTER TABLE w.c DROP CONSTRAINT c_p", Some(("ALTER TABLE", "p")), &[][..]),
+        ("w.s", "ALTER TABLE w.c DROP CONSTRAINT c_p", None, &[][..]),
+        ("w.c", "CLUSTER w.c USING c_pid", Some(("CLUSTER", "c")), &[][..]),
+        ("w.p", "CLUSTER w.c USING c_pid", None, &[][..]),
+        ("w.p", "DROP TABLE w.p CASCADE", Some(("DROP TABLE", "p")), &[cascade_p][..]),
+        ("w.c", "DROP TABLE w.c CASCADE", Some(("DROP TABLE", "c")), &["NOTICE:  drop cascades to view w.vc"][..]),
+        ("w.c", "TRUNCATE w.p CASCADE", Some(("TRUNCATE", "c")), &["NOTICE:  truncate cascades to table \"c\""][..]),
+        ("w.p", "TRUNCATE w.p CASCADE", Some(("TRUNCATE", "p")), &[][..]),
+    ] {
+        w.execute("BEGIN").unwrap();
+        w.execute(&format!("DECLARE k CURSOR FOR SELECT * FROM {read}")).unwrap();
+        match (w.execute(sql), got) {
+            (Ok(_), None) => {}
+            (Err(e), Some((what, relation))) => {
+                assert_eq!(e.sqlstate(), Some("55006"), "{sql}");
+                assert_eq!(Err(e.to_string()), in_use(what, relation), "{sql}");
+                assert_eq!(e.notices(), said, "{sql}");
+            }
+            (Ok(_), Some(_)) => panic!("{sql} was taken beside a cursor on {read}"),
+            (Err(e), None) => panic!("{sql} beside a cursor on {read}: {e}"),
+        }
+        w.execute("ROLLBACK").unwrap();
+    }
+    w.execute("BEGIN").unwrap();
+    w.execute("DECLARE k CURSOR FOR SELECT * FROM w.c").unwrap();
+    assert_eq!(
+        w.execute("CLUSTER w.c USING nope").unwrap_err().to_string(),
+        "index \"nope\" for table \"c\" does not exist"
+    );
+    w.execute("ROLLBACK").unwrap();
+}

@@ -161,6 +161,9 @@ impl Pages {
 pub struct Room {
     sizes: RefCell<Sizes>,
     held: Cell<u64>,
+    /// The bytes of the staged pages its readers hold in memory, held across its rounds until
+    /// their statement or transaction ends.
+    staged: Cell<u64>,
     flying: Cell<u64>,
     most: Cell<u64>,
     pages: RefCell<Pages>,
@@ -181,6 +184,7 @@ impl Room {
         Rc::new(Room {
             sizes: RefCell::new(sizes),
             held: Cell::new(0),
+            staged: Cell::new(0),
             flying: Cell::new(0),
             most: Cell::new(0),
             pages: Default::default(),
@@ -205,7 +209,7 @@ impl Room {
     pub fn begin(&self) {
         self.held.set(0);
         self.flying.set(0);
-        self.most.set(0);
+        self.most.set(self.staged.get());
         *self.pages.borrow_mut() = Pages::default();
         *self.spill.borrow_mut() = None;
         self.spill_pages.set(0);
@@ -218,7 +222,7 @@ impl Room {
     }
 
     fn noted(&self) {
-        let now = self.held.get() + self.page_bytes() + self.flying.get();
+        let now = self.held.get() + self.staged.get() + self.page_bytes() + self.flying.get();
         if now > self.most.get() {
             self.most.set(now);
         }
@@ -238,26 +242,56 @@ impl Room {
     /// Whether `bytes` more rows fit, the pages kept for later reads let go, the longest unused
     /// first, to make room for them: held where they fit.
     pub fn hold(&self, bytes: u64) -> bool {
-        let size = self.sizes.borrow().bytes;
-        if self.held.get() + bytes > size {
+        if !self.fits(bytes) {
             return false;
         }
-        let mut p = self.pages.borrow_mut();
-        while self.held.get() + bytes + p.kept.len() as u64 * PAGE as u64 > size {
-            let Some(at) = p.by_use.values().find(|at| !p.pinned.contains(at)).copied() else {
-                return false;
-            };
-            p.drop_at(at);
-        }
-        drop(p);
         self.held.set(self.held.get() + bytes);
         self.noted();
         true
     }
 
+    /// Whether `bytes` more fit beside the rows and staged pages held, the pages kept for later
+    /// reads let go, the longest unused first, to make room for them.
+    fn fits(&self, bytes: u64) -> bool {
+        let size = self.sizes.borrow().bytes;
+        let held = self.held.get() + self.staged.get();
+        if held + bytes > size {
+            return false;
+        }
+        let mut p = self.pages.borrow_mut();
+        while held + bytes + p.kept.len() as u64 * PAGE as u64 > size {
+            let Some(at) = p.by_use.values().find(|at| !p.pinned.contains(at)).copied() else {
+                return false;
+            };
+            p.drop_at(at);
+        }
+        true
+    }
+
+    /// Whether a staged page of `bytes` fits, held where it does, as rows are.
+    pub(crate) fn stage(&self, bytes: u64) -> bool {
+        if !self.fits(bytes) {
+            return false;
+        }
+        self.staged.set(self.staged.get() + bytes);
+        self.noted();
+        true
+    }
+
+    /// A staged page held past the room, where none can go to the file.
+    pub(crate) fn stage_anyway(&self, bytes: u64) {
+        self.staged.set(self.staged.get() + bytes);
+        self.noted();
+    }
+
+    /// Staged pages let go: written to the file, dropped, or committed.
+    pub(crate) fn unstage(&self, bytes: u64) {
+        self.staged.set(self.staged.get().saturating_sub(bytes));
+    }
+
     /// The bytes more rows may hold, the pages kept for later reads let go for them.
     pub fn free_bytes(&self) -> u64 {
-        self.sizes.borrow().bytes.saturating_sub(self.held.get())
+        self.sizes.borrow().bytes.saturating_sub(self.held.get() + self.staged.get())
     }
 
     /// Whether the rows held are past the room.
@@ -312,7 +346,7 @@ impl Room {
         let size = self.sizes.borrow().bytes;
         let mut p = self.pages.borrow_mut();
         if p.kept.contains_key(&(file, n))
-            || self.held.get() + (p.kept.len() as u64 + 1) * PAGE as u64 > size
+            || self.held.get() + self.staged.get() + (p.kept.len() as u64 + 1) * PAGE as u64 > size
         {
             return;
         }

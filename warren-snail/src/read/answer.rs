@@ -454,6 +454,74 @@ pub(super) fn plain_value(c: &Cell, width: Option<u32>) -> super::pipeline::Valu
     }
 }
 
+/// A cell as a value written past the room, read back by `value_cell` as the same cell: none for a
+/// composed value, nor for a code, which names its text only in the rows now arriving.
+fn cell_value(c: &Cell) -> Option<super::pipeline::Value> {
+    use super::pipeline::Value;
+    let tagged = |tag: u8, parts: &[&[u8]]| {
+        let mut b = vec![tag];
+        for (i, p) in parts.iter().enumerate() {
+            if i + 1 < parts.len() {
+                b.extend((p.len() as u32).to_le_bytes());
+            }
+            b.extend(*p);
+        }
+        Value::Bytes(b)
+    };
+    Some(match c {
+        Cell::Null => Value::Null,
+        Cell::Int(v) => Value::Int(*v),
+        Cell::Text(t) => tagged(0, &[t.0.data()]),
+        Cell::Wide(w) => tagged(1, &[&w.to_le_bytes()]),
+        Cell::Float(f) => tagged(2, &[&f.key.to_le_bytes(), &f.bits.to_le_bytes()]),
+        Cell::Keyed(k) => tagged(3, &[&k.key, k.image.0.data()]),
+        Cell::Classed(k) => tagged(4, &[k.class.0.data(), k.image.0.data()]),
+        Cell::Interval(v) => Value::Interval(v.0),
+        Cell::Code(_) | Cell::Composed(_) => return None,
+    })
+}
+
+/// The cell `cell_value` wrote.
+fn value_cell(v: &super::pipeline::Value) -> Cell {
+    use super::pipeline::Value;
+    let parts = |b: &[u8], n: usize| -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(n);
+        let mut at = 0;
+        for _ in 1..n {
+            let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+            out.push(b[at + 4..at + 4 + len].to_vec());
+            at += 4 + len;
+        }
+        out.push(b[at..].to_vec());
+        out
+    };
+    let text = |b: Vec<u8>| Text(ByteArray::from(b));
+    match v {
+        Value::Int(v) => Cell::Int(*v),
+        Value::Interval(v) => Cell::Interval(Lapse(*v)),
+        Value::Bytes(b) => match b[0] {
+            0 => Cell::Text(text(b[1..].to_vec())),
+            1 => Cell::Wide(i128::from_le_bytes(b[1..17].try_into().unwrap())),
+            2 => Cell::Float(Float {
+                key: i64::from_le_bytes(b[5..13].try_into().unwrap()),
+                bits: u64::from_le_bytes(b[13..21].try_into().unwrap()),
+            }),
+            3 => {
+                let [key, image] = <[Vec<u8>; 2]>::try_from(parts(&b[1..], 2)).unwrap();
+                Cell::Keyed(Keyed::new(key.into(), ByteArray::from(image)))
+            }
+            _ => {
+                let [class, image] = <[Vec<u8>; 2]>::try_from(parts(&b[1..], 2)).unwrap();
+                Cell::Classed(Classed {
+                    class: text(class),
+                    image: text(image),
+                })
+            }
+        },
+        _ => Cell::Null,
+    }
+}
+
 /// Whether two sets of dictionaries are the same ones.
 pub fn same(a: &[Dict], b: &[Dict]) -> bool {
     a.len() == b.len()
@@ -508,6 +576,12 @@ pub struct Answer {
     body: Body,
     /// For each item, the type of the column it aggregates, where it is known.
     typed: Vec<Option<ColumnType>>,
+    /// Once the groups it holds pass the room, the rows of every other group, written past it, each
+    /// row's cells and the times it stands for.
+    past: Option<super::spill::Run>,
+    /// Why a row it would write past the room was not written: a value it cannot write, which stops
+    /// the round for its room, or the spill's refusal.
+    unwritten: Option<crate::Error>,
 }
 
 /// A running sum held past money's range: refused at the end, as PostgreSQL refuses the step that
@@ -546,6 +620,8 @@ impl Answer {
             coded: false,
             body,
             typed: Vec::new(),
+            past: None,
+            unwritten: None,
         }
     }
 
@@ -630,11 +706,72 @@ impl Answer {
         n as u64 * (32 * (keys + items.len()) as u64 + (text / seen) as u64)
     }
 
-    /// Refused for its room, where the round's answer counts in it and the groups it holds pass it.
-    pub(super) fn within_room(&self) -> Result<()> {
+    /// Where the round's answer counts in its room and the groups it holds pass it: from then on it
+    /// holds no group more, and writes the rows of any other past the room, grouped again once
+    /// every row has come. Refused for its room where a row it wrote held a value it cannot write.
+    pub(super) fn within_room(&mut self) -> Result<()> {
+        if let Some(e) = self.unwritten.take() {
+            return Err(e);
+        }
+        if self.past.is_some() {
+            return Ok(());
+        }
         match crate::room::current() {
-            Some(r) if r.answer_past(self.groups_bytes()) => Err(super::join::stopped_for_room()),
+            Some(r) if r.answer_past(self.groups_bytes()) => match self.body {
+                Body::Groups { keys, .. } if keys > 0 => {
+                    self.flush();
+                    self.past = Some(super::spill::Run::past());
+                    Ok(())
+                }
+                _ => Err(super::join::stopped_for_room()),
+            },
             _ => Ok(()),
+        }
+    }
+
+    /// Whether a row of these cells falls in a group it holds.
+    fn holds_group(&self, cells: &[Cell]) -> bool {
+        let Body::Groups {
+            keys,
+            groups,
+            local,
+            by_code,
+            ..
+        } = &self.body
+        else {
+            return true;
+        };
+        let key = &cells[..*keys];
+        if let (1, Some(&Cell::Code(c))) = (*keys, key.first()) {
+            if by_code.get(c as usize).is_some_and(Option::is_some) {
+                return true;
+            }
+        } else if local.get(key).is_some() {
+            return true;
+        }
+        let texts: Vec<Cell> = key
+            .iter()
+            .zip(&self.dicts)
+            .map(|(c, d)| as_text(c, d))
+            .collect();
+        groups.contains_key(&texts)
+    }
+
+    /// Writes a row of a group it does not hold past the room, `n` times over.
+    fn write_past(&mut self, cells: &[Cell], n: u64) {
+        let Some(past) = &self.past else {
+            return;
+        };
+        let row: Option<Vec<super::pipeline::Value>> = cells
+            .iter()
+            .zip(&self.dicts)
+            .map(|(c, d)| cell_value(&as_text(c, d)))
+            .chain(std::iter::once(Some(super::pipeline::Value::Int(n as i64))))
+            .collect();
+        match row.map(|r| past.push(r)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => self.unwritten = Some(e),
+            None => self.unwritten = Some(super::join::stopped_for_room()),
         }
     }
 
@@ -734,6 +871,10 @@ impl Answer {
 
     /// Adds `n` rows of these cells.
     pub fn add_times(&mut self, cells: &[Cell], n: u64) {
+        if self.past.is_some() && !self.holds_group(cells) {
+            self.write_past(cells, n);
+            return;
+        }
         let typed = &self.typed;
         let dicts = &self.dicts;
         match &mut self.body {
@@ -931,6 +1072,9 @@ impl Answer {
         from: usize,
         to: usize,
     ) -> bool {
+        if self.past.is_some() {
+            return false;
+        }
         // A money sum is held to its range row by row, and a "char"'s min and max go by its text.
         if self.typed.iter().flatten().any(|t| {
             matches!(
@@ -1039,6 +1183,18 @@ impl Answer {
 
     /// Adds the rows the counts answered, in all or on each month.
     pub fn counted(&mut self, total: u64, months: &[u64; 12], countable: Option<Countable>) {
+        // A month whose group it no longer holds goes past the room with the rows of that month.
+        let mut months = *months;
+        if let (Some(Countable::ByMonth(_)), true) = (countable, self.past.is_some()) {
+            for (m, n) in months.iter_mut().enumerate() {
+                let key = [Cell::Int(m as i64 + 1)];
+                if *n > 0 && !self.holds_group(&key) {
+                    self.write_past(&key, *n);
+                    *n = 0;
+                }
+            }
+        }
+        let months = &months;
         let typed = &self.typed;
         let (items, groups) = match &mut self.body {
             Body::Groups { items, groups, .. } => (items.clone(), groups),
@@ -1099,14 +1255,11 @@ impl Answer {
     /// The answer as Arrow columns, one for each item of the select list, in the order asked.
     /// `tables` are the question's tables, side by side.
     pub fn finish(
-        mut self,
+        self,
         tables: &[&Table],
         select: &Select,
         order: &[Sort],
     ) -> Result<RecordBatch> {
-        self.flush();
-        let typed = self.typed.clone();
-        let typed = &typed;
         let columns: Vec<(String, Item)> = match select {
             Select::Rows(keys) => keys
                 .iter()
@@ -1114,6 +1267,20 @@ impl Answer {
                 .collect(),
             Select::Groups { items, .. } => items.clone(),
         };
+        let rows = self.rows_made(tables, select)?;
+        Answer::batch_of(rows, &columns, tables, order)
+    }
+
+    /// Its rows: those it holds, or a row of each group it holds; then, where its groups passed the
+    /// room, a row of each group of the rows it wrote past it, those rows grouped again in turn.
+    fn rows_made(mut self, tables: &[&Table], select: &Select) -> Result<Vec<Vec<Cell>>> {
+        self.flush();
+        if let Some(e) = self.unwritten.take() {
+            return Err(e);
+        }
+        let past = self.past.take();
+        let typed = self.typed.clone();
+        let typed = &typed;
         let mut rows: Vec<Vec<Cell>> = match self.body {
             Body::Rows(rows) => rows,
             Body::Groups {
@@ -1275,6 +1442,39 @@ impl Answer {
                     .collect()
             }
         };
+        if let Some(past) = past {
+            past.seal()?;
+            let mut next = Answer::new(select);
+            next.typed = typed.clone();
+            let mut taken = 0u64;
+            past.each_chunk(&mut |chunk| {
+                for row in chunk {
+                    let (n, cells) = row.split_last().expect("a row written with its times");
+                    let super::pipeline::Value::Int(n) = n else {
+                        unreachable!("a row's times written last")
+                    };
+                    let cells: Vec<Cell> = cells.iter().map(value_cell).collect();
+                    next.add_times(&cells, *n as u64);
+                    taken += 1;
+                    if taken % 1024 == 0 {
+                        next.within_room()?;
+                    }
+                }
+                Ok(())
+            })?;
+            drop(past);
+            rows.extend(next.rows_made(tables, select)?);
+        }
+        Ok(rows)
+    }
+
+    /// `rows` ordered as `order` asks, as Arrow columns, one for each of `columns`.
+    fn batch_of(
+        mut rows: Vec<Vec<Cell>>,
+        columns: &[(String, Item)],
+        tables: &[&Table],
+        order: &[Sort],
+    ) -> Result<RecordBatch> {
         rows.sort_by(|a, b| {
             for s in order {
                 let ord = match (&a[s.at], &b[s.at]) {

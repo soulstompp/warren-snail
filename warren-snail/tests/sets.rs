@@ -257,6 +257,38 @@ fn a_set_operation_s_order_by_is_refused_in_postgresql_s_words() {
 }
 
 #[test]
+fn an_arm_naming_a_column_only_an_arm_before_it_holds_is_refused_in_18_6_s_words() {
+    // As 18.6 refused each on 28818 (2026-12-08, `tmp/p35a/o256.sql`): an arm meets the arms
+    // before it as tables it cannot read from, each named by its place.
+    let path = tmp("sets-arms-before.snail");
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.ro (id integer PRIMARY KEY, k integer); \
+         CREATE TABLE s.ru (k integer PRIMARY KEY, v integer);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let held = |n: &str| {
+        format!(
+            "column \"{n}\" does not exist\nDETAIL:  There is a column named \"{n}\" in table \
+             \"*SELECT* 1\", but it cannot be referenced from this part of the query."
+        )
+    };
+    for (q, words) in [
+        ("SELECT v FROM s.ru UNION ALL SELECT v FROM s.ro", held("v")),
+        ("SELECT v FROM s.ru UNION SELECT v FROM s.ro", held("v")),
+        ("SELECT v FROM s.ru EXCEPT SELECT ro.v FROM s.ro", "column ro.v does not exist".into()),
+        ("SELECT k FROM s.ro UNION ALL SELECT id FROM s.ru", "column \"id\" does not exist".into()),
+        ("SELECT v FROM s.ru UNION ALL (SELECT v FROM s.ro)", held("v")),
+        ("SELECT v FROM s.ru INTERSECT SELECT k FROM s.ro UNION SELECT v FROM s.ro", held("v")),
+        ("SELECT 1 AS w UNION ALL SELECT w FROM s.ro", held("w")),
+        ("SELECT v, k FROM s.ru UNION ALL SELECT id, v FROM s.ro", held("v")),
+        ("SELECT * FROM (SELECT v FROM s.ru UNION ALL SELECT v FROM s.ro) q", held("v")),
+        ("WITH c AS (SELECT v FROM s.ru UNION ALL SELECT v FROM s.ro) SELECT * FROM c", held("v")),
+        ("SELECT k FROM s.ru UNION ALL SELECT k FROM s.ro ORDER BY v", "column \"v\" does not exist".into()),
+    ] {
+        let e = fresh(&path).ask(q, None).unwrap_err();
+        assert_eq!((e.sqlstate(), e.to_string()), (Some("42703"), words), "{q}");
+    }
+}
+
+#[test]
 fn sorted_and_limited_over_the_whole_inside_with_and_derived() {
     let path = snail("whole");
     same(

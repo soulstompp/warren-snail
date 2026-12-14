@@ -18,10 +18,13 @@ mod headline;
 mod parser;
 mod snowball;
 
+pub use snowball::Language;
+
 pub use config::{
-    phraseto_tsquery, plainto_tsquery, to_tsquery, to_tsvector, ts_debug, ts_lexize, ts_parse,
-    ts_token_type, websearch_to_tsquery, Debugged, TextSearch,
+    phraseto_tsquery, plainto_tsquery, to_tsquery, to_tsvector, to_tsvector_of, ts_debug, ts_lexize,
+    ts_parse, ts_token_type, websearch_to_tsquery, Debugged, TextSearch,
 };
+pub(crate) use config::{config_shown, holding, set_held, set_now, setting_of, token_type_of, Set};
 pub use funcs::*;
 pub use headline::ts_headline;
 

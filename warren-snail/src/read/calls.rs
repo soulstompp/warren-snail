@@ -109,6 +109,49 @@ pub(super) fn is_number_function(name: &str) -> bool {
     )
 }
 
+/// How many arguments a variadic built-in the snail answers takes before its VARIADIC parameter;
+/// none for any other function.
+pub(super) fn variadic_place(name: &str) -> Option<usize> {
+    Some(match name {
+        "concat" | "num_nulls" | "num_nonnulls" | "json_build_array" | "json_build_object"
+        | "jsonb_build_array" | "jsonb_build_object" | "int4multirange" | "int8multirange"
+        | "nummultirange" | "datemultirange" | "tsmultirange" | "tstzmultirange" => 0,
+        "concat_ws" | "format" => 1,
+        n if super::json::PATHS.contains(&n) => 1,
+        _ => return None,
+    })
+}
+
+/// The type a variadic built-in's VARIADIC parameter holds, a multirange's range, a json path's
+/// text; none where it takes "any".
+pub(super) fn variadic_element(name: &str) -> Option<ColumnType> {
+    if super::json::PATHS.contains(&name) {
+        return Some(ColumnType::Text(None));
+    }
+    crate::composed::built_in(name).and_then(super::typed::multirange_range)
+}
+
+/// A variadic built-in's array written VARIADIC as the arguments it holds: its elements in storage
+/// order, each of the array's element type; none for a NULL array, where the call is NULL, but for
+/// format, which then takes no argument.
+pub(super) fn variadic_spread(name: &str, v: Value) -> Result<Option<(ColumnType, Vec<Value>)>> {
+    if v.is_null() {
+        return Ok((name == "format").then(|| (ColumnType::Text(None), Vec::new())));
+    }
+    let Value::Composed(ty, c) = &v else {
+        return Err(Error::coded("42804", "VARIADIC argument must be an array"));
+    };
+    let (Some(element), crate::composed::Item::Array { elements, .. }) =
+        (super::typed::element_of(*ty), &c.item)
+    else {
+        return Err(Error::coded("42804", "VARIADIC argument must be an array"));
+    };
+    Ok(Some((
+        element,
+        elements.iter().map(|i| super::pipeline::part_value(element, i)).collect(),
+    )))
+}
+
 /// An argument as a double precision, as PostgreSQL casts it to one: an integer rounded to it, a
 /// numeric through its text, a real exactly, a quoted literal as float8in reads it.
 fn double(v: &Value) -> Result<f64> {
@@ -2515,4 +2558,83 @@ pub(super) fn substring_by_pattern(
     let ctype = ctype_of(casing)?;
     Ok(crate::regexp::textregexsubstr(&text_arg(s)?, &p, ctype)?
         .map_or(Value::Null, Value::from_text))
+}
+/// The names of pg_catalog's float8 aggregates' support functions the snail runs.
+pub(crate) fn is_float8_support(name: &str) -> bool {
+    matches!(
+        name,
+        "float8_accum"
+            | "float8_avg"
+            | "float8_var_pop"
+            | "float8_var_samp"
+            | "float8_stddev_pop"
+            | "float8_stddev_samp"
+    )
+}
+
+/// pg_catalog's float8 aggregates' support functions over their three-element state, run as 18.6
+/// runs them: the transition function's next state, the final functions' values, each refusing a
+/// state of another shape in 18.6's words. `kept` is whether the state is an aggregate's own, whose
+/// array keeps its bounds, where a call alone makes a new array. None where the name is not one.
+pub(crate) fn float8_support(name: &str, args: &[Value], kept: bool) -> Result<Option<Value>> {
+    use crate::composed::Item;
+    use crate::read::statement::Datum;
+    if !is_float8_support(name) {
+        return Ok(None);
+    }
+    if args.iter().any(Value::is_null) {
+        return Ok(Some(Value::Null));
+    }
+    let shape = || Error::new(format!("{name}: expected 3-element float8 array"));
+    let Some(Value::Composed(ty, c)) = args.first() else {
+        return Err(shape());
+    };
+    let Item::Array { elements, dims, lower } = &c.item else {
+        return Err(shape());
+    };
+    if dims.len() != 1 || dims[0] != 3 || super::typed::element_of(*ty) != Some(ColumnType::Float8) {
+        return Err(shape());
+    }
+    let mut t = [0.0f64; 3];
+    for (x, e) in t.iter_mut().zip(elements) {
+        *x = match e {
+            Item::Scalar(Datum::Float8(b)) => f64::from_bits(*b),
+            _ => return Err(shape()),
+        };
+    }
+    let [n, sx, sxx] = t;
+    let float = |x: f64| Some(Value::Double(x));
+    Ok(match name {
+        "float8_accum" => {
+            let v = double(&args[1])?;
+            let (n1, sx1) = (n + 1.0, sx + v);
+            let mut sxx1 = sxx;
+            if n > 0.0 {
+                let tmp = v * n1 - sx1;
+                sxx1 += tmp * tmp / (n1 * n);
+                if sx1.is_infinite() || sxx1.is_infinite() {
+                    if !sx.is_infinite() && !v.is_infinite() {
+                        return Err(overflow());
+                    }
+                    sxx1 = f64::NAN;
+                }
+            } else if v.is_nan() || v.is_infinite() {
+                sxx1 = f64::NAN;
+            }
+            let elements = [n1, sx1, sxx1]
+                .iter()
+                .map(|x| Item::Scalar(Datum::Float8(x.to_bits())))
+                .collect();
+            let lower = if kept { lower.clone() } else { vec![1] };
+            Some(super::pipeline::composed(*ty, Item::Array { elements, dims: vec![3], lower }))
+        }
+        "float8_avg" if n == 0.0 => Some(Value::Null),
+        "float8_avg" => float(sx / n),
+        "float8_var_pop" | "float8_stddev_pop" if n == 0.0 => Some(Value::Null),
+        "float8_var_samp" | "float8_stddev_samp" if n <= 1.0 => Some(Value::Null),
+        "float8_var_pop" => float(sxx / n),
+        "float8_var_samp" => float(sxx / (n - 1.0)),
+        "float8_stddev_pop" => float((sxx / n).sqrt()),
+        _ => float((sxx / (n - 1.0)).sqrt()),
+    })
 }

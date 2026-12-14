@@ -135,14 +135,14 @@ pub enum Statement {
         alias: String,
         items: Vec<sqlparser::ast::SelectItem>,
     },
-    /// An INSERT … ON CONFLICT: the INSERT, the name its table is read by, the order a proposed row
-    /// is looked up on (any unique one where none is named), and DO UPDATE's columns set and its
+    /// An INSERT … ON CONFLICT: the INSERT, the name its table is read by, the orders a proposed row
+    /// is looked up on (every unique one where none is named), and DO UPDATE's columns set and its
     /// WHERE, none for DO NOTHING.
     OnConflict {
         insert: Box<Statement>,
         alias: String,
-        arbiter: Option<usize>,
-        update: Option<(Vec<(usize, Fill)>, Option<String>)>,
+        arbiter: Option<Vec<usize>>,
+        update: Option<(Vec<(usize, Fill)>, Option<String>, Vec<String>)>,
     },
     /// A write through a view, as the write to the table under it, and the conditions its new rows
     /// must meet, each with the view whose CHECK OPTION it is.
@@ -1305,12 +1305,221 @@ fn with_on_its_question(q: &Query) -> Option<String> {
     Some(Sql::Insert(insert).to_string())
 }
 
+/// Each collation a statement's COLLATEs name looked up as the statement is read, before any row:
+/// refused where none is found, a relation its FROM names that is not found refused first where it
+/// comes before the COLLATE, as 18.6 reads a WITH, then each FROM item in turn, then the rest.
+fn collations_named(catalog: &Catalog, s: &Sql) -> Result<()> {
+    let columns = columns_named(catalog, s);
+    let Err(e) = collations_in(catalog, &columns, s) else {
+        return Ok(());
+    };
+    let (with, from): (Option<&sqlparser::ast::With>, Vec<&TableWithJoins>) = match s {
+        Sql::Query(q) => match q.body.as_ref() {
+            SetExpr::Select(sel) => (q.with.as_ref(), sel.from.iter().collect()),
+            _ => return Err(e),
+        },
+        Sql::Update(u) => {
+            let after = match &u.from {
+                Some(
+                    sqlparser::ast::UpdateTableFromKind::BeforeSet(f)
+                    | sqlparser::ast::UpdateTableFromKind::AfterSet(f),
+                ) => f.iter().collect(),
+                None => Vec::new(),
+            };
+            (None, std::iter::once(&u.table).chain(after).collect())
+        }
+        Sql::Delete(d) => match &d.from {
+            FromTable::WithFromKeyword(f) | FromTable::WithoutKeyword(f) => {
+                (None, f.iter().chain(d.using.iter().flatten()).collect())
+            }
+        },
+        _ => return Err(e),
+    };
+    if with.is_some_and(|w| collations_in(catalog, &columns, w).is_err()) {
+        return Err(e);
+    }
+    let withs: Vec<String> =
+        with.iter().flat_map(|w| w.cte_tables.iter().map(|c| ident(&c.alias.name))).collect();
+    let missing = |n: &ObjectName| {
+        let name = object_name(n);
+        !withs.contains(&name)
+            && !name.starts_with("information_schema.")
+            && !name.starts_with("pg_catalog.")
+            && super::sysviews::view_named(&name).is_none()
+            && catalog.relation_found(&name).is_none()
+    };
+    for f in from {
+        for (r, on) in std::iter::once((&f.relation, None))
+            .chain(f.joins.iter().map(|j| (&j.relation, Some(&j.join_operator))))
+        {
+            match r {
+                TableFactor::Table { name, args: None, .. } if missing(name) => {
+                    let n = object_name(name);
+                    return Err(Error::coded("42P01", format!("relation \"{n}\" does not exist")));
+                }
+                r if collations_in(catalog, &columns, r).is_err() => return Err(e),
+                _ => {}
+            }
+            if on.is_some_and(|o| collations_in(catalog, &columns, o).is_err()) {
+                return Err(e);
+            }
+        }
+    }
+    Err(e)
+}
+
+/// The columns of the file's tables a statement's FROM items name at any level, each by its alias or
+/// its table's name, a WITH query's name passed over.
+fn columns_named(catalog: &Catalog, s: &Sql) -> Vec<super::typed::TypedColumn> {
+    use sqlparser::ast::Visitor;
+    use std::ops::ControlFlow;
+    #[derive(Default)]
+    struct Named {
+        with: Vec<String>,
+        items: Vec<(String, String)>,
+    }
+    impl Visitor for Named {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            self.with.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| ident(&c.alias.name)));
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, alias, args: None, .. } = t {
+                let as_named = match alias {
+                    Some(a) => ident(&a.name),
+                    None => name.0.last().and_then(|p| p.as_ident()).map(ident).unwrap_or_default(),
+                };
+                self.items.push((object_name(name), as_named));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut v = Named::default();
+    let _ = sqlparser::ast::Visit::visit(s, &mut v);
+    v.items
+        .iter()
+        .filter(|(n, _)| !v.with.contains(n))
+        .filter_map(|(n, q)| Some((catalog.table_named(n)?, q)))
+        .flat_map(|(t, q)| t.columns.iter().map(|c| (Some(q.clone()), c.name.clone(), Some(c.ty))))
+        .collect()
+}
+
+/// The first collation among `s`'s COLLATEs that none is found for, refused. A COLLATE over a type
+/// no collation orders, as `columns` type it, is left to its type's refusal.
+fn collations_in<V: sqlparser::ast::Visit>(
+    catalog: &Catalog,
+    columns: &[super::typed::TypedColumn],
+    s: &V,
+) -> Result<()> {
+    let mut out = Ok(());
+    let _ = sqlparser::ast::visit_expressions(s, |e| {
+        let Expr::Collate { expr, collation } = e else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        let mut typing = super::typed::Typing {
+            columns,
+            release: catalog.release,
+            types: Default::default(),
+        };
+        if let Ok(Some(t)) = typing.type_of(expr) {
+            if !super::collate::collatable(t) {
+                return std::ops::ControlFlow::Continue(());
+            }
+        }
+        let parts: Vec<String> = collation
+            .0
+            .iter()
+            .filter_map(|p| match p {
+                ObjectNamePart::Identifier(i) => Some(ident(i)),
+                _ => None,
+            })
+            .collect();
+        out = catalog.collation_named(&parts);
+        match out.is_ok() {
+            true => std::ops::ControlFlow::Continue(()),
+            false => std::ops::ControlFlow::Break(()),
+        }
+    });
+    out
+}
+
 /// Whether a WITH query writes.
 pub(crate) fn writes_query(q: &Query) -> bool {
     matches!(
         q.body.as_ref(),
         SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
     )
+}
+
+/// A statement whose WITH holding a write stands below its top level, refused as PostgreSQL's
+/// analysis refuses it, once every relation it names is found.
+pub(crate) fn nested_writes_refused(catalog: &Catalog, sql: &str) -> Result<()> {
+    use sqlparser::ast::Visit;
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("with") || !["update", "delete", "insert", "merge"].iter().any(|w| lower.contains(w)) {
+        return Ok(());
+    }
+    let Ok(scanned) = super::spelled::scanned(sql, catalog.release) else {
+        return Ok(());
+    };
+    let Ok(spelled) = super::spelled::spelled(&scanned) else {
+        return Ok(());
+    };
+    let Ok(parsed) = super::image::parse_sql(&spelled) else {
+        return Ok(());
+    };
+    let [statement @ (Sql::Query(_) | Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_) | Sql::Merge(_))] =
+        parsed.as_slice()
+    else {
+        return Ok(());
+    };
+    struct Nested {
+        top: bool,
+        withs: Vec<String>,
+        below: bool,
+    }
+    impl sqlparser::ast::Visitor for Nested {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> std::ops::ControlFlow<()> {
+            let top = std::mem::take(&mut self.top);
+            if let Some(w) = &q.with {
+                self.withs.extend(w.cte_tables.iter().map(|c| ident(&c.alias.name)));
+                if !top && w.cte_tables.iter().any(|c| writes_query(&c.query)) {
+                    self.below = true;
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut nested = Nested {
+        top: matches!(statement, Sql::Query(_)),
+        withs: Vec::new(),
+        below: false,
+    };
+    let _ = statement.visit(&mut nested);
+    if !nested.below {
+        return Ok(());
+    }
+    // A relation it names that is not found, named first, as analysis looks each up before it.
+    let mut missing = None;
+    let _ = sqlparser::ast::visit_relations(statement, |n| {
+        let name = object_name(n);
+        match !nested.withs.contains(&name) && catalog.relation_found(&name).is_none() {
+            true => {
+                missing = Some(name);
+                std::ops::ControlFlow::Break(())
+            }
+            false => std::ops::ControlFlow::Continue(()),
+        }
+    });
+    if let Some(n) = missing {
+        return Err(Error::coded("42P01", format!("relation \"{n}\" does not exist")));
+    }
+    Err(Error::coded(
+        "0A000",
+        "WITH clause containing a data-modifying statement must be at the top level",
+    ))
 }
 
 /// A write's WHERE and RETURNING refused where they call a set-returning function, as PostgreSQL's
@@ -1337,6 +1546,47 @@ fn returning(write: Statement, alias: String, items: &Option<Vec<SelectItem>>) -
         },
         None => write,
     }
+}
+
+/// An expression an UPDATE joined with its FROM sets that draws, each column it reads of another
+/// relation asked of the finder, after `asked`, and read by the name `change::ASKED` gives its
+/// place, so that its draws are made as its row is written; none where it draws nothing, or reads a
+/// subquery or relations through the file's functions.
+fn drawn_beside(
+    catalog: &Catalog,
+    table: &Table,
+    by: &str,
+    e: &str,
+    asked: &mut Vec<String>,
+) -> Result<Option<String>> {
+    let mut e = super::image::parse_expr(e)?;
+    let mut found = Vec::new();
+    super::pipeline::subqueries_in(&e, &mut found);
+    if !super::pipeline::draws(&e)
+        || !found.is_empty()
+        || super::own::reads_relations(catalog, &e)
+    {
+        return Ok(None);
+    }
+    let own = |name: &sqlparser::ast::Ident| table.columns.iter().any(|c| c.name == ident(name));
+    let _ = sqlparser::ast::visit_expressions_mut(&mut e, |x| {
+        let other = match x {
+            Expr::Identifier(i) => !own(i),
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                ident(&parts[parts.len() - 2]) != by
+            }
+            _ => false,
+        };
+        if other {
+            let named = Expr::Identifier(sqlparser::ast::Ident::with_quote(
+                '"',
+                format!("{}{}", super::change::ASKED, asked.len()),
+            ));
+            asked.push(format!("({})", std::mem::replace(x, named)));
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    Ok(Some(e.to_string()))
 }
 
 /// The name a write's table is read by: its alias, or its own name without its schema.
@@ -1385,8 +1635,14 @@ fn joined_finder(
 
 /// What a finder joined with a FROM or USING asks after its own answers, so that the write's
 /// RETURNING reads each relation of them it names: for each, a column named for it (`FROM_READ`
-/// and the name the relation goes by), then every column of the relation.
-fn returned_from(from: &[TableWithJoins], returning: &Option<Vec<SelectItem>>) -> Vec<String> {
+/// and the name the relation goes by), then every column of the relation. A name read alone reads
+/// each relation one of whose columns bears it, and each whose columns are not known before any row
+/// where no relation's known column bears it.
+fn returned_from(
+    catalog: &Catalog,
+    from: &[TableWithJoins],
+    returning: &Option<Vec<SelectItem>>,
+) -> Vec<String> {
     use std::ops::ControlFlow;
     let Some(items) = returning else {
         return Vec::new();
@@ -1398,13 +1654,56 @@ fn returned_from(from: &[TableWithJoins], returning: &Option<Vec<SelectItem>>) -
         TableFactor::Table { name, .. } => object_name(name).rsplit('.').next().map(str::to_string),
         _ => None,
     };
-    let names: Vec<String> = from
+    // A relation's columns as its analyser reads them before any row: a table's or a derived
+    // table's, or a call's column definition list; none where they are not known so.
+    let columns = |f: &TableFactor| -> Option<Vec<String>> {
+        let alone = [TableWithJoins {
+            relation: f.clone(),
+            joins: Vec::new(),
+        }];
+        if let Ok(Some(r)) = from_relations(catalog, &[], &alone) {
+            return r.into_iter().next().map(|(_, c)| c.into_iter().map(|c| c.0).collect());
+        }
+        match f {
+            TableFactor::Table {
+                args: Some(_),
+                alias: Some(a),
+                ..
+            } if !a.columns.is_empty() && a.columns.iter().all(|c| c.data_type.is_some()) => {
+                Some(a.columns.iter().map(|c| ident(&c.name)).collect())
+            }
+            _ => None,
+        }
+    };
+    let relations: Vec<(String, Option<Vec<String>>)> = from
         .iter()
         .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)))
-        .filter_map(named)
+        .filter_map(|f| named(f).map(|n| (n, columns(f))))
         .collect();
+    let names: Vec<String> = relations.iter().map(|(n, _)| n.clone()).collect();
+    let mut alone = Vec::new();
+    for item in items {
+        if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
+            let _ = sqlparser::ast::visit_expressions(e, |x| {
+                if let Expr::Identifier(i) = x {
+                    alone.push(ident(i));
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+    }
+    let known = |c: &str| {
+        relations.iter().any(|(_, k)| k.as_ref().is_some_and(|k| k.iter().any(|k| k == c)))
+    };
+    let bears = |n: &str| {
+        let own = relations.iter().find(|(m, _)| m == n).and_then(|(_, c)| c.as_ref());
+        alone.iter().any(|c| match own {
+            Some(own) => own.contains(c),
+            None => !known(c),
+        })
+    };
     let reads = |n: &str| {
-        items.iter().any(|item| match item {
+        bears(n) || items.iter().any(|item| match item {
             SelectItem::Wildcard(_) => true,
             SelectItem::QualifiedWildcard(
                 sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(o),
@@ -1661,6 +1960,267 @@ pub(super) fn overriding(tokens: &[sqlparser::tokenizer::Token]) -> Result<Optio
         .map(|(_, t)| t.to_string())
         .collect();
     Ok(Some((text, system)))
+}
+
+/// The mark that opens the name an ON CONFLICT's inference target stands under once the snail has
+/// read it off the statement (`conflict_named`), the target's own words after it.
+const INFERRED: &str = "\u{1}inferred";
+
+/// An ON CONFLICT's inference target as PostgreSQL's grammar reads it: each element's expression,
+/// the collation and the operator class it writes, and the WHERE after them.
+#[derive(Clone, Debug)]
+pub(super) struct Inference {
+    elements: Vec<(String, Option<String>, Option<String>)>,
+    predicate: Option<String>,
+}
+
+/// An inference target's place among a statement's solid tokens: its elements, each its tokens
+/// split at the commas of the target's own depth; its WHERE's first and last token; the first token
+/// after it.
+struct Target {
+    elements: Vec<Vec<usize>>,
+    predicate: Option<(usize, usize)>,
+    end: usize,
+}
+
+fn word(t: &sqlparser::tokenizer::Token, w: &str) -> bool {
+    matches!(t, sqlparser::tokenizer::Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w))
+}
+
+/// The target whose parenthesis opens at `solid[open]`.
+fn target_at(tokens: &[sqlparser::tokenizer::Token], solid: &[usize], open: usize) -> Option<Target> {
+    use sqlparser::tokenizer::Token;
+    let mut elements: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut depth = 0;
+    let mut close = None;
+    for (k, &i) in solid.iter().enumerate().skip(open + 1) {
+        match tokens[i] {
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => {
+                close = Some(k);
+                break;
+            }
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => {
+                elements.push(Vec::new());
+                continue;
+            }
+            _ => {}
+        }
+        elements.last_mut().expect("an element").push(i);
+    }
+    let mut end = close? + 1;
+    let predicate = match solid.get(end) {
+        Some(&w) if word(&tokens[w], "where") => {
+            let from = end + 1;
+            let mut depth = 0;
+            while let Some(&i) = solid.get(end) {
+                match tokens[i] {
+                    Token::LParen => depth += 1,
+                    Token::RParen if depth == 0 => break,
+                    Token::RParen => depth -= 1,
+                    _ if depth == 0 && word(&tokens[i], "do") => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            Some((from, end))
+        }
+        _ => None,
+    };
+    Some(Target { elements, predicate, end })
+}
+
+/// An INSERT's ON CONFLICT inference target where sqlparser reads only a list of names: one
+/// holding an expression, a COLLATE, an operator class or a WHERE, at any depth. The statement
+/// written with its first such target standing as a constraint's name, INFERRED then the target's
+/// own words, so the target goes wherever the statement's text goes (a rule's action, a WITH's
+/// write); none where the statement holds no such target.
+pub(crate) fn conflict_named(tokens: &[sqlparser::tokenizer::Token]) -> Option<String> {
+    use sqlparser::tokenizer::Token;
+    let solid: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i], Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let mut from = 0;
+    loop {
+        let open = (from..solid.len()).find(|&k| {
+            word(&tokens[solid[k]], "on")
+                && solid.get(k + 1).is_some_and(|&j| word(&tokens[j], "conflict"))
+                && solid.get(k + 2).is_some_and(|&j| tokens[j] == Token::LParen)
+        })? + 2;
+        let t = target_at(tokens, &solid, open)?;
+        let plain = t
+            .elements
+            .iter()
+            .all(|e| matches!(e.as_slice(), [i] if matches!(tokens[*i], Token::Word(_))));
+        if plain && t.predicate.is_none() {
+            from = open;
+            continue;
+        }
+        let after = solid.get(t.end).copied().unwrap_or(tokens.len());
+        let words: String = tokens[solid[open]..after].iter().map(|t| t.to_string()).collect();
+        let name = format!("{INFERRED}{}", words.trim()).replace('"', "\"\"");
+        return Some(
+            tokens[..solid[open]]
+                .iter()
+                .map(|t| t.to_string())
+                .chain(std::iter::once(format!("ON CONSTRAINT \"{name}\" ")))
+                .chain(tokens[after..].iter().map(|t| t.to_string()))
+                .collect(),
+        );
+    }
+}
+
+/// The inference target a constraint's name holds after INFERRED (`conflict_named`), read.
+fn inference(words: &str) -> Result<Inference> {
+    use sqlparser::tokenizer::Token;
+    let tokens = super::image::read_plain(words)?;
+    let solid: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i], Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let t = target_at(&tokens, &solid, 0)
+        .ok_or_else(|| Error::new(format!("an ON CONFLICT inference {words} not read")))?;
+    let text = |at: &[usize]| -> String {
+        match (at.first(), at.last()) {
+            (Some(&a), Some(&b)) => (a..=b).map(|i| tokens[i].to_string()).collect(),
+            _ => String::new(),
+        }
+    };
+    let mut read = Vec::with_capacity(t.elements.len());
+    for e in &t.elements {
+        // An operator class after the expression: a name after a parenthesis or a name, never the
+        // collation COLLATE names.
+        let n = e.len();
+        let name_at = |k: usize| matches!(tokens[e[k]], Token::Word(_));
+        let ends_expression = |k: usize| {
+            tokens[e[k]] == Token::RParen || name_at(k) && !word(&tokens[e[k]], "collate")
+        };
+        let class_from = match n {
+            _ if n >= 2 && name_at(n - 1) && ends_expression(n - 2) => Some(n - 1),
+            _ if n >= 4
+                && name_at(n - 1)
+                && tokens[e[n - 2]] == Token::Period
+                && name_at(n - 3)
+                && ends_expression(n - 4) =>
+            {
+                Some(n - 3)
+            }
+            _ => None,
+        };
+        let (expression, class) = match class_from {
+            Some(k) => (&e[..k], Some(text(&e[k..]))),
+            None => (&e[..], None),
+        };
+        let (expression, collation) = match super::image::parse_expr(&text(expression))? {
+            Expr::Collate { expr, collation } => (expr.to_string(), Some(object_name(&collation))),
+            x => (x.to_string(), None),
+        };
+        read.push((expression, collation, class));
+    }
+    let predicate = t.predicate.map(|(from, end)| {
+        let to = solid.get(end).copied().unwrap_or(tokens.len());
+        (solid[from]..to).map(|i| tokens[i].to_string()).collect::<String>().trim().to_string()
+    });
+    Ok(Inference { elements: read, predicate })
+}
+
+/// The unique orders an ON CONFLICT's inference target infers, as PostgreSQL's
+/// infer_arbiter_indexes infers its indexes, each of them an arbiter: each of its keys one of the
+/// target's elements and each element one of its keys, a column by its name and an expression as
+/// written, a collation or an operator class the element writes its key's; a partial one only
+/// where the target's WHERE implies its predicate. `by` names the table's columns in the target.
+fn inferred_arbiters(catalog: &Catalog, table: &Table, by: &str, inference: &Inference) -> Result<Vec<usize>> {
+    use crate::catalog::{Level, KEYED};
+    let none = || {
+        Error::coded(
+            "42P10",
+            "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+        )
+    };
+    let named = |s: &str| -> String {
+        let s = s.strip_prefix("pg_catalog.").unwrap_or(s);
+        match s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            Some(q) => q.to_string(),
+            None => s.to_lowercase(),
+        }
+    };
+    let collation = |c: Option<&String>| match c.map(|c| named(c)) {
+        Some(c) if c != "default" => Some(c),
+        _ => None,
+    };
+    // Each element: the column it names alone, or its expression's text; its collation and class.
+    let mut elements = Vec::with_capacity(inference.elements.len());
+    for (e, c, o) in &inference.elements {
+        let mut x = super::image::parse_expr(e)?;
+        while let Expr::Nested(inner) = x {
+            x = *inner;
+        }
+        let column = match &x {
+            Expr::Identifier(i) => Some(ident(i)),
+            Expr::CompoundIdentifier(p) if p.len() == 2 && ident(&p[0]) == by => Some(ident(&p[1])),
+            _ => None,
+        };
+        let text = compared(&x, by);
+        elements.push((column, text, collation(c.as_ref()), o.as_deref().map(named)));
+    }
+    let given = match &inference.predicate {
+        Some(p) => super::partial::Predicate::read(catalog, table, p).ok(),
+        None => None,
+    };
+    let matches = |o: &crate::catalog::Order, l: usize, (column, text, c, class): &(Option<String>, String, Option<String>, Option<String>)| {
+        let at = o.levels[l].column();
+        let keyed = table.columns[at].name.starts_with(KEYED);
+        let same = match (keyed, o.levels[l]) {
+            (false, Level::Column(_)) => column.as_deref() == Some(table.columns[at].name.as_str()),
+            _ => super::image::parse_expr(&o.keys[l])
+                .is_ok_and(|k| compared(&k, by) == *text),
+        };
+        same && (c.is_none() || *c == collation(table.columns[at].collation.as_ref()))
+            && class.as_ref().is_none_or(|class| o.opclasses.get(l).is_some_and(|k| named(k) == *class))
+    };
+    let inferred: Vec<usize> = (0..table.orders.len())
+        .filter(|&i| {
+            let o = &table.orders[i];
+            o.unique
+                && catalog.hierarchy.key_valid(catalog, &table.name, &o.name)
+                && (0..o.levels.len()).all(|l| elements.iter().any(|e| matches(o, l, e)))
+                && elements.iter().all(|e| (0..o.levels.len()).any(|l| matches(o, l, e)))
+                && o.predicate.as_deref().is_none_or(|_| {
+                    let p = super::partial::Predicate::of(catalog, table, o).ok().flatten();
+                    matches!((p, &given), (Some(p), Some(g)) if g.implies(&p))
+                })
+        })
+        .collect();
+    match inferred.is_empty() {
+        true => Err(none()),
+        false => Ok(inferred),
+    }
+}
+
+/// An expression's text as a partition key's is compared (`hierarchy::expr_text`), a name quoted
+/// as it is spelled unquoted read unquoted, as an index's kept key quotes its function's.
+fn compared(e: &Expr, by: &str) -> String {
+    use sqlparser::ast::{Ident, ObjectNamePart};
+    let mut e = e.clone();
+    let _ = sqlparser::ast::visit_expressions_mut(&mut e, |x| {
+        let plain = |i: &mut Ident| {
+            if i.quote_style == Some('"') && i.value == i.value.to_lowercase() {
+                i.quote_style = None;
+            }
+        };
+        match x {
+            Expr::Identifier(i) => plain(i),
+            Expr::CompoundIdentifier(p) => p.iter_mut().for_each(plain),
+            Expr::Function(f) => f.name.0.iter_mut().for_each(|p| {
+                if let ObjectNamePart::Identifier(i) = p {
+                    plain(i)
+                }
+            }),
+            _ => {}
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    crate::hierarchy::expr_text(&e, by)
 }
 
 thread_local! {
@@ -2906,18 +3466,16 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
     let update = match &c.action {
         OnConflictAction::DoNothing => None,
         OnConflictAction::DoUpdate(d) => {
-            // ON CONFLICT reads each value on the proposed and existing rows, no question asked.
+            // ON CONFLICT reads each value on the proposed and existing rows, no question asked; a
+            // list's sub-SELECT asked once for each row it sets.
             let (sets, rows) = sets_of(catalog, table, &table.name, &d.assignments)?;
-            if !rows.is_empty() {
-                return Err(one_select_refused());
-            }
-            Some((sets, d.selection.as_ref().map(|e| e.to_string())))
+            Some((sets, d.selection.as_ref().map(|e| e.to_string()), rows))
         }
     };
     let bare = table.name.rsplit('.').next().unwrap_or(&table.name);
-    // The order a proposed row is looked up on, as PostgreSQL's parser infers it: the unique one,
-    // no partial one, whose columns are the target's, or the constraint named; any unique one
-    // where DO NOTHING names none.
+    // The orders a proposed row is looked up on, as PostgreSQL's parser infers them: every unique
+    // one, no partial one, whose columns are the target's, or the constraint named; every unique
+    // one where DO NOTHING names none.
     let arbiter = match &c.conflict_target {
         None if update.is_some() => {
             return Err(Error::new(
@@ -2932,17 +3490,30 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                 .collect::<Result<Vec<_>>>()?;
             want.sort_unstable();
             want.dedup();
-            let found = table.orders.iter().position(|o| {
-                let mut have: Vec<usize> = o.levels.iter().map(|l| l.column()).collect();
-                have.sort_unstable();
-                o.unique && o.predicate.is_none() && have == want
-            });
-            Some(found.ok_or_else(|| {
-                Error::new(
+            let found: Vec<usize> = (0..table.orders.len())
+                .filter(|&i| {
+                    let o = &table.orders[i];
+                    let mut have: Vec<usize> = o.levels.iter().map(|l| l.column()).collect();
+                    have.sort_unstable();
+                    o.unique && o.predicate.is_none() && have == want
+                        && catalog.hierarchy.key_valid(catalog, &table.name, &o.name)
+                })
+                .collect();
+            if found.is_empty() {
+                return Err(Error::new(
                     "there is no unique or exclusion constraint matching the ON CONFLICT \
                      specification",
-                )
-            })?)
+                ));
+            }
+            Some(found)
+        }
+        Some(ConflictTarget::OnConstraint(n)) if object_name(n).starts_with(INFERRED) => {
+            let by = match &i.table_alias {
+                Some(a) => ident(&a.alias),
+                None => bare.to_string(),
+            };
+            let inference = inference(&object_name(n)[INFERRED.len()..])?;
+            Some(inferred_arbiters(catalog, table, &by, &inference)?)
         }
         Some(ConflictTarget::OnConstraint(n)) => {
             let n = object_name(n);
@@ -2955,6 +3526,14 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                         Error::new(format!(
                             "constraint \"{n}\" for table \"{bare}\" does not exist"
                         ))
+                    })
+                    .and_then(|o| match catalog.hierarchy.key_valid(catalog, &table.name, &n) {
+                        true => Ok(vec![o]),
+                        false => Err(Error::coded(
+                            "42P10",
+                            "there is no unique or exclusion constraint matching the ON CONFLICT \
+                             specification",
+                        )),
                     })?,
             )
         }
@@ -2980,23 +3559,43 @@ fn one_select_refused() -> Error {
 /// `(SELECT ROW(x, y) …)`: read once a row, a scalar sub-SELECT's rules its own (no row NULL, more
 /// than one refused); its width held to the list's first, as PostgreSQL's parser holds it. Each
 /// item typed before any row, over its FROM's columns and the `outer` ones of the row it sets (a
-/// type not read none).
+/// type not read none). A star stands for the columns it names, an expansion `(x).*` for each
+/// field of `x`, as PostgreSQL's parser writes them out.
 fn one_select_row(
     catalog: &Catalog,
     outer: &[(Option<String>, String, Option<ColumnType>)],
     q: &Query,
     n: usize,
 ) -> Result<(String, Vec<Option<ColumnType>>)> {
+    let written = stars_named(catalog, q);
+    let q = written.as_ref().unwrap_or(q);
     let SetExpr::Select(s) = q.body.as_ref() else {
         return Err(one_select_refused());
     };
     let mut items = Vec::with_capacity(s.projection.len());
     for i in &s.projection {
         match i {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }
-                if super::image::expanded(e).is_none() =>
-            {
-                items.push(e.to_string());
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                match super::image::expanded(e) {
+                    None => items.push(e.to_string()),
+                    // Its fields, by the names the expansion gives them.
+                    Some(sqlparser::ast::FunctionArgExpr::Expr(x)) => {
+                        let mut one = q.clone();
+                        if let SetExpr::Select(s) = one.body.as_mut() {
+                            s.projection = vec![i.clone()];
+                        }
+                        let fields = query_columns_seeing(catalog, &[], outer, &one)?
+                            .ok_or_else(one_select_refused)?;
+                        let mut x = x;
+                        while let Expr::Nested(inner) = x {
+                            x = inner;
+                        }
+                        items.extend(fields.iter().map(|(f, _)| {
+                            format!("({x}).{}", super::relations::quote(f))
+                        }));
+                    }
+                    Some(_) => return Err(one_select_refused()),
+                }
             }
             _ => return Err(one_select_refused()),
         }
@@ -3186,8 +3785,7 @@ fn field_index(table: &Table, name: &ObjectName) -> Result<(usize, usize)> {
 
 /// The tokens of a statement, each with where it begins and ends in the text, in bytes.
 pub(crate) fn spans(sql: &str) -> Result<Vec<(sqlparser::tokenizer::Token, usize, usize)>> {
-    let tokens = sqlparser::tokenizer::Tokenizer::new(&PostgreSqlDialect {}, sql)
-        .tokenize_with_location()?;
+    let tokens = super::image::read_tokens(sql)?;
     let starts: Vec<usize> = std::iter::once(0)
         .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
@@ -3273,6 +3871,27 @@ pub fn split(text: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// A write held to conditions on each new row, after those it is held to already (a table's
+/// policies' before its views' CHECK OPTIONs), inside its RETURNING.
+fn checked(write: Statement, mut checks: Vec<(String, String)>) -> Statement {
+    match write {
+        _ if checks.is_empty() => write,
+        Statement::Returning { write, alias, items } => Statement::Returning {
+            write: Box::new(checked(*write, checks)),
+            alias,
+            items,
+        },
+        Statement::Checked { write, checks: first } => {
+            checks.splice(0..0, first);
+            Statement::Checked { write, checks }
+        }
+        write => Statement::Checked {
+            write: Box::new(write),
+            checks,
+        },
+    }
+}
+
 pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
     let sql = &*super::spelled::scanned(sql, catalog.release)?;
     if let Some(e) = crate::ddl::schema_statement(sql) {
@@ -3285,6 +3904,12 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
     {
         return Err(e);
     }
+    if let Some(e) = crate::ddl::rules::acting(sql, catalog) {
+        return Err(e);
+    }
+    if let Some(e) = crate::ddl::beside_the_schemas(sql) {
+        return Err(e);
+    }
     // A declaration goes to the catalog as written, where the snail reads what sqlparser does not.
     if let Some(kind) = crate::ddl::declares(sql) {
         let ddl = sql.trim().trim_end_matches(';').trim_end().to_string();
@@ -3295,7 +3920,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
         super::spelled::labels_at_release(&ddl, catalog.release)?;
         return Ok(Statement::Declare { ddl, kind });
     }
-    let tokens = sqlparser::tokenizer::Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize()?;
+    let tokens = super::image::read_plain(sql)?;
     if let Some(st) = transaction_statement(&tokens)? {
         return Ok(st);
     }
@@ -3317,6 +3942,9 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
         }
         return Ok(st);
     }
+    if let Some(text) = conflict_named(&tokens) {
+        return parse(catalog, &text);
+    }
     // A question with locking clauses is asked as it stands: sqlparser reads only two of them.
     let first = tokens
         .iter()
@@ -3335,6 +3963,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
         [s] => s,
         _ => return Err(Error::new("one statement at a time")),
     };
+    collations_named(catalog, s)?;
     // A materialized view's rows are written only by its own making.
     if let Some(m) = super::updatable::materialized_written(catalog, s) {
         if !super::made::making() {
@@ -3349,21 +3978,15 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
         let (st, checks) = super::updatable::rewritten(catalog, s)?;
         let checks: Vec<(String, String)> =
             checks.into_iter().map(|(v, e)| (v, e.to_string())).collect();
-        let checked = |write: Statement| match checks.is_empty() {
-            true => write,
-            false => Statement::Checked {
-                write: Box::new(write),
-                checks: checks.clone(),
-            },
+        return Ok(checked(parse(catalog, &st.to_string())?, checks));
+    }
+    // A write on a table whose row-level security policies act, read through them.
+    if let Some((text, checks)) = super::policed::write(catalog, s)? {
+        let st = {
+            let _applied = super::policed::applied();
+            parse(catalog, &text)?
         };
-        return Ok(match parse(catalog, &st.to_string())? {
-            Statement::Returning { write, alias, items } => Statement::Returning {
-                write: Box::new(checked(*write)),
-                alias,
-                items,
-            },
-            write => checked(write),
-        });
+        return Ok(checked(st, checks));
     }
     match s {
         Sql::Commit { chain: false, .. } => Ok(Statement::Commit),
@@ -3479,15 +4102,22 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
                 None if !rows.is_empty() => return Err(one_select_refused()),
                 None => finder(table, &u.table, u.selection.as_ref()),
                 // Joined with its FROM: each expression set read on the joined row, an answer of
-                // the question that finds the rows; each list's sub-SELECT one answer after them.
+                // the question that finds the rows, or, where it draws, made as its row is written
+                // from the answers it reads; each list's sub-SELECT one answer after them.
                 Some(from) => {
                     let (sqlparser::ast::UpdateTableFromKind::BeforeSet(from)
                     | sqlparser::ast::UpdateTableFromKind::AfterSet(from)) = from;
                     let mut asked = Vec::new();
+                    let by = read_as(&u.table);
                     for (_, f) in sets.iter_mut() {
                         if let Fill::Expression(e) = f {
-                            asked.push(format!("({e})"));
-                            *f = Fill::Answer(asked.len() - 1);
+                            match drawn_beside(catalog, table, &by, e, &mut asked)? {
+                                Some(drawn) => *e = drawn,
+                                None => {
+                                    asked.push(format!("({e})"));
+                                    *f = Fill::Answer(asked.len() - 1);
+                                }
+                            }
                         }
                     }
                     let base = asked.len();
@@ -3497,7 +4127,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
                             *r += base;
                         }
                     }
-                    asked.extend(returned_from(from, &u.returning));
+                    asked.extend(returned_from(catalog, from, &u.returning));
                     joined_finder(table, &u.table, from, &asked, u.selection.as_ref())
                 }
             };
@@ -3526,7 +4156,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
             let find = match &d.using {
                 None => finder(&catalog.tables[ti], t, d.selection.as_ref()),
                 Some(using) => {
-                    let asked = returned_from(using, &d.returning);
+                    let asked = returned_from(catalog, using, &d.returning);
                     joined_finder(&catalog.tables[ti], t, using, &asked, d.selection.as_ref())
                 }
             };
@@ -3672,10 +4302,8 @@ pub(super) fn fixed_setting(
         "lc_numeric" | "lc_time" => {
             matches!(joined.as_str(), "C" | "POSIX") || joined.eq_ignore_ascii_case("default")
         }
-        "default_text_search_config" => {
-            crate::tsearch::TextSearch::open(&joined).is_ok_and(|t| t == text_search)
-                || joined.eq_ignore_ascii_case("default")
-        }
+        // The session's own setting, which the session takes or refuses as it sets it.
+        "default_text_search_config" => true,
         _ => {
             joined.eq_ignore_ascii_case(fixed)
                 || joined.eq_ignore_ascii_case("default")

@@ -217,6 +217,16 @@ impl Walk<'_> {
             .filter(|x| object.sub == 0 || x.obj.sub == object.sub)
             .copied()
             .collect();
+        // A partition's trigger cloned from its partitioned table's is dropped with that one.
+        if stack.is_empty() && object.class == crate::deparse::depend::TRIGGER {
+            let from = own.iter().find(|x| x.kind == 'P').map(|x| x.on);
+            if let Some(o) = from.filter(|o| !self.named.iter().any(|n| same(*n, *o))) {
+                let (it, by) = (self.words.of(object), self.words.of(o));
+                return Err(Error::new(format!(
+                    "cannot drop {it} because {by} requires it\nHINT:  You can drop {by} instead."
+                )));
+            }
+        }
         for x in own {
             let other = x.on;
             if same(other, object) && object.sub == 0 {
@@ -327,6 +337,8 @@ pub(crate) fn dropped_on(
     own: Option<u32>,
 ) -> Result<Dropped> {
     let _named = crate::oids::named(catalog.oids.clone());
+    // What the catalog's views and DEFAULTs name, read with the types it declares.
+    let _rows = crate::read::handed::rows_of(catalog);
     let words = Words::of_file(catalog);
     let mut walk = Walk {
         on: HashMap::new(),
@@ -382,7 +394,8 @@ pub(crate) fn dropped_on(
             _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
         };
         return Err(Error::new(format!(
-            "{what}: {detail}\nHINT:  Use DROP ... CASCADE to drop the dependent objects too."
+            "{what}\nDETAIL:  {detail}\nHINT:  Use DROP ... CASCADE to drop the dependent objects \
+             too."
         )));
     }
     // One object taken beside those named is said alone; more are counted, each in the DETAIL.
@@ -453,6 +466,8 @@ struct Words<'a> {
     defaults: HashMap<u32, (u32, i32)>,
     rules: HashMap<u32, (String, u32)>,
     casts: HashMap<u32, (u32, u32)>,
+    triggers: HashMap<u32, (String, u32)>,
+    policies: HashMap<u32, (String, u32)>,
 }
 
 impl<'a> Words<'a> {
@@ -473,6 +488,8 @@ impl<'a> Words<'a> {
             defaults: HashMap::new(),
             rules: HashMap::new(),
             casts: HashMap::new(),
+            triggers: HashMap::new(),
+            policies: HashMap::new(),
         };
         for r in rows("pg_class") {
             let kind = text(&r, "relkind").chars().next().unwrap_or('r');
@@ -493,6 +510,14 @@ impl<'a> Words<'a> {
         for r in rows("pg_rewrite") {
             let rule = (text(&r, "rulename"), num(&r, "ev_class") as u32);
             w.rules.insert(num(&r, "oid") as u32, rule);
+        }
+        for r in rows("pg_trigger") {
+            let trigger = (text(&r, "tgname"), num(&r, "tgrelid") as u32);
+            w.triggers.insert(num(&r, "oid") as u32, trigger);
+        }
+        for r in rows("pg_policy") {
+            let policy = (text(&r, "polname"), num(&r, "polrelid") as u32);
+            w.policies.insert(num(&r, "oid") as u32, policy);
         }
         for r in rows("pg_cast") {
             let cast = (num(&r, "castsource") as u32, num(&r, "casttarget") as u32);
@@ -533,7 +558,9 @@ impl<'a> Words<'a> {
             d::CLASS => self.relation(a.oid),
             d::TYPE => format!("type {}", self.reg(RegKind::Type, a.oid)),
             d::PROC => format!("function {}", self.reg(RegKind::Procedure, a.oid)),
+            d::OPERATOR => format!("operator {}", self.reg(RegKind::Operator, a.oid)),
             d::COLLATION => format!("collation {}", self.reg(RegKind::Collation, a.oid)),
+            d::TS_CONFIG => format!("text search configuration {}", self.reg(RegKind::Config, a.oid)),
             d::NAMESPACE => format!("schema {}", self.schema(a.oid)),
             d::CONSTRAINT => match self.constraints.get(&a.oid) {
                 Some((n, rel)) if *rel != 0 => format!("constraint {n} on {}", self.relation(*rel)),
@@ -544,9 +571,30 @@ impl<'a> Words<'a> {
                 Some(&(rel, attno)) => format!("default value for {}", self.column(rel, attno)),
                 None => format!("default value {}", a.oid),
             },
+            d::TRIGGER => match self.triggers.get(&a.oid) {
+                Some((n, rel)) => format!("trigger {n} on {}", self.relation(*rel)),
+                None => format!("trigger {}", a.oid),
+            },
             d::REWRITE => match self.rules.get(&a.oid) {
                 Some((n, rel)) => format!("rule {n} on {}", self.relation(*rel)),
                 None => format!("rule {}", a.oid),
+            },
+            d::PUBLICATION | d::PUBLICATION_REL | d::PUBLICATION_NAMESPACE => {
+                match self.catalog.oids.object(a.oid) {
+                    Some(crate::oids::Object::Publication(p)) => format!("publication {p}"),
+                    Some(crate::oids::Object::PublicationRel(p, t)) => {
+                        let rel = self.catalog.oids.of(&crate::oids::Object::Class(t.clone())).unwrap_or(0);
+                        crate::ddl::publications::rel_words(p, &self.relation(rel))
+                    }
+                    Some(crate::oids::Object::PublicationNamespace(p, s)) => {
+                        crate::ddl::publications::rel_words(p, &format!("schema {s}"))
+                    }
+                    _ => format!("publication {}", a.oid),
+                }
+            }
+            d::POLICY => match self.policies.get(&a.oid) {
+                Some((n, rel)) => format!("policy {n} on {}", self.relation(*rel)),
+                None => format!("policy {}", a.oid),
             },
             d::CAST => match self.casts.get(&a.oid) {
                 Some(&(from, to)) => format!(

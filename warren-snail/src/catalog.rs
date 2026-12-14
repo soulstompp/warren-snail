@@ -1141,6 +1141,12 @@ impl Column {
         self.name == ARRIVAL
     }
 
+    /// Whether it keeps the expression an index keys, computed at each write as a stored generation
+    /// is: past the table's own columns, and none its DDL declares.
+    pub fn is_keyed(&self) -> bool {
+        self.name.starts_with(KEYED)
+    }
+
     /// The number a table with no column of a B-tree is laid out along, as each row lands: its
     /// last's plus one. It has no DEFAULT and no NOT NULL, so that it takes no OID.
     pub fn arrival() -> Column {
@@ -1161,6 +1167,10 @@ impl Column {
 
 /// The name of the number a table with no column of a B-tree is laid out along: no DDL writes it.
 pub const ARRIVAL: &str = "\u{1}arrival";
+
+/// The start of the name of a column an index keys an expression in, its count among the table's
+/// such columns after it: no DDL writes it.
+pub const KEYED: &str = "\u{1}keyed ";
 
 /// One level of an order: a column, or the month of a timestamptz column on the UTC clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1305,6 +1315,8 @@ pub struct ElementKey {
     pub index: String,
     pub method: Method,
     pub column: usize,
+    /// The key as its index writes it: the column's name, or the expression the column keeps.
+    pub written: String,
     pub opclass: String,
     /// Its operator class's parameters, as written.
     pub params: Option<String>,
@@ -1486,9 +1498,24 @@ pub struct ForeignKey {
     /// PERIOD: its last column a range or a multirange, which the periods of the parent's rows
     /// matching the other columns by `=` together hold.
     pub period: bool,
+    /// The foreign key of the partitioned table above it that it stands for, by that one's name,
+    /// on every partition's key made from it or taken as it; none on a key of the table's own.
+    pub from: Option<String>,
+    /// Whether it is a key the partition held equal to its partitioned table's when it was
+    /// attached or the key added, taken as that one (`from`) under its own name.
+    pub taken: bool,
+    /// Whether it was made from a partitioned table's on a partition detached since: inherited
+    /// still, as 18.6 keeps the key it made so.
+    pub cloned: bool,
 }
 
 impl ForeignKey {
+    /// Whether it is the partitioned table's foreign key `name` on a partition: made from it, or
+    /// taken as it.
+    pub fn stands_for(&self, name: &str) -> bool {
+        self.from.as_deref() == Some(name)
+    }
+
     /// The columns a reference matches by `=`: every one, or all but its PERIOD.
     pub fn equal_columns(&self) -> &[usize] {
         &self.columns[..self.columns.len() - usize::from(self.period)]
@@ -1684,13 +1711,15 @@ impl Table {
         self.own_columns().len() + self.dropped.len()
     }
 
-    /// The columns its DDL declares: every one but the number a table with no column of a B-tree
-    /// is laid out along, which lies past them.
+    /// The columns its DDL declares: every one but those its indexes key expressions in and the
+    /// number a table with no column of a B-tree is laid out along, which lie past them.
     pub fn own_columns(&self) -> &[Column] {
-        match self.columns.last() {
-            Some(c) if c.is_arrival() => &self.columns[..self.columns.len() - 1],
-            _ => &self.columns,
-        }
+        let own = self
+            .columns
+            .iter()
+            .position(|c| c.is_keyed() || c.is_arrival())
+            .unwrap_or(self.columns.len());
+        &self.columns[..own]
     }
 
     /// The place of the number it is laid out along as rows land, where its DDL gives it no column
@@ -1700,6 +1729,20 @@ impl Table {
             .last()
             .filter(|c| c.is_arrival())
             .map(|_| self.columns.len() - 1)
+    }
+
+    /// The column of its own that the column at `c` keeps under another collation, for an index
+    /// keying it by an operator class that orders it otherwise: where `c` keeps an index's
+    /// expression that is that column under a COLLATE alone.
+    pub fn keyed_as(&self, c: usize) -> Option<usize> {
+        let kept = self.columns.get(c).filter(|x| x.is_keyed())?;
+        let Expr::Collate { expr, .. } = &kept.generated.as_ref()?.expr else {
+            return None;
+        };
+        let Expr::Identifier(i) = expr.as_ref() else {
+            return None;
+        };
+        self.own_columns().iter().position(|x| x.name == ident(i))
     }
 
     /// The column at a place: one of its own, or, past them, a system column a question reads
@@ -1971,6 +2014,8 @@ pub struct RangeType {
 pub struct Type {
     pub name: String,
     pub kind: TypeKind,
+    /// A composite's places its DDL dropped an attribute from, by their numbers, rising.
+    pub dropped: Vec<Dropped>,
 }
 
 /// A domain's CHECK.
@@ -2061,6 +2106,194 @@ pub struct Sequence {
     pub identity: bool,
     /// Made or set UNLOGGED, alone or with the table that owns it.
     pub unlogged: bool,
+}
+
+/// A trigger CREATE TRIGGER made on a table or a view, over one of PostgreSQL's built-in trigger
+/// functions, as pg_trigger holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Trigger {
+    pub name: String,
+    /// Its relation, by its key.
+    pub table: String,
+    /// Its function, by its name in pg_catalog.
+    pub function: String,
+    /// pg_trigger's tgtype.
+    pub tgtype: u16,
+    /// UPDATE OF's columns, by name.
+    pub columns: Vec<String>,
+    /// WHEN's condition as written, its columns named through `old` and `new`.
+    pub when: Option<String>,
+    pub args: Vec<String>,
+    /// pg_trigger's tgenabled: O, D, R or A.
+    pub enabled: char,
+    /// REFERENCING's OLD TABLE and NEW TABLE.
+    pub old_table: Option<String>,
+    pub new_table: Option<String>,
+    /// The partitioned table whose trigger this one is a partition's clone of.
+    pub parent: Option<String>,
+    /// CREATE CONSTRAINT TRIGGER's constraint, where it made one.
+    pub constraint: Option<TriggerConstraint>,
+}
+
+/// The constraint CREATE CONSTRAINT TRIGGER makes beside its trigger, as pg_constraint holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TriggerConstraint {
+    /// Its name, the trigger's until ALTER TABLE … RENAME CONSTRAINT renames it.
+    pub name: String,
+    pub deferrable: bool,
+    pub deferred: bool,
+    /// FROM's relation, by its key.
+    pub from: Option<String>,
+}
+
+/// A rule CREATE RULE made on a table or a view, as pg_rewrite holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Rule {
+    pub name: String,
+    /// Its relation, by its key.
+    pub table: String,
+    /// pg_rewrite's ev_type: 2 for UPDATE, 3 for INSERT, 4 for DELETE.
+    pub event: char,
+    pub instead: bool,
+    /// WHERE's condition as written, its columns named through `old` and `new`.
+    pub qual: Option<String>,
+    /// Its actions as written, a statement each; none for NOTHING.
+    pub actions: Vec<String>,
+    /// pg_rewrite's ev_enabled: O, D, R or A.
+    pub enabled: char,
+}
+
+/// A policy CREATE POLICY made on a table, as pg_policy holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Policy {
+    pub name: String,
+    /// Its table, by its key.
+    pub table: String,
+    /// pg_policy's polcmd: `*`, `r`, `a`, `w` or `d`.
+    pub command: char,
+    pub permissive: bool,
+    /// USING's condition as written.
+    pub using: Option<String>,
+    /// WITH CHECK's condition as written.
+    pub check: Option<String>,
+    /// pg_policy's polroles: the roles it is TO by their OIDs, in their order; PUBLIC as 0.
+    pub roles: Vec<u32>,
+}
+
+/// A statistics object CREATE STATISTICS made on a table, as pg_statistic_ext holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Statistics {
+    /// Its name, qualified by its schema.
+    pub name: String,
+    /// Its table, by its key.
+    pub table: String,
+    /// The columns it names, by their names, in the table's order.
+    pub columns: Vec<String>,
+    /// Its expressions as written, in their order.
+    pub exprs: Vec<String>,
+    /// pg_statistic_ext's stxkind: `d`, `f`, `m` and `e`, in that order.
+    pub kinds: Vec<char>,
+    /// The target ALTER STATISTICS … SET STATISTICS gave it; none for the default.
+    pub target: Option<i16>,
+}
+
+/// A text search configuration CREATE TEXT SEARCH CONFIGURATION made over the default parser, as
+/// pg_ts_config and pg_ts_config_map hold it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TsConfig {
+    /// Its name, qualified by its schema.
+    pub name: String,
+    /// Each token type it maps, by its number, with its dictionaries by their names, in their
+    /// order: the token types in theirs.
+    pub map: Vec<(i32, Vec<String>)>,
+}
+
+/// A foreign-data wrapper CREATE FOREIGN DATA WRAPPER made, as pg_foreign_data_wrapper holds one
+/// with no handler and no validator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Wrapper {
+    /// Its name, which no schema qualifies: the file's own, as its schema is.
+    pub name: String,
+    /// Its options, each name with its value, in the order they stand.
+    pub options: Vec<(String, String)>,
+    /// The OID a round of several snails shows it by, in its snail's range; none in its own
+    /// file, whose OIDs name it.
+    pub(crate) oid: Option<u32>,
+}
+
+/// A foreign server CREATE SERVER made, as pg_foreign_server holds one over a wrapper of the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Server {
+    /// Its name, which no schema qualifies.
+    pub name: String,
+    /// The name of the wrapper it is over.
+    pub wrapper: String,
+    /// Its TYPE and its VERSION, where written.
+    pub kind: Option<String>,
+    pub version: Option<String>,
+    /// Its options, each name with its value, in the order they stand.
+    pub options: Vec<(String, String)>,
+    /// The OID a round of several snails shows it by, as `Wrapper`'s, and its wrapper's.
+    pub(crate) oid: Option<u32>,
+    pub(crate) on: Option<u32>,
+}
+
+/// A user mapping CREATE USER MAPPING made, as pg_user_mapping holds one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Mapping {
+    /// The role it is for, by its OID: 0 for PUBLIC.
+    pub user: u32,
+    /// The name of the server it is on.
+    pub server: String,
+    /// Its options, each name with its value, in the order they stand.
+    pub options: Vec<(String, String)>,
+    /// The OID a round of several snails shows it by, as `Wrapper`'s, and its server's.
+    pub(crate) oid: Option<u32>,
+    pub(crate) on: Option<u32>,
+}
+
+/// A publication CREATE PUBLICATION made, as pg_publication holds one, with its tables and its
+/// schemas as pg_publication_rel and pg_publication_namespace hold them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Publication {
+    /// Its name, which no schema qualifies.
+    pub name: String,
+    /// FOR ALL TABLES.
+    pub all_tables: bool,
+    /// What it publishes: INSERT, UPDATE, DELETE and TRUNCATE.
+    pub publish: [bool; 4],
+    /// `publish_via_partition_root`.
+    pub via_root: bool,
+    /// `publish_generated_columns`: `n` for none, `s` for stored.
+    pub generated: char,
+    /// Its tables, in the order they were added.
+    pub tables: Vec<PublishedTable>,
+    /// Its schemas, FOR TABLES IN SCHEMA, in the order they were added.
+    pub schemas: Vec<String>,
+    /// The OID a round of several snails shows it by, as `Wrapper`'s, and each of its tables' and
+    /// schemas' rows by; and the tables of the snail that holds it, which FOR ALL TABLES reaches.
+    pub(crate) oid: Option<u32>,
+    pub(crate) rows: Option<Vec<u32>>,
+    pub(crate) within: Option<Vec<String>>,
+}
+
+/// A table a publication names: the table, its column list and its WHERE as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PublishedTable {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub filter: Option<String>,
 }
 
 /// A collation the DDL declares.
@@ -2211,23 +2444,47 @@ pub fn own_collation(column: &Column, name: &str) -> bool {
 /// built-in collations ordering text by its bytes, the database's default (libc C.UTF-8, as every
 /// database on the certificates' server), or one `declared` like them.
 pub fn bytes_casing(name: &str, declared: &[Collation]) -> Option<Casing> {
+    if let Some(c) = declared_collation(name, declared) {
+        return c.bytes_casing(declared);
+    }
     let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
     match bare {
         "C" | "POSIX" | "ucs_basic" => Some(Casing::Ascii),
         "pg_c_utf8" => Some(Casing::Simple),
         "pg_unicode_fast" => Some(Casing::Full),
         "C.utf8" | "default" => Some(Casing::Libc),
-        _ => declared_collation(name, declared).and_then(|c| c.bytes_casing(declared)),
+        _ => None,
     }
 }
 
-/// The collation of `declared` a name a statement writes finds, as the search path finds it.
+/// Whether `pg_catalog` holds a collation of the name: one of PostgreSQL's built-in ones, `unicode`,
+/// an ICU `-x-icu` one, or, with the feature `collations`, one of the machine's UTF-8 libc locales
+/// as initdb imports them.
+pub(crate) fn released_collation(name: &str) -> bool {
+    matches!(
+        name,
+        "C" | "POSIX" | "ucs_basic" | "pg_c_utf8" | "pg_unicode_fast" | "C.utf8" | "default" | "unicode"
+    ) || name.ends_with("-x-icu")
+        || crate::collations::libc_locale(name).is_some()
+}
+
+/// The key of the collation of `declared` a name a statement writes finds, as the search path
+/// finds it: none where it finds one `pg_catalog` holds first, or none.
+pub fn declared_collation_key(name: &str, declared: &[Collation]) -> Option<String> {
+    declared_collation(name, declared).map(|c| c.name.clone())
+}
+
+/// The collation of `declared` a name a statement writes finds, as the search path finds it: none
+/// where it finds one `pg_catalog` holds first.
 fn declared_collation<'d>(name: &str, declared: &'d [Collation]) -> Option<&'d Collation> {
+    if declared.is_empty() {
+        return None;
+    }
     let key = crate::path::found(
         name,
         |_| true,
         |k| declared.iter().any(|c| c.name == k),
-        |_| false,
+        released_collation,
     )?
     .own()?;
     declared.iter().find(|c| c.name == key)
@@ -2312,9 +2569,14 @@ pub struct Function {
     /// Each input parameter's name as its DDL gives it, folded as an identifier is; none where it
     /// has none.
     pub arg_names: Vec<Option<String>>,
+    /// The domain each input parameter is declared of, its type the domain's base; none for one of
+    /// any other type.
+    pub arg_domains: Vec<Option<String>>,
     /// Its output parameters, OUT, INOUT and RETURNS TABLE's columns, each its name and type, in
     /// their order.
     pub outputs: Vec<(Option<String>, ColumnType)>,
+    /// The domain each output parameter is declared of, as `arg_domains` holds an input's.
+    pub output_domains: Vec<Option<String>>,
     /// Each parameter's mode in the order written, as pg_proc's proargmodes says it: i, o, b, or t
     /// for a column of RETURNS TABLE.
     pub modes: Vec<char>,
@@ -2333,6 +2595,8 @@ pub struct Function {
     pub before: Vec<String>,
     /// What it returns, as RETURNS declares it.
     pub returns: ColumnType,
+    /// The domain RETURNS declares, `returns` its base; none for any other type.
+    pub returns_domain: Option<String>,
     /// How its answer may change, as pg_proc's provolatile says it: i, s or v.
     pub volatility: char,
     /// Whether it answers NULL for a NULL argument without being called (STRICT).
@@ -2361,12 +2625,119 @@ pub struct Function {
     /// Why it is not called where its snail is read alone: its body names what another snail
     /// holds, and is read only in a round holding that snail too.
     pub elsewhere: Option<String>,
+    /// Whether it was made under check_function_bodies off: its quoted body's question held to
+    /// what it returns where it is called.
+    pub unchecked: bool,
+    /// Why its quoted body, made under check_function_bodies off, does not read, in 18.6's words: it
+    /// is refused so where it is called.
+    pub unread: Option<String>,
+    /// What an aggregate CREATE AGGREGATE made folds through, as pg_aggregate holds it; none for
+    /// any other function.
+    pub aggregate: Option<Box<Aggregate>>,
+}
+
+/// A function an aggregate folds through: its name, qualified by its schema, `pg_catalog`'s
+/// among them, and its arguments' types.
+pub type AggregateFunction = (String, Vec<ColumnType>);
+
+/// An operator CREATE OPERATOR made, as pg_operator holds it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Operator {
+    /// Its symbol, qualified by its schema.
+    pub name: String,
+    /// Its left argument's type; none for a prefix operator.
+    pub left: Option<ColumnType>,
+    pub right: ColumnType,
+    /// Its result's type, and the function it calls, qualified by its schema, `pg_catalog`'s among
+    /// them; none for a shell, which a COMMUTATOR or a NEGATOR naming an operator not yet made makes.
+    pub result: Option<ColumnType>,
+    pub function: Option<AggregateFunction>,
+    /// Its commutator and its negator.
+    pub commutator: Option<Linked>,
+    pub negator: Option<Linked>,
+    /// Its restriction and join selectivity functions, by their OIDs; 0 for none.
+    pub restrict: u32,
+    pub join: u32,
+    pub merges: bool,
+    pub hashes: bool,
+    /// The domain its left and its right argument are declared of, where one is, qualified.
+    pub domains: [Option<String>; 2],
+}
+
+impl Operator {
+    /// Its arguments' types as regoperator writes them, `NONE` for a prefix operator's left, a
+    /// domain by its qualified name.
+    pub fn args_key(&self) -> String {
+        let named = |t: ColumnType, d: &Option<String>| d.clone().unwrap_or_else(|| t.pg_name());
+        let left = self.left.map_or("NONE".to_string(), |t| named(t, &self.domains[0]));
+        format!("{left},{}", named(self.right, &self.domains[1]))
+    }
+}
+
+/// The operator a COMMUTATOR or a NEGATOR links one to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Linked {
+    /// One that stands, by its symbol, qualified, and its arguments' types as `args_key` writes
+    /// them.
+    Operator((String, String)),
+    /// One dropped since, by the OID it had: a DROP lets go only the links the dropped one names.
+    Dropped(u32),
+}
+
+impl Linked {
+    /// The operator it names, where one stands.
+    pub fn key(&self) -> Option<&(String, String)> {
+        match self {
+            Linked::Operator(k) => Some(k),
+            Linked::Dropped(_) => None,
+        }
+    }
+}
+
+/// An ordinary aggregate CREATE AGGREGATE made, as pg_aggregate holds it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Aggregate {
+    /// Its transition function, called with the state and each row's arguments.
+    pub transfn: AggregateFunction,
+    /// Its final function, called with the state at the end; none where the state is the answer.
+    pub finalfn: Option<AggregateFunction>,
+    /// Its combine function, which joins two states.
+    pub combinefn: Option<AggregateFunction>,
+    /// The state's type.
+    pub stype: ColumnType,
+    /// The state's first value as written; none for NULL.
+    pub initcond: Option<String>,
+    /// Its state's size in bytes, as SSPACE gives it: 0 where none is given.
+    pub sspace: i32,
+    /// What its final function may do to the state, as FINALFUNC_MODIFY says it: r, s or w.
+    pub modify: char,
 }
 
 impl Function {
     /// The number of its parameters that have no DEFAULT.
     pub fn required(&self) -> usize {
         self.args.len() - self.defaults.len()
+    }
+
+    /// Its input parameters' types as PostgreSQL names them, a domain's by the domain, as the
+    /// OIDs key a function.
+    pub fn arg_types_named(&self) -> Vec<String> {
+        self.args
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match self.arg_domains.get(i) {
+                Some(Some(d)) => d.clone(),
+                _ => t.pg_name(),
+            })
+            .collect()
+    }
+
+    /// Whether a parameter or its result is declared of a domain.
+    pub fn over_domains(&self) -> bool {
+        self.returns_domain.is_some()
+            || self.arg_domains.iter().chain(&self.output_domains).any(Option::is_some)
     }
 }
 
@@ -2405,6 +2776,28 @@ pub struct Catalog {
     /// Each added column's missing value, as the file's root keeps it: its table, its column's
     /// number and its bytes.
     pub missing: Vec<(String, u32, Vec<u8>)>,
+    /// Its partitioned and inherited tables.
+    pub hierarchy: crate::hierarchy::Hierarchy,
+    /// The triggers CREATE TRIGGER made, and their partitions' clones.
+    pub triggers: Vec<Trigger>,
+    /// The rules CREATE RULE made.
+    pub rules: Vec<Rule>,
+    /// The policies CREATE POLICY made.
+    pub policies: Vec<Policy>,
+    /// The statistics objects CREATE STATISTICS made.
+    pub statistics: Vec<Statistics>,
+    /// The foreign-data wrappers CREATE FOREIGN DATA WRAPPER made.
+    pub wrappers: Vec<Wrapper>,
+    /// The foreign servers CREATE SERVER made.
+    pub servers: Vec<Server>,
+    /// The user mappings CREATE USER MAPPING made.
+    pub mappings: Vec<Mapping>,
+    /// The publications CREATE PUBLICATION made.
+    pub publications: Vec<Publication>,
+    /// The text search configurations CREATE TEXT SEARCH CONFIGURATION made.
+    pub ts_configs: Vec<TsConfig>,
+    /// The operators CREATE OPERATOR made.
+    pub operators: Vec<Operator>,
 }
 
 /// A DDL read a statement at a time: the catalog of the statements taken, and each statement taken
@@ -3066,6 +3459,11 @@ pub fn shape(
             .map(Shape::Column)
             .ok_or_else(|| Error::new(format!("column \"{name}\" does not exist")))
     };
+    if env.is_empty() {
+        if let Some(c) = keyed_column(expr, table, alias, columns) {
+            return Ok(Shape::Column(c));
+        }
+    }
     let bare = table.rsplit('.').next().unwrap_or(table);
     match expr {
         Expr::Nested(e) => shape(e, table, alias, columns, functions, collations, env),
@@ -3114,9 +3512,9 @@ pub fn shape(
             let relation = names.last().expect("a relation's name").clone();
             let entry = |found: &str| {
                 Err(Error::new(format!(
-                    "invalid reference to FROM-clause entry for table \"{relation}\": There is an \
-                     entry for table \"{found}\", but it cannot be referenced from this part of \
-                     the query."
+                    "invalid reference to FROM-clause entry for table \"{relation}\"\nDETAIL:  \
+                     There is an entry for table \"{found}\", but it cannot be referenced from \
+                     this part of the query."
                 )))
             };
             match alias {
@@ -3344,6 +3742,105 @@ pub(crate) fn level(s: Shape) -> Level {
     }
 }
 
+/// The column an index keeps the expression `e` in, read over one table: the column whose
+/// expression is `e` as written, once each column is named alone, each call's name folded and its
+/// pg_catalog left off, each cast written with `::` and each parenthesis taken away. None for an
+/// expression that reads no column.
+pub(crate) fn keyed_column(e: &Expr, table: &str, alias: Option<&str>, columns: &[Column]) -> Option<usize> {
+    if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_))
+        || !columns.iter().any(Column::is_keyed)
+    {
+        return None;
+    }
+    let written = keyed_text(e, table, alias, columns)?;
+    columns.iter().position(|c| {
+        c.is_keyed()
+            && c
+                .generated
+                .as_ref()
+                .and_then(|g| keyed_text(&g.expr, table, None, columns))
+                .as_deref()
+                == Some(written.as_str())
+    })
+}
+
+/// A call's name as the search path finds it from a statement over `table`, its case folded: by
+/// its schema where it names one other than pg_catalog's and its table's own, or its table's own
+/// for a name pg_catalog also holds; else alone.
+pub(crate) fn call_unpinned(f: &mut sqlparser::ast::Function, table: &str) {
+    for p in f.name.0.iter_mut() {
+        if let ObjectNamePart::Identifier(i) = p {
+            if i.quote_style.is_none() {
+                i.value = i.value.to_lowercase();
+            }
+            i.quote_style = None;
+        }
+    }
+    let full = crate::oids::full(table);
+    let own = crate::oids::parts(&full).0;
+    let found = match f.name.0.as_slice() {
+        [ObjectNamePart::Identifier(s), ObjectNamePart::Identifier(n)] => {
+            s.value == "pg_catalog"
+                || (s.value == own && !crate::read::own::built_in_name(&n.value))
+        }
+        _ => false,
+    };
+    if found {
+        f.name.0.remove(0);
+    }
+}
+
+/// An expression over one table as `keyed_column` compares it; none where it names anything but
+/// that table's columns, or no column.
+fn keyed_text(e: &Expr, table: &str, alias: Option<&str>, columns: &[Column]) -> Option<String> {
+    use sqlparser::ast::{Ident, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+    struct Keying<'a> {
+        table: &'a str,
+        alias: Option<&'a str>,
+        columns: &'a [Column],
+        read: bool,
+        failed: bool,
+    }
+    impl VisitorMut for Keying<'_> {
+        type Break = ();
+        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            match e {
+                Expr::Nested(x) => {
+                    let inner = (**x).clone();
+                    *e = inner;
+                }
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                    match shape(e, self.table, self.alias, self.columns, &[], &[], &[]) {
+                        Ok(Shape::Column(c)) if !self.columns[c].is_keyed() => {
+                            *e = Expr::Identifier(Ident::new(self.columns[c].name.clone()));
+                            self.read = true;
+                        }
+                        _ => {
+                            self.failed = true;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+                Expr::Function(f) => call_unpinned(f, self.table),
+                Expr::Cast { kind, .. } if *kind == CastKind::Cast => *kind = CastKind::DoubleColon,
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut e = e.clone();
+    let mut keying = Keying {
+        table,
+        alias,
+        columns,
+        read: false,
+        failed: false,
+    };
+    let _ = e.visit(&mut keying);
+    (keying.read && !keying.failed).then(|| e.to_string())
+}
+
 impl Catalog {
     /// The DDL read whole: refused at the first statement the snail does not read, by name. Each
     /// literal PostgreSQL reads once, where its statement is declared, is kept as the value it
@@ -3351,9 +3848,34 @@ impl Catalog {
     /// time the clock gives (`now`, `today`), in a CHECK, a DEFAULT, a generated column, a domain,
     /// an index or a view.
     pub fn parse(ddl: &str) -> Result<Catalog> {
+        Self::parse_begun(ddl, None, None)
+    }
+
+    /// The DDL read whole, as `parse` reads it, by a session begun under the lc_monetary and the
+    /// default_text_search_config given, as `write --lc-monetary` and `--text-search-config` give
+    /// them (C and `pg_catalog.simple` where none is): each SET … FROM CURRENT of either takes it.
+    pub fn parse_begun(
+        ddl: &str,
+        lc_monetary: Option<&str>,
+        text_search_config: Option<&str>,
+    ) -> Result<Catalog> {
+        let monetary = lc_monetary
+            .map(crate::monetary::Monetary::open)
+            .transpose()?
+            .unwrap_or(crate::monetary::Monetary::C);
+        let text_search = text_search_config
+            .map(crate::tsearch::TextSearch::open)
+            .transpose()?
+            .unwrap_or_default();
         // A DDL given whole is read from the default search path, its own lines setting another.
         let _path = crate::path::held(None);
         let ddl = crate::deparse::fold::folded(ddl, 0, 0, &|_| Ok(()))?;
+        // A routine's custom settings spelled as one session reading the DDL meets them, each
+        // SET … FROM CURRENT the value a new session reading it holds there.
+        let current = |name: &str, before: &crate::ddl::Before| {
+            crate::read::settings::current_begun(name, before, monetary, text_search)
+        };
+        let ddl = crate::ddl::settings_spelled(&ddl, &mut Default::default(), Some(&current))?;
         let ddl = ddl.as_ref();
         let reading = crate::ddl::read_ddl(ddl, true)?;
         match reading.statements.iter().find_map(|s| s.refused.as_ref()) {
@@ -3397,20 +3919,17 @@ impl Catalog {
         record: &crate::oids::Record,
     ) -> Result<(Catalog, Vec<String>)> {
         let reading = crate::ddl::read_ddl_recorded(ddl, kept, record)?;
+        // What the new statements said, a routine's among the lines setting check_function_bodies;
+        // one refused after what it said.
+        let said: Vec<String> = (reading.statements.iter().skip(kept))
+            .flat_map(|s| s.notices.iter().filter(|n| crate::ddl::said_by_postgresql(n)).cloned())
+            .collect();
         if let Some(why) = reading.statements.iter().find_map(|s| s.refused.as_ref()) {
-            return Err(Error::new(why.clone()));
+            let noticed: Vec<String> = (said.iter())
+                .map(|n| if n.starts_with("WARNING:  ") { n.clone() } else { format!("NOTICE:  {n}") })
+                .collect();
+            return Err(Error::new(why.clone()).after(&noticed));
         }
-        let said = reading
-            .statements
-            .last()
-            .map(|s| {
-                s.notices
-                    .iter()
-                    .filter(|n| crate::ddl::said_by_postgresql(n))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
         Ok((
             Catalog {
                 ddl: ddl.to_string(),
@@ -3498,6 +4017,33 @@ impl Catalog {
     /// The sequence a name a statement writes finds, as the search path finds it.
     pub fn sequence_named(&self, written: &str) -> Option<&Sequence> {
         self.sequence(&self.relation_key(written)?)
+    }
+
+    /// Whether the collation a COLLATE names by its parts is found, as PostgreSQL's parser looks it
+    /// up: a name alone along the search path, a name with a schema in that schema alone; refused in
+    /// PostgreSQL's words where none is, or its schema stands nowhere: `public` stands, as the
+    /// database's own.
+    pub(crate) fn collation_named(&self, parts: &[String]) -> Result<()> {
+        let declared = &self.collations;
+        let released = |n: &str| bytes_casing(n, &[]).is_some() || library_spec(n, &[]).is_some();
+        let found = match parts {
+            [name] => declared_collation(name, declared).is_some() || released(name),
+            [schema, name] if schema == "pg_catalog" => released(name),
+            [schema, _] if schema != "public" && !self.schema_stands(schema) => {
+                return Err(Error::coded("3F000", format!("schema \"{schema}\" does not exist")))
+            }
+            [schema, name] => declared
+                .iter()
+                .any(|c| c.name == crate::path::key(schema, name)),
+            _ => return Ok(()),
+        };
+        match found {
+            true => Ok(()),
+            false => Err(Error::coded(
+                "42704",
+                format!("collation \"{}\" for encoding \"UTF8\" does not exist", parts.join(".")),
+            )),
+        }
     }
 
     /// Whether a schema stands for a name to be found in: one of the release's carried catalog; the
@@ -3590,9 +4136,11 @@ impl Catalog {
                 .statements
                 .iter()
                 .filter_map(|s| s.refused.as_ref())
-                .find(|why| why.ends_with("no default operator class for access method \"gist\""))
+                .find(|why| why.contains("no default operator class for access method \"gist\""))
             {
-                return Err(Error::new(why.clone()));
+                // Its message, the HINT after it left to the statement that names no class.
+                let message = why.split("\nHINT:").next().unwrap_or(why);
+                return Err(Error::new(message.to_string()));
             }
         }
         self.release = release;
@@ -3726,10 +4274,11 @@ mod tests {
 
     #[test]
     fn the_month_without_a_clock_is_refused_as_postgresql_refuses_it() {
+        // 18.6 (2026-11-25): extract on a timestamptz is stable.
         let e = refused(&format!(
             "{TABLE} CREATE INDEX m ON s.t ((extract(month FROM at)::smallint));"
         ));
-        assert!(e.contains("extract on a timestamptz is stable"), "{e}");
+        assert!(e.contains("functions in index expression must be marked IMMUTABLE"), "{e}");
     }
 
     #[test]
@@ -3994,12 +4543,19 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_in_another_zone_is_refused() {
-        let e = refused(&format!(
+    fn a_clock_in_another_zone_keys_its_month_as_an_expression() {
+        // 18.6 (2026-11-25) takes it, the function declared IMMUTABLE: its month a column kept for
+        // the key, never the month on the UTC clock.
+        let c = Catalog::parse(&format!(
             "{TABLE} CREATE FUNCTION s.c(timestamptz) RETURNS timestamp LANGUAGE sql IMMUTABLE AS $$ SELECT $1 AT TIME ZONE 'Europe/Lisbon' $$; \
              CREATE INDEX m ON s.t ((extract(month FROM s.c(at))::smallint));"
-        ));
-        assert!(e.contains("only the UTC clock"), "{e}");
+        ))
+        .unwrap();
+        let t = &c.tables[0];
+        let [Level::Column(k)] = t.orders[1].levels[..] else {
+            panic!("{:?}", t.orders[1].levels);
+        };
+        assert!(t.columns[k].is_keyed(), "{:?}", t.columns[k]);
     }
 
     #[test]
@@ -4305,7 +4861,7 @@ mod tests {
             ("CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a), UNIQUE (b) DEFERRABLE INITIALLY DEFERRED)", "INITIALLY DEFERRED is not held"),
             ("CREATE TABLE s.t (a integer NOT NULL REFERENCES s.u (a), PRIMARY KEY (a))", "relation \"s.u\" does not exist"),
             ("CREATE TEMP TABLE s.t (a integer NOT NULL, PRIMARY KEY (a))", "logged and lasting"),
-            ("CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a)) PARTITION BY RANGE (a)", "is not read: only a table's columns"),
+            ("CREATE TABLE s.t (a integer NOT NULL, b integer, PRIMARY KEY (a)) PARTITION BY RANGE (b)", "must include all partitioning columns"),
             ("CREATE TABLE s.t (a integer NOT NULL, PRIMARY KEY (a)); CREATE INDEX x ON s.t (a int8_ops)", "the operator class int8_ops is not read"),
         ] {
             let e = refused(&format!("CREATE SCHEMA s; {ddl}"));

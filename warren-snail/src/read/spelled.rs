@@ -61,6 +61,45 @@ pub(crate) const ROWS_FROM: &str = "\u{6}rows";
 /// What GROUP BY DISTINCT is written as, a name before its first item, which the reader takes off.
 pub(crate) const SETS_DISTINCT: char = '\u{e}';
 
+/// What marks a JOIN … USING's alias, written as one more name of its list after its columns.
+pub(crate) const USING_ALIAS: char = '\u{f}';
+
+/// A JOIN … USING's list: the columns it merges, and its alias where it has one.
+pub(crate) fn using_list(names: &[sqlparser::ast::ObjectName]) -> (Vec<String>, Option<String>) {
+    let mut columns = Vec::with_capacity(names.len());
+    let mut alias = None;
+    for n in names {
+        let n = crate::catalog::object_name(n);
+        match n.strip_prefix(USING_ALIAS) {
+            Some(a) => alias = Some(a.to_string()),
+            None => columns.push(n),
+        }
+    }
+    (columns, alias)
+}
+
+/// Each JOIN … USING's alias a FROM gives, with the columns its join merges: inside a parenthesized
+/// join too, but for one with an alias of its own, which hides it.
+pub(crate) fn using_aliases(from: &[sqlparser::ast::TableWithJoins]) -> Vec<(String, Vec<String>)> {
+    use sqlparser::ast::{JoinConstraint, TableFactor};
+    let mut out = Vec::new();
+    for t in from {
+        for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            if let TableFactor::NestedJoin { table_with_joins, alias: None } = f {
+                out.extend(using_aliases(std::slice::from_ref(table_with_joins.as_ref())));
+            }
+        }
+        for j in &t.joins {
+            if let Some(JoinConstraint::Using(names)) = super::unprinted::constraint_of(&j.join_operator) {
+                if let (columns, Some(alias)) = using_list(names) {
+                    out.push((alias, columns));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The count FETCH FIRST (…) ROWS WITH TIES is written with, beside a LIMIT of the expression in
 /// parentheses: once read, the FETCH FIRST's count is that expression, and the LIMIT is gone.
 pub(crate) const TIES: &str = "\u{1d}ties";
@@ -108,12 +147,13 @@ pub(crate) fn scanned(sql: &str, release: u8) -> Result<Cow<'_, str>> {
 /// The spellings PostgreSQL's grammar reads that sqlparser does not, written as sqlparser reads
 /// what they mean: ONLY before a relation, and a star after one, the relation itself, as no snail
 /// holds an inherited table; TRIM with no characters named, a blank; a JOIN … USING's alias from
-/// 14 on, each of its columns named through it the join's own; `AT LOCAL` from 17 on, the session's
-/// zone; FETCH FIRST of an expression in parentheses, its LIMIT; and SELECT with nothing after
-/// it, a row of no columns.
-fn grammar_spelled(sql: &str, release: u8) -> Result<Option<String>> {
+/// 14 on, one more name of its list (`USING_ALIAS`); `AT LOCAL` from 17 on, the session's
+/// zone; FETCH FIRST of an expression in parentheses, its LIMIT; SELECT with nothing after
+/// it, a row of no columns; and a VALUES list in parentheses where an expression stands, a
+/// subquery of the list.
+pub(crate) fn grammar_spelled(sql: &str, release: u8) -> Result<Option<String>> {
     let lower = sql.to_ascii_lowercase();
-    if !["only", "*", "trim", "using", "local", "fetch", "select"]
+    if !["only", "*", "trim", "using", "local", "fetch", "select", "values"]
         .iter()
         .any(|w| lower.contains(w))
     {
@@ -168,26 +208,118 @@ fn grammar_spelled(sql: &str, release: u8) -> Result<Option<String>> {
             span: sqlparser::tokenizer::Span::empty(),
         })
     };
+    // A view keeps its ONLY, which its text keeps as written (`ddl::only_read`).
+    let view = word(0).as_deref() == Some("CREATE")
+        && (1..6).any(|i| word(i).as_deref() == Some("VIEW"))
+        && !(1..6).any(|i| word(i).as_deref() == Some("MATERIALIZED"));
     let mut swaps: Vec<(usize, usize, String)> = Vec::new();
     let gone = |i: usize| (solid[i].1, solid[i].2, String::new());
     // Whether each parenthesis open is a call's whose grammar writes FROM inside it.
     let mut calls: Vec<bool> = Vec::new();
+    // Whether each parenthesis open holds a question, and the clause each depth stands in.
+    let mut questions: Vec<bool> = Vec::new();
+    let mut clauses: Vec<Option<String>> = vec![None];
     for i in 0..solid.len() {
         match token(i) {
-            Some(Token::LParen) => calls.push(
-                i > 0 && matches!(word(i - 1).as_deref(), Some("SUBSTRING" | "EXTRACT" | "TRIM" | "OVERLAY")),
-            ),
+            Some(Token::LParen) => {
+                calls.push(
+                    i > 0 && matches!(word(i - 1).as_deref(), Some("SUBSTRING" | "EXTRACT" | "TRIM" | "OVERLAY")),
+                );
+                let before = i.checked_sub(1);
+                // A subquery sqlparser reads after its word: (VALUES …) left to it.
+                let read = before.is_some_and(|b| {
+                    matches!(word(b).as_deref(), Some("IN" | "EXISTS" | "ARRAY" | "ANY" | "ALL" | "SOME"))
+                });
+                let question = match before {
+                    None => true,
+                    Some(b) if named(b) => matches!(
+                        word(b).as_deref(),
+                        Some(
+                            "FROM" | "JOIN" | "LATERAL" | "AS" | "UNION" | "INTERSECT" | "EXCEPT"
+                                | "LIMIT" | "OFFSET" | "FIRST" | "NEXT"
+                        )
+                    ),
+                    Some(b) if token(b) == Some(&Token::LParen) => questions.last() == Some(&true),
+                    Some(b) if token(b) == Some(&Token::Comma) => {
+                        matches!(clauses.last(), Some(Some(c)) if c == "FROM" || c == "USING")
+                    }
+                    Some(_) => false,
+                };
+                // (VALUES …) where an expression stands: a subquery of the list, its ORDER BY,
+                // LIMIT or set operation after it kept.
+                let expression = match before {
+                    Some(b) if named(b) => matches!(
+                        word(b).as_deref(),
+                        Some(
+                            "SELECT" | "WHERE" | "AND" | "OR" | "NOT" | "WHEN" | "THEN" | "ELSE"
+                                | "CASE" | "HAVING" | "ON" | "BY" | "RETURNING" | "RETURN"
+                                | "DISTINCT"
+                        )
+                    ),
+                    _ => !question,
+                } && !read
+                    && word(i + 1).as_deref() == Some("VALUES");
+                if expression {
+                    let mut end = i + 2;
+                    while token(end) == Some(&Token::LParen) {
+                        let Some(after) = closed(end) else { break };
+                        end = after;
+                        if token(end) == Some(&Token::Comma) && token(end + 1) == Some(&Token::LParen) {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if end > i + 2 && closed(i + 2) == Some(end) {
+                        // One row: a SELECT of its expressions, each under the name VALUES gives its
+                        // column, so a column of the query around it stays in reach.
+                        let close = end - 1;
+                        swaps.push((solid[i + 1].1, solid[i + 2].2, "SELECT ".to_string()));
+                        let (mut n, mut depth) = (1, 0);
+                        for k in i + 3..close {
+                            match token(k) {
+                                Some(Token::LParen | Token::LBracket) => depth += 1,
+                                Some(Token::RParen | Token::RBracket) => depth -= 1,
+                                Some(Token::Comma) if depth == 0 => {
+                                    swaps.push((solid[k].1, solid[k].1, format!(" AS column{n}")));
+                                    n += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        swaps.push((solid[close].1, solid[close].2, format!(" AS column{n}")));
+                    } else if end > i + 2 && token(end - 1) == Some(&Token::RParen) {
+                        swaps.push((solid[i].2, solid[i].2, "SELECT * FROM (".to_string()));
+                        swaps.push((solid[end - 1].2, solid[end - 1].2, ") AS \"*VALUES*\"".to_string()));
+                    }
+                }
+                questions.push(question || expression);
+                clauses.push(None);
+            }
             Some(Token::RParen) => {
                 calls.pop();
+                questions.pop();
+                if clauses.len() > 1 {
+                    clauses.pop();
+                }
             }
             _ => {}
+        }
+        if let Some(
+            w @ ("SELECT" | "FROM" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET"
+            | "WINDOW" | "RETURNING" | "SET" | "VALUES" | "USING"),
+        ) = word(i).as_deref()
+        {
+            if let Some(c) = clauses.last_mut() {
+                *c = Some(w.to_string());
+            }
         }
         let relation_before = matches!(word(i).as_deref(), Some("FROM" | "JOIN" | "UPDATE"))
             && calls.last() != Some(&true);
         match word(i).as_deref() {
             // ONLY a, or ONLY (a).
             Some("ONLY")
-                if i > 0 && matches!(word(i - 1).as_deref(), Some("FROM" | "JOIN" | "UPDATE")) =>
+                if !view && i > 0 && matches!(word(i - 1).as_deref(), Some("FROM" | "JOIN" | "UPDATE")) =>
             {
                 if token(i + 1) == Some(&Token::LParen) {
                     if let Some(end) = name_end(i + 2) {
@@ -214,8 +346,8 @@ fn grammar_spelled(sql: &str, release: u8) -> Result<Option<String>> {
                     swaps.push((solid[f].1, solid[f].1, "' ' ".to_string()));
                 }
             }
-            // JOIN … USING (columns) AS alias: the alias left out, each column named through it
-            // named alone. A DELETE's USING of a subquery and its alias is no such list.
+            // JOIN … USING (columns) AS alias: the alias one more name of the list, marked. A
+            // DELETE's USING of a subquery and its alias is no such list.
             Some("USING") if release >= 14 && token(i + 1) == Some(&Token::LParen) => {
                 let Some(after) = closed(i + 1) else { continue };
                 let listed = (i + 2..after - 1).count() % 2 == 1
@@ -230,23 +362,12 @@ fn grammar_spelled(sql: &str, release: u8) -> Result<Option<String>> {
                 else {
                     continue;
                 };
-                let columns: Vec<String> = (i + 2..after - 1)
-                    .filter_map(|k| match token(k) {
-                        Some(Token::Word(w)) => Some(name_of(w)),
-                        _ => None,
-                    })
-                    .collect();
-                let alias = name_of(alias);
-                swaps.push((solid[after].1, solid[after + 1].2, String::new()));
-                for k in 0..solid.len().saturating_sub(2) {
-                    let through = matches!(token(k), Some(Token::Word(w)) if name_of(w) == alias)
-                        && token(k + 1) == Some(&Token::Period)
-                        && matches!(token(k + 2), Some(Token::Word(c)) if columns.contains(&name_of(c)))
-                        && (k == 0 || token(k - 1) != Some(&Token::Period));
-                    if through {
-                        swaps.push((solid[k].1, solid[k + 1].2, String::new()));
-                    }
-                }
+                let alias = name_of(alias).replace('"', "\"\"");
+                swaps.push((
+                    solid[after - 1].1,
+                    solid[after + 1].2,
+                    format!(", \"{USING_ALIAS}{alias}\")"),
+                ));
             }
             // x AT LOCAL: at the session's zone.
             Some("LOCAL") if release >= 17 && i > 0 && word(i - 1).as_deref() == Some("AT") => {
@@ -646,6 +767,17 @@ fn numbered(sql: &str, release: u8) -> Result<Cow<'_, str>> {
                         Some(b'"') => break,
                         Some(_) => j += 1,
                     }
+                }
+                if j == i + 1 {
+                    let unicode = i > 1
+                        && b[i - 1] == b'&'
+                        && matches!(b[i - 2], b'u' | b'U')
+                        && !(i > 2 && ident_cont(b[i - 3]));
+                    let from = if unicode { i - 2 } else { i };
+                    return Err(Error::coded(
+                        "42601",
+                        format!("zero-length delimited identifier at or near \"{}\"", &sql[from..=j]),
+                    ));
                 }
                 i = j + 1;
             }
@@ -1897,8 +2029,7 @@ pub(super) fn at_at_spaced(sql: &str) -> Result<Option<String>> {
     if !sql.contains("@@") {
         return Ok(None);
     }
-    let tokens =
-        Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql).tokenize_with_location()?;
+    let tokens = super::image::read_tokens(sql)?;
     let bytes = super::statement::spans(sql)?;
     let mut apart: Vec<(usize, usize)> = Vec::new();
     for (i, _) in tokens
@@ -1954,8 +2085,7 @@ pub(super) const EXCLUDED: char = '\u{1}';
 /// frame excludes: `OVER (w ORDER BY x ROWS … EXCLUDE TIES)` is written
 /// `OVER ("\u{1}ties\u{1}w" ORDER BY x ROWS …)`, and `EXCLUDE NO OTHERS`, the default, is dropped.
 fn excluded_once(sql: &str) -> Result<Option<String>> {
-    let tokens =
-        Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql).tokenize_with_location()?;
+    let tokens = super::image::read_tokens(sql)?;
     let starts: Vec<usize> = std::iter::once(0)
         .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
@@ -2049,8 +2179,7 @@ enum Group {
 
 /// The statement with its first rewrite made, or none where it needs none.
 fn rewrite_once(sql: &str) -> Result<Option<String>> {
-    let tokens =
-        Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, sql).tokenize_with_location()?;
+    let tokens = super::image::read_tokens(sql)?;
     let starts: Vec<usize> = std::iter::once(0)
         .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
         .collect();

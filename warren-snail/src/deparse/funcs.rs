@@ -209,6 +209,20 @@ fn own_defaults(cat: &Cat, p: &Proc) -> Result<Vec<String>> {
         .collect()
 }
 
+/// A body's parameters' types, one of a domain the domain's, so a call over it chooses as the call
+/// does.
+fn parameter_types(cat: &Cat, f: &crate::catalog::Function) -> Vec<u32> {
+    let domain = |i: usize| {
+        let d = f.arg_domains.get(i).cloned().flatten()?;
+        cat.catalog.oids.of(&crate::oids::Object::Type(crate::oids::full(&d)))
+    };
+    f.args
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| domain(i).unwrap_or_else(|| crate::pgcatalog::type_oid_of(cat.catalog, t, None)))
+        .collect()
+}
+
 /// A function of the file's body in SQL's own words read as its CREATE FUNCTION reads it: its one
 /// statement over the parameters of the types it declares, a parameter named by its name read as
 /// `$n`, and a select list's column keeping the name its words give it; a RETURN's one target
@@ -224,8 +238,12 @@ pub(crate) fn body_query(cat: &Cat, f: &crate::catalog::Function) -> Result<supe
     };
     let spelled = crate::read::spelled::spelled(&text)?;
     let parsed = crate::read::image::parse_sql(&spelled)?;
-    let [A::Statement::Query(q)] = parsed.as_slice() else {
-        return Err(Error::new(format!("{}'s body is not one question", f.name)));
+    let q = match parsed.as_slice() {
+        [A::Statement::Query(q)] => q,
+        [st @ (A::Statement::Insert(_) | A::Statement::Update(_) | A::Statement::Delete(_))] => {
+            return body_write(cat, f, st.clone());
+        }
+        _ => return Err(Error::new(format!("{}'s body is not one question", f.name))),
     };
     let mut q = (**q).clone();
     crate::pinned::placed(&mut q);
@@ -247,15 +265,10 @@ pub(crate) fn body_query(cat: &Cat, f: &crate::catalog::Function) -> Result<supe
     // A subquery's column keeps the name its words give it, a parameter's among them.
     let _ = A::VisitMut::visit(&mut q, &mut Figured { cat, depth: 0 });
     let relations = crate::read::own::relations_of(cat.catalog);
-    crate::read::own::parameters_named(&mut q, &f.name, &f.arg_names, Some(&relations), &|n| {
+    crate::read::own::parameters_named(&mut q, &f.name, &f.arg_names, &f.args, Some(&relations), &|n| {
         A::Expr::Value(A::Value::Placeholder(format!("${n}")).with_empty_span())
     });
-    let types = f
-        .args
-        .iter()
-        .map(|&t| crate::pgcatalog::type_oid_of(cat.catalog, t, None))
-        .collect();
-    let _declared = super::params::declared(types);
+    let _declared = super::params::declared(parameter_types(cat, f));
     let mut query = super::query::analyze(cat, &q, None, true)?;
     if is_return {
         query.is_return = true;
@@ -264,6 +277,20 @@ pub(crate) fn body_query(cat: &Cat, f: &crate::catalog::Function) -> Result<supe
         }
     }
     Ok(query)
+}
+
+/// A body's statement that writes, read as its CREATE FUNCTION reads it: over the parameters of the
+/// types it declares, a parameter named by its name read as `$n`, a subquery's column keeping the
+/// name its words give it.
+fn body_write(cat: &Cat, f: &crate::catalog::Function, mut st: sqlparser::ast::Statement) -> Result<super::query::Query> {
+    use sqlparser::ast as A;
+    let _ = A::VisitMut::visit(&mut st, &mut Figured { cat, depth: 0 });
+    let relations = Some(&crate::read::own::relations_of(cat.catalog));
+    crate::read::own::parameters_named(&mut st, &f.name, &f.arg_names, &f.args, relations, &|n| {
+        A::Expr::Value(A::Value::Placeholder(format!("${n}")).with_empty_span())
+    });
+    let _declared = super::params::declared(parameter_types(cat, f));
+    super::query::statement(cat, &st)
 }
 
 /// Each select list's column inside a body's statement named as FigureColname names it from the
@@ -387,11 +414,33 @@ pub(crate) fn body_text(cat: &Cat, f: &crate::catalog::Function) -> Result<Strin
 /// records the function depends on. None for a routine returning void whose last statement is
 /// not a question, which deparse does not read.
 pub(crate) fn own_body(cat: &Cat, f: &crate::catalog::Function) -> Result<Option<super::query::Query>> {
+    let writes = || {
+        let parsed = crate::read::image::parse_sql(&f.statement).unwrap_or_default();
+        use sqlparser::ast::Statement as S;
+        matches!(parsed.as_slice(), [S::Insert(_) | S::Update(_) | S::Delete(_)])
+    };
     match f.form {
         crate::catalog::BodyForm::Quoted => Ok(None),
-        _ if matches!(f.body, sqlparser::ast::Expr::Value(_)) && f.kind == 'p' => Ok(None),
+        _ if matches!(f.body, sqlparser::ast::Expr::Value(_)) && f.kind == 'p' && !writes() => Ok(None),
         _ => body_query(cat, f).map(Some),
     }
+}
+
+/// The trees of every statement of a function of the file's body, read as `own_body` reads its
+/// last: those before it first.
+pub(crate) fn own_bodies(cat: &Cat, f: &crate::catalog::Function) -> Result<Vec<super::query::Query>> {
+    let mut out = Vec::new();
+    if f.form == crate::catalog::BodyForm::Atomic {
+        for s in &f.before {
+            let earlier = crate::catalog::Function {
+                statement: s.clone(),
+                ..f.clone()
+            };
+            out.push(body_query(cat, &earlier)?);
+        }
+    }
+    out.extend(own_body(cat, f)?);
+    Ok(out)
 }
 
 /// print_function_rettype.
@@ -505,8 +554,12 @@ fn functiondef(cat: &Cat, p: &Proc) -> Result<String> {
     // Each setting on its line, a list's elements each quoted.
     for item in p.config.iter().flatten() {
         let (name, value) = item.split_once('=').unwrap_or((item, ""));
-        let quoted: Vec<String> = match name == "search_path" {
-            true => value.split(", ").map(super::print::literal).collect(),
+        let quoted: Vec<String> = match crate::read::settings::quotes_a_list(name) {
+            true => crate::path::values_listed(value)
+                .ok_or_else(|| Error::new("invalid list syntax in proconfig item"))?
+                .iter()
+                .map(|v| super::print::literal(v))
+                .collect(),
             false => vec![super::print::literal(value)],
         };
         buf.push_str(&format!(" SET {} TO {}\n", quote(name), quoted.join(", ")));

@@ -14,29 +14,71 @@ use std::collections::{HashMap, VecDeque};
 
 /// What a session holds of its sequences beside the values they handed it and it has not used:
 /// the value each last gave it, which `currval` reads, and the sequence it drew from last, whose
-/// value `lastval` reads. Neither is rolled back. Each is held by the sequence's OID beside its
-/// name, as PostgreSQL's session holds it by the relation: a sequence dropped and made again under
-/// the name has handed this session nothing, and one a rollback brings back has.
-#[derive(Clone, Debug, Default)]
+/// value `lastval` reads. Neither is rolled back. Each is held by the sequence's OID, as
+/// PostgreSQL's session holds it by the relation: a sequence dropped and made again under the name
+/// has handed this session nothing, one a rollback brings back has, and one renamed keeps them.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Drawn {
-    current: HashMap<String, (u32, i64)>,
-    last: Option<String>,
+    current: HashMap<u32, i64>,
+    last: Option<u32>,
 }
 
 impl Drawn {
-    /// A value a sequence handed the session: its `currval`, and the sequence `lastval` reads.
-    pub(super) fn drew(&mut self, name: &str, oid: u32, v: i64) {
-        self.current.insert(name.to_string(), (oid, v));
-        self.last = Some(name.to_string());
+    /// A value the sequence of that OID handed the session: its `currval`, and the sequence
+    /// `lastval` reads.
+    pub(super) fn drew(&mut self, oid: u32, v: i64) {
+        self.current.insert(oid, v);
+        self.last = Some(oid);
     }
 
-    /// The value the sequence of that name and OID last handed the session.
-    fn current(&self, name: &str, oid: Option<u32>) -> Option<i64> {
-        self.current
-            .get(name)
-            .filter(|(o, _)| Some(*o) == oid)
-            .map(|(_, v)| *v)
+    /// The value the sequence of that OID last handed the session.
+    fn current(&self, oid: Option<u32>) -> Option<i64> {
+        self.current.get(&oid?).copied()
     }
+
+    /// What the session came to hold since `before`: each value handed since, and the sequence
+    /// drawn from last where another was.
+    pub(super) fn since(&self, before: &Drawn) -> Drawn {
+        Drawn {
+            current: self
+                .current
+                .iter()
+                .filter(|(o, v)| before.current.get(*o) != Some(*v))
+                .map(|(o, v)| (*o, *v))
+                .collect(),
+            last: self.last.filter(|l| before.last != Some(*l)),
+        }
+    }
+}
+
+/// What a call the statement under way reaches again left the session, put on the statement's own
+/// as the call left it when it ran.
+pub(super) fn drawn_again(since: &Drawn) {
+    TAB.with(|t| {
+        if let Some(tab) = t.borrow_mut().as_mut() {
+            tab.drawn.current.extend(since.current.iter().map(|(o, v)| (*o, *v)));
+            if since.last.is_some() {
+                tab.drawn.last = since.last;
+            }
+        }
+    });
+}
+
+/// Where the file's sequences stand once a call the statement under way reached moved them on the
+/// file, for what the statement reads after it.
+pub(super) fn moved_on_file(newest: Option<HashMap<String, (i64, bool, i64)>>) {
+    TAB.with(|t| match t.borrow_mut().as_mut() {
+        Some(tab) => tab.on_file(newest),
+        None => {
+            if let Some(newest) = newest {
+                STANDING.with(|st| {
+                    if let Some(st) = st.borrow_mut().as_mut() {
+                        st.stands = newest;
+                    }
+                });
+            }
+        }
+    });
 }
 
 /// A sequence's OID, where the catalog holds it.
@@ -188,6 +230,26 @@ impl Tab {
 
     /// The call's outcome, from the script where it is the script's next, else as the tab answers it.
     fn made(&mut self, op: Op, fresh: impl FnOnce(&mut Tab) -> (Outcome, bool)) -> Outcome {
+        if let Some(earlier) = super::own::writing::drawn_before(&op) {
+            return earlier;
+        }
+        // Read beside a writer, the call is made on the writer where it is reached.
+        if let Some((outcome, newest)) = super::own::writing::made_on_lent(&op) {
+            if let Ok(v) = outcome {
+                let (Op::Draw(s) | Op::Set(s, ..)) = &op;
+                let oid = self.names.oids.get(s).copied().unwrap_or(0);
+                match &op {
+                    Op::Draw(_) => self.drawn.drew(oid, v),
+                    Op::Set(_, _, true) => {
+                        self.drawn.current.insert(oid, v);
+                    }
+                    Op::Set(..) => {}
+                }
+            }
+            self.on_file(newest);
+            super::own::writing::drew(&op, &outcome);
+            return outcome;
+        }
         if !self.diverged {
             if let Some((o, out)) = self.script.get(self.at) {
                 if *o == op {
@@ -196,6 +258,7 @@ impl Tab {
                     if let Ok(v) = out {
                         self.took(&op, v);
                     }
+                    super::own::writing::drew(&op, &out);
                     return out;
                 }
             }
@@ -205,6 +268,7 @@ impl Tab {
         if let Ok(v) = outcome {
             self.took(&op, v);
         }
+        super::own::writing::drew(&op, &outcome);
         self.fresh.push(Fresh {
             op,
             outcome: outcome.clone(),
@@ -213,13 +277,27 @@ impl Tab {
         outcome
     }
 
+    /// Where the file's sequences stand once a call was made on the file itself: read from it, no
+    /// longer as the tab moved them.
+    fn on_file(&mut self, newest: Option<HashMap<String, (i64, bool, i64)>>) {
+        let Some(newest) = newest else {
+            return;
+        };
+        self.moved.clear();
+        STANDING.with(|st| {
+            if let Some(st) = st.borrow_mut().as_mut() {
+                st.stands = newest;
+            }
+        });
+    }
+
     /// What a call that came to `v` leaves the session, and where it leaves the sequence standing.
     fn took(&mut self, op: &Op, v: i64) {
         let oid = |s: &String| self.names.oids.get(s).copied().unwrap_or(0);
         match op {
             Op::Draw(s) => {
                 let o = oid(s);
-                self.drawn.drew(s, o, v);
+                self.drawn.drew(o, v);
                 let cached = self.cached.entry(s.clone()).or_default();
                 if cached.front() == Some(&v) {
                     cached.pop_front();
@@ -239,7 +317,7 @@ impl Tab {
             Op::Set(s, _, called) => {
                 if *called {
                     let o = oid(s);
-                    self.drawn.current.insert(s.clone(), (o, v));
+                    self.drawn.current.insert(o, v);
                 }
                 self.cached.remove(s);
                 self.moved.insert(s.clone(), (v, *called, 0));
@@ -332,7 +410,8 @@ impl Names {
         crate::regs::class_of_text(s, self.release).map_err(|_| {
             match super::sysviews::view_named(&joined) {
                 Some(_) => Error::new(format!(
-                    "cannot open relation \"{}\": This operation is not supported for views.",
+                    "cannot open relation \"{}\"\nDETAIL:  This operation is not supported for \
+                     views.",
                     parts.last().expect("a name")
                 )),
                 None => Error::new(format!("relation \"{joined}\" does not exist")),
@@ -344,7 +423,8 @@ impl Names {
     fn by_oid(&self, oid: u32) -> Result<String> {
         let refused = |name: &str, kind: &str| {
             Error::new(format!(
-                "cannot open relation \"{}\": This operation is not supported for {kind}.",
+                "cannot open relation \"{}\"\nDETAIL:  This operation is not supported for \
+                 {kind}.",
                 name.rsplit('.').next().unwrap_or(name)
             ))
         };
@@ -440,6 +520,20 @@ fn stood(s: &Sequence) -> (i64, bool, i64) {
             .and_then(|st| st.stands.get(&s.name).copied())
             .unwrap_or((s.last_value, s.is_called, 0))
     })
+}
+
+/// Whether where the file's sequences stand is held for the statement under way.
+pub(super) fn standing_held() -> bool {
+    STANDING.with(|s| s.borrow().is_some())
+}
+
+/// Where a sequence stands once the statement drew on it off its tab, for what reads it after.
+pub(super) fn stands_at(name: &str, at: (i64, bool, i64)) {
+    STANDING.with(|st| {
+        if let Some(st) = st.borrow_mut().as_mut() {
+            st.stands.insert(name.to_string(), at);
+        }
+    });
 }
 
 /// setval's refusal of a value past a sequence's bounds, in PostgreSQL's words.
@@ -686,6 +780,58 @@ pub(super) fn typed(name: &str) -> Option<ColumnType> {
     }
 }
 
+thread_local! {
+    /// The values a reading's sequence calls came to as it read, recorded, or handed again in
+    /// order where it is read once more.
+    static ANSWERS: RefCell<Option<Answers>> = const { RefCell::new(None) };
+}
+
+/// The values a reading's sequence calls came to.
+enum Answers {
+    Recording(Vec<i64>),
+    Answering(VecDeque<i64>),
+}
+
+/// Held while a reading's sequence calls are recorded.
+pub(super) struct Recording(());
+
+/// Records the values the sequence calls come to until `taken`.
+pub(super) fn recording() -> Recording {
+    ANSWERS.with(|a| *a.borrow_mut() = Some(Answers::Recording(Vec::new())));
+    Recording(())
+}
+
+impl Recording {
+    /// The values recorded, in the order called.
+    pub(super) fn taken(self) -> Vec<i64> {
+        ANSWERS.with(|a| match a.borrow_mut().take() {
+            Some(Answers::Recording(v)) => v,
+            _ => Vec::new(),
+        })
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        ANSWERS.with(|a| a.borrow_mut().take());
+    }
+}
+
+/// Held while a reading's sequence calls are answered by the values a reading of it recorded.
+pub(super) struct Answering(());
+
+/// Answers each sequence call by the next of `values`, in order, while held.
+pub(super) fn answering(values: Vec<i64>) -> Answering {
+    ANSWERS.with(|a| *a.borrow_mut() = Some(Answers::Answering(values.into())));
+    Answering(())
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        ANSWERS.with(|a| a.borrow_mut().take());
+    }
+}
+
 /// A call of one of the sequence functions, as PostgreSQL answers it; none for any other.
 pub(super) fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
     match (name, args.len()) {
@@ -704,6 +850,13 @@ pub(super) fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
     }
     if name == "pg_sequence_last_value" {
         return last_value(&args[0]).map(Some);
+    }
+    let answered = ANSWERS.with(|a| match a.borrow_mut().as_mut() {
+        Some(Answers::Answering(values)) => values.pop_front(),
+        _ => None,
+    });
+    if let Some(v) = answered {
+        return Ok(Some(Value::Int(v)));
     }
     let set_to = match args.get(1).filter(|_| name == "setval") {
         Some(Value::Int(v)) => Some(*v),
@@ -743,8 +896,9 @@ pub(super) fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
         };
         let v = match name {
             "lastval" => {
-                let last = tab.drawn.last.clone();
-                match last.and_then(|s| tab.drawn.current(&s, tab.names.oids.get(&s).copied())) {
+                // The sequence drawn last, where it stands still.
+                let last = tab.drawn.last.filter(|l| tab.names.oids.values().any(|o| o == l));
+                match tab.drawn.current(last) {
                     Some(v) => v,
                     None => return Err(Error::new("lastval is not yet defined in this session")),
                 }
@@ -752,7 +906,7 @@ pub(super) fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
             _ => {
                 let s = tab.names.named(&args[0])?.expect("an argument not NULL");
                 match name {
-                    "currval" => match tab.drawn.current(&s, tab.names.oids.get(&s).copied()) {
+                    "currval" => match tab.drawn.current(tab.names.oids.get(&s).copied()) {
                         Some(v) => v,
                         None => {
                             return Err(Error::new(format!(
@@ -777,6 +931,11 @@ pub(super) fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 }
             }
         };
+        ANSWERS.with(|a| {
+            if let Some(Answers::Recording(values)) = a.borrow_mut().as_mut() {
+                values.push(v);
+            }
+        });
         Ok(Some(Value::Int(v)))
     })
 }

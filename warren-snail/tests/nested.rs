@@ -257,6 +257,13 @@ fn each_name_reads_the_nearest_with_that_names_it() {
          SELECT v FROM b",
         "2",
     );
+    // A step's query read in its place still reads a table where a query after it takes its name.
+    same(
+        &path,
+        "WITH a AS (WITH b AS (SELECT id FROM items), items AS (SELECT 7 AS id) SELECT id FROM b) \
+         SELECT id FROM a ORDER BY id",
+        "1 2",
+    );
     same(
         &path,
         "WITH a AS (WITH b AS (SELECT 1 AS v) SELECT (WITH c AS (SELECT v FROM b), \

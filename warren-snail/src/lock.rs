@@ -526,10 +526,20 @@ pub(crate) fn unlock_run_shared(file: &File, start: u64, slot: u64) -> Result<()
 
 /// Waits for the root's turn, the one commit at a time.
 pub fn take_root_turn(file: &File) -> Result<()> {
-    take(file, Kind::Alone, ROOT_TURN, 1, true).map(|_| ())
+    take(file, Kind::Alone, ROOT_TURN, 1, true)?;
+    let at = crate::file::identity(file)?;
+    TURNS.with(|t| t.borrow_mut().push(at));
+    Ok(())
 }
 
 pub fn give_root_turn(file: &File) -> Result<()> {
+    let at = crate::file::identity(file).ok();
+    TURNS.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(i) = t.iter().rposition(|x| Some(*x) == at) {
+            t.remove(i);
+        }
+    });
     give(file, ROOT_TURN, 1)
 }
 
@@ -933,4 +943,62 @@ mod tests {
             GOLDEN
         );
     }
+}
+
+/// A byte for each page of the file: a run of pages a statement or a transaction took for the pages
+/// it stages past its room, held until it ends.
+const TAKEN_PAGES: u64 = 3 << 60;
+const PAGE_BYTES: u64 = 1 << 48;
+
+thread_local! {
+    /// The roots' turns this thread holds, each by its file's identity.
+    static TURNS: std::cell::RefCell<Vec<crate::file::Identity>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether this thread holds a root's turn, in any file.
+pub(crate) fn in_root_turn() -> bool {
+    TURNS.with(|t| !t.borrow().is_empty())
+}
+
+/// Whether this thread holds the root's turn of the file `file` is open on.
+pub(crate) fn holds_root_turn_of(file: &File) -> bool {
+    let Ok(at) = crate::file::identity(file) else {
+        return false;
+    };
+    TURNS.with(|t| t.borrow().contains(&at))
+}
+
+/// Holds the run of `pages` pages from `start` for the staged pages of the file that takes it.
+pub(crate) fn take_pages(file: &File, start: u64, pages: u64) -> Result<()> {
+    match take(file, Kind::Alone, TAKEN_PAGES + start, pages, false)? {
+        true => Ok(()),
+        false => Err(Error::new("a run of pages taken for staged pages is held by another writer")),
+    }
+}
+
+/// Whether another file holds a run of taken pages among `pages` pages from `start`.
+pub(crate) fn pages_taken(file: &File, start: u64, pages: u64) -> Result<bool> {
+    Ok(held_at(file, TAKEN_PAGES + start, pages)?.is_some())
+}
+
+/// Every run of pages another file holds taken, by its first page and its length, in order.
+pub(crate) fn taken_runs(file: &File) -> Result<Vec<(u64, u64)>> {
+    let mut out = Vec::new();
+    runs_held(file, TAKEN_PAGES, PAGE_BYTES, &mut out)?;
+    out.sort_unstable();
+    Ok(out)
+}
+
+fn runs_held(file: &File, start: u64, len: u64, out: &mut Vec<(u64, u64)>) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let Some((at, n)) = held_at(file, start, len)? else {
+        return Ok(());
+    };
+    let at = at.max(start);
+    let end = if n == 0 { start + len } else { (at + n).min(start + len) };
+    runs_held(file, start, at - start, out)?;
+    out.push((at - TAKEN_PAGES, end - at));
+    runs_held(file, end, start + len - end, out)
 }

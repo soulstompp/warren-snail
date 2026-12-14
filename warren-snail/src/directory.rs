@@ -979,6 +979,31 @@ fn read_u32s(i: &mut In) -> Result<Vec<u32>> {
     (0..i.u32()?).map(|_| i.u32()).collect()
 }
 
+/// Rows, ascending, as runs: how many runs, then each run's first row and its length.
+fn runs_out(o: &mut Out, rows: &[u32]) {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &r in rows {
+        match runs.last_mut() {
+            Some((first, n)) if *first + *n == r => *n += 1,
+            _ => runs.push((r, 1)),
+        }
+    }
+    o.u32(runs.len() as u32);
+    for (first, n) in runs {
+        o.u32(first);
+        o.u32(n);
+    }
+}
+
+fn runs_in(i: &mut In) -> Result<Vec<u32>> {
+    let mut rows = Vec::new();
+    for _ in 0..i.u32()? {
+        let (first, n) = (i.u32()?, i.u32()?);
+        rows.extend(first..first + n);
+    }
+    Ok(rows)
+}
+
 /// An order's top page: its head, then its entries.
 pub fn encode_top(head: &Head, entries: &[Entry]) -> Vec<u8> {
     let mut o = Out::default();
@@ -1197,6 +1222,17 @@ pub struct ColumnPages {
 /// The bit a page map sets on its count of leaves where it keeps each leaf's unit.
 const UNITS_KEPT: u32 = 1 << 31;
 
+/// The bit a page map sets on its count of leaves where it keeps the turn each dead row died at.
+const DEATHS_KEPT: u32 = 1 << 30;
+
+/// The bit a page map sets on its count of leaves where it keeps its dead rows as runs, and its
+/// chains whose rows hold their replacements' keys as runs of rows.
+const RUNS_KEPT: u32 = 1 << 29;
+
+/// The turn a staged page map gives a row its own statement or transaction left dead, until the
+/// commit names its turn.
+pub(crate) const THIS_COMMIT: u64 = u64::MAX;
+
 /// The bytes a run of packed page maps begins with: how many maps it holds.
 pub(crate) const MAP_HEAD: usize = 4;
 
@@ -1302,8 +1338,19 @@ impl MapPages {
 
     /// Writes a map where `place` put it.
     pub(crate) fn write(&mut self, w: &mut dyn Place, child: Extent, map: &[u8]) -> Result<()> {
+        self.write_marked(w, child, map, &[])
+    }
+
+    /// Writes a map where `place` put it, `marks` where in it each of its pages' extents is written.
+    pub(crate) fn write_marked(
+        &mut self,
+        w: &mut dyn Place,
+        child: Extent,
+        map: &[u8],
+        marks: &[usize],
+    ) -> Result<()> {
         if !self.packed {
-            return w.write_at(child.start, map);
+            return w.write_map_at(child.start, map, marks);
         }
         let (page, buf, n) = self
             .open
@@ -1341,8 +1388,13 @@ pub struct PageMap {
     pub sorted: u32,
     /// The rows that are dead, ascending.
     pub dead: Vec<u32>,
+    /// The turn of the commit each row of `dead` died at, beside it, 0 where it is not known; none
+    /// where no death is known.
+    pub died: Vec<u64>,
     /// Each row an update left dead, and the key of the row that replaced it on this order.
     pub chains: Vec<(u32, Vec<KeyValue>)>,
+    /// Each row an update left dead whose replacement holds its key on this order, ascending.
+    pub own_chains: Vec<u32>,
 }
 
 impl PageMap {
@@ -1352,17 +1404,35 @@ impl PageMap {
             .first()
             .map_or(0, |c| c.pages.last().map_or(0, |p| p.first_row + p.rows))
     }
+
+    /// Whether a row it holds dead names the row that replaced it.
+    pub fn chained(&self) -> bool {
+        !self.chains.is_empty() || !self.own_chains.is_empty()
+    }
 }
 
 impl PageMap {
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_marking(&mut Vec::new())
+    }
+
+    /// The map's bytes, and where in them each of its pages' extents is written.
+    pub(crate) fn encode_marking(&self, marks: &mut Vec<usize>) -> Vec<u8> {
         let mut o = Out::default();
         let kept = self.columns.iter().any(|c| c.unit != 0);
-        o.u32(self.columns.len() as u32 | if kept { UNITS_KEPT } else { 0 });
+        let deaths = !self.died.is_empty();
+        let runs = !self.dead.is_empty() || !self.own_chains.is_empty();
+        o.u32(
+            self.columns.len() as u32
+                | if kept { UNITS_KEPT } else { 0 }
+                | if deaths { DEATHS_KEPT } else { 0 }
+                | if runs { RUNS_KEPT } else { 0 },
+        );
         for c in &self.columns {
             match c.dictionary {
                 Some(d) => {
                     o.u8(1);
+                    marks.push(o.0.len());
                     o.extent(d);
                 }
                 None => o.u8(0),
@@ -1372,6 +1442,7 @@ impl PageMap {
             }
             o.u32(c.pages.len() as u32);
             for p in &c.pages {
+                marks.push(o.0.len());
                 o.extent(p.at);
                 o.u32(p.first_row);
                 o.u32(p.rows);
@@ -1379,11 +1450,30 @@ impl PageMap {
             }
         }
         o.u32(self.sorted);
-        u32s(&mut o, &self.dead);
+        match runs {
+            true => runs_out(&mut o, &self.dead),
+            false => u32s(&mut o, &self.dead),
+        }
+        if deaths {
+            // Each run of rows that died at one turn, its length and the turn.
+            let runs: Vec<(u32, u64)> = self
+                .died
+                .chunk_by(|a, b| a == b)
+                .map(|r| (r.len() as u32, r[0]))
+                .collect();
+            o.u32(runs.len() as u32);
+            for (n, d) in runs {
+                o.u32(n);
+                o.u64(d);
+            }
+        }
         o.u32(self.chains.len() as u32);
         for (r, key) in &self.chains {
             o.u32(*r);
             keys_out(&mut o, key);
+        }
+        if runs {
+            runs_out(&mut o, &self.own_chains);
         }
         o.0
     }
@@ -1393,7 +1483,9 @@ impl PageMap {
         let mut i = In::new(buf);
         let n = i.u32()?;
         let kept = n & UNITS_KEPT != 0;
-        let n = n & !UNITS_KEPT;
+        let deaths = n & DEATHS_KEPT != 0;
+        let runs = n & RUNS_KEPT != 0;
+        let n = n & !(UNITS_KEPT | DEATHS_KEPT | RUNS_KEPT);
         let mut columns = Vec::with_capacity(n as usize);
         for _ in 0..n {
             let dictionary = if i.u8()? == 1 {
@@ -1419,15 +1511,38 @@ impl PageMap {
             });
         }
         let sorted = i.u32()?;
-        let dead = read_u32s(&mut i)?;
+        let dead = match runs {
+            true => runs_in(&mut i)?,
+            false => read_u32s(&mut i)?,
+        };
+        let died = match deaths {
+            true => {
+                let mut died = Vec::with_capacity(dead.len());
+                for _ in 0..i.u32()? {
+                    let (n, d) = (i.u32()?, i.u64()?);
+                    died.extend(std::iter::repeat_n(d, n as usize));
+                }
+                if died.len() != dead.len() {
+                    return Err(Error::new("a page map's deaths do not match its dead rows"));
+                }
+                died
+            }
+            false => Vec::new(),
+        };
         let chains = (0..i.u32()?)
             .map(|_| Ok((i.u32()?, keys_in(&mut i, level_text)?)))
             .collect::<Result<Vec<_>>>()?;
+        let own_chains = match runs {
+            true => runs_in(&mut i)?,
+            false => Vec::new(),
+        };
         Ok(PageMap {
             columns,
             sorted,
             dead,
+            died,
             chains,
+            own_chains,
         })
     }
 }
@@ -1599,9 +1714,20 @@ mod tests {
             }],
             sorted: 3890,
             dead: vec![4, 3891],
+            died: vec![0, 7],
             chains: vec![(4, ints([12, 7]))],
+            own_chains: vec![],
         };
         assert_eq!(PageMap::decode(&map.encode(), &[0, 0]).unwrap(), map);
+        // Dead rows and the chains holding their own keys as runs: an update of every row of a
+        // block of 1,000 keeps a few runs where it kept a row each.
+        let mut updated = map.clone();
+        updated.dead = (0..1000).collect();
+        updated.died = vec![7; 1000];
+        updated.chains = vec![(999, ints([12, 7]))];
+        updated.own_chains = (0..999).collect();
+        assert_eq!(PageMap::decode(&updated.encode(), &[0, 0]).unwrap(), updated);
+        assert!(updated.encode().len() < map.encode().len() + 64);
         let mut kept = map.clone();
         kept.columns[0].unit = 12;
         assert_eq!(kept.encode().len(), map.encode().len() + 4);
@@ -1692,7 +1818,9 @@ mod tests {
             columns: vec![],
             sorted: 256,
             dead: vec![],
+            died: vec![],
             chains: vec![(3, key(42))],
+            own_chains: vec![],
         };
         assert_eq!(
             PageMap::decode(&map.encode(), &wide.level_text).unwrap(),

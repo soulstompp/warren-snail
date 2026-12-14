@@ -991,6 +991,50 @@ pub fn jsonb_key(text: &str) -> Vec<u8> {
     k
 }
 
+/// A jsonb's hash as `jsonb_hash_extended` makes it, from its normal text: an empty container
+/// the seed; each container's opening its flag in both halves, each key and scalar its own hash
+/// after the hash so far turns each half one bit.
+pub(crate) fn hashed(text: &str, seed: u64) -> Result<u64> {
+    const ARRAY: u64 = 0x4000_0000;
+    const OBJECT: u64 = 0x2000_0000;
+    let doc = Doc::read(text)?;
+    if let Some(Tok::Array { count: 0, .. } | Tok::Object { count: 0 }) = doc.toks.first() {
+        return Ok(seed);
+    }
+    let mut h = 0u64;
+    for t in &doc.toks {
+        let scalar = match t {
+            Tok::Array { .. } => {
+                h ^= (ARRAY << 32) | ARRAY;
+                continue;
+            }
+            Tok::Object { .. } => {
+                h ^= (OBJECT << 32) | OBJECT;
+                continue;
+            }
+            Tok::EndArray | Tok::EndObject => continue,
+            Tok::Null => seed.wrapping_add(1),
+            Tok::Key(s) | Tok::Str(s) => crate::hashed::bytes(s.as_bytes(), seed),
+            Tok::Num(n) => crate::hashed::key(
+                crate::catalog::ColumnType::NumericText(None),
+                &n.to_string(),
+                seed,
+            )?,
+            Tok::Bool(b) if seed != 0 => crate::hashed::uint32(u32::from(*b), seed),
+            Tok::Bool(b) => {
+                if *b {
+                    2
+                } else {
+                    4
+                }
+            }
+        };
+        h = ((h << 1) & 0xffff_fffe_ffff_fffe) | ((h >> 31) & 0x1_0000_0001);
+        h ^= scalar;
+    }
+    Ok(h)
+}
+
 /// A jsonb's normal text from the key of its class, as `jsonb_key` writes it, each number written
 /// with the digits its class holds; none where it is no such key.
 pub fn jsonb_of_key(key: &[u8]) -> Option<String> {

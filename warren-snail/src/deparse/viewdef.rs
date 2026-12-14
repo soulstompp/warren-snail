@@ -38,6 +38,19 @@ pub(crate) fn renaming(name: &str, namespace: u32, at: usize, to: &str) -> Renam
     Renaming(RENAMED.with(|r| std::mem::replace(&mut *r.borrow_mut(), vec![held])))
 }
 
+/// A relation's columns as they print, each `renaming` holds under its new name.
+pub(super) fn renamed(name: &str, namespace: u32, columns: &[String]) -> Vec<String> {
+    let mut real = columns.to_vec();
+    RENAMED.with(|r| {
+        for (n, ns, at, to) in r.borrow().iter() {
+            if n == name && *ns == namespace && *at < real.len() {
+                real[*at] = to.clone();
+            }
+        }
+    });
+    real
+}
+
 /// A view's question printed plain as `viewdef` prints it, with no `;` after it: what the view
 /// keeps once a column it reads is renamed.
 pub(crate) fn view_text(cat: &Cat, v: &crate::catalog::View) -> Result<String> {
@@ -242,16 +255,9 @@ impl Naming<'_> {
                 name,
                 namespace,
                 columns,
+                ..
             } => {
-                let mut real = columns.clone();
-                RENAMED.with(|r| {
-                    for (n, ns, at, to) in r.borrow().iter() {
-                        if n == name && ns == namespace && *at < real.len() {
-                            real[*at] = to.clone();
-                        }
-                    }
-                });
-                real
+                renamed(name, *namespace, columns)
             }
             _ => rte.ecols.clone(),
         };
@@ -389,7 +395,7 @@ fn rtable_names(q: &Query, parents: &[Rc<Dpns>]) -> Vec<Option<String>> {
 
 impl Dpns {
     /// set_deparse_for_query.
-    fn of(q: Rc<Query>, parents: &[Rc<Dpns>]) -> Dpns {
+    pub(crate) fn of(q: Rc<Query>, parents: &[Rc<Dpns>]) -> Dpns {
         let names = rtable_names(&q, parents);
         let mut n = Naming {
             q: &q,
@@ -430,6 +436,8 @@ impl Printer<'_, '_> {
         let parents = self.q.ns.clone();
         // A function's body stands under the function's namespace, as under a parent's.
         let varprefix = !parents.is_empty() || self.q.function.is_some() || q.rtable.len() != 1;
+        // A sublink in an expression over a relation stands under that relation, as under a parent.
+        let varprefix = varprefix || !self.relations.is_empty();
         let dpns = Rc::new(Dpns::of(q.clone(), &parents));
         let mut ns = vec![dpns];
         ns.extend(parents);
@@ -446,7 +454,10 @@ impl Printer<'_, '_> {
         };
         let saved = std::mem::replace(&mut self.q, ctx);
         let level = std::mem::replace(&mut self.level, start);
-        let r = self.select_query(&q);
+        let r = match &q.write {
+            Some(w) => self.write_query(&q, w),
+            None => self.select_query(&q),
+        };
         self.q = saved;
         self.level = level;
         r
@@ -488,6 +499,111 @@ impl Printer<'_, '_> {
                     self.expr(l, false)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// get_insert_query_def, get_update_query_def and get_delete_query_def.
+    fn write_query(&mut self, q: &Rc<Query>, w: &query::Write) -> Result<()> {
+        self.q.query = Some(q.clone());
+        let rte = &q.rtable[w.result - 1];
+        let RteKind::Relation { name, namespace, columns, .. } = &rte.kind else {
+            return Ok(());
+        };
+        if w.conflict {
+            return Err(crate::Error::new(
+                "an INSERT's ON CONFLICT in a function's body is not printed",
+            ));
+        }
+        if self.indent {
+            self.level += INDENT_STD;
+            self.push(" ");
+        }
+        let relation = self.relation_name(name, *namespace);
+        self.push(match w.command {
+            'i' => "INSERT INTO ",
+            'u' => "UPDATE ",
+            _ => "DELETE FROM ",
+        });
+        self.push(&relation);
+        // get_rte_alias: an INSERT's after AS.
+        let dpns = self.q.ns[0].clone();
+        let refname = dpns.names[w.result - 1].clone().unwrap_or_default();
+        if rte.alias.is_some() || dpns.cols[w.result - 1].printaliases || refname != *name {
+            let after = if w.command == 'i' { " AS " } else { " " };
+            self.push(&format!("{after}{}", quote(&refname)));
+        }
+        let columns = renamed(name, *namespace, columns);
+        let column = |attno: i16| quote(columns.get(attno as usize - 1).map_or("", String::as_str));
+        match w.command {
+            'i' => {
+                self.push(" ");
+                if !w.columns.is_empty() {
+                    let names: Vec<String> = w.columns.iter().map(|&a| column(a)).collect();
+                    self.push(&format!("({}) ", names.join(", ")));
+                }
+                if let Some(s) = w.select {
+                    let RteKind::Subquery(sub) = &q.rtable[s - 1].kind else {
+                        return Ok(());
+                    };
+                    self.query_def(Rc::new((**sub).clone()), None, false, self.level)?;
+                } else if !w.rows.is_empty() {
+                    self.push("VALUES ");
+                    for (i, row) in w.rows.iter().enumerate() {
+                        if i > 0 {
+                            self.push(", ");
+                        }
+                        self.push("(");
+                        for (j, v) in row.iter().enumerate() {
+                            if j > 0 {
+                                self.push(",");
+                            }
+                            match v {
+                                Some(n) => self.toplevel(n, false)?,
+                                None => self.push("DEFAULT"),
+                            }
+                        }
+                        self.push(")");
+                    }
+                } else if !w.values.is_empty() {
+                    self.keyword("VALUES (", -INDENT_STD, INDENT_STD, 2);
+                    for (j, v) in w.values.iter().enumerate() {
+                        if j > 0 {
+                            self.push(", ");
+                        }
+                        match v {
+                            Some(n) => self.toplevel(n, false)?,
+                            None => self.push("DEFAULT"),
+                        }
+                    }
+                    self.push(")");
+                } else {
+                    self.push("DEFAULT VALUES");
+                }
+            }
+            'u' => {
+                self.push(" SET ");
+                for (j, (&a, v)) in w.columns.iter().zip(&w.values).enumerate() {
+                    if j > 0 {
+                        self.push(", ");
+                    }
+                    self.push(&format!("{} = ", column(a)));
+                    match v {
+                        Some(n) => self.expr(n, false)?,
+                        None => self.push("DEFAULT"),
+                    }
+                }
+                self.print_from_list(q, " FROM ")?;
+            }
+            _ => self.print_from_list(q, " USING ")?,
+        }
+        if let Some(quals) = &q.quals {
+            self.keyword(" WHERE ", -INDENT_STD, INDENT_STD, 1);
+            self.expr(quals, false)?;
+        }
+        if q.targets.iter().any(|t| !t.junk) {
+            self.keyword(" RETURNING", -INDENT_STD, INDENT_STD, 1);
+            self.target_list(&q.targets)?;
         }
         Ok(())
     }
@@ -826,11 +942,17 @@ impl Printer<'_, '_> {
             Jt::Ref(i) => {
                 let rte = &q.rtable[*i - 1];
                 match &rte.kind {
-                    RteKind::Relation { name, namespace, .. } => {
+                    RteKind::Relation { name, namespace, only, .. } => {
                         let n = self.relation_name(name, *namespace);
+                        if *only {
+                            self.push("ONLY ");
+                        }
                         self.push(&n);
                     }
                     RteKind::Subquery(sub) => {
+                        if rte.lateral {
+                            self.push("LATERAL ");
+                        }
                         self.push("(");
                         self.query_def(Rc::new((**sub).clone()), None, true, self.level)?;
                         self.push(")");
@@ -914,6 +1036,9 @@ impl Printer<'_, '_> {
                 if !j.using.is_empty() {
                     let names: Vec<String> = ci.using_names.iter().map(|n| quote(n)).collect();
                     self.push(&format!(" USING ({})", names.join(", ")));
+                    if let Some(a) = &j.using_alias {
+                        self.push(&format!(" AS {}", quote(a)));
+                    }
                 } else if let Some(qu) = &j.quals {
                     self.push(" ON ");
                     if !self.paren {
@@ -1040,7 +1165,7 @@ impl Printer<'_, '_> {
                     self.push(")");
                 }
             }
-            SetOp::Op { op, all, left, right } => {
+            SetOp::Op { op, all, left, right, .. } => {
                 let need = match left.as_ref() {
                     SetOp::Op { op: lop, all: lall, .. } => !(op == lop && all == lall),
                     SetOp::Leaf(_) => false,
@@ -1064,7 +1189,18 @@ impl Printer<'_, '_> {
                 if *all {
                     self.push("ALL ");
                 }
-                let need = matches!(right.as_ref(), SetOp::Op { .. });
+                // A right arm of the same operation not written in parentheses is the run's own,
+                // balanced as it is held: printed as the chain written.
+                let need = match right.as_ref() {
+                    SetOp::Op {
+                        op: rop,
+                        all: rall,
+                        enclosed: false,
+                        ..
+                    } => !(op == rop && all == rall),
+                    SetOp::Op { .. } => true,
+                    SetOp::Leaf(_) => false,
+                };
                 let sub = if need {
                     self.push("(");
                     INDENT_STD
@@ -1342,9 +1478,31 @@ impl Printer<'_, '_> {
         };
         self.push(if *kind == SubKind::Array { "ARRAY(" } else { "(" });
         let mut opname = String::new();
-        if let Some((left, oid, right)) = test {
-            self.expr(left, true)?;
-            opname = self.operator_name(*oid, left.ty(), *right);
+        match (kind, test) {
+            // A row's pairs' left sides, in parentheses where there are more than one.
+            (SubKind::RowCompare, Some((left, oid, right))) => {
+                let Node::Row { args, .. } = left.as_ref() else {
+                    return Ok(());
+                };
+                if args.len() > 1 {
+                    self.push("(");
+                }
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.expr(a, true)?;
+                }
+                if args.len() > 1 {
+                    self.push(")");
+                }
+                opname = self.operator_name(*oid, args.first().map_or(0, Node::ty), *right);
+            }
+            (_, Some((left, oid, right))) => {
+                self.expr(left, true)?;
+                opname = self.operator_name(*oid, left.ty(), *right);
+            }
+            (_, None) => {}
         }
         let need = match kind {
             SubKind::Exists => {
@@ -1361,6 +1519,10 @@ impl Printer<'_, '_> {
             }
             SubKind::All => {
                 self.push(&format!(" {opname} ALL "));
+                true
+            }
+            SubKind::RowCompare => {
+                self.push(&format!(" {opname} "));
                 true
             }
             SubKind::Expr | SubKind::Array => false,
@@ -1441,6 +1603,12 @@ pub(crate) fn ruledef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<String
         let namespace = query::namespace_oid(cat, schema);
         return Ok(Some(rule_text(cat, "_RETURN", schema, name, namespace, pretty, &text)));
     }
+    if let Some(Object::Rewrite(table, rulename)) = catalog.oids.object(oid) {
+        let Some(r) = catalog.rules.iter().find(|r| full(&r.table) == *table && r.name == *rulename) else {
+            return Ok(None);
+        };
+        return own_ruledef(cat, r, pretty).map(Some);
+    }
     // A built-in rule: a view's, its view's carried text; pg_settings' two, carried whole.
     let field = |r: &HashMap<&'static str, Option<String>>, k: &str| r.get(k).cloned().flatten();
     let rules = crate::pgcatalog::built_in("pg_rewrite", cat.release);
@@ -1476,3 +1644,106 @@ fn rule_text(cat: &Cat, rulename: &str, schema: &str, name: &str, namespace: u32
     };
     format!("CREATE RULE {} AS\n    ON SELECT TO {relation} DO INSTEAD {text}", quote(rulename))
 }
+
+/// make_ruledef of a rule CREATE RULE made: its event, its relation, its WHERE and its actions
+/// printed over its relation as `old` and as `new`.
+fn own_ruledef(cat: &Cat, r: &crate::catalog::Rule, pretty: bool) -> Result<String> {
+    let (level, actions) = crate::ddl::rules::queries(cat.catalog, r)?;
+    let f = full(&r.table);
+    let (schema, name) = f.split_once('.').unwrap_or(("public", &f));
+    let namespace = query::namespace_oid(cat, schema);
+    let shown = if pretty && relation_visible(cat, name, namespace) {
+        quote(name)
+    } else {
+        format!("{}.{}", quote(schema), quote(name))
+    };
+    let event = match r.event {
+        '1' => "SELECT",
+        '2' => "UPDATE",
+        '3' => "INSERT",
+        _ => "DELETE",
+    };
+    let mut out = format!("CREATE RULE {} AS\n    ON {event} TO {shown}", quote(&r.name));
+    let level = Rc::new(level);
+    let dpns = Rc::new(Dpns::of(level.clone(), &[]));
+    let printer = |indent: bool| Printer {
+        cat,
+        paren: pretty,
+        indent,
+        level: 0,
+        buf: String::new(),
+        relations: Vec::new(),
+        q: Ctx {
+            ns: vec![dpns.clone()],
+            varprefix: true,
+            ..Ctx::default()
+        },
+    };
+    if r.qual.is_some() {
+        let mut p = printer(true);
+        p.level = INDENT_STD;
+        if let Some(t) = level.targets.first() {
+            p.expr(&t.expr, false)?;
+        }
+        out.push_str(&format!("\n   WHERE {}", p.buf));
+    }
+    out.push_str(" DO ");
+    if r.instead {
+        out.push_str("INSTEAD ");
+    }
+    let mut printed = Vec::new();
+    for q in actions {
+        let mut p = printer(true);
+        p.query_def(Rc::new(q), None, true, 0)?;
+        printed.push(p.buf);
+    }
+    match printed.as_slice() {
+        [] => out.push_str("NOTHING;"),
+        [one] => out.push_str(&format!("{one};")),
+        many => {
+            out.push('(');
+            for one in many {
+                out.push_str(&format!("{one};\n"));
+            }
+            out.push_str(");");
+        }
+    }
+    Ok(out)
+}
+
+/// A rule's WHERE and each of its actions printed plain, as `ruledef` prints them: what a rule
+/// keeps once a column it reads is renamed.
+pub(crate) fn rule_texts(cat: &Cat, r: &crate::catalog::Rule) -> Result<(Option<String>, Vec<String>)> {
+    let (level, actions) = crate::ddl::rules::queries(cat.catalog, r)?;
+    let level = Rc::new(level);
+    let dpns = Rc::new(Dpns::of(level.clone(), &[]));
+    let printer = || Printer {
+        cat,
+        paren: false,
+        indent: false,
+        level: 0,
+        buf: String::new(),
+        relations: Vec::new(),
+        q: Ctx {
+            ns: vec![dpns.clone()],
+            varprefix: true,
+            ..Ctx::default()
+        },
+    };
+    let qual = match (&r.qual, level.targets.first()) {
+        (Some(_), Some(t)) => {
+            let mut p = printer();
+            p.expr(&t.expr, false)?;
+            Some(p.buf)
+        }
+        _ => None,
+    };
+    let mut printed = Vec::new();
+    for q in actions {
+        let mut p = printer();
+        p.query_def(Rc::new(q), None, true, 0)?;
+        printed.push(p.buf.trim().to_string());
+    }
+    Ok((qual, printed))
+}
+

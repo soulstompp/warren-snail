@@ -866,7 +866,7 @@ fn item_of(f: &TableFactor, ctes: &[String], out: &mut Vec<Item>, implied: &mut 
     }
 }
 
-fn constraint_of(o: &JoinOperator) -> Option<&JoinConstraint> {
+pub(super) fn constraint_of(o: &JoinOperator) -> Option<&JoinConstraint> {
     use JoinOperator as J;
     match o {
         J::Join(c)
@@ -1239,9 +1239,7 @@ fn columns_read(m: &Marked, from: &[TableWithJoins], conditions: &[Expr]) -> Opt
     for t in from {
         each_join(t, &mut |o| match o {
             JoinConstraint::On(e) => ons.push(e.clone()),
-            JoinConstraint::Using(names) => {
-                using.extend(names.iter().map(crate::catalog::object_name))
-            }
+            JoinConstraint::Using(names) => using.extend(super::spelled::using_list(names).0),
             _ => {}
         });
     }

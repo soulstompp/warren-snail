@@ -1052,7 +1052,7 @@ fn normalize_and_is_normalized_answer_in_every_form_as_18_6_s_tables_give_it() {
     );
     assert_eq!(
         snail.execute("INSERT INTO s.t (id, t) VALUES (2, 'a\u{301}')").unwrap_err().to_string(),
-        "new row for relation \"t\" violates check constraint \"t_t_check\": Failing row contains (2, a\u{301}, fi, f)."
+        "new row for relation \"t\" violates check constraint \"t_t_check\"\nDETAIL:  Failing row contains (2, a\u{301}, fi, f)."
     );
     let (b, _) = snail
         .ask("SELECT id, t, u, w::text FROM s.t", None)
@@ -1405,4 +1405,178 @@ fn a_type_s_keyword_unquoted_names_no_function() {
         .as_deref(),
         Some("2024-01-01 00:00:00")
     );
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_plain_function_s_aggregate_clauses_and_a_value_function_s_parentheses_are_refused_as_18_6_s() {
+    // As 18.6 answered (2026-12-14, `tmp/wrong39f/t442.probe`).
+    let mut snail = numbers("plain-clauses");
+    let no = |call: &str| no_function(call);
+    let near = |w: &str| format!("syntax error at or near \"{w}\"");
+    let plain = |clause: &str, name: &str| format!("{clause} specified, but {name} is not an aggregate function");
+    for (sql, code, words) in [
+        ("SELECT concat('a' ORDER BY 1)", "42809", plain("ORDER BY", "concat")),
+        ("SELECT pg_catalog.concat(VARIADIC ARRAY['a', 'b'] ORDER BY 1)", "42809", plain("ORDER BY", "pg_catalog.concat")),
+        ("SELECT upper(DISTINCT 'a' ORDER BY 1) FILTER (WHERE true) OVER ()", "42809", plain("DISTINCT", "upper")),
+        ("SELECT upper('a' ORDER BY 1) FILTER (WHERE true)", "42809", plain("ORDER BY", "upper")),
+        ("SELECT now() FILTER (WHERE true)", "42809", plain("FILTER", "now")),
+        ("SELECT concat('a') WITHIN GROUP (ORDER BY 1)", "42809", plain("WITHIN GROUP", "concat")),
+        ("SELECT upper('a') WITHIN GROUP (ORDER BY 1)", "42883", no("upper(unknown, integer)")),
+        (
+            "SELECT pg_catalog.upper('a') OVER ()",
+            "42809",
+            "OVER specified, but pg_catalog.upper is not a window function nor an aggregate function".into(),
+        ),
+        ("SELECT now(*)", "42809", "now(*) specified, but now is not an aggregate function".into()),
+        ("SELECT concat(*)", "42883", no("concat()")),
+        ("SELECT int4(1 ORDER BY 1)", "42809", plain("ORDER BY", "int4")),
+        ("SELECT generate_series(1, 2 ORDER BY 1)", "42809", plain("ORDER BY", "generate_series")),
+        ("SELECT upper(1 ORDER BY 1)", "42883", no("upper(integer)")),
+        ("SELECT id FROM s.t WHERE length(a::text ORDER BY 1) > 0", "42809", plain("ORDER BY", "length")),
+        ("SELECT sum(length(a::text ORDER BY a)) FROM s.t", "42809", plain("ORDER BY", "length")),
+        (
+            "SELECT lag(a ORDER BY a) OVER () FROM s.t",
+            "0A000",
+            "aggregate ORDER BY is not implemented for window functions".into(),
+        ),
+        ("SELECT lag(DISTINCT a) OVER () FROM s.t", "0A000", "DISTINCT is not implemented for window functions".into()),
+        ("SELECT coalesce(DISTINCT 1)", "42601", near("DISTINCT")),
+        ("SELECT greatest(1, 2 order by 1)", "42601", near("order")),
+        ("SELECT coalesce(1) OVER ()", "42601", near("OVER")),
+        ("SELECT nullif(1, 2) FILTER (WHERE true)", "42601", near("FILTER")),
+        ("SELECT least(1) WITHIN GROUP (ORDER BY 1)", "42601", near("WITHIN")),
+        ("SELECT coalesce(*)", "42601", near("*")),
+        ("SELECT current_date()", "42601", near("(")),
+        ("SELECT * FROM current_date()", "42601", near("(")),
+        ("SELECT current_timestamp()", "42601", near(")")),
+        ("SELECT localtime(-1)", "42601", near("-")),
+        ("SELECT current_time(1.5)", "42601", near("1.5")),
+        ("SELECT localtimestamp(a) FROM s.t", "42601", near("a")),
+        ("SELECT current_user()", "42601", near("(")),
+        ("SELECT system_user()", "42601", near("(")),
+        ("SELECT 1 WHERE current_date () IS NOT NULL", "42601", near("(")),
+        ("SELECT pg_catalog.current_date()", "42883", no("pg_catalog.current_date()")),
+    ] {
+        let e = snail.ask(sql, None).map(|_| ()).unwrap_err();
+        assert_eq!((e.sqlstate(), e.to_string()), (Some(code), words), "{sql}");
+    }
+    for (sql, want) in [
+        ("SELECT string_agg(a::text, ',' ORDER BY a DESC) FROM s.t", "2147483647,-2147483648"),
+        ("SELECT (count(ALL a) OVER ())::text FROM s.t ORDER BY id LIMIT 1", "2"),
+        ("SELECT upper(ALL 'a')", "A"),
+        (
+            "SELECT (current_timestamp(0) = date_trunc('second', current_timestamp(0)))::text \
+             || pg_typeof(localtime(3))::text",
+            "truetime without time zone",
+        ),
+        ("SELECT pg_typeof(c)::text FROM current_time(1) c", "time with time zone"),
+    ] {
+        let (b, _) = snail.ask(sql, None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(texts(&b, 0), [Some(want.to_string())], "{sql}");
+    }
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn trim_substring_position_and_overlay_make_a_whole_row_and_collation_for_and_system_user_are_read() {
+    // As 18.6 answered (2026-12-14, `tmp/wrong39f/t648.probe`).
+    let mut snail = numbers("forms");
+    let rows = |snail: &mut Snail, sql: &str| -> Vec<Option<String>> {
+        let (b, _) = snail.ask(sql, None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        texts(&b, 0)
+    };
+    for (sql, want) in [
+        ("SELECT q::text FROM (SELECT trim(' a ')) q", &[Some("(a)")][..]),
+        ("SELECT q::text FROM (SELECT substring('abc' FROM 2)) q", &[Some("(bc)")]),
+        ("SELECT q::text FROM (SELECT position('b' IN 'abc')) q", &[Some("(2)")]),
+        ("SELECT q::text FROM (SELECT overlay('abc' PLACING 'x' FROM 2)) q", &[Some("(axc)")]),
+        ("SELECT q::text FROM (SELECT trim(' a '), 1 AS k) q", &[Some("(a,1)")]),
+        (
+            "SELECT row_to_json(q)::text FROM (SELECT trim(' a '), substring('abc' FROM 2)) q",
+            &[Some("{\"btrim\":\"a\",\"substring\":\"bc\"}")],
+        ),
+        ("SELECT q.btrim FROM (SELECT trim(' a ')) q", &[Some("a")]),
+        ("SELECT q::text FROM (SELECT trim(LEADING FROM ' a ')) q", &[Some("(\"a \")")]),
+        (
+            "SELECT to_jsonb(q)::text FROM (SELECT trim(TRAILING 'x' FROM 'axx'), position('a' IN 'ba')) q",
+            &[Some("{\"rtrim\": \"a\", \"position\": 2}")],
+        ),
+        (
+            "SELECT q::text FROM (SELECT substring(a::text FROM 2) FROM s.t ORDER BY id) q",
+            &[Some("(147483647)"), Some("(2147483648)"), Some("()")],
+        ),
+        ("SELECT (q IS NULL)::text FROM (SELECT substring(a::text FROM 15) FROM s.t WHERE id = 1) q", &[Some("false")]),
+        ("WITH c AS (SELECT trim(' z ')) SELECT c::text FROM c", &[Some("(z)")]),
+        ("SELECT pg_typeof(q)::text FROM (SELECT trim(' a ')) q", &[Some("record")]),
+        ("SELECT q::text FROM (SELECT substring('\\x0102'::bytea FROM 2)) q", &[Some("(\"\\\\x02\")")]),
+        ("SELECT pg_typeof(substring('\\x0102'::bytea FROM 2))::text", &[Some("bytea")]),
+        ("SELECT pg_typeof(trim(' a '))::text || pg_typeof(position('b' IN 'abc'))::text", &[Some("textinteger")]),
+        ("SELECT collation for ('a')", &[None]),
+        ("SELECT collation for (NULL)", &[None]),
+        ("SELECT collation for ('a'::name)", &[Some("\"C\"")]),
+        ("SELECT * FROM collation for ('a')", &[None]),
+        ("SELECT q.pg_collation_for FROM (SELECT collation for ('a')) q", &[None]),
+        ("SELECT pg_typeof(collation for ('a'))::text", &[Some("text")]),
+        ("SELECT collation for (ARRAY['a'])", &[Some("\"default\"")]),
+        ("SELECT collation for ((SELECT a::text FROM s.t WHERE id = 1))", &[Some("\"default\"")]),
+        ("SELECT x::text FROM collation for ('b') x", &[None]),
+        ("SELECT system_user", &[None]),
+        ("SELECT * FROM system_user", &[None]),
+        ("SELECT (system_user IS NULL)::text", &[Some("true")]),
+        ("SELECT pg_typeof(system_user)::text", &[Some("text")]),
+        ("SELECT q.system_user FROM (SELECT system_user) q", &[None]),
+        ("SELECT system_user FROM s.t WHERE id = 1", &[None]),
+        ("SELECT pg_catalog.system_user()", &[None]),
+    ] {
+        let want: Vec<Option<String>> = want.iter().map(|w| w.map(String::from)).collect();
+        assert_eq!(rows(&mut snail, sql), want, "{sql}");
+    }
+    let near = |w: &str| format!("syntax error at or near \"{w}\"");
+    for (sql, code, words) in [
+        (
+            "SELECT collation for ('a' COLLATE \"POSIX\") || collation for ('a' COLLATE \"ucs_basic\")",
+            "42P21",
+            "collation mismatch between explicit collations \"POSIX\" and \"ucs_basic\"".to_string(),
+        ),
+        ("SELECT collation for (1)", "42804", "collations are not supported by type integer".into()),
+        ("SELECT collation for (a) FROM s.t", "42804", "collations are not supported by type integer".into()),
+        ("SELECT collation for ('a', 'b')", "42601", near(",")),
+        ("SELECT collation for 'a'", "42601", near("'a'")),
+    ] {
+        let e = snail.ask(sql, None).map(|_| ()).unwrap_err();
+        assert_eq!((e.sqlstate(), e.to_string()), (Some(code), words), "{sql}");
+    }
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn a_default_calls_concat_and_concat_ws() {
+    // As 18.6 answered (2026-12-14, `tmp/wrong39f/t648.probe`, `t646.probe`).
+    let mut snail = numbers("concat-defaults");
+    for sql in [
+        "CREATE TABLE s.d1 (k integer PRIMARY KEY, a text DEFAULT concat('a', 'b'))",
+        "INSERT INTO s.d1 (k) VALUES (1)",
+        "ALTER TABLE s.d1 ADD COLUMN z text DEFAULT concat_ws('+', 1, 2)",
+        "INSERT INTO s.d1 (k) VALUES (2)",
+        "CREATE TABLE s.d3 (k integer PRIMARY KEY, b text DEFAULT concat(1, NULL, 2.5), c text DEFAULT concat_ws(',', 'p', 'q'))",
+        "INSERT INTO s.d3 (k) VALUES (1)",
+        "CREATE TABLE s.d6 (k integer PRIMARY KEY, a text DEFAULT concat(VARIADIC ARRAY['v', 'w']))",
+        "INSERT INTO s.d6 (k) VALUES (1)",
+    ] {
+        snail.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, want) in [
+        ("SELECT a || z FROM s.d1 ORDER BY k", &["ab1+2", "ab1+2"][..]),
+        ("SELECT b || '/' || c FROM s.d3", &["12.5/p,q"]),
+        (
+            "SELECT column_default FROM information_schema.columns WHERE table_name = 'd1' AND column_name = 'a'",
+            &["concat('a', 'b')"],
+        ),
+        ("SELECT a FROM s.d6", &["vw"]),
+    ] {
+        let (b, _) = snail.ask(sql, None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let want: Vec<Option<String>> = want.iter().map(|w| Some(w.to_string())).collect();
+        assert_eq!(texts(&b, 0), want, "{sql}");
+    }
 }

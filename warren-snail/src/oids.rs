@@ -45,6 +45,28 @@ pub enum Object {
     /// A trigger a constraint makes, by the constraint's table, its name and the trigger's place
     /// among its own (`trigger`'s): a foreign key's four, a deferrable key's or EXCLUDE's one.
     Trigger(String, String, u8),
+    /// A rule CREATE RULE made: its relation, and its name.
+    Rewrite(String, String),
+    /// A policy CREATE POLICY made: its table, and its name.
+    Policy(String, String),
+    /// A statistics object CREATE STATISTICS made, by its qualified name.
+    StatisticExt(String),
+    /// A foreign-data wrapper, by its own name, which no schema qualifies.
+    Wrapper(String),
+    /// A foreign server, by its own name.
+    Server(String),
+    /// A user mapping: its server, and its role's name, `public` for PUBLIC.
+    Mapping(String, String),
+    /// A text search configuration, by its qualified name.
+    TsConfig(String),
+    /// A publication, by its own name.
+    Publication(String),
+    /// A publication's table or schema: the publication, and the table's or the schema's name.
+    PublicationRel(String, String),
+    PublicationNamespace(String, String),
+    /// An operator CREATE OPERATOR made: its symbol, qualified, and its arguments' types as
+    /// regoperator writes them, `NONE` for a prefix operator's left.
+    Operator(String, String),
 }
 
 /// The triggers a constraint makes, as PostgreSQL makes them: a foreign key that is enforced its
@@ -58,6 +80,8 @@ pub mod trigger {
     pub const CHECK_UPDATE: u8 = 3;
     /// A deferrable key's or EXCLUDE's recheck.
     pub const RECHECK: u8 = 0;
+    /// A trigger CREATE TRIGGER made, by its own name.
+    pub const USER: u8 = u8::MAX;
 }
 
 impl Object {
@@ -76,8 +100,33 @@ impl Object {
             | Object::Label(n, _)
             | Object::Rule(n)
             | Object::Cast(n)
-            | Object::Trigger(n, _, _) => n,
+            | Object::Trigger(n, _, _)
+            | Object::Rewrite(n, _)
+            | Object::Policy(n, _)
+            | Object::StatisticExt(n)
+            | Object::Wrapper(n)
+            | Object::Server(n)
+            | Object::Mapping(n, _)
+            | Object::Publication(n)
+            | Object::PublicationRel(n, _)
+            | Object::PublicationNamespace(n, _)
+            | Object::Operator(n, _)
+            | Object::TsConfig(n) => n,
         }
+    }
+
+    /// Whether it lies beside every schema, the file's own as its schema is: a wrapper, a server, a
+    /// user mapping, a publication and its rows.
+    pub fn beside_schemas(&self) -> bool {
+        matches!(
+            self,
+            Object::Wrapper(_)
+                | Object::Server(_)
+                | Object::Mapping(..)
+                | Object::Publication(_)
+                | Object::PublicationRel(..)
+                | Object::PublicationNamespace(..)
+        )
     }
 
     /// The reg* kind whose values name it, where one does.
@@ -88,7 +137,9 @@ impl Object {
             Object::Class(_) => RegKind::Class,
             Object::Type(_) | Object::Array(_) => RegKind::Type,
             Object::Collation(_) => RegKind::Collation,
+            Object::TsConfig(_) => RegKind::Config,
             Object::Proc(..) => RegKind::Proc,
+            Object::Operator(..) => RegKind::Oper,
             _ => return None,
         })
     }

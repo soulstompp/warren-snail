@@ -11,6 +11,7 @@ use crate::read::held::{Columns, KeyRows, RowsAt};
 use crate::read::spill::{Chunk, Rows, Run, CHUNK};
 use crate::{Error, Result};
 use sqlparser::ast::{BinaryOperator, Expr};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// Two values of an order's level compared as the order compares them: integers as numbers, text
@@ -160,8 +161,15 @@ impl Watch {
 /// The keys a hash meets two sides' rows by: each pair the left side's column and the right side's,
 /// by their places in the pair. A side's row is read as a pair is, the values of the query around
 /// the step after it.
+/// The place a key computed from its side's row stands at among a pair's: past every place.
+const MADE: usize = usize::MAX;
+
 struct JoinKeys<'f> {
     pairs: Vec<(usize, usize)>,
+    /// Of each pair, the expression each side's key is computed by where it is not a column, and
+    /// what reads it.
+    made: Vec<[Option<&'f Expr>; 2]>,
+    frame: Option<&'f pipeline::Frame<'f>>,
     lw: usize,
     rw: usize,
     around: &'f [Value],
@@ -185,14 +193,29 @@ impl<'f> JoinKeys<'f> {
 impl JoinKeys<'_> {
     fn key(&self, pair: &[Value], right: bool) -> Result<Option<Vec<Key>>> {
         let mut k = Vec::with_capacity(self.pairs.len());
-        for &(a, b) in &self.pairs {
-            let v = &pair[if right { b } else { a }];
+        for i in 0..self.pairs.len() {
+            let v = self.value(i, pair, right)?;
             if v.is_null() {
                 return Ok(None);
             }
-            k.push(pipeline::key(v));
+            k.push(pipeline::key(&v));
         }
         Ok(Some(k))
+    }
+
+    /// The value one side gives pair `i`'s key in `pair`: its column's, or what its expression
+    /// computes from it.
+    fn value<'p>(&self, i: usize, pair: &'p [Value], right: bool) -> Result<Cow<'p, Value>> {
+        let (a, b) = self.pairs[i];
+        match (self.made.get(i).and_then(|m| m[usize::from(right)]), self.frame) {
+            (Some(e), Some(frame)) => Ok(Cow::Owned(pipeline::eval(
+                e,
+                pair,
+                frame,
+                &pipeline::computed_none(),
+            )?)),
+            _ => Ok(Cow::Borrowed(&pair[if right { b } else { a }])),
+        }
     }
 
     /// A side's key read straight from its own row, where each of that side's keys is one of its
@@ -312,7 +335,9 @@ impl Pairs<'_> {
     }
 }
 
-/// One pass of a hash join: `build`'s rows hashed, `probe`'s read a chunk at a time.
+/// One pass of a hash join: `build`'s rows hashed, `probe`'s read a chunk at a time. Where `stops`,
+/// the map stops once it passes what the room left free, a chunk at least as the batches count it,
+/// before a row is met, and the pass gives the bytes its map took a row so far, none where it met.
 #[allow(clippy::too_many_arguments)]
 fn probe_pass(
     keys: &JoinKeys,
@@ -323,9 +348,15 @@ fn probe_pass(
     keeps_probe: bool,
     keeps_build: bool,
     out: &mut Chunk,
-) -> Result<()> {
+    stops: bool,
+) -> Result<Option<u64>> {
+    let left = match stops {
+        true => crate::room::current().map_or(u64::MAX, |r| r.free_bytes().max(CHUNK)),
+        false => u64::MAX,
+    };
     let mut map = KeyRows::default();
     let mut held = crate::room::holding(build.count() as u64);
+    let mut mapped = build.count() as u64;
     for i in 0..build.count() {
         let r = build.row(i);
         let more = match keys.values(&r, build_right) {
@@ -337,6 +368,11 @@ fn probe_pass(
             },
         };
         held.more(more);
+        mapped += more;
+        if mapped > left {
+            let rows = i as u64 + 1;
+            return Ok(Some((mapped - build.count() as u64).div_ceil(rows) + 1));
+        }
     }
     let mut met = vec![false; build.count()];
     probe.each_chunk(&mut |c| {
@@ -387,16 +423,25 @@ fn probe_pass(
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The bytes a row of a side hashed adds to its map where the row is the first of its key: its place
+/// in the chain of its key, the first and last row of its key, the end and slot of its key, and the key,
+/// a kind byte and 16 for a number a column.
+fn map_row(columns: usize) -> u64 {
+    4 + 8 + 8 + crate::read::held::SLOT + 17 * columns as u64
 }
 
 /// How many times a batch past the room is cut into batches again, before it is held whole: its rows
 /// are then one key's, past the room by itself.
 const CUTS: u32 = 8;
 
-/// Two sides past the room met in batches: the side of fewer bytes hashed where the room holds it;
-/// else both written again into batches by a hash of their keys, each batch met in turn, so each
-/// row is written once more and read back once where its batch fits.
+/// Two sides past the room met in batches: the side of fewer bytes hashed where the room holds it
+/// with its map, at `share` bytes a row; else both written again into batches by a hash of their
+/// keys, each batch met in turn, so each row is written once more and read back once where its
+/// batch fits. A map that passes the room as it is made gives its own bytes a row, its rows held are
+/// written into the batches from where they lie, and the batches are as many as those bytes need.
 #[allow(clippy::too_many_arguments)]
 fn batches(
     keys: &JoinKeys,
@@ -406,6 +451,7 @@ fn batches(
     lrows: &Rows,
     rrows: &Rows,
     cut: u32,
+    share: u64,
     out: &mut Chunk,
 ) -> Result<()> {
     let build_right = rrows.bytes() <= lrows.bytes();
@@ -416,14 +462,19 @@ fn batches(
     let free = crate::room::current()
         .map_or(u64::MAX, |r| r.free_bytes())
         .max(CHUNK);
-    if build.bytes() <= free || cut == CUTS {
-        let _held = crate::room::holding(build.bytes());
+    let mut share = share;
+    let mut held = build.bytes() + build.len() as u64 * share;
+    let mut holding = None;
+    let mut kept = None;
+    if held <= free || cut == CUTS {
+        holding = Some(crate::room::holding(build.bytes()));
         let mut rows = Columns::default();
         build.each_chunk(&mut |c| {
             c.into_iter().for_each(|r| rows.push(r));
             Ok(())
         })?;
-        return probe_pass(
+        let stops = cut < CUTS;
+        match probe_pass(
             keys,
             pairs,
             &rows,
@@ -432,31 +483,45 @@ fn batches(
             keeps_probe,
             keeps_build,
             out,
-        );
+            stops,
+        )? {
+            None => return Ok(()),
+            Some(s) => {
+                share = share.max(s);
+                held = build.bytes() + build.len() as u64 * share;
+                kept = Some(rows);
+            }
+        }
     }
-    let n = (build.bytes() / free.div_ceil(2)).max(1) as usize + 1;
+    let n = ((held / free.div_ceil(2)).max(1) as usize + 1).max(2);
+    let route = |r: Vec<Value>, right: bool, keeps: bool, runs: &[Run], out: &mut Chunk| {
+        match keys.side(&r, right)? {
+            Some(k) => runs[parted::key_hash(&k, cut) as usize % n].push(r),
+            None if keeps => out.push(match right {
+                true => pairs.right_alone(&r)?,
+                false => pairs.left_alone(&r)?,
+            }),
+            None => Ok(()),
+        }
+    };
     let of_side = |rows: &Rows, right: bool, keeps: bool, out: &mut Chunk| -> Result<Vec<Run>> {
         let runs: Vec<Run> = (0..n).map(|_| Run::past()).collect();
-        rows.each_chunk(&mut |c| {
-            for r in c {
-                match keys.side(&r, right)? {
-                    Some(k) => {
-                        runs[parted::key_hash(&k, cut) as usize % n].push(r)?;
-                    }
-                    None if keeps => out.push(match right {
-                        true => pairs.right_alone(&r)?,
-                        false => pairs.left_alone(&r)?,
-                    })?,
-                    None => {}
-                }
-            }
-            Ok(())
-        })?;
+        match (&kept, right == build_right) {
+            (Some(held), true) => held
+                .rows()
+                .try_for_each(|r| route(r, right, keeps, &runs, out))?,
+            _ => rows.each_chunk(&mut |c| {
+                c.into_iter()
+                    .try_for_each(|r| route(r, right, keeps, &runs, out))
+            })?,
+        }
         runs.iter().try_for_each(Run::seal)?;
         Ok(runs)
     };
     let ls = of_side(lrows, false, keeps_left, out)?;
     let rs = of_side(rrows, true, keeps_right, out)?;
+    drop(kept);
+    drop(holding);
     for (l, r) in ls.into_iter().zip(rs) {
         batches(
             keys,
@@ -466,6 +531,7 @@ fn batches(
             &Rows::one(l),
             &Rows::one(r),
             cut + 1,
+            share,
             out,
         )?;
     }
@@ -484,19 +550,27 @@ fn hash_join(
 ) -> Result<()> {
     let keeps_left = matches!(kind, Kind::Left | Kind::Full);
     let keeps_right = matches!(kind, Kind::Right | Kind::Full);
-    if rrows.held_whole() {
-        return rrows.with_held(|rs| {
-            probe_pass(keys, pairs, rs, true, lrows, keeps_left, keeps_right, out)
-        });
+    // A side held whole is hashed where its map, priced at a key a row before it is made, fits what
+    // the room leaves free, and stays within it as it is made.
+    let (kl, kr) = (keeps_left, keeps_right);
+    let mut share = map_row(keys.pairs.len());
+    let free = crate::room::current().map_or(u64::MAX, |r| r.free_bytes());
+    let fits = |rows: &Rows, share: u64| rows.held_whole() && rows.len() as u64 * share <= free;
+    if fits(rrows, share) {
+        match rrows.with_held(|rs| probe_pass(keys, pairs, rs, true, lrows, kl, kr, out, true))? {
+            None => return Ok(()),
+            Some(s) => share = share.max(s),
+        }
     }
-    if lrows.held_whole() {
-        return lrows.with_held(|ls| {
-            probe_pass(keys, pairs, ls, false, rrows, keeps_right, keeps_left, out)
-        });
+    if fits(lrows, share) {
+        match lrows.with_held(|ls| probe_pass(keys, pairs, ls, false, rrows, kr, kl, out, true))? {
+            None => return Ok(()),
+            Some(s) => share = share.max(s),
+        }
     }
     lrows.write_held()?;
     rrows.write_held()?;
-    batches(keys, pairs, keeps_left, keeps_right, lrows, rrows, 0, out)
+    batches(keys, pairs, keeps_left, keeps_right, lrows, rrows, 0, share, out)
 }
 
 /// The two sides met pair by pair: each chunk of the left with each of the right, the right's rows
@@ -1097,7 +1171,7 @@ impl Reading<'_> {
                 .pairs
                 .iter()
                 .enumerate()
-                .find(|&(i, &(a, _))| a == p && of_own_type(i))
+                .find(|&(i, &(a, b))| a == p && b != MADE && of_own_type(i))
                 .map(|(_, pair)| pair)
             else {
                 break;
@@ -1155,17 +1229,14 @@ impl Reading<'_> {
         // A pair a run meets holds the keys of the levels it is met along; the join's other keys
         // are read as a hash reads them, then the rest of the ON.
         let along = &lined.pairs[..levels];
-        let others: Vec<(usize, usize)> = keys
-            .pairs
-            .iter()
-            .copied()
-            .filter(|p| !along.contains(p))
+        let others: Vec<usize> = (0..keys.pairs.len())
+            .filter(|&i| !along.contains(&keys.pairs[i]))
             .collect();
         let rest = keys.rest_of(on);
         let holds = |pair: &[Value]| -> Result<bool> {
-            for &(a, b) in &others {
-                let (x, y) = (&pair[a], &pair[b]);
-                if x.is_null() || y.is_null() || pipeline::key(x) != pipeline::key(y) {
+            for &i in &others {
+                let (x, y) = (keys.value(i, pair, false)?, keys.value(i, pair, true)?);
+                if x.is_null() || y.is_null() || pipeline::key(&x) != pipeline::key(&y) {
                     return Ok(false);
                 }
             }
@@ -1211,6 +1282,7 @@ impl Reading<'_> {
             node: left,
             strand: lined.strand.clone(),
             at: lat.to_vec(),
+            back: false,
         });
         let flowed = self.flow(left, before, keep_left, &mut |c, _| {
             for l in c {
@@ -1307,8 +1379,49 @@ impl Reading<'_> {
                 _ => None,
             }
         };
+        // A side's key: one of its columns, at its place; or an expression of its columns alone,
+        // reading no subquery and calling nothing volatile, computed from its row.
+        let of_side = |e: &'f Expr| -> Option<(bool, usize, Option<&'f Expr>)> {
+            if let Some((left, i)) = side(e) {
+                return Some((left, i, None));
+            }
+            let mut read = Vec::new();
+            pipeline::columns_read(e, &mut read);
+            let mut left = None;
+            for (q, n) in &read {
+                let found = pipeline::naming(
+                    frame
+                        .columns
+                        .iter()
+                        .map(|(q, n)| (q.as_deref(), n.as_str())),
+                    q.as_deref(),
+                    n,
+                );
+                let l = match found.as_slice() {
+                    [i] if *i < lw + rw => *i < lw,
+                    [_] => continue,
+                    _ => return None,
+                };
+                if left.is_some_and(|was| was != l) {
+                    return None;
+                }
+                left = Some(l);
+            }
+            let reads_query = sqlparser::ast::visit_expressions(e, |x| match x {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                    std::ops::ControlFlow::Break(())
+                }
+                _ => std::ops::ControlFlow::Continue(()),
+            })
+            .is_break();
+            if reads_query || crate::read::outputs::calls_volatile(e, frame.release) {
+                return None;
+            }
+            left.map(|l| (l, MADE, Some(e)))
+        };
         // Each pair: the left side's place, the right side's.
         let mut pairs: Vec<(usize, usize)> = usings.to_vec();
+        let mut made: Vec<[Option<&'f Expr>; 2]> = vec![[None, None]; pairs.len()];
         let mut cs = Vec::new();
         if let Some(e) = on {
             conjuncts(e, &mut cs);
@@ -1334,9 +1447,11 @@ impl Reading<'_> {
             if !same || self.casings.compared_under_library(c) {
                 continue;
             }
-            match (side(a), side(b)) {
-                (Some((true, i)), Some((false, j))) | (Some((false, j)), Some((true, i))) => {
-                    pairs.push((i, j))
+            match (of_side(a), of_side(b)) {
+                (Some((true, i, x)), Some((false, j, y)))
+                | (Some((false, j, y)), Some((true, i, x))) => {
+                    pairs.push((i, j));
+                    made.push([x, y]);
                 }
                 _ => continue,
             }
@@ -1347,6 +1462,8 @@ impl Reading<'_> {
         }
         Some(JoinKeys {
             pairs,
+            made,
+            frame: Some(frame),
             lw,
             rw,
             around,
@@ -1367,6 +1484,8 @@ mod tests {
         // second, its first with the right's fourth.
         let keys = JoinKeys {
             pairs: vec![(2, 4), (0, 6)],
+            made: Vec::new(),
+            frame: None,
             lw: 3,
             rw: 4,
             around: &around,

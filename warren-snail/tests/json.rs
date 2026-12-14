@@ -207,11 +207,11 @@ fn is_json_tests_each_kind_of_value_and_a_check_over_it_holds_at_the_write() {
     }
     // Each CHECK named by its column; a row its test keeps out refused, a NULL taken.
     for (w, why) in [
-        ("INSERT INTO s.t VALUES (2, 'x', NULL)", Some("new row for relation \"t\" violates check constraint \"t_t_check\": Failing row contains (2, x, null).")),
-        ("INSERT INTO s.t VALUES (3, NULL, '[1]')", Some("new row for relation \"t\" violates check constraint \"t_u_check\": Failing row contains (3, null, [1]).")),
+        ("INSERT INTO s.t VALUES (2, 'x', NULL)", Some("new row for relation \"t\" violates check constraint \"t_t_check\"\nDETAIL:  Failing row contains (2, x, null).")),
+        ("INSERT INTO s.t VALUES (3, NULL, '[1]')", Some("new row for relation \"t\" violates check constraint \"t_u_check\"\nDETAIL:  Failing row contains (3, null, [1]).")),
         ("INSERT INTO s.t VALUES (4, '[1,2]', '{\"a\":1,\"a\":2}')", None),
         ("INSERT INTO s.t VALUES (5, NULL, '[{\"a\":1,\"a\":2}]')", None),
-        ("UPDATE s.t SET t = 'y' WHERE id = 1", Some("new row for relation \"t\" violates check constraint \"t_t_check\": Failing row contains (1, y, null).")),
+        ("UPDATE s.t SET t = 'y' WHERE id = 1", Some("new row for relation \"t\" violates check constraint \"t_t_check\"\nDETAIL:  Failing row contains (1, y, null).")),
         ("UPDATE s.t SET t = '\"s\"' WHERE id = 1", None),
     ] {
         match (s.execute(w), why) {
@@ -228,4 +228,91 @@ fn is_json_tests_each_kind_of_value_and_a_check_over_it_holds_at_the_write() {
     assert_eq!(col(0), some(&["1", "4", "5"]));
     assert_eq!(col(1), some(&["\"s\"", "[1,2]", ""]));
     assert_eq!(col(2), some(&["", "{\"a\":1,\"a\":2}", "[{\"a\":1,\"a\":2}]"]));
+}
+
+#[test]
+fn the_path_functions_answer_as_their_operators_written_variadic_or_by_name() {
+    // As 18.6 answered (2026-12-14, `tmp/wrong39f/r643.probe`, `r643b.probe`).
+    let mut s = one_row("path-functions");
+    for (e, want) in [
+        ("jsonb_extract_path('{\"a\":{\"b\":2}}', 'a', 'b')", "2"),
+        ("jsonb_extract_path('{\"a\":{\"b\":2}}', 'a')", "{\"b\": 2}"),
+        ("jsonb_extract_path('{\"a\":{\"b\":2}}', VARIADIC ARRAY['a'])", "{\"b\": 2}"),
+        ("jsonb_extract_path('{\"a\":{\"b\":2}}', VARIADIC '{}')", "{\"a\": {\"b\": 2}}"),
+        ("jsonb_extract_path('{\"a\":{\"b\":2}}', VARIADIC NULL::text[])", ""),
+        (
+            "jsonb_extract_path(from_json => '{\"a\":{\"b\":2}}', VARIADIC path_elems => ARRAY['a', 'b'])",
+            "2",
+        ),
+        ("jsonb_extract_path('{\"a\":[1,2]}', 'a', '1')", "2"),
+        ("jsonb_extract_path('{\"a\":[1,2]}', 'a', 'x')", ""),
+        ("jsonb_extract_path('{\"a\":1}', 'a', NULL)", ""),
+        ("jsonb_extract_path(NULL, 'a')", ""),
+        ("pg_typeof(jsonb_extract_path('{\"a\":1}', 'a'))", "jsonb"),
+        ("jsonb_extract_path_text('{\"a\":{\"b\":\"x\"}}', 'a', 'b')", "x"),
+        ("jsonb_extract_path_text('{\"a\":{\"b\":2}}', VARIADIC ARRAY['a', 'b'])", "2"),
+        ("pg_typeof(jsonb_extract_path_text('{\"a\":1}', 'a'))", "text"),
+        ("json_extract_path('{\"a\":{\"b\": 2}}', 'a', 'b')", "2"),
+        ("json_extract_path('{\"a\":{\"b\": 2}}', VARIADIC '{}')", "{\"a\":{\"b\": 2}}"),
+        ("pg_typeof(json_extract_path('{\"a\":1}', 'a'))", "json"),
+        ("json_extract_path_text('{\"a\":[1, \"q\"]}', 'a', '1')", "q"),
+        ("jsonb_extract_path('[1,{\"a\":2}]', '-1', 'a')", "2"),
+        ("jsonb_extract_path('{\"a\":1}', VARIADIC ARRAY['a', NULL])", ""),
+        ("jsonb_extract_path('{\"a\":{\"b\":1}}', VARIADIC ARRAY[['a'], ['b']])", "1"),
+        ("jsonb_extract_path('{\"a\":1}', 'a'::varchar)", "1"),
+        ("jsonb_extract_path('{\"a\":1}', VARIADIC '{a}')", "1"),
+        ("jsonb_extract_path('{\"a\":1}', '{a}')", ""),
+        ("jsonb_extract_path_text('\"x\"', VARIADIC '{}')", "x"),
+        ("jsonb_delete('{\"a\":1,\"b\":2,\"c\":3}', 'a', 'b')", "{\"c\": 3}"),
+        ("jsonb_delete('{\"a\":1,\"b\":2}', 'a')", "{\"b\": 2}"),
+        ("jsonb_delete('{\"a\":1,\"b\":2}', VARIADIC ARRAY['a'])", "{\"b\": 2}"),
+        ("jsonb_delete('{\"a\":1,\"b\":2}', VARIADIC '{}')", "{\"a\": 1, \"b\": 2}"),
+        ("jsonb_delete('{\"a\":1,\"b\":2}', VARIADIC NULL::text[])", ""),
+        ("jsonb_delete('[1,2,3]', 1)", "[1, 3]"),
+        ("jsonb_delete('[1,2,3]', -1)", "[1, 2]"),
+        ("jsonb_delete('[1,2,3]', 'a')", "[1, 2, 3]"),
+        ("jsonb_delete('[1,2]', 0::smallint)", "[2]"),
+        (
+            "jsonb_delete(from_json => '{\"a\":1,\"b\":2}', VARIADIC path_elems => ARRAY['b'])",
+            "{\"a\": 1}",
+        ),
+        ("jsonb_delete('{\"a\":1,\"b\":2}'::jsonb, 'a', NULL)", "{\"b\": 2}"),
+        ("jsonb_delete('{\"a\":1,\"b\":2}', NULL)", ""),
+        ("jsonb_delete('{\"a\":1,\"b\":2}', NULL, NULL)", "{\"a\": 1, \"b\": 2}"),
+        ("jsonb_delete('{\"a\":1,\"b\":2}', VARIADIC ARRAY['a', NULL])", "{\"b\": 2}"),
+        ("jsonb_delete('{\"a\":1}', VARIADIC 'a')", "{}"),
+    ] {
+        assert_eq!(ask(&mut s, &format!("({e})::text")).unwrap(), some(&[want]), "{e}");
+    }
+    let hint = "\nHINT:  No function matches the given name and argument types. You might need to \
+                add explicit type casts.";
+    for (e, code, why) in [
+        ("jsonb_extract_path('{\"a\":{\"b\":2}}')", "42883", "function jsonb_extract_path(unknown) does not exist"),
+        (
+            "jsonb_extract_path('{\"a\":1}'::json, 'a')",
+            "42883",
+            "function jsonb_extract_path(json, unknown) does not exist",
+        ),
+        ("jsonb_extract_path('{\"a\":1}', 1)", "42883", "function jsonb_extract_path(unknown, integer) does not exist"),
+        (
+            "jsonb_extract_path('{\"a\":1}', VARIADIC ARRAY[1])",
+            "42883",
+            "function jsonb_extract_path(unknown, integer[]) does not exist",
+        ),
+        ("jsonb_extract_path('{\"a\":1}', ARRAY['a'])", "42883", "function jsonb_extract_path(unknown, text[]) does not exist"),
+        ("jsonb_delete('{\"a\":1}', 1::bigint)", "42883", "function jsonb_delete(unknown, bigint) does not exist"),
+        ("jsonb_delete('{\"a\":1}', 'a', 1)", "42883", "function jsonb_delete(unknown, unknown, integer) does not exist"),
+        ("json_extract_path('{\"a\":1}'::jsonb, 'a')", "42883", "function json_extract_path(jsonb, unknown) does not exist"),
+        ("jsonb_delete('\"x\"', 'a')", "22023", "cannot delete from scalar"),
+        ("jsonb_delete('{\"a\":1}', 1)", "22023", "cannot delete from object using integer index"),
+        ("jsonb_delete('{\"a\":1}', VARIADIC ARRAY[['a'], ['b']])", "2202E", "wrong number of array subscripts"),
+    ] {
+        let err = ask(&mut s, &format!("({e})::text")).unwrap_err();
+        let words = if code == "42883" { format!("{why}{hint}") } else { why.to_string() };
+        assert_eq!((err.sqlstate(), err.to_string()), (Some(code), words), "{e}");
+    }
+    assert_eq!(
+        ask(&mut s, "(SELECT q::text FROM jsonb_extract_path('{\"a\":3}', 'a') q)").unwrap(),
+        some(&["3"])
+    );
 }

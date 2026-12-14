@@ -467,9 +467,9 @@ pub(super) fn sort_under(p: &Prepared, casings: &Casings) -> Result<Vec<Option<C
 }
 
 /// A step's rows, the least of them held. Rows within two rooms: those that sort last written, once,
-/// each pass handed on in order. Past that, known before the first write, or once a room of them is
-/// written: runs of a room each, the last held, merged, each row written once and read back once; the
-/// rows written before then standing as one part.
+/// each pass handed on in order. Past that, known before the first write, or once a room of them, as
+/// the room holds them, is written: runs of a room each, the last held, merged, each row written once
+/// and read back once; the rows written before then standing as one part.
 pub(super) struct Sorter {
     room: Option<Rc<Room>>,
     ctx: Rc<Ctx>,
@@ -503,7 +503,25 @@ impl Sorter {
         };
         // The DISTINCT ON keys sorted after the ORDER BY's, ascending, NULLs last.
         dirs.resize(p.sorted.len(), (false, false));
-        Ok(Sorter {
+        Ok(Sorter::of(dirs, p.sorted.clone(), sort_under(p, casings)?))
+    }
+
+    /// One run of a DISTINCT's rows, all alike in the columns an order leads with, sorted by its
+    /// items in their order, each ascending with its NULLs last under its collation: the order 18.6's
+    /// Incremental Sort gives a group under a Unique.
+    pub(super) fn by_items(p: &Prepared, casings: &Casings) -> Result<Sorter> {
+        let under = (0..p.items.len())
+            .map(|i| match p.carried.get(i) {
+                Some(c) => casings.carried(c),
+                None => casings.keyed(p.items[i].0),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let dirs = vec![(false, false); under.len()];
+        Ok(Sorter::of(dirs, (0..under.len()).collect(), under))
+    }
+
+    fn of(dirs: Vec<(bool, bool)>, sorted: Vec<usize>, under: Vec<Option<Casing>>) -> Sorter {
+        Sorter {
             room: current(),
             ctx: Rc::new(Ctx {
                 spec: Spec {
@@ -513,8 +531,8 @@ impl Sorter {
                 packer: RefCell::new(Packer::default()),
                 types: RefCell::new(Vec::new()),
             }),
-            sorted: p.sorted.clone(),
-            under: sort_under(p, casings)?,
+            sorted,
+            under,
             held: Vec::new(),
             heap: None,
             bytes: 0,
@@ -523,7 +541,7 @@ impl Sorter {
             runs: Vec::new(),
             rows_to_come: None,
             seq: 0,
-        })
+        }
     }
 
     /// The rows it holds.
@@ -594,6 +612,7 @@ impl Sorter {
                     }
                     room.let_go(bytes);
                     let past = self.past.as_mut().expect("rows were set aside");
+                    past.held += bytes;
                     return past.came.push(row);
                 }
                 if !after && self.bytes + bytes <= CHUNK {
@@ -601,14 +620,14 @@ impl Sorter {
                     break;
                 }
                 let size = room.sizes().bytes;
-                // Rows known past two rooms, or a room of them written, are cut into runs, where they
-                // may be.
+                // Rows known past two rooms, or a room of them written as the room holds them, are cut
+                // into runs, where they may be.
                 if cut {
                     self.in_runs = self.in_runs
                         || self
                             .rows_to_come
                             .is_some_and(|n| n.saturating_mul(bytes) > size.saturating_mul(2))
-                        || self.past.as_ref().is_some_and(|p| p.total() > size);
+                        || self.past.as_ref().is_some_and(|p| p.held > size);
                 }
                 if self.in_runs {
                     self.write_run()?;
@@ -623,11 +642,13 @@ impl Sorter {
                         self.bytes -= out.bytes();
                         room.let_go(out.bytes());
                         let past = self.past.get_or_insert_with(Past::new);
+                        past.held += out.bytes();
                         past.let_go.push(out.row()?)?;
                         past.least = Some(out.key_only());
                     }
                     _ => {
                         let past = self.past.get_or_insert_with(Past::new);
+                        past.held += bytes;
                         past.came.push(row)?;
                         if !after {
                             past.least = Some(item);
@@ -702,7 +723,7 @@ impl Sorter {
         let parted = match self.past.take() {
             Some(part) => {
                 self.write_run()?;
-                bytes = part.total();
+                bytes = part.held;
                 // The rows that came it holds let their room go as they are handed on, and are held
                 // again here.
                 let came = part.came.held_bytes();
@@ -850,6 +871,8 @@ struct Past {
     came: Run,
     /// The least of its rows, its values and place.
     least: Option<Held>,
+    /// The bytes the room holds its rows at.
+    held: u64,
 }
 
 impl Past {
@@ -858,12 +881,8 @@ impl Past {
             let_go: Run::past(),
             came: Run::new(),
             least: None,
+            held: 0,
         }
-    }
-
-    /// The bytes all its rows are held at.
-    fn total(&self) -> u64 {
-        self.let_go.total() + self.came.total()
     }
 
     /// Its rows read back once, each with a place that keeps rows that tie in the order they came,

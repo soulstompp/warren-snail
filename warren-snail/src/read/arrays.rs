@@ -128,6 +128,19 @@ pub(super) fn typed(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Op
         }
         "array_append" | "array_prepend" | "array_cat" => return no_form(),
         "width_bucket" if args.len() == 2 => int4,
+        // pg_catalog's float8 aggregates' support functions over their state, a float8[].
+        name if super::calls::is_float8_support(name) => {
+            let number = |t: ColumnType| t.is_integer() || t.is_numeric() || t.is_float();
+            let state = |t: Option<ColumnType>| t.is_none_or(|t| element_of(t).is_some_and(number));
+            let number = |t: Option<ColumnType>| t.is_none_or(number);
+            match (name, args) {
+                ("float8_accum", [s, v]) if state(*s) && number(*v) => {
+                    Some(array_of(ColumnType::Float8))
+                }
+                (_, [s]) if name != "float8_accum" && state(*s) => Some(ColumnType::Float8),
+                _ => return no_form(),
+            }
+        }
         _ if is_array_function(name) => return no_form(),
         _ => return Ok(None),
     }))
@@ -252,6 +265,21 @@ pub(super) fn arrays(
     types: &[Option<ColumnType>],
 ) -> Result<Option<Value>> {
     use crate::arrays as a;
+    if super::calls::is_float8_support(name) {
+        // The state read as the float8[] the function takes, a quoted one or an array of other
+        // numbers cast to it; a quoted value as a float8.
+        let state = super::typed::array_of(ColumnType::Float8);
+        let mut values = Vec::with_capacity(args.len());
+        for (i, (v, q)) in args.iter().enumerate() {
+            values.push(match (i, v) {
+                (_, Value::Null) => Value::Null,
+                (0, v) => super::handed::fitted(v.clone(), state, *q)?,
+                (_, Value::Text(_)) => super::handed::fitted(v.clone(), ColumnType::Float8, *q)?,
+                (_, v) => v.clone(),
+            });
+        }
+        return super::calls::float8_support(name, &values, false);
+    }
     if !is_array_function(name) && !(name == "width_bucket" && args.len() == 2) {
         return Ok(None);
     }

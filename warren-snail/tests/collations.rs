@@ -475,7 +475,9 @@ fn a_join_on_text_under_a_library_collation_meets_and_compares_as_the_collation_
         [2, 2, 2, 2, 3, 3, 3, 1].map(Some).to_vec()
     );
 
-    // Two columns under two collations, or one under a collation and one by its bytes, are refused.
+    // Each answered or refused as PostgreSQL 18.6 did on 28818 (2026-12-04), W133: two columns
+    // under two collations are refused; one under a collation and one under the default are
+    // compared under the first, the default yielding, with rows or none.
     let ddl = "CREATE SCHEMA s; CREATE COLLATION s.ci (provider = icu, locale = 'und-u-ks-level2', \
                deterministic = false); \
                CREATE TABLE s.t (id integer NOT NULL, v text COLLATE \"en-US-x-icu\", \
@@ -484,19 +486,46 @@ fn a_join_on_text_under_a_library_collation_meets_and_compares_as_the_collation_
     let path = tmp("icu-two.snail");
     let catalog = Catalog::parse(ddl).unwrap();
     write(&path, &catalog, &[]).unwrap();
-    let mut snail = Snail::open(&path).unwrap();
-    for (q, why) in [
+    let mut w = Snail::open_writing(&path).unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .answer
+            .expect("an answer");
+        w.text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect()
+    };
+    let refused = |w: &mut Snail| {
+        let e = w.execute("SELECT count(*) FROM s.t t JOIN s.u u ON u.w = t.v").unwrap_err();
+        assert_eq!(e.sqlstate(), Some("42P22"), "{e}");
+        assert_eq!(e.to_string(), "could not determine which collation to use for string comparison");
+    };
+    refused(&mut w);
+    assert_eq!(rows(&mut w, "SELECT count(*) FROM s.t t JOIN s.u u ON u.x = t.v"), ["0"]);
+    w.execute("INSERT INTO s.t VALUES (1, 'a'), (2, 'B'), (3, 'b'), (4, 'ä')").unwrap();
+    w.execute("INSERT INTO s.u VALUES (1, 'A', 'a'), (2, 'b', 'b'), (3, 'B', 'B'), (4, 'x', 'A')")
+        .unwrap();
+    refused(&mut w);
+    for (q, want) in [
+        ("SELECT t.id, u.id FROM s.t t JOIN s.u u ON u.x = t.v ORDER BY 1, 2", "1|1;2|3;3|2"),
         (
-            "SELECT count(*) FROM s.t t JOIN s.u u ON u.w = t.v",
-            "could not determine which collation",
+            "SELECT t.id, u.id FROM s.t t JOIN s.u u ON u.x < t.v ORDER BY 1, 2",
+            "2|1;2|2;2|4;3|1;3|4;4|1;4|4",
         ),
+        ("SELECT t.id, u.id FROM s.t t JOIN s.u u ON u.w = t.v COLLATE \"C\" ORDER BY 1, 2", "2|3;3|2"),
         (
-            "SELECT count(*) FROM s.t t JOIN s.u u ON u.x = t.v",
-            "compared by its bytes",
+            "SELECT t.id, u.id FROM s.t t JOIN s.u u ON u.w = t.v COLLATE s.ci ORDER BY 1, 2",
+            "1|1;2|2;2|3;3|2;3|3",
         ),
+        ("SELECT t.id, u.id FROM s.t t, s.u u WHERE u.x = t.v ORDER BY 1, 2", "1|1;2|3;3|2"),
+        ("SELECT u.x FROM s.u u, s.t t WHERE t.id = 1 ORDER BY u.x || t.v", "a;A;b;B"),
+        ("SELECT min(u.x || t.v) FROM s.u u, s.t t", "aa"),
     ] {
-        let e = snail.ask(q, None).unwrap_err().to_string();
-        assert!(e.contains(why), "{q}: {e}");
+        assert_eq!(rows(&mut w, q).join(";"), want, "{q}");
     }
 }
 
@@ -641,4 +670,143 @@ fn a_collation_with_rules_compares_at_tertiary_and_its_row_and_refusals_are_post
         let e = w.execute(st).expect_err(st);
         assert_eq!((e.sqlstate(), e.to_string().as_str()), (Some(code), words), "{st}");
     }
+}
+
+// 18.6 on 28818 (2026-11-25, `p27/c1.sql`): `text_pattern_ops` over a column under a library
+// collation made as an index on the column, its strand keying the column's bytes; catalogued and
+// printed as the column's, its key followed through a write, RENAME COLUMN and DROP COLUMN; the
+// table's own order and answers as the collation orders them.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_pattern_class_over_a_column_under_a_library_collation_keys_its_bytes() {
+    let path = tmp("collation-pattern.snail");
+    let catalog =
+        Catalog::parse("CREATE TABLE q1 (id int PRIMARY KEY, e text COLLATE \"en_US\");").unwrap();
+    write(&path, &catalog, &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for st in [
+        "INSERT INTO q1 VALUES (1, 'b'), (2, 'A'), (3, 'a'), (4, 'B'), (5, 'ab')",
+        "CREATE INDEX q1_e ON q1 (e text_pattern_ops)",
+    ] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    for (q, want) in [
+        (
+            "SELECT pg_get_indexdef('q1_e'::regclass)",
+            vec!["CREATE INDEX q1_e ON public.q1 USING btree (e text_pattern_ops)"],
+        ),
+        (
+            "SELECT x.indkey::text, x.indclass::text FROM pg_index x WHERE x.indexrelid = 'q1_e'::regclass",
+            vec!["2|4217"],
+        ),
+        (
+            "SELECT a.attnum, a.attname, format_type(a.atttypid, a.atttypmod), (SELECT collname FROM \
+             pg_collation c WHERE c.oid = a.attcollation) FROM pg_attribute a WHERE a.attrelid = 'q1_e'::regclass",
+            vec!["1|e|text|en_US"],
+        ),
+        (
+            "SELECT refobjsubid, deptype FROM pg_depend WHERE objid = 'q1_e'::regclass AND refobjid = 'q1'::regclass",
+            vec!["2|a"],
+        ),
+        ("SELECT id FROM q1 WHERE e LIKE 'a%' ORDER BY id", vec!["3", "5"]),
+        ("SELECT id FROM q1 WHERE e ~>=~ 'a' ORDER BY id", vec!["1", "3", "5"]),
+        ("SELECT string_agg(e, ',' ORDER BY e) FROM q1", vec!["a,A,ab,b,B"]),
+    ] {
+        assert_eq!(printed(&mut w, q), want, "{q}");
+    }
+    drop(w);
+    // The strand laid out over the rows in the column's bytes' order: A, B, a, ab, b.
+    let mut s = weather::fresh(&path);
+    let (b, _) = s.ask("SELECT id FROM q1", Some("q1_e")).unwrap();
+    assert_eq!(ids(&b), [2, 4, 3, 5, 1]);
+    drop(s);
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO q1 VALUES (6, 'ac')").unwrap();
+    assert_eq!(printed(&mut w, "SELECT id FROM q1 WHERE e = 'ac'"), ["6"]);
+    w.execute("ALTER TABLE q1 RENAME COLUMN e TO f").unwrap();
+    assert_eq!(
+        printed(&mut w, "SELECT pg_get_indexdef('q1_e'::regclass)"),
+        ["CREATE INDEX q1_e ON public.q1 USING btree (f text_pattern_ops)"]
+    );
+    w.execute("INSERT INTO q1 VALUES (7, 'ad')").unwrap();
+    w.execute("ALTER TABLE q1 DROP COLUMN f").unwrap();
+    assert_eq!(printed(&mut w, "SELECT count(*) FROM pg_index WHERE indrelid = 'q1'::regclass"), ["1"]);
+    w.execute("INSERT INTO q1 VALUES (8)").unwrap();
+    assert_eq!(printed(&mut w, "SELECT count(*) FROM q1"), ["8"]);
+}
+
+const PATTERN: &str = "CREATE SCHEMA s; CREATE TABLE s.t (id integer NOT NULL, v text COLLATE \"en_US\", \
+                       PRIMARY KEY (id)); CREATE INDEX t_vp ON s.t (v text_pattern_ops);";
+
+// 18.6 on 28818 (2026-12-04, `costs/tmp/k4/c52.probe`, the same 4,096 rows): LIKE, `^@` and the
+// pattern comparisons over a column under a library collation are read by a Bitmap Index Scan on
+// its pattern class's index, the range of its bytes, and `=` by an Index Scan on it.
+#[test]
+fn a_pattern_class_s_strand_over_a_collated_column_is_read_by_the_column_s_bytes() {
+    let values: Vec<String> = (0..4096)
+        .map(|i| format!("{}{i:04}", if i % 2 == 0 { "k" } else { "K" }))
+        .collect();
+    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+    let path = snail_of("collation-pattern-read", PATTERN, &refs);
+    let mut s = weather::fresh(&path);
+    for (q, count, sum) in [
+        ("SELECT id FROM s.t WHERE v LIKE 'k01%'", 50, 7500),
+        ("SELECT id FROM s.t WHERE v ~>=~ 'k4'", 48, 194304),
+        ("SELECT id FROM s.t WHERE v ^@ 'K00'", 50, 2550),
+        ("SELECT id FROM s.t WHERE v = 'K0101'", 1, 102),
+    ] {
+        let (b, r) = s.ask(q, None).unwrap();
+        let got = ids(&b);
+        assert_eq!((got.len(), got.iter().sum::<i64>()), (count, sum), "{q}");
+        assert_eq!(r.order, "t_vp", "{q}: {r:?}");
+        let (b, whole) = s.ask(q, Some("t_pkey")).unwrap();
+        assert_eq!(ids(&b).iter().sum::<i64>(), sum, "{q} along t_pkey");
+        assert!(r.column_pages_read < whole.column_pages_read, "{q}: {r:?} against {whole:?}");
+    }
+}
+
+// 18.6 on 28818 (2026-12-13, `costs/tmp/y32/w435.probe`, `z.ddl.sql`): a column's COLLATE in the
+// DDL found along the search path as a statement's is, `pg_catalog` first unless the path names it
+// later; the collation it finds kept under every later search path.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_column_s_collate_in_the_ddl_finds_pg_catalog_s_first_as_a_statement_s_does() {
+    let ddl = "CREATE SCHEMA sq; \
+         CREATE COLLATION sq.unicode (provider = icu, locale = 'und-u-ks-level2', deterministic = false); \
+         CREATE COLLATION sq.\"C\" (provider = icu, locale = 'und-u-ks-level2', deterministic = false); \
+         SET search_path = sq; \
+         CREATE TABLE sq.z (id integer PRIMARY KEY, s text COLLATE \"unicode\"); \
+         CREATE TABLE sq.x (id integer PRIMARY KEY, s text COLLATE sq.unicode); \
+         CREATE TABLE sq.cc (id integer PRIMARY KEY, s text COLLATE \"C\"); \
+         SET search_path = sq, pg_catalog; \
+         CREATE TABLE sq.u (id integer PRIMARY KEY, s text COLLATE unicode); \
+         CREATE TABLE sq.uc (id integer PRIMARY KEY, s text COLLATE \"C\"); \
+         SET search_path = public; \
+         CREATE TABLE sq.pu (id integer PRIMARY KEY, s text COLLATE unicode);";
+    let path = tmp("collation-ddl-path.snail");
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    let tables = ["z", "x", "cc", "u", "uc", "pu"];
+    for t in tables {
+        let st = format!("INSERT INTO sq.{t} VALUES (1, 'a'), (2, 'A'), (3, 'b')");
+        w.execute(&st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    for path in ["sq, public", "sq, pg_catalog"] {
+        w.execute(&format!("SET search_path = {path}")).unwrap();
+        let counts: Vec<String> = tables
+            .iter()
+            .map(|t| printed(&mut w, &format!("SELECT count(DISTINCT s) FROM sq.{t}")).join(""))
+            .collect();
+        assert_eq!(counts, ["3", "2", "3", "2", "2", "3"], "under {path}");
+    }
+    assert_eq!(printed(&mut w, "SELECT string_agg(s, ',' ORDER BY s) FROM sq.cc"), ["A,a,b"]);
+    assert_eq!(
+        printed(
+            &mut w,
+            "SELECT n.nspname FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation \
+             JOIN pg_namespace n ON n.oid = c.collnamespace \
+             WHERE a.attrelid = 'sq.z'::regclass AND a.attname = 's'"
+        ),
+        ["pg_catalog"]
+    );
 }

@@ -30,6 +30,15 @@ pub(super) const AGGREGATES: [&str; 12] = [
     "jsonb_object_agg_unique_strict",
 ];
 
+/// The functions of a document and a VARIADIC path of text, each its operator's (`#>`, `#>>`, `-`).
+pub(super) const PATHS: [&str; 5] = [
+    "json_extract_path",
+    "json_extract_path_text",
+    "jsonb_extract_path",
+    "jsonb_extract_path_text",
+    "jsonb_delete",
+];
+
 /// The set-returning functions of json and jsonb.
 pub(super) const SETS: [&str; 12] = [
     "jsonb_path_query",
@@ -74,7 +83,11 @@ pub(super) fn typed(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Op
         | "jsonb_set_lax"
         | "jsonb_insert"
         | "jsonb_strip_nulls"
-        | "jsonb_array_elements" => JSONB,
+        | "jsonb_array_elements"
+        | "jsonb_extract_path"
+        | "jsonb_delete" => JSONB,
+        "json_extract_path" => JSON,
+        "json_extract_path_text" | "jsonb_extract_path_text" => TEXT,
         "json_typeof"
         | "jsonb_typeof"
         | "jsonb_pretty"
@@ -121,7 +134,9 @@ pub(super) fn typed(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Op
         | "json_each"
         | "json_each_text"
         | "json_array_elements"
-        | "json_array_elements_text" => Some(JSON),
+        | "json_array_elements_text"
+        | "json_extract_path"
+        | "json_extract_path_text" => Some(JSON),
         _ => None,
     };
     if let (Some(d), Some(Some(t))) = (document, args.first()) {
@@ -129,7 +144,72 @@ pub(super) fn typed(name: &str, args: &[Option<ColumnType>]) -> Result<Option<Op
             return Err(super::typed::no_form(name, args));
         }
     }
+    // row_to_json takes a record, then a boolean.
+    let record = |t: ColumnType| matches!(t, ColumnType::Composed(r) if matches!(r.def(), Composed::Record { .. }));
+    let pretty = |t: ColumnType| t == ColumnType::Boolean;
+    let of = |i: usize, kind: &dyn Fn(ColumnType) -> bool| {
+        args.get(i).copied().flatten().is_none_or(kind)
+    };
+    if name == "row_to_json" && (args.len() > 2 || !of(0, &record) || !of(1, &pretty)) {
+        return Err(super::typed::no_form(name, args));
+    }
+    // A path's elements each a string, one at least; jsonb_delete's one an integer too.
+    let string =
+        |t: ColumnType| matches!(t, ColumnType::Text(_) | ColumnType::Bpchar(_) | ColumnType::Name);
+    let index = |t: ColumnType| matches!(t, ColumnType::Int2 | ColumnType::Int4);
+    let pathed = (1..args.len())
+        .all(|i| of(i, &string) || name == "jsonb_delete" && args.len() == 2 && of(i, &index));
+    if PATHS.contains(&name) && (args.len() == 1 || !pathed) {
+        return Err(super::typed::no_form(name, args));
+    }
     Ok(Some(Some(ty)))
+}
+
+/// A call of a document and a path (`PATHS`) as its operator answers it: the path its arguments
+/// after the document, or the array its last is, written VARIADIC; extracting NULL where an
+/// element is, deleting past one. jsonb_delete of one string or one integer is `-`'s of it, and so
+/// is one written VARIADIC that is no array; none for any other function.
+pub(super) fn path_call(name: &str, args: &[(Value, bool)], marked: bool) -> Result<Option<Value>> {
+    if !PATHS.contains(&name) || args.len() < 2 {
+        return Ok(None);
+    }
+    if args[0].0.is_null() {
+        return Ok(Some(Value::Null));
+    }
+    let delete = name == "jsonb_delete";
+    let single = match &args[1] {
+        (v, _) if delete && marked && !matches!(v, Value::Composed(..)) => Some(v),
+        (v, _) if delete && !marked && args.len() == 2 => Some(v),
+        _ => None,
+    };
+    let doc = document(&args[0].0, args[0].1, name.starts_with("jsonb"))?;
+    if let Some(v) = single {
+        return Ok(Some(match v {
+            v if v.is_null() => Value::Null,
+            Value::Int(i) => jsonb(j::jsonb_delete_index(&doc, *i)?),
+            v => jsonb(j::jsonb_delete_key(&doc, &v.text().unwrap_or_default())?),
+        }));
+    }
+    let path: Vec<Option<String>> = match marked {
+        true if args[1].0.is_null() => return Ok(Some(Value::Null)),
+        true => {
+            let (elements, dims) = text_array(&args[1].0)?;
+            if delete && dims.len() > 1 {
+                return Err(Error::new("wrong number of array subscripts"));
+            }
+            elements
+        }
+        false => args[1..].iter().map(|(v, _)| v.text()).collect(),
+    };
+    let as_text = |s: Option<String>| s.map_or(Value::Null, Value::from_text);
+    let as_doc = |s: Option<String>, ty: ColumnType| s.map_or(Value::Null, |s| Value::Typed(ty, s));
+    Ok(Some(match name {
+        "json_extract_path" => as_doc(j::json_path(&doc, &path)?, JSON),
+        "json_extract_path_text" => as_text(j::json_path_text(&doc, &path)?),
+        "jsonb_extract_path" => as_doc(j::jsonb_path(&doc, &path)?, JSONB),
+        "jsonb_extract_path_text" => as_text(j::jsonb_path_text(&doc, &path)?),
+        _ => jsonb(j::jsonb_delete_keys(&doc, &path)?),
+    }))
 }
 
 /// A value as the builders take it, sorted by its type as `json_categorize_type` sorts it.

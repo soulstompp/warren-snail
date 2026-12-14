@@ -2096,8 +2096,10 @@ fn a_column_off_the_strand_is_read_after_the_table_kept_to_the_keys_the_walk_fou
     assert_eq!(got, key);
     assert_eq!(round.order, "t_v+t_pkey", "{round:?}");
     assert_eq!(round.reads.len(), 2, "{round:?}");
-    // Its fifth row ties with seven more: twelve keys, each a block of the table's, four leaves' pages.
-    assert_eq!(whole.column_pages_read, 320, "{whole:?}");
+    // Along the key the table is read whole in the four leaves the question names (id, v as x and
+    // y, z), w left. Its fifth row ties with seven more: twelve keys, each a block of the table's,
+    // four leaves' pages.
+    assert_eq!(whole.column_pages_read, 256, "{whole:?}");
     assert_eq!(round.reads[0].column_pages_read, 6, "{round:?}");
     assert_eq!(round.reads[1].blocks_read, 12, "{round:?}");
     assert_eq!(round.reads[1].column_pages_read, 48, "{round:?}");
@@ -2392,4 +2394,149 @@ fn a_row_returned_whole_beside_a_distance_holds_every_column() {
         .downcast_ref::<arrow::array::StringArray>()
         .map(|a| a.value(0).to_string());
     assert_eq!(text.as_deref(), Some("(7,\"(1033,1031)\")"));
+}
+
+/// How far row `id` of `grid` lies from a point of the grid, squared.
+fn grid_apart(id: i64, x: i64, y: i64) -> i64 {
+    let j = (id * 7919) % (1024 * 1024);
+    let (a, b) = (1024 + j / 1024 - x, 1024 + j % 1024 - y);
+    a * a + b * b
+}
+
+#[test]
+fn a_distance_scan_hands_its_rows_in_order_as_each_frontier_closes() {
+    let s = fresh(&grid("plane-scan"));
+    let q = "SELECT id FROM s.t ORDER BY p <-> point '(1500,1500)'";
+    let mut scan = s.scan_distance(q, None).unwrap().expect("read along its strand");
+    // The first rows come as soon as the walk has found them nearer than any entry it has left: the
+    // nearest first, and the five nearest within the nearest block, as a LIMIT of five reads them.
+    let first = s.next_nearest(&mut scan).unwrap().unwrap();
+    let mut seen = in_order(&first);
+    assert_eq!(seen[0], grid_id(1500, 1500));
+    let mut batches = 1;
+    while seen.len() < 5 {
+        seen.extend(in_order(&s.next_nearest(&mut scan).unwrap().unwrap()));
+        batches += 1;
+    }
+    let round = scan.round();
+    exact(q, &round);
+    assert_eq!(round.order, "t_p", "{round:?}");
+    assert_eq!((round.blocks_read, round.column_pages_read), (1, 6), "{round:?}");
+    // Each frontier's rows lie no nearer than the last's, no row twice.
+    let start = batches;
+    while batches < start + 4 {
+        let Some(b) = s.next_nearest(&mut scan).unwrap() else {
+            break;
+        };
+        seen.extend(in_order(&b));
+        batches += 1;
+    }
+    let apart: Vec<i64> = seen.iter().map(|&i| grid_apart(i, 1500, 1500)).collect();
+    assert!(apart.windows(2).all(|w| w[0] <= w[1]), "{apart:?}");
+    let mut once = seen.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), seen.len());
+    let round = scan.round();
+    exact(q, &round);
+    assert_eq!(round.rows, seen.len() as u64, "{round:?}");
+    // Under a LIMIT the walk stops at its rows, as the question asked whole does.
+    let limited = format!("{q} LIMIT 5");
+    let mut scan = s.scan_distance(&limited, None).unwrap().unwrap();
+    let mut got = Vec::new();
+    while let Some(b) = s.next_nearest(&mut scan).unwrap() {
+        got.extend(in_order(&b));
+    }
+    let round = scan.round();
+    exact(&limited, &round);
+    assert_eq!((round.blocks_read, round.column_pages_read, round.rows), (1, 6, 5), "{round:?}");
+    let mut s2 = fresh(&grid("plane-scan-2"));
+    let (b, _) = s2.ask(&limited, None).unwrap();
+    let (mut asked, mut scanned) = (in_order(&b), got.clone());
+    asked.sort();
+    scanned.sort();
+    assert_eq!(scanned, asked);
+    // Every row of a table once, nearest first, a frontier at a time.
+    let path = table_of(
+        "plane-scan-all",
+        "point",
+        GeoKind::Point,
+        &["gist"],
+        16384,
+        |i| Some(format!("({},{})", cell(i).0, cell(i).1)),
+    );
+    let s = fresh(&path);
+    let q = "SELECT id FROM s.t WHERE v <@ box '((1024,1024),(1800,1700))' \
+             ORDER BY v <-> point '(1301,1250)'";
+    let mut scan = s.scan_distance(q, Some("t_gist")).unwrap().unwrap();
+    let (mut all, mut batches) = (Vec::new(), 0);
+    while let Some(b) = s.next_nearest(&mut scan).unwrap() {
+        all.extend(in_order(&b));
+        batches += 1;
+    }
+    exact(q, &scan.round());
+    assert!(batches > 1, "{batches}");
+    let apart = |i: i64| {
+        let (x, y) = cell(i);
+        (x - 1301).pow(2) + (y - 1250).pow(2)
+    };
+    let inside = |i: i64| cell(i).0 <= 1800 && cell(i).1 <= 1700;
+    let mut want: Vec<i64> = (0..16384).filter(|&i| inside(i)).collect();
+    want.sort_by_key(|&i| apart(i));
+    assert_eq!(all.len(), want.len());
+    let got: Vec<i64> = all.iter().map(|&i| apart(i)).collect();
+    let wanted: Vec<i64> = want.iter().map(|&i| apart(i)).collect();
+    assert_eq!(got, wanted);
+    all.sort();
+    want.sort();
+    assert_eq!(all, want);
+    // From a point past the finite every distance is past every block's: each row, once every block is read.
+    let far = "SELECT id FROM s.t ORDER BY v <-> point '(Infinity,1)'";
+    let mut scan = s.scan_distance(far, None).unwrap().unwrap();
+    let mut ids = Vec::new();
+    while let Some(b) = s.next_nearest(&mut scan).unwrap() {
+        ids.extend(in_order(&b));
+    }
+    exact(far, &scan.round());
+    ids.sort();
+    assert_eq!(ids, (0..16384).collect::<Vec<i64>>());
+    // A question ordered by more than its distance, or another way, is no distance scan.
+    for other in [
+        "SELECT id FROM s.t ORDER BY v <-> point '(1,1)', id",
+        "SELECT id FROM s.t ORDER BY v <-> point '(1,1)' DESC",
+        "SELECT id FROM s.t ORDER BY id",
+    ] {
+        assert!(s.scan_distance(other, None).unwrap().is_none(), "{other}");
+    }
+}
+
+#[test]
+fn a_distance_is_priced_from_its_strand() {
+    let s = fresh(&grid("plane-price"));
+    let q = "SELECT id FROM s.t ORDER BY p <-> point '(1500,1500)'";
+    let price = s.price_distance(q, None).unwrap().expect("priced along its strand");
+    assert_eq!(price.order, "t_p", "{price:?}");
+    // Its nearest block's pages, and with no LIMIT none more.
+    assert_eq!(price.first_pages, 6, "{price:?}");
+    assert_eq!(price.limited_pages, None, "{price:?}");
+    // The strand whole, as a read of its columns along it is priced.
+    let whole = s.price("SELECT id, p FROM s.t", Some("t_p")).unwrap();
+    assert_eq!(
+        (price.column_pages, price.map_pages),
+        (whole.column_pages, whole.map_pages),
+        "{price:?} {whole:?}"
+    );
+    let limited = s
+        .price_distance(&format!("{q} LIMIT 5"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(limited.limited_pages, Some(6), "{limited:?}");
+    // Its pages are the pages a scan of it reads.
+    let mut scan = s.scan_distance(&format!("{q} LIMIT 5"), None).unwrap().unwrap();
+    while s.next_nearest(&mut scan).unwrap().is_some() {}
+    assert_eq!(Some(scan.round().column_pages_read), limited.limited_pages);
+    // Named another order, or a point past the finite, it is priced none.
+    assert!(s.price_distance(q, Some("t_pkey")).unwrap().is_none());
+    let far = "SELECT id FROM s.t ORDER BY p <-> point '(Infinity,1)'";
+    assert!(s.price_distance(far, None).unwrap().is_none());
 }

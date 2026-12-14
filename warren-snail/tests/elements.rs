@@ -751,8 +751,10 @@ fn p8_an_array_of_a_geometric_type_or_an_aclitem_comes_back_from_its_pages() {
         (ColumnType::Geometric(GeoKind::Lseg), "{\"[(0,0),(1,1)]\"}"),
         (ColumnType::Geometric(GeoKind::Line), "{\"{1,-1,0}\"}"),
         (
+            // Built-in roles by name, as 18.6 prints them and takes them (6171 is
+            // pg_database_owner, 3373 pg_monitor; 18.6 refuses the bare numbers).
             ColumnType::Textual(warren_snail::textual::Textual::Aclitem),
-            "{=r/6171,3373=rw*/3373}",
+            "{=r/pg_database_owner,pg_monitor=rw*/pg_monitor}",
         ),
     ] {
         let a = array_of(ty);

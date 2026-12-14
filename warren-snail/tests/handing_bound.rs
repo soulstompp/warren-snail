@@ -170,3 +170,38 @@ fn a_set_s_rows_are_handed_on_as_they_are_made() {
         );
     }
 }
+
+// A UNION ALL read once, its arms laid and read in turn: what the round holds grows with its arms
+// as each arm's own part does, never with the arms before each, and its answer is 18.6's
+// (`ledgers/costs.md`, Y16 item 1).
+#[test]
+fn a_long_union_all_holds_what_its_arms_do_each_once() {
+    let _alone = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+    let snail = snail(32);
+    let union = |n: i64| {
+        let arms: Vec<String> = (0..n).map(|i| format!("SELECT {i} AS x")).collect();
+        format!("SELECT sum(x), count(*) FROM ({}) u", arms.join(" UNION ALL "))
+    };
+    let (few, rows) = most_made(&snail, &union(250), 1 << 30);
+    assert_eq!(rows, 1);
+    let (many, rows) = most_made(&snail, &union(2_000), 1 << 30);
+    assert_eq!(rows, 1);
+    assert!(
+        many <= 12 * few,
+        "2,000 arms held {many} bytes at most, 250 held {few}"
+    );
+}
+
+// A UNION ALL's arms while its round runs: each arm's tree held by the statement and by its own
+// step, never again where the steps are made (`ledgers/w29.md`, phase 35f, C303).
+#[test]
+fn a_long_union_all_holds_each_arm_s_tree_where_it_is_read() {
+    let _alone = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+    let snail = snail(32);
+    let arms: Vec<String> = (0..2_000).map(|i| format!("SELECT {i} AS x")).collect();
+    let sql = format!("SELECT sum(x), count(*) FROM ({}) u", arms.join(" UNION ALL "));
+    let (most, rows) = most_made(&snail, &sql, 1 << 30);
+    assert_eq!(rows, 1);
+    // 111,537,126 bytes at 2,000 arms (2026-12-13); before, about 162 MB.
+    assert!(most <= 2_000 * 60_000, "2,000 arms held {most} bytes at most");
+}

@@ -1,8 +1,9 @@
 //! The record image: `*=` and `*<>` over whole records, each field compared by its own bytes where
 //! `=` compares its class, as a plain question, a WHERE and a WITH step; two row constructors
-//! compared a pair at a time; what PostgreSQL refuses, in its words; and `*<`, `*<=`, `*>`, `*>=` and
-//! `record_image_ops` refused by name. Each expected answer is PostgreSQL's, read on 18.6 and 19 RC1
-//! (`ledgers/ddlfix.md`).
+//! compared a pair at a time; what PostgreSQL refuses, in its words; `*<`, `*<=`, `*>`, `*>=` and
+//! `record_image_ops` ordering each field by its image, a field whose image is PostgreSQL's layout of
+//! its type refused by name. Each expected answer is PostgreSQL's, read on 18.6 and 19 RC1
+//! (`ledgers/ddlfix.md`, `p33/r2.sql`, `p33/r3.sql`).
 
 mod weather;
 
@@ -266,12 +267,22 @@ fn the_operator_is_one_word_as_postgresql_s_lexer_reads_it() {
     let on = "(SELECT ROW(1.0) AS a, ROW(1.00) AS b) q";
     assert_eq!(rows(&mut s, &format!("SELECT a*=b AS x FROM {on}")), [["false"]]);
     assert_eq!(rows(&mut s, &format!("SELECT a*<>b AS x FROM {on}")), [["true"]]);
-    // Apart, or with anything between them, it is `*` and a comparison.
-    for form in ["a * = b", "a * <> b", "a */**/= b", "a *!= b", "a *== b"] {
+    // Apart, or with a comment between them, it is `*` and a comparison.
+    for form in ["a * = b", "a * <> b", "a */**/= b"] {
         let e = refused(&mut s, &format!("SELECT {form} AS x FROM {on}"));
         assert!(e.contains("sql parser error"), "{form}: {e}");
     }
-    assert!(refused(&mut s, &format!("SELECT *= 1 AS x FROM {on}")).contains("sql parser error"));
+    // Run on into more of an operator's characters, it is another operator, which no type has; and
+    // before one operand, a prefix operator no type has (as 18.6 answered each, 2026-12-07).
+    for (form, why) in [
+        ("a *!= b", "operator does not exist: record *!= record"),
+        ("a *== b", "operator does not exist: record *== record"),
+        ("*= 1", "operator does not exist: *= integer"),
+        ("*<> a", "operator does not exist: *<> record"),
+    ] {
+        let e = refused(&mut s, &format!("SELECT {form} AS x FROM {on}"));
+        assert_eq!(e, weather::hinted(why), "{form}");
+    }
     // It binds as any other operator, ahead of a comparison.
     assert_eq!(
         rows(&mut s, &format!("SELECT true = a *= a AS x FROM {on}")),
@@ -284,24 +295,72 @@ fn the_operator_is_one_word_as_postgresql_s_lexer_reads_it() {
 }
 
 #[test]
+fn every_run_of_operator_characters_is_read_as_postgresql_s_lexer_reads_it() {
+    let mut s = empty("runs");
+    // A trailing `+` or `-` is let go where the run holds none of `~!@#%^&|`?` (as 18.6 answered
+    // each, 2026-12-07).
+    for (sql, want) in [
+        ("SELECT 2>=-3 AS x", "true"),
+        ("SELECT 2<>-3 AS x", "true"),
+        ("SELECT 2 <<- 3 AS x", "1073741824"),
+        ("SELECT 2 >>+ 3 AS x", "0"),
+        ("SELECT 2*-3 AS x", "-6"),
+        ("SELECT 2 /+ 3 AS x", "0"),
+        ("SELECT '{\"a\":1}'::jsonb->>-1 AS x", "NULL"),
+        ("SELECT int4range(1,3) -|-int4range(3,5) AS x", "true"),
+        ("SELECT 2 +/**/3 AS x", "5"),
+    ] {
+        assert_eq!(rows(&mut s, sql), [[want]], "{sql}");
+    }
+    // Where it holds one, the run is one operator, which no type has here.
+    for (sql, why) in [
+        ("SELECT 2 *~ 3 AS x", "operator does not exist: integer *~ integer"),
+        ("SELECT 2 ^- 3 AS x", "operator does not exist: integer ^- integer"),
+        ("SELECT ARRAY[1,2]@>-1 AS x", "operator does not exist: integer[] @>- integer"),
+        ("SELECT 'a'||-1 AS x", "operator does not exist: unknown ||- integer"),
+        // `@-` is one operator before any character, infix and prefix.
+        ("SELECT 1 @- 2 AS x", "operator does not exist: integer @- integer"),
+        ("SELECT 1 @-2 AS x", "operator does not exist: integer @- integer"),
+        ("SELECT @-5 AS x", "operator does not exist: @- integer"),
+        ("SELECT 2 + @-5 AS x", "operator does not exist: @- integer"),
+        ("SELECT 2 +@-5 AS x", "operator does not exist: integer +@- integer"),
+        ("SELECT -@-5 AS x", "operator does not exist: -@- integer"),
+        // An operator only other types hold, on numbers; a bit string written as one.
+        ("SELECT 2 ?- 3 AS x", "operator does not exist: integer ?- integer"),
+        ("SELECT 2 <-> 3 AS x", "operator does not exist: integer <-> integer"),
+        ("SELECT 2.5 <-> 3 AS x", "operator does not exist: numeric <-> integer"),
+        ("SELECT 2 <=> 3 AS x", "operator does not exist: integer <=> integer"),
+        ("SELECT 2 >>= 3 AS x", "operator does not exist: integer >>= integer"),
+        ("SELECT B'101' #~ B'1' AS x", "operator does not exist: bit #~ bit"),
+    ] {
+        assert_eq!(refused(&mut s, sql), weather::hinted(why), "{sql}");
+    }
+    // `@-@` stays the length of a segment, and `<->` the distance of two points (a float8, as
+    // arrow writes it).
+    for (sql, want) in [
+        ("SELECT @-@ lseg '[(0,0),(3,4)]' AS x", "5.0"),
+        ("SELECT point '(1,1)' <-> point '(1,3)' AS x", "2.0"),
+    ] {
+        assert_eq!(rows(&mut s, sql), [[want]], "{sql}");
+    }
+}
+
+#[test]
 fn the_order_of_the_image_is_refused_by_name() {
-    let mut s = Snail::open(&made(
-        "order",
-        "CREATE SCHEMA s; CREATE TYPE s.c AS (n numeric);\nCREATE TABLE s.t (id integer PRIMARY KEY, a s.c, b s.c);",
-    ))
-    .unwrap();
+    // A record holding a numeric: 18.6 orders it by the numeric's in-memory layout.
+    let mut s = empty("order");
     for op in ["*<", "*<=", "*>", "*>="] {
         for sql in [
-            format!("SELECT a {op} b AS x FROM s.t"),
-            format!("SELECT id FROM s.t WHERE a {op} b"),
-            format!("WITH q AS (SELECT a, b FROM s.t) SELECT a {op} b AS x FROM q"),
-            format!("SELECT x {op} y AS z FROM (SELECT ROW(1) AS x, ROW(1) AS y) q"),
+            format!("SELECT x {op} y AS z FROM (SELECT ROW(1.0) AS x, ROW(1.0) AS y) q"),
+            format!("SELECT 1 AS z FROM (SELECT ROW(1.0) AS x, ROW(2.0) AS y) q WHERE x {op} y"),
+            format!("WITH q AS (SELECT ROW(1.0) AS x, ROW(1.0) AS y) SELECT x {op} y AS z FROM q"),
         ] {
             assert_eq!(
                 refused(&mut s, &sql),
                 format!(
-                    "the operator {op} is not read: it orders records by PostgreSQL's in-memory \
-                     layout of each type, which the snail does not keep"
+                    "the operator {op} is not read over a record holding a field of type numeric: \
+                     it orders the field by PostgreSQL's in-memory layout of the type, which the \
+                     snail does not keep"
                 ),
                 "{sql}"
             );
@@ -351,7 +410,15 @@ fn before_any_some_and_all_over_an_array_it_is_asked_of_each_element() {
     ] {
         assert_eq!(refused(&mut s, sql), weather::hinted(why), "{sql}");
     }
-    assert!(refused(&mut s, "SELECT ROW(1) *< ANY(ARRAY[ROW(1)]) AS x").contains("in-memory layout"));
+    // 18.6 (`p33/r5.sql`): each element ordered by its image.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT ROW(1) *< ANY(ARRAY[ROW(1)]) AS x, ROW(1) *<= ANY(ARRAY[ROW(1)]) AS y, \
+             ROW(1) *< ALL(ARRAY[ROW(2), ROW(-1)]) AS z"
+        ),
+        [["false", "true", "true"]]
+    );
     assert!(refused(&mut s, "SELECT ROW(1) *= ANY(SELECT ROW(1)) AS x").contains("found: *="));
 }
 
@@ -372,9 +439,9 @@ fn a_row_constructor_compares_pair_by_pair_and_records_by_bytes_stay_unread() {
     ] {
         assert_eq!(rows(&mut s, sql), [[want]], "{sql}");
     }
-    // Two records ordered by their bytes, which the snail does not keep, stay unread (18.6: true).
+    // Two records ordered by their fields' images (18.6: true).
     let sql = "SELECT x *< y AS z FROM (SELECT ROW(1) AS x, ROW(2) AS y) q";
-    assert!(refused(&mut s, sql).contains("is not read"), "{sql}");
+    assert_eq!(rows(&mut s, sql), [["true"]], "{sql}");
     assert_eq!(rows(&mut s, "SELECT ROW(1, 2.50)::text AS x"), [["(1,2.50)"]]);
     assert_eq!(rows(&mut s, "SELECT (ROW(1, 2)).f2 AS x"), [["2"]]);
     assert_eq!(rows(&mut s, "SELECT (1, 'a')::text AS x"), [["(1,a)"]]);
@@ -408,7 +475,7 @@ fn a_string_holding_the_operator_asks_nothing_of_it() {
     let along = pages(&mut s, "SELECT id FROM s.t WHERE id = 7 AND n = 'a*=b'");
     let whole = pages(
         &mut s,
-        "WITH q AS (SELECT id, n FROM s.t) SELECT id FROM q WHERE id = 7 AND n = 'a*=b'",
+        "WITH q AS MATERIALIZED (SELECT id, n FROM s.t) SELECT id FROM q WHERE id = 7 AND n = 'a*=b'",
     );
     assert!(along < whole, "{along} pages against {whole}");
 }
@@ -629,5 +696,397 @@ fn text_under_a_collation_is_its_bytes() {
     assert_eq!(
         rows(&mut w, "SELECT id, a *= b AS i FROM s.t ORDER BY id"),
         [["1", "false"], ["2", "true"]]
+    );
+}
+
+#[test]
+fn records_are_ordered_by_each_field_s_image_as_18_6_orders_them() {
+    let mut s = empty("ordered");
+    // Each list in 18.6's order under `ORDER BY v USING *<` (`p33/r2.sql`, `r10.sql`).
+    let lists: [(&str, &[&str]); 34] = [
+        ("int2", &["0", "5", "-300", "-1"]),
+        ("int4", &["0", "5", "256", "-300", "-1"]),
+        ("int8", &["5", "4294967296", "-300", "-1"]),
+        ("bool", &["false", "true"]),
+        ("float4", &["0", "1", "2.5", "'NaN'", "-1", "'-Infinity'"]),
+        ("float8", &["0", "1", "2.5", "'NaN'", "-1", "'-Infinity'"]),
+        ("date", &["'2000-01-01'", "'2024-05-01'", "'infinity'", "'1999-12-31'"]),
+        ("timestamp", &["'2000-01-01'", "'2024-05-01'", "'1999-12-31 23:00'"]),
+        (
+            "uuid",
+            &[
+                "'00000000-0000-0000-0000-0000000000ff'",
+                "'01000000-0000-0000-0000-000000000000'",
+                "'ff000000-0000-0000-0000-000000000000'",
+            ],
+        ),
+        (
+            "interval",
+            &["'1 mon'", "'1 day'", "'256 microseconds'", "'-1 hour'", "'1 hour'", "'1 microsecond'"],
+        ),
+        ("name", &["'B'", "'ab'", "'abc'", "'b'", "'é'"]),
+        ("macaddr", &["'00:00:2b:01:02:04'", "'08:00:2b:01:02:03'"]),
+        ("text", &["''", "'B'", "'ab'", "'abc'", "'b'", "'é'"]),
+        ("varchar", &["'ab'", "'abc'", "'b'"]),
+        ("bytea", &["'\\x'", "'\\x01'", "'\\x01ff'", "'\\x80'"]),
+        ("char(3)", &["'a'", "'a b'", "'ab'", "'abc'"]),
+        ("time", &["'09:00'", "'10:00'"]),
+        ("money", &["5", "-1"]),
+        ("int4", &["1", "NULL"]),
+        ("oid", &["5", "4000000000"]),
+        ("\"char\"", &["''", "'a'", "'z'", "'\\177'", "'\\200'", "'\\351'"]),
+        ("regclass", &["'pg_type'", "'pg_proc'", "'pg_class'"]),
+        ("xid", &["'5'", "'256'", "'4000000000'"]),
+        ("cid", &["'5'", "'4000000000'"]),
+        ("xid8", &["'5'", "'9223372036854775808'", "'18446744073709551615'"]),
+        ("pg_lsn", &["'0/5'", "'80000000/0'", "'FFFFFFFF/0'"]),
+        ("tid", &["'(0,1)'", "'(0,300)'", "'(256,1)'", "'(1,2)'", "'(65536,0)'"]),
+        ("point", &["'(0,0)'", "'(-0,0)'", "'(0.5,0)'", "'(1,2)'", "'(1,1)'", "'(-1,0)'"]),
+        ("box", &["'(2,1),(0,0)'", "'(1,1),(0,0)'", "'(1,1),(-1,0)'"]),
+        ("lseg", &["'[(0,0),(1,1)]'", "'[(1,1),(0,0)]'"]),
+        ("line", &["'{1,0,3}'", "'{1,2,3}'", "'{-1,2,3}'"]),
+        ("circle", &["'<(0,1),2>'", "'<(1,1),2>'", "'<(1,1),0.5>'"]),
+        ("aclitem", &["'=r'", "'=r*'", "'=w'"]),
+        (
+            "timetz",
+            &[
+                "'00:00:00.000256+00'",
+                "'10:00+00'",
+                "'10:00-02'",
+                "'10:00+02'",
+                "'09:00+00'",
+                "'00:00:00.000001+00'",
+            ],
+        ),
+    ];
+    for (ty, list) in lists {
+        for (i, a) in list.iter().enumerate() {
+            for b in &list[i + 1..] {
+                let sql = format!(
+                    "SELECT x *< y AS l, x *<= y AS le, x *> y AS g, x *>= y AS ge, y *< x AS r \
+                     FROM (SELECT ROW(CAST({a} AS {ty})) AS x, ROW(CAST({b} AS {ty})) AS y) q"
+                );
+                assert_eq!(rows(&mut s, &sql), [["true", "true", "false", "false", "false"]], "{sql}");
+            }
+        }
+    }
+    // 18.6 (`p33/r12.sql`): `*<=`, `*>`, `*>=` over equal records, a NULL field past a value, a
+    // NULL record NULL.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT x *<= y AS a, x *> y AS b, x *>= y AS c, z *> x AS d, n *> x AS e, r *< x AS f \
+             FROM (SELECT ROW(1) AS x, ROW(1) AS y, ROW(2) AS z, ROW(NULL::int) AS n, \
+             NULL::record AS r) q"
+        ),
+        [["true", "false", "true", "true", "true", "NULL"]]
+    );
+    // A field's type twice in one record, its first difference deciding; the second never asked.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a *< b AS a, c *< d AS b, e *< d AS c, f *< g AS d FROM (SELECT \
+             ROW(-1, 'a'::text) AS a, ROW(5, 'a'::text) AS b, ROW(1, 'ab'::text) AS c, \
+             ROW(1, 'abc'::text) AS d, ROW(1, 'b'::text) AS e, ROW(1, NULL::text) AS f, \
+             ROW(1, 'a'::text) AS g) q"
+        ),
+        [["false", "true", "false", "false"]]
+    );
+    assert_eq!(
+        refused(&mut s, "SELECT x *< y AS x FROM (SELECT ROW(1) AS x, ROW(1::int8) AS y) q"),
+        "cannot compare dissimilar column types integer and bigint at record column 1"
+    );
+    // Two row constructors compared a pair at a time, as 18.6 compares them.
+    assert!(refused(&mut s, "SELECT ROW(1) *< ROW(1::int8) AS x").starts_with("operator does not exist: integer *< bigint"));
+    // A field ordered by PostgreSQL's layout of its type, refused by name.
+    // 18.6 answers each (`p33/r9.sql`).
+    for (ty, v) in [
+        ("numeric", "1.0"),
+        ("int[]", "'{1}'"),
+        ("jsonb", "'1'"),
+        ("int4range", "'[1,2)'"),
+        ("path", "'[(1,1),(0,0)]'"),
+        ("polygon", "'((1,1),(0,0),(1,0))'"),
+        ("tsvector", "'a'"),
+        ("bit", "'1'"),
+        ("cidr", "'1.2.3.0/24'"),
+        ("inet", "'1.2.3.4'"),
+    ] {
+        let sql = format!(
+            "SELECT x *< y AS z FROM (SELECT ROW(CAST({v} AS {ty})) AS x, ROW(CAST({v} AS {ty})) AS y) q"
+        );
+        let e = refused(&mut s, &sql);
+        assert!(e.contains("is not read over a record holding a field of type"), "{sql}: {e}");
+        assert!(e.contains("in-memory layout"), "{sql}: {e}");
+    }
+}
+
+#[test]
+fn record_image_ops_keys_a_partition_and_an_index_as_18_6_keys_them() {
+    let ddl = "CREATE SCHEMA s;\n\
+         CREATE TABLE s.x (a int, b text) PARTITION BY RANGE ((x) record_image_ops);\n\
+         CREATE TABLE s.x1 PARTITION OF s.x FOR VALUES FROM ('(0,a)') TO ('(5,a)');\n\
+         CREATE TABLE s.x2 PARTITION OF s.x FOR VALUES FROM ('(5,a)') TO (MAXVALUE);\n\
+         CREATE TABLE s.l (a int, b text) PARTITION BY LIST ((l) record_image_ops);\n\
+         CREATE TABLE s.u (a int, b text);\n\
+         CREATE INDEX u1 ON s.u ((u) record_image_ops);\n\
+         CREATE UNIQUE INDEX u2 ON s.u ((u) record_image_ops);";
+    // 18.6 (`p33/r7.sql`): each table's rows checked against its bound as ATTACH checks them, -1
+    // past 5 in its image, so within FROM ('(5,a)') TO (MAXVALUE).
+    #[cfg(feature = "standalone")]
+    {
+        let attached = "CREATE SCHEMA s;\n\
+             CREATE TABLE s.x (a int, b text) PARTITION BY RANGE ((x) record_image_ops);\n\
+             CREATE TABLE s.x1 (a int, b text);\n\
+             CREATE TABLE s.x2 (a int, b text);\n\
+             CREATE TABLE s.x3 (a int, b text);";
+        let path = tmp("image-keyed.snail");
+        let catalog = Catalog::parse(attached).unwrap_or_else(|e| panic!("{e}"));
+        warren_snail::write::write_released(&path, &catalog, &[], &[], weather::span(), 18).unwrap();
+        let mut w = Snail::open_writing(&path).unwrap();
+        for sql in [
+            "INSERT INTO s.x1 VALUES (0,'a'),(1,'a'),(4,'zz')",
+            "ALTER TABLE s.x ATTACH PARTITION s.x1 FOR VALUES FROM ('(0,a)') TO ('(5,a)')",
+            "INSERT INTO s.x2 VALUES (-1,'a'),(5,'a'),(-7,'a')",
+            "ALTER TABLE s.x ATTACH PARTITION s.x2 FOR VALUES FROM ('(5,a)') TO (MAXVALUE)",
+            "INSERT INTO s.x3 VALUES (-1,'a')",
+        ] {
+            w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let e = w
+            .execute("ALTER TABLE s.x ATTACH PARTITION s.x3 FOR VALUES FROM ('(-1000,a)') TO ('(-900,a)')")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.starts_with("partition \"x3\" would overlap partition \"x2\""), "{e}");
+        w.execute("ALTER TABLE s.x DETACH PARTITION s.x2").unwrap();
+        let e = w
+            .execute("ALTER TABLE s.x ATTACH PARTITION s.x3 FOR VALUES FROM ('(5,a)') TO ('(6,a)')")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(e, "partition constraint of relation \"x3\" is violated by some row");
+    }
+    let path = tmp("image-indexed.snail");
+    let catalog = Catalog::parse(ddl).unwrap_or_else(|e| panic!("{e}"));
+    warren_snail::write::write_released(&path, &catalog, &[], &[], weather::span(), 18).unwrap();
+    let mut s = Snail::open(&path).unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT pg_get_partkeydef('s.x'::regclass), pg_get_indexdef('s.u1'::regclass), \
+             pg_get_indexdef('s.u2'::regclass)"
+        ),
+        [[
+            "RANGE ((x.*) record_image_ops)",
+            "CREATE INDEX u1 ON s.u USING btree ((u.*) record_image_ops)",
+            "CREATE UNIQUE INDEX u2 ON s.u USING btree ((u.*) record_image_ops)",
+        ]]
+    );
+    #[cfg(feature = "standalone")]
+    {
+        drop(s);
+        let mut s = Snail::open_writing(&path).unwrap();
+        s.execute("INSERT INTO s.u VALUES (1,'a')").unwrap();
+        let e = s.execute("INSERT INTO s.u VALUES (1,'a')").err().unwrap().to_string();
+        assert!(e.starts_with("duplicate key value violates unique constraint \"u2\""), "{e}");
+    }
+    let refusals = [
+        (
+            "CREATE TABLE s.x3 PARTITION OF s.x FOR VALUES FROM ('(1,a)') TO ('(2,a)');",
+            "partition \"x3\" would overlap partition \"x1\"",
+        ),
+        (
+            "CREATE TABLE s.x4 PARTITION OF s.x FOR VALUES FROM ('(-1,a)') TO ('(-2,a)');",
+            "empty range bound specified for partition \"x4\"",
+        ),
+        (
+            "CREATE TABLE s.h (a int, b text) PARTITION BY HASH ((h) record_image_ops);",
+            "operator class \"record_image_ops\" does not exist for access method \"hash\"",
+        ),
+        (
+            "CREATE TABLE s.k (a int, b text) PARTITION BY RANGE (a record_image_ops);",
+            "operator class \"record_image_ops\" does not accept data type integer",
+        ),
+        (
+            "CREATE TABLE s.y (a numeric, b text) PARTITION BY RANGE ((y) record_image_ops);",
+            "in-memory layout",
+        ),
+        ("CREATE TABLE s.n (a numeric, b text);\nCREATE INDEX n1 ON s.n ((n) record_image_ops);", "in-memory layout"),
+    ];
+    for (more, words) in refusals {
+        let e = Catalog::parse(&format!("{ddl}\n{more}")).err().unwrap_or_else(|| panic!("{more} was taken")).to_string();
+        assert!(e.contains(words), "{more}: {e}");
+    }
+}
+
+#[test]
+fn an_enum_s_field_is_ordered_by_its_label_s_oid_as_18_6_orders_it() {
+    // 18.6 (`p33/r10.sql`): 'c' added before 'b' sorts first and is imaged after 'a', its OID the
+    // later; in a DDL handed to `write` and in a session alike.
+    let both = [
+        "CREATE SCHEMA s; CREATE TYPE s.e AS ENUM ('b', 'a');\n\
+         ALTER TYPE s.e ADD VALUE 'c' BEFORE 'b';\nALTER TYPE s.e ADD VALUE 'd';",
+        "CREATE SCHEMA s; CREATE TYPE s.e AS ENUM ('b', 'a');",
+    ];
+    for (k, ddl) in both.iter().enumerate() {
+        // The session's ALTER TYPEs write.
+        if k == 1 && cfg!(not(feature = "standalone")) {
+            continue;
+        }
+        let path = tmp(&format!("image-enum-{k}.snail"));
+        write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+        let mut s = match k {
+            0 => Snail::open(&path).unwrap(),
+            _ => Snail::open_writing(&path).unwrap(),
+        };
+        if k == 1 {
+            s.execute("ALTER TYPE s.e ADD VALUE 'c' BEFORE 'b'").unwrap();
+            s.execute("ALTER TYPE s.e ADD VALUE 'd'").unwrap();
+        }
+        let list = ["b", "a", "c", "d"];
+        for (i, a) in list.iter().enumerate() {
+            for b in &list[i + 1..] {
+                let sql = format!(
+                    "SELECT x *< y AS l, x *>= y AS ge, y *< x AS r \
+                     FROM (SELECT ROW(CAST('{a}' AS s.e)) AS x, ROW(CAST('{b}' AS s.e)) AS y) q"
+                );
+                assert_eq!(rows(&mut s, &sql), [["true", "false", "false"]], "{k}: {sql}");
+            }
+        }
+        assert_eq!(
+            rows(&mut s, "SELECT string_agg(enumlabel, ' ' ORDER BY oid) AS x FROM pg_enum"),
+            [["b a c d"]],
+            "{k}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_unique_key_under_record_image_ops_parts_values_whose_images_part_as_18_6_does() {
+    let ddl = "CREATE SCHEMA s; \
+               CREATE TABLE s.r (id int, a real, b double precision, c interval); \
+               CREATE TYPE s.t3 AS (a real, b double precision, c interval); \
+               CREATE TABLE s.g (id int, p point); \
+               CREATE TYPE s.tg AS (p point);";
+    let path = tmp("image-unique.snail");
+    let catalog = Catalog::parse(ddl).unwrap_or_else(|e| panic!("{e}"));
+    warren_snail::write::write_released(&path, &catalog, &[], &[], weather::span(), 18).unwrap();
+    let mut s = Snail::open_writing(&path).unwrap();
+    let refusal = |s: &mut Snail, sql: &str| s.execute(sql).err().unwrap_or_else(|| panic!("{sql}")).to_string();
+    s.execute("CREATE UNIQUE INDEX rj ON s.r ((ROW(a, b, c)::s.t3) record_image_ops)").unwrap();
+    s.execute(
+        "INSERT INTO s.r VALUES (1, 0.0, 0.0, '1 day'), (2, '-0.0', 0.0, '1 day'), \
+         (3, 0.0, '-0.0', '1 day'), (4, 0.0, 0.0, '24 hours')",
+    )
+    .unwrap();
+    assert_eq!(
+        refusal(&mut s, "INSERT INTO s.r VALUES (5, 'NaN', 'NaN', '1 day'), (6, 'NaN', 'NaN', '1 day')"),
+        "duplicate key value violates unique constraint \"rj\"\nDETAIL:  Key ((ROW(a, b, c)::s.t3))=((NaN,NaN,\"1 day\")) already exists."
+    );
+    s.execute("INSERT INTO s.r VALUES (7, 'NaN', '-NaN'::float8, '1 day')").unwrap();
+    assert_eq!(
+        refusal(&mut s, "INSERT INTO s.r VALUES (8, 0.0, 0.0, '1 day')"),
+        "duplicate key value violates unique constraint \"rj\"\nDETAIL:  Key ((ROW(a, b, c)::s.t3))=((0,0,\"1 day\")) already exists."
+    );
+    for sql in [
+        "INSERT INTO s.r VALUES (9, 0.0, 0.0, '24 hours') ON CONFLICT DO NOTHING",
+        "INSERT INTO s.r VALUES (9, 0.0, 0.0, '1 day 00:00:00') ON CONFLICT DO NOTHING",
+    ] {
+        assert_eq!(s.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows, 0, "{sql}");
+    }
+    assert_eq!(
+        s.execute("INSERT INTO s.r VALUES (10, 0.0, 0.0, '1 mon') ON CONFLICT DO NOTHING").unwrap().rows,
+        1
+    );
+    assert_eq!(
+        refusal(&mut s, "INSERT INTO s.r VALUES (11, '-0.0', 0.0, '1 day')"),
+        "duplicate key value violates unique constraint \"rj\"\nDETAIL:  Key ((ROW(a, b, c)::s.t3))=((-0,0,\"1 day\")) already exists."
+    );
+    assert_eq!(
+        refusal(&mut s, "UPDATE s.r SET c = '24 hours' WHERE id = 1"),
+        "duplicate key value violates unique constraint \"rj\"\nDETAIL:  Key ((ROW(a, b, c)::s.t3))=((0,0,24:00:00)) already exists."
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT string_agg(id::text, ',' ORDER BY id) FROM s.r"),
+        [["1,2,3,4,7,10"]]
+    );
+    s.execute("DROP INDEX s.rj").unwrap();
+    s.execute("INSERT INTO s.r VALUES (12, '-0.0', 0.0, '1 day')").unwrap();
+    assert_eq!(
+        refusal(&mut s, "CREATE UNIQUE INDEX rk ON s.r ((ROW(a, b, c)::s.t3) record_image_ops)"),
+        "could not create unique index \"rk\"\nDETAIL:  Key ((ROW(a, b, c)::s.t3))=((-0,0,\"1 day\")) is duplicated."
+    );
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_unique_key_under_record_image_ops_over_a_geometric_or_an_aclitem_field_parts_by_images_as_18_6_does() {
+    let ddl = "CREATE SCHEMA s; \
+               CREATE TABLE s.g (id int, p point, b box); \
+               CREATE TYPE s.tg AS (p point, b box); \
+               CREATE TABLE s.k (id int, a aclitem); \
+               CREATE TYPE s.tk AS (a aclitem); \
+               CREATE TABLE s.g2 (id int, p point); \
+               CREATE TYPE s.tg2 AS (p point);";
+    let path = tmp("image-unique-geometric.snail");
+    let catalog = Catalog::parse(ddl).unwrap_or_else(|e| panic!("{e}"));
+    warren_snail::write::write_released(&path, &catalog, &[], &[], weather::span(), 18).unwrap();
+    let mut s = Snail::open_writing(&path).unwrap();
+    let refusal = |s: &mut Snail, sql: &str| s.execute(sql).err().unwrap_or_else(|| panic!("{sql}")).to_string();
+    s.execute("CREATE UNIQUE INDEX gk ON s.g ((ROW(p, b)::s.tg) record_image_ops)").unwrap();
+    s.execute(
+        "INSERT INTO s.g VALUES (1, '(0,0)', '(1,1),(0,0)'), (2, '(-0,0)', '(1,1),(0,0)'), \
+         (3, '(0,0)', '(1,1),(-0,0)')",
+    )
+    .unwrap();
+    let gk = "duplicate key value violates unique constraint \"gk\"\nDETAIL:  Key ((ROW(p, b)::s.tg))=";
+    for (sql, key) in [
+        ("INSERT INTO s.g VALUES (4, '(0,0)', '(1,1),(0,0)')", r#"(("(0,0)","(1,1),(0,0)"))"#),
+        (
+            "INSERT INTO s.g VALUES (5, '(NaN,1)', '(1,1),(0,0)'), (6, '(NaN,1)', '(1,1),(0,0)')",
+            r#"(("(NaN,1)","(1,1),(0,0)"))"#,
+        ),
+        (
+            "INSERT INTO s.g VALUES (7, '(1,2)', '(1,1),(0,0)'), (8, '(1.0,2.0)', '(0,0),(1,1)')",
+            r#"(("(1,2)","(1,1),(0,0)"))"#,
+        ),
+    ] {
+        assert_eq!(refusal(&mut s, sql), format!("{gk}{key} already exists."), "{sql}");
+    }
+    let sql = "INSERT INTO s.g VALUES (9, '(0,0)', '(1,1),(0,0)') ON CONFLICT DO NOTHING";
+    assert_eq!(s.execute(sql).unwrap().rows, 0, "{sql}");
+    let sql = "INSERT INTO s.g VALUES (9, '(5,5)', '(1,1),(0,0)') ON CONFLICT DO NOTHING";
+    assert_eq!(s.execute(sql).unwrap().rows, 1, "{sql}");
+    // ON CONFLICT naming the expression index waits on R321.
+    assert_eq!(
+        refusal(&mut s, "UPDATE s.g SET p = '(0,0)' WHERE id = 2"),
+        format!(r#"{gk}(("(0,0)","(1,1),(0,0)")) already exists."#)
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT string_agg(id || ' ' || p || ' ' || b, ', ' ORDER BY id) FROM s.g"),
+        [["1 (0,0) (1,1),(0,0), 2 (-0,0) (1,1),(0,0), 3 (0,0) (1,1),(-0,0), 9 (5,5) (1,1),(0,0)"]]
+    );
+    s.execute("CREATE UNIQUE INDEX gk2 ON s.g ((ROW(p, b)::s.tg) record_image_ops) WHERE id > 1000")
+        .unwrap();
+    s.execute("CREATE UNIQUE INDEX kk ON s.k ((ROW(a)::s.tk) record_image_ops)").unwrap();
+    // pg_monitor's and pg_signal_backend's OIDs; 18.6 prints their names (W171).
+    s.execute(
+        "INSERT INTO s.k VALUES (1, makeaclitem(3373, 4200, 'SELECT', false)), \
+         (2, makeaclitem(0, 4200, 'SELECT', false)), (3, makeaclitem(3373, 4200, 'UPDATE', false))",
+    )
+    .unwrap();
+    assert!(
+        refusal(&mut s, "INSERT INTO s.k VALUES (4, makeaclitem(3373, 4200, 'SELECT', false))")
+            .starts_with("duplicate key value violates unique constraint \"kk\"\nDETAIL:  Key ((ROW(a)::s.tk))=")
+    );
+    let sql = "INSERT INTO s.k VALUES (5, makeaclitem(3373, 4200, 'SELECT', false)) ON CONFLICT DO NOTHING";
+    assert_eq!(s.execute(sql).unwrap().rows, 0, "{sql}");
+    assert_eq!(rows(&mut s, "SELECT string_agg(id::text, ',' ORDER BY id) FROM s.k"), [["1,2,3"]]);
+    s.execute("INSERT INTO s.g2 VALUES (1, '(1,1)'), (2, '(1,1)')").unwrap();
+    assert_eq!(
+        refusal(&mut s, "CREATE UNIQUE INDEX g2k ON s.g2 ((ROW(p)::s.tg2) record_image_ops)"),
+        "could not create unique index \"g2k\"\nDETAIL:  Key ((ROW(p)::s.tg2))=((\"(1,1)\")) is duplicated."
     );
 }

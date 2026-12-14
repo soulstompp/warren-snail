@@ -685,10 +685,34 @@ pub fn check_option(
         &Casings::of_table(table, &[]),
     )? {
         Value::Bool(true) => Ok(()),
-        _ => Err(Error::new(format!(
+        _ => Err(check_failed(table, row, view)),
+    }
+}
+
+/// The refusal of a new row a check fails: a view'"'"'s CHECK OPTION, or a table'"'"'s policies (`view`
+/// the marker and the table'"'"'s name, and a restrictive policy'"'"'s name after a second marker).
+pub(super) fn check_failed(table: &Table, row: &Row, view: &str) -> Error {
+    let (kind, view) = super::policed::kind_of(view);
+    // The row ON CONFLICT DO UPDATE meets is held to its policies' USING conditions.
+    let using = match kind == Some(super::policed::MET) {
+        true => " (USING expression)",
+        false => "",
+    };
+    match view.strip_prefix(super::policed::POLICY) {
+        Some(policed) => Error::coded(
+            "42501",
+            match policed.split_once(super::policed::POLICY) {
+                Some((t, p)) => format!("new row violates row-level security policy \"{p}\"{using} for table \"{t}\""),
+                None => format!("new row violates row-level security policy{using} for table \"{policed}\""),
+            },
+        ),
+        None if rows_hidden(table) => {
+            Error::new(format!("new row violates check option for view \"{view}\""))
+        }
+        None => Error::new(format!(
             "new row violates check option for view \"{view}\"\nDETAIL:  Failing row contains {}.",
             failing_row(table, row)
-        ))),
+        )),
     }
 }
 
@@ -818,11 +842,10 @@ pub(super) fn check_reading(
         )? {
             Value::Bool(false) => {
                 return Err(Error::new(format!(
-                    "new row for relation \"{}\" violates check constraint \"{}\": Failing row \
-                     contains {}.",
+                    "new row for relation \"{}\" violates check constraint \"{}\"{}",
                     table.name.rsplit('.').next().unwrap_or(&table.name),
                     k.name,
-                    failing_row(table, row)
+                    failing(table, row)
                 )))
             }
             Value::Bool(true) | Value::Null => {}
@@ -871,11 +894,10 @@ pub fn without_overlaps(table: &Table, row: &Row) -> Result<()> {
 fn not_null(table: &Table, row: &Row) -> Result<()> {
     let refused = |c: usize| {
         Error::new(format!(
-            "null value in column \"{}\" of relation \"{}\" violates not-null constraint: Failing \
-             row contains {}.",
+            "null value in column \"{}\" of relation \"{}\" violates not-null constraint{}",
             table.columns[c].name,
             table.name.rsplit('.').next().unwrap_or(&table.name),
-            failing_row(table, row)
+            failing(table, row)
         ))
     };
     let stored = table
@@ -898,6 +920,20 @@ fn not_null(table: &Table, row: &Row) -> Result<()> {
     {
         Some(c) => Err(refused(c)),
         None => Ok(()),
+    }
+}
+
+/// Whether a refusal keeps a table's values out of its words: its policies act on its owner
+/// (ENABLE and FORCE ROW LEVEL SECURITY), as 18.6 shows no row of such a table in a DETAIL.
+pub(crate) fn rows_hidden(table: &Table) -> bool {
+    table.settings.row_security && table.settings.force_row_security
+}
+
+/// A refusal's DETAIL naming the row it refuses, none where the table's rows are hidden.
+pub(crate) fn failing(table: &Table, row: &Row) -> String {
+    match rows_hidden(table) {
+        true => String::new(),
+        false => format!("\nDETAIL:  Failing row contains {}.", failing_row(table, row)),
     }
 }
 
@@ -979,7 +1015,7 @@ fn meets_domain(
     if dom.not_null && *d == Datum::Null {
         return Err(Error::new(format!(
             "domain {} does not allow null values",
-            dom.name
+            crate::regs::file_type_shown(&dom.name)
         )));
     }
     let names = ["value".to_string()];
@@ -989,7 +1025,8 @@ fn meets_domain(
             Value::Bool(false) => {
                 return Err(Error::new(format!(
                     "value for domain {} violates check constraint \"{}\"",
-                    dom.name, k.name
+                    crate::regs::file_type_shown(&dom.name),
+                    k.name
                 )))
             }
             Value::Null | Value::Bool(true) => {}

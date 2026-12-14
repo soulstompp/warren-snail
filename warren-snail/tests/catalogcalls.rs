@@ -178,12 +178,12 @@ fn pg_sequence_last_value_reads_where_each_sequence_stands_as_postgresql_does() 
         (
             "SELECT pg_sequence_last_value('s.t')",
             "42809",
-            "cannot open relation \"t\": This operation is not supported for tables.",
+            "cannot open relation \"t\"\nDETAIL:  This operation is not supported for tables.",
         ),
         (
             "SELECT pg_sequence_last_value('s.t_pkey')",
             "42809",
-            "cannot open relation \"t_pkey\": This operation is not supported for indexes.",
+            "cannot open relation \"t_pkey\"\nDETAIL:  This operation is not supported for indexes.",
         ),
         (
             "SELECT pg_sequence_last_value(99999)",
@@ -198,7 +198,7 @@ fn pg_sequence_last_value_reads_where_each_sequence_stands_as_postgresql_does() 
         (
             "SELECT pg_sequence_last_value('pg_class')",
             "42809",
-            "cannot open relation \"pg_class\": This operation is not supported for tables.",
+            "cannot open relation \"pg_class\"\nDETAIL:  This operation is not supported for tables.",
         ),
         (
             "SELECT pg_sequence_last_value('s.nope')",
@@ -1135,6 +1135,18 @@ fn a_session_declares_a_comment_as_its_ddl_does() {
         "SELECT obj_description('s.c'::regclass, 'pg_class'), col_description('s.c'::regclass, 1)",
         &["later|the id"],
     );
+    // A table named alone is the one the search path finds.
+    rows(&mut w, "SET search_path = s, public");
+    rows(&mut w, "COMMENT ON CONSTRAINT c_pkey ON c IS 'the key'");
+    asked(
+        &mut w,
+        "SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conname = 'c_pkey'",
+        &["the key"],
+    );
+    assert_eq!(
+        w.execute("COMMENT ON CONSTRAINT nope ON c IS 'x'").err().map(|e| e.to_string()),
+        Some("constraint \"nope\" for table \"c\" does not exist".to_string())
+    );
     drop(w);
     let mut s = Snail::open(&path).unwrap();
     let (b, _) = s
@@ -1192,6 +1204,142 @@ fn a_sequence_read_as_a_relation_is_read_when_its_query_is_made_as_postgresql_re
         &["1|1|1", "2|2|1", "3|3|1"],
     );
     asked(&mut w, "SELECT last_value, is_called FROM s.x", &["3|t"]);
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn a_sequence_read_as_a_relation_beside_what_draws_at_its_level_reads_where_that_left_it() {
+    let mut w = Snail::open_writing(&written(
+        "sequence-relation-beside",
+        "CREATE SCHEMA s; \
+         CREATE SEQUENCE s.sv; \
+         CREATE TABLE s.tv (id integer DEFAULT nextval('s.sv'), v integer);",
+    ))
+    .unwrap();
+    asked(&mut w, "SELECT nextval('s.sv')", &["1"]);
+    asked(&mut w, "SELECT last_value, log_cnt, is_called FROM s.sv", &["1|32|t"]);
+    // A RETURNING's subquery reads where the write's DEFAULT left it.
+    asked(
+        &mut w,
+        "INSERT INTO s.tv (v) VALUES (1) \
+         RETURNING id, (SELECT last_value FROM s.sv), (SELECT log_cnt FROM s.sv)",
+        &["2|2|31"],
+    );
+    // A WITH query, a derived table or a write's WITH beside the scan draws before it is read,
+    // whichever the FROM names first; the select list's own draws after.
+    asked(
+        &mut w,
+        "WITH d AS (SELECT nextval('s.sv') AS n) SELECT d.n, s.* FROM d, s.sv s",
+        &["3|3|30|t"],
+    );
+    asked(
+        &mut w,
+        "SELECT nextval('s.sv'), (SELECT last_value FROM s.sv)",
+        &["4|4"],
+    );
+    asked(
+        &mut w,
+        "SELECT (SELECT last_value FROM s.sv), nextval('s.sv')",
+        &["4|5"],
+    );
+    asked(
+        &mut w,
+        "SELECT s.last_value, nextval('s.sv') FROM s.sv s",
+        &["5|6"],
+    );
+    asked(
+        &mut w,
+        "SELECT nextval('s.sv') n, s.last_value FROM s.sv s",
+        &["7|6"],
+    );
+    asked(
+        &mut w,
+        "WITH d AS (SELECT nextval('s.sv') AS n) SELECT s.last_value, d.n FROM s.sv s, d",
+        &["8|8"],
+    );
+    asked(
+        &mut w,
+        "SELECT s.last_value, d.n FROM s.sv s, (SELECT nextval('s.sv') AS n) d",
+        &["9|9"],
+    );
+    asked(
+        &mut w,
+        "SELECT d.n, s.last_value FROM (SELECT nextval('s.sv') AS n) d, s.sv s",
+        &["10|10"],
+    );
+    asked(&mut w, "SELECT last_value, log_cnt, is_called FROM s.sv", &["10|23|t"]);
+    asked(
+        &mut w,
+        "WITH i AS (INSERT INTO s.tv (v) VALUES (9) RETURNING id) \
+         SELECT i.id, s.last_value FROM i, s.sv s",
+        &["11|11"],
+    );
+    asked(
+        &mut w,
+        "WITH i AS (INSERT INTO s.tv (v) VALUES (9) RETURNING id) \
+         SELECT s.last_value, i.id FROM s.sv s, i",
+        &["12|12"],
+    );
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn a_returning_s_subquery_reading_nothing_of_its_row_is_made_once_at_the_first_row() {
+    // As 18.6 answered each on 28818 (2026-12-03, `tmp/wrong30c/w153t.probe`): the subquery made
+    // once, where the first row's RETURNING stands, as its InitPlan is; one reading the row made
+    // on each.
+    let mut w = Snail::open_writing(&written(
+        "returning-once",
+        "CREATE SCHEMA s; \
+         CREATE SEQUENCE s.sv; \
+         CREATE TABLE s.tv (id integer DEFAULT nextval('s.sv'), v integer); \
+         CREATE TABLE s.o (x integer);",
+    ))
+    .unwrap();
+    asked(&mut w, "INSERT INTO s.o VALUES (7)", &[]);
+    for (sql, want) in [
+        ("SELECT nextval('s.sv')", &["1"][..]),
+        (
+            "INSERT INTO s.tv (v) VALUES (1) \
+             RETURNING id, (SELECT last_value FROM s.sv), (SELECT log_cnt FROM s.sv)",
+            &["2|2|31"],
+        ),
+        (
+            "INSERT INTO s.tv (v) VALUES (1), (2) RETURNING id, (SELECT last_value FROM s.sv)",
+            &["3|3", "4|3"],
+        ),
+        (
+            "INSERT INTO s.tv (v) SELECT x FROM generate_series(1, 3) x \
+             RETURNING id, (SELECT last_value FROM s.sv) + 0 AS lv",
+            &["5|5", "6|5", "7|5"],
+        ),
+        (
+            "UPDATE s.tv SET id = nextval('s.sv') RETURNING id, (SELECT last_value FROM s.sv)",
+            &["8|8", "9|8", "10|8", "11|8", "12|8", "13|8"],
+        ),
+        (
+            "INSERT INTO s.tv (v) VALUES (5), (6) \
+             RETURNING id, (SELECT last_value FROM s.sv) AS l, (SELECT max(x) FROM s.o)",
+            &["14|14|7", "15|14|7"],
+        ),
+        (
+            "INSERT INTO s.tv (v) VALUES (8), (9) RETURNING id, (SELECT last_value - tv.v FROM s.sv)",
+            &["16|8", "17|8"],
+        ),
+        (
+            "INSERT INTO s.tv (v) SELECT x FROM generate_series(1, 3) x \
+             RETURNING id, (SELECT last_value FROM s.sv) + 0 AS lv, \
+             (SELECT pg_sequence_last_value('s.sv'))",
+            &["18|18|18", "19|18|18", "20|18|18"],
+        ),
+        (
+            "DELETE FROM s.tv WHERE v < 3 RETURNING id, (SELECT last_value FROM s.sv)",
+            &["8|20", "9|20", "10|20", "11|20", "12|20", "18|20", "19|20"],
+        ),
+        ("SELECT count(*), max(id) FROM s.tv", &["6|20"]),
+    ] {
+        asked(&mut w, sql, want);
+    }
 }
 
 #[cfg(feature = "standalone")]

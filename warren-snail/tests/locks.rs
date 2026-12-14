@@ -89,6 +89,24 @@ fn later(path: &std::path::Path, statements: Vec<String>) -> mpsc::Receiver<Resu
     rx
 }
 
+/// As `later`, the writer holding no page between rounds, so that a page read again is read from the
+/// file again.
+fn later_unheld(path: &std::path::Path, statements: Vec<String>) -> mpsc::Receiver<Result<Done, String>> {
+    let (tx, rx) = mpsc::channel();
+    let p = path.to_path_buf();
+    std::thread::spawn(move || {
+        let mut w = Snail::open_writing_holding(&p, 0).unwrap();
+        for st in &statements {
+            if tx.send(w.execute(st).map_err(|e| e.to_string())).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Err("held".into()));
+        std::thread::sleep(Duration::from_millis(50));
+    });
+    rx
+}
+
 fn waits(rx: &mpsc::Receiver<Result<Done, String>>) -> bool {
     std::thread::sleep(Duration::from_millis(300));
     rx.try_recv().is_err()
@@ -271,6 +289,28 @@ fn a_row_locked_for_update_holds_a_writer_of_it_to_the_transaction_s_end_and_no_
         .rows,
         1
     );
+}
+
+#[test]
+fn a_commit_that_changed_no_row_a_question_locked_leaves_its_answer_as_found() {
+    let path = made("as-found");
+    let mut b = Snail::open_writing(&path).unwrap();
+    run(&mut b, "BEGIN");
+    run(&mut b, "SELECT u.id FROM a.u u WHERE u.id = 10 FOR SHARE");
+    run(&mut b, "UPDATE a.t SET name = 'uno' WHERE id = 1");
+    run(&mut b, "UPDATE a.u SET w = 999 WHERE id = 13");
+    let a = later(
+        &path,
+        vec!["SELECT u.id, u.w, t.name FROM a.u u JOIN a.t t ON t.id = u.t_id WHERE u.t_id = 1 \
+              ORDER BY u.id FOR UPDATE OF u"
+            .into()],
+    );
+    assert!(waits(&a), "a locker of a row held for share did not wait");
+    run(&mut b, "COMMIT");
+    // The commit changed no row it locked: its answer is the one its root gave, the joined row's
+    // name as it found it, as 18.6 answers.
+    let d = next(&a).unwrap();
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["10,100,one", "11,110,one"]);
 }
 
 #[test]
@@ -728,4 +768,853 @@ fn a_hosts_writer_waits_for_a_held_row_the_hosts_way() {
     run(&mut w, "SELECT id FROM a.t WHERE id = 1 FOR SHARE");
     run(&mut w, "ROLLBACK");
     assert_eq!(asked.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_write_meeting_a_commit_reads_its_changed_rows_newest_and_a_relation_it_only_reads_as_found() {
+    // 18.6's answers (`ledgers/costs.md`, Y8 item 2): the row the other writer changed is read in
+    // its newest version, its conditions checked there; a joined relation the write does not
+    // change is read as the statement found it.
+    let path = made("write-meets");
+    let mut b = Snail::open_writing(&path).unwrap();
+    run(&mut b, "BEGIN");
+    run(&mut b, "UPDATE a.u SET w = 1000 WHERE id = 10");
+    run(&mut b, "UPDATE a.t SET name = 'eins' WHERE id = 1");
+    let a = later(
+        &path,
+        vec!["UPDATE a.u u SET w = u.w + t.g FROM a.t t WHERE t.id = u.t_id AND u.t_id = 1 \
+              RETURNING u.id, u.w, t.name"
+            .into()],
+    );
+    assert!(waits(&a), "a writer of a row another holds did not wait");
+    run(&mut b, "COMMIT");
+    let d = next(&a).unwrap();
+    eprintln!(
+        "the write meeting a commit: {} pages read, {} written",
+        d.pages_read, d.pages_written
+    );
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["10,1001,one", "11,111,one"]);
+    drop(a);
+    assert_eq!(
+        rows(&mut b, "SELECT id, t_id, w FROM a.u ORDER BY id"),
+        ["10,1,1001", "11,1,111", "12,2,120", "13,3,130"]
+    );
+    // A row moved out of the conditions is left; a row moved into them since is not the write's.
+    run(&mut b, "BEGIN");
+    run(&mut b, "UPDATE a.u SET t_id = 2 WHERE id = 11");
+    run(&mut b, "UPDATE a.u SET w = 1 WHERE id = 10");
+    let a = later(
+        &path,
+        vec!["DELETE FROM a.u WHERE t_id = 1 AND w > 1000 RETURNING id, t_id, w".into()],
+    );
+    assert!(waits(&a), "a deleter of a row another holds did not wait");
+    run(&mut b, "COMMIT");
+    let d = next(&a).unwrap();
+    assert_eq!(d.rows, 0);
+    drop(a);
+    assert_eq!(
+        rows(&mut b, "SELECT id, t_id, w FROM a.u ORDER BY id"),
+        ["10,1,1", "11,2,111", "12,2,120", "13,3,130"]
+    );
+}
+
+#[test]
+fn a_write_meeting_a_commit_reads_again_only_the_rows_of_the_blocks_that_commit_wrote() {
+    // 18.6's answer (`ledgers/costs.md`, Y9 item 2): the row moved out of the conditions is left,
+    // the row changed within them written on its newest version, every other row as found.
+    let path = made("read-once");
+    let mut b = Snail::open_writing(&path).unwrap();
+    run(&mut b, "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))");
+    run(&mut b, "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g");
+    // The same write from a fresh opener, meeting no commit, for its pages: on a twin of the
+    // table, so that both read a table written alike.
+    run(&mut b, "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))");
+    run(&mut b, "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g");
+    let a = later(&path, vec!["UPDATE a.twin SET w = w + 1 WHERE w >= 1".into()]);
+    let alone = next(&a).unwrap();
+    drop(a);
+    run(&mut b, "BEGIN");
+    run(&mut b, "UPDATE a.big SET w = 100 WHERE id = 20000");
+    run(&mut b, "UPDATE a.big SET w = 0 WHERE id = 19999");
+    let a = later(&path, vec!["UPDATE a.big SET w = w + 1 WHERE w >= 1".into()]);
+    assert!(waits(&a), "a writer of a block another holds did not wait");
+    run(&mut b, "COMMIT");
+    let d = next(&a).unwrap();
+    eprintln!(
+        "the write alone: {} pages read, {} written; meeting a commit: {} read, {} written",
+        alone.pages_read, alone.pages_written, d.pages_read, d.pages_written
+    );
+    assert_eq!(d.rows, 19999);
+    // Past the pages alone: the newest root at its lock and again for its round, its order's top,
+    // and the block the commit wrote, its map and its two columns (`ledgers/costs.md`, Y10 item 1).
+    assert!(
+        d.pages_read <= alone.pages_read + 6,
+        "{} pages read meeting a commit, {} alone",
+        d.pages_read,
+        alone.pages_read
+    );
+    drop(a);
+    assert_eq!(
+        rows(&mut b, "SELECT count(*), sum(w), min(w), max(w) FROM a.big"),
+        ["20000,40097,0,101"]
+    );
+}
+
+#[test]
+fn a_locked_row_changed_since_is_read_newest_and_a_relation_not_locked_as_found() {
+    // 18.6's answer (`ledgers/costs.md`, Y8 item 3): the locked row in its newest version, the
+    // joined row the question does not lock as the statement found it.
+    let path = made("locked-newest");
+    let mut b = Snail::open_writing(&path).unwrap();
+    run(&mut b, "BEGIN");
+    run(&mut b, "UPDATE a.u SET w = 1000 WHERE id = 10");
+    run(&mut b, "UPDATE a.t SET name = 'eins' WHERE id = 1");
+    let a = later(
+        &path,
+        vec!["SELECT u.id, u.w, t.name FROM a.u u JOIN a.t t ON t.id = u.t_id WHERE u.t_id = 1 \
+              ORDER BY u.id FOR UPDATE OF u"
+            .into()],
+    );
+    assert!(waits(&a), "a locker of a row another holds did not wait");
+    run(&mut b, "COMMIT");
+    let d = next(&a).unwrap();
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["10,1000,one", "11,110,one"]);
+}
+
+#[test]
+fn a_locked_row_changed_since_is_read_again_by_its_key_in_its_place() {
+    // 18.6's answers (`ledgers/costs.md`, Y21 item 1, `tmp/y21/ask1.sh`; W319): each row a commit
+    // changed read in its newest version in the place the question first gave it, its conditions
+    // checked there, joined to the rows of a relation it does not lock as first read; a row the
+    // commit moved out of the conditions left, and the next row taken under a LIMIT.
+    let met = |name: &str, other: &[&str], question: &str| -> Done {
+        let path = made(name);
+        let mut b = Snail::open_writing(&path).unwrap();
+        run(&mut b, "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))");
+        run(&mut b, "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g");
+        let a = later(&path, vec![question.into()]);
+        let alone = next(&a).unwrap();
+        drop(a);
+        run(&mut b, "BEGIN");
+        for st in other {
+            run(&mut b, st);
+        }
+        let a = later(&path, vec![question.into()]);
+        assert!(waits(&a), "a locker of a row another holds did not wait");
+        run(&mut b, "COMMIT");
+        let d = next(&a).unwrap();
+        eprintln!(
+            "{name}: alone {} pages read; meeting a commit {} read",
+            alone.pages_read, d.pages_read
+        );
+        d
+    };
+    let d = met(
+        "again-order",
+        &["UPDATE a.u SET w = 1000 WHERE id = 10"],
+        "SELECT u.id, u.w FROM a.u u ORDER BY u.w FOR UPDATE",
+    );
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["10,1000", "11,110", "12,120", "13,130"]);
+    let d = met(
+        "again-limit",
+        &["UPDATE a.u SET w = 1 WHERE id = 10"],
+        "SELECT u.id, u.w FROM a.u u WHERE u.w >= 100 ORDER BY u.id LIMIT 2 FOR UPDATE",
+    );
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["11,110", "12,120"]);
+    let d = met(
+        "again-joined",
+        &["UPDATE a.u SET t_id = 2 WHERE id = 10"],
+        "SELECT u.id, u.t_id, t.name FROM a.u u JOIN a.t t ON t.id = u.t_id ORDER BY u.id FOR UPDATE OF u",
+    );
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["11,1,one", "12,2,two", "13,3,three"]);
+    let d = met(
+        "again-both",
+        &["UPDATE a.t SET name = 'eins' WHERE id = 1"],
+        "SELECT u.id, u.w, t.name FROM a.u u JOIN a.t t ON t.id = u.t_id WHERE u.t_id = 1 ORDER BY u.id FOR UPDATE",
+    );
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["10,100,eins", "11,110,eins"]);
+    let d = met(
+        "again-deleted",
+        &["DELETE FROM a.u WHERE id = 11"],
+        "SELECT u.id, u.w FROM a.u u ORDER BY u.id FOR SHARE",
+    );
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["10,100", "12,120", "13,130"]);
+    let d = met(
+        "again-big",
+        &["UPDATE a.big SET w = 5 WHERE id = 20000"],
+        "SELECT id, w FROM a.big WHERE w >= 1 ORDER BY id DESC LIMIT 3 FOR UPDATE",
+    );
+    assert_eq!(shown(d.answer.as_ref().unwrap()), ["20000,5", "19999,1", "19998,1"]);
+}
+
+#[test]
+fn an_update_locks_its_rows_once_in_the_strength_postgresql_decides() {
+    let path = made("strength-once");
+    let mut a = Snail::open_writing(&path).unwrap();
+    for st in [
+        "CREATE TABLE a.p (id integer PRIMARY KEY, w integer)",
+        "INSERT INTO a.p VALUES (1, 1), (2, 2)",
+        "CREATE TABLE a.k (id integer PRIMARY KEY, w integer)",
+        "INSERT INTO a.k VALUES (1, 1), (2, 2)",
+        "CREATE TRIGGER k_b BEFORE UPDATE ON a.k FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+        "CREATE TABLE a.d (id integer PRIMARY KEY, w integer)",
+        "INSERT INTO a.d VALUES (1, 1), (2, 2)",
+        "CREATE TRIGGER d_b BEFORE UPDATE ON a.d FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+        "ALTER TABLE a.d DISABLE TRIGGER d_b",
+        "CREATE TABLE a.o (id integer PRIMARY KEY, w integer, v integer)",
+        "INSERT INTO a.o VALUES (1, 1, 1), (2, 2, 2)",
+        "CREATE TRIGGER o_b BEFORE UPDATE OF v ON a.o FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+        "CREATE TABLE a.r (id integer PRIMARY KEY, x integer, y text)",
+        "INSERT INTO a.r VALUES (1, 1, 'x'), (2, 2, 'y')",
+        "CREATE UNIQUE INDEX r_x ON a.r (x) WHERE x > 0",
+        "CREATE UNIQUE INDEX r_xy ON a.r (x, lower(y))",
+        "CREATE TABLE a.s (id integer PRIMARY KEY, x integer, g integer GENERATED ALWAYS AS (x * 2) STORED UNIQUE)",
+        "INSERT INTO a.s (id, x) VALUES (1, 1), (2, 2)",
+        "CREATE TABLE a.v (id integer PRIMARY KEY, x integer, g integer GENERATED ALWAYS AS (x * 2) STORED UNIQUE)",
+        "INSERT INTO a.v (id, x) VALUES (1, 1), (2, 2)",
+        "CREATE TRIGGER v_b BEFORE UPDATE ON a.v FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+    ] {
+        run(&mut a, st);
+    }
+    let mut b = Snail::open_writing(&path).unwrap();
+    // Each write held open beside a KEY SHARE of row 1: whether the KEY SHARE is refused, as 18.6
+    // answered each (ledgers/costs.md, Y11 item 1).
+    let cases = [
+        ("p", "UPDATE a.p SET id = id WHERE id = 1", false),
+        ("p", "UPDATE a.p SET id = id, w = 5 WHERE id = 1", false),
+        ("p", "UPDATE a.p SET id = 10 WHERE id = 1", true),
+        ("p", "UPDATE a.p SET id = CASE WHEN id = 2 THEN 20 ELSE id END WHERE id <= 2", false),
+        ("k", "UPDATE a.k SET id = id, w = 5 WHERE id = 1", true),
+        ("k", "UPDATE a.k SET w = 5 WHERE id = 1", false),
+        ("d", "UPDATE a.d SET id = id WHERE id = 1", true),
+        ("o", "UPDATE a.o SET id = id WHERE id = 1", true),
+        ("r", "UPDATE a.r SET x = 7 WHERE id = 1", false),
+        ("r", "UPDATE a.r SET y = 'z' WHERE id = 1", false),
+        ("s", "UPDATE a.s SET x = 5 WHERE id = 1", true),
+        ("v", "UPDATE a.v SET x = x WHERE id = 1", true),
+        ("p", "INSERT INTO a.p VALUES (1, 9) ON CONFLICT (id) DO UPDATE SET id = excluded.id", true),
+        ("p", "INSERT INTO a.p VALUES (1, 9) ON CONFLICT (id) DO UPDATE SET w = excluded.w", false),
+        ("p", "INSERT INTO a.p VALUES (1, 9) ON CONFLICT (id) DO UPDATE SET id = 1 WHERE false", true),
+    ];
+    let mut parted = Vec::new();
+    for (t, write, refused) in cases {
+        run(&mut a, "BEGIN");
+        run(&mut a, write);
+        let shared = b.execute(&format!(
+            "SELECT x.id FROM a.{t} x WHERE x.id = 1 FOR KEY SHARE NOWAIT"
+        ));
+        match shared {
+            Err(e) if refused => assert_eq!(
+                e.to_string(),
+                format!("could not obtain lock on row in relation \"{t}\"")
+            ),
+            Ok(_) if !refused => {}
+            other => parted.push(format!("{write}: {:?}", other.map(|d| d.rows).map_err(|e| e.to_string()))),
+        }
+        run(&mut a, "ROLLBACK");
+    }
+    assert!(parted.is_empty(), "{parted:#?}");
+    // A KEY SHARE holder writing the row's other column while an UPDATE setting its key waits for
+    // it: 18.6 lets the holder write and commit, then the waiter changes the key.
+    run(&mut b, "BEGIN");
+    run(&mut b, "SELECT x.id FROM a.p x WHERE x.id = 1 FOR KEY SHARE");
+    let w = later(&path, vec!["UPDATE a.p SET id = 10 WHERE id = 1".into()]);
+    assert!(waits(&w), "an UPDATE of a key did not wait for a KEY SHARE");
+    run(&mut b, "UPDATE a.p SET w = 5 WHERE id = 1");
+    run(&mut b, "COMMIT");
+    assert_eq!(next(&w).unwrap().rows, 1);
+    drop(w);
+    assert_eq!(rows(&mut b, "SELECT id, w FROM a.p ORDER BY id"), ["2,2", "10,5"]);
+}
+
+#[test]
+fn a_join_s_write_meeting_a_commit_reads_its_changed_rows_newest_and_its_joined_row_as_found() {
+    // 18.6's answer (`ledgers/costs.md`, Y11 item 2): the rows the commit changed read newest, the
+    // joined row as the statement found it, every other row as found.
+    let path = made("join-once");
+    let mut b = Snail::open_writing(&path).unwrap();
+    for st in [
+        "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+        "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g",
+        "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+        "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g",
+        "CREATE TABLE a.kk (id integer NOT NULL, k integer, PRIMARY KEY (id))",
+        "INSERT INTO a.kk VALUES (1, 1)",
+    ] {
+        run(&mut b, st);
+    }
+    let a = later_unheld(
+        &path,
+        vec!["UPDATE a.twin x SET w = x.w + kk.k FROM a.kk kk WHERE kk.id = 1 AND x.w >= 1".into()],
+    );
+    let alone = next(&a).unwrap();
+    drop(a);
+    run(&mut b, "BEGIN");
+    run(&mut b, "UPDATE a.big SET w = 100 WHERE id = 20000");
+    run(&mut b, "UPDATE a.big SET w = 0 WHERE id = 19999");
+    run(&mut b, "UPDATE a.kk SET k = 5 WHERE id = 1");
+    let a = later_unheld(
+        &path,
+        vec!["UPDATE a.big x SET w = x.w + kk.k FROM a.kk kk WHERE kk.id = 1 AND x.w >= 1 \
+              RETURNING kk.k"
+            .into()],
+    );
+    assert!(waits(&a), "a writer of a block another holds did not wait");
+    let met = std::time::Instant::now();
+    run(&mut b, "COMMIT");
+    let d = next(&a).unwrap();
+    eprintln!(
+        "the join's write alone: {} pages read, {} written; meeting a commit: {} read, {} written, \
+         {:?} from the commit",
+        alone.pages_read,
+        alone.pages_written,
+        d.pages_read,
+        d.pages_written,
+        met.elapsed()
+    );
+    // Past the pages alone, neither holding a page: the newest root, the question kept to the keys
+    // of the block the commit wrote, its directories and the joined table read again (22, read
+    // once); run again, the statement's every page is read again (107).
+    assert!(
+        d.pages_read <= alone.pages_read + 24,
+        "{} pages read meeting a commit, {} alone",
+        d.pages_read,
+        alone.pages_read
+    );
+    assert_eq!(d.rows, 19999);
+    let ks = d.answer.as_ref().map(shown).unwrap_or_default();
+    assert!(ks.len() == 19999 && ks.iter().all(|k| k == "1"), "{:?}", &ks[..ks.len().min(3)]);
+    drop(a);
+    assert_eq!(
+        rows(&mut b, "SELECT count(*), sum(w), min(w), max(w) FROM a.big"),
+        ["20000,40097,0,101"]
+    );
+}
+
+#[test]
+fn a_join_s_write_meeting_a_commit_that_cut_a_block_changes_each_row_it_found_once() {
+    // 18.6's answer (`ledgers/costs.md`, Y12 item 1): every row found changed once on its newest
+    // version, the rows inserted meanwhile left, the row moved out of the conditions left.
+    let path = made("join-cut");
+    let mut b = Snail::open_writing(&path).unwrap();
+    for st in [
+        "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+        "INSERT INTO a.big SELECT 2 * g, 1 FROM generate_series(1, 20000) g",
+        "CREATE TABLE a.kk (id integer NOT NULL, k integer, PRIMARY KEY (id))",
+        "INSERT INTO a.kk VALUES (1, 1)",
+    ] {
+        run(&mut b, st);
+    }
+    let blocks = |s: &Snail| {
+        s.blocks()
+            .unwrap()
+            .iter()
+            .filter(|r| r.order == "big_pkey" && r.column == "id")
+            .count()
+    };
+    let before = blocks(&b);
+    run(&mut b, "BEGIN");
+    run(&mut b, "INSERT INTO a.big SELECT 2 * g - 1, 1 FROM generate_series(1, 1500) g");
+    run(&mut b, "UPDATE a.big SET w = 0 WHERE id = 40000");
+    let a = later_unheld(
+        &path,
+        vec!["UPDATE a.big x SET w = x.w + kk.k FROM a.kk kk WHERE kk.id = 1 AND x.w >= 1".into()],
+    );
+    assert!(waits(&a), "a writer of a block another holds did not wait");
+    run(&mut b, "COMMIT");
+    assert!(blocks(&b) > before, "the inserts cut no block: {} blocks", blocks(&b));
+    assert_eq!(next(&a).unwrap().rows, 19999);
+    drop(a);
+    assert_eq!(
+        rows(&mut b, "SELECT w, id % 2, count(*) FROM a.big GROUP BY 1, 2 ORDER BY 1, 2"),
+        ["0,0,1", "1,1,1500", "2,0,19999"]
+    );
+}
+
+#[test]
+fn a_writer_s_first_write_reads_the_catalog_as_committed_when_it_begins() {
+    // 18.6's answer (`ledgers/costs.md`, Y12 item 3): a session connected before another's
+    // CREATE TABLE commits finds the table at its first statement after it.
+    let path = made("first-catalog");
+    let mut a = Snail::open_writing(&path).unwrap();
+    let mut b = Snail::open_writing(&path).unwrap();
+    run(&mut b, "CREATE TABLE a.p (id integer PRIMARY KEY)");
+    run(&mut b, "INSERT INTO a.p VALUES (1)");
+    assert_eq!(run(&mut a, "INSERT INTO a.p VALUES (2)").rows, 1);
+    assert_eq!(rows(&mut b, "SELECT id FROM a.p ORDER BY id"), ["1", "2"]);
+}
+
+#[test]
+fn a_question_s_first_round_reads_what_was_committed_when_it_begins() {
+    // 18.6's answer (`ledgers/costs.md`, Y12 item 3, R579): a session connected before another's
+    // CREATE TABLE and INSERT commit answers its first question after them on them.
+    let path = made("first-question");
+    let mut a = Snail::open_writing(&path).unwrap();
+    let mut i = Snail::open_writing(&path).unwrap();
+    let mut r = Snail::open(&path).unwrap();
+    let mut b = Snail::open_writing(&path).unwrap();
+    // A write alone too: its INSERT … SELECT reads the rows committed since the open, where no
+    // commit moved the catalog.
+    run(&mut b, "INSERT INTO a.q VALUES (5, true)");
+    let d = run(&mut i, "INSERT INTO a.dst (id, w, s) SELECT id + 100, 0, 'w' FROM a.q");
+    assert_eq!(d.rows, 5);
+    run(&mut b, "CREATE TABLE a.w (id integer PRIMARY KEY)");
+    run(&mut b, "INSERT INTO a.w VALUES (1)");
+    assert_eq!(rows(&mut a, "SELECT x.id FROM a.w x WHERE x.id = 1 FOR KEY SHARE NOWAIT"), ["1"]);
+    assert_eq!(rows(&mut r, "SELECT count(*) FROM a.w"), ["1"]);
+    // A first round on an opener whose root no commit moved reads the root again, its 2 pages.
+    let mut c = Snail::open(&path).unwrap();
+    let (_, first) = c.ask("SELECT count(*) FROM a.w", None).unwrap();
+    let (_, again) = c.ask("SELECT count(*) FROM a.w", None).unwrap();
+    assert_eq!((first.pages_at_start, again.pages_at_start), (2, 2));
+}
+
+/// A write meeting a commit, from a writer holding no page, beside the same write alone on a twin:
+/// the setup's statements, then `twin`'s write alone, then the other writer's statements left
+/// uncommitted while `write` waits, the commit, and what `write` did.
+fn met_unheld(name: &str, setup: &[&str], twin: &str, other: &[&str], write: &str) -> (Done, Done, Snail) {
+    let path = made(name);
+    let mut b = Snail::open_writing(&path).unwrap();
+    for st in setup {
+        run(&mut b, st);
+    }
+    let a = later_unheld(&path, vec![twin.into()]);
+    let alone = next(&a).unwrap();
+    drop(a);
+    run(&mut b, "BEGIN");
+    for st in other {
+        run(&mut b, st);
+    }
+    let a = later_unheld(&path, vec![write.into()]);
+    assert!(waits(&a), "a writer of a block another holds did not wait");
+    run(&mut b, "COMMIT");
+    let d = next(&a).unwrap();
+    drop(a);
+    eprintln!(
+        "{name}: alone {} pages read, {} written; meeting a commit {} read, {} written",
+        alone.pages_read, alone.pages_written, d.pages_read, d.pages_written
+    );
+    (alone, d, b)
+}
+
+#[test]
+fn a_write_through_a_view_meeting_a_commit_reads_again_only_the_rows_the_commit_wrote() {
+    // 18.6's answer (`ledgers/costs.md`, Y13 item 1): the row moved out of the view's condition
+    // left, the row changed within it written on its newest version, every other row as found.
+    let (alone, d, mut b) = met_unheld(
+        "view-once",
+        &[
+            "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE VIEW a.vb AS SELECT id, w FROM a.big WHERE w >= 0 WITH CHECK OPTION",
+            "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE VIEW a.vt AS SELECT id, w FROM a.twin WHERE w >= 0 WITH CHECK OPTION",
+        ],
+        "UPDATE a.vt SET w = w + 1 WHERE w >= 1",
+        &["UPDATE a.big SET w = 100 WHERE id = 20000", "UPDATE a.big SET w = -5 WHERE id = 19999"],
+        "UPDATE a.vb SET w = w + 1 WHERE w >= 1",
+    );
+    assert_eq!(d.rows, 19999);
+    assert!(
+        d.pages_read <= alone.pages_read + 24,
+        "{} pages read meeting a commit, {} alone",
+        d.pages_read,
+        alone.pages_read
+    );
+    assert_eq!(
+        rows(&mut b, "SELECT count(*), sum(w), min(w), max(w) FROM a.big"),
+        ["20000,40092,-5,101"]
+    );
+}
+
+#[test]
+fn a_partitioned_table_s_write_meeting_a_commit_reads_again_only_the_rows_the_commit_wrote() {
+    // 18.6's answer (`ledgers/costs.md`, Y13 item 1): in each partition the rows the commit changed
+    // read on their newest versions, every other row as found; a row the commit inserted is not the
+    // statement's, though it lies in a partition the statement reads after the wait.
+    let (alone, d, mut b) = met_unheld(
+        "partitioned-once",
+        &[
+            "CREATE TABLE a.pt (id integer NOT NULL, w integer, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+            "CREATE TABLE a.pt1 PARTITION OF a.pt FOR VALUES FROM (1) TO (10001)",
+            "CREATE TABLE a.pt2 PARTITION OF a.pt FOR VALUES FROM (10001) TO (30001)",
+            "INSERT INTO a.pt SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.tw (id integer NOT NULL, w integer, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+            "CREATE TABLE a.tw1 PARTITION OF a.tw FOR VALUES FROM (1) TO (10001)",
+            "CREATE TABLE a.tw2 PARTITION OF a.tw FOR VALUES FROM (10001) TO (30001)",
+            "INSERT INTO a.tw SELECT g, 1 FROM generate_series(1, 20000) g",
+        ],
+        "UPDATE a.tw SET w = w + 1 WHERE w >= 1",
+        &[
+            "UPDATE a.pt SET w = 100 WHERE id = 20000",
+            "UPDATE a.pt SET w = 0 WHERE id = 19999",
+            "UPDATE a.pt SET w = 50 WHERE id = 5",
+            "INSERT INTO a.pt VALUES (25000, 1)",
+        ],
+        "UPDATE a.pt SET w = w + 1 WHERE w >= 1",
+    );
+    assert_eq!(d.rows, 19999);
+    // Each partition the commit wrote reads again what one table does.
+    assert!(
+        d.pages_read <= alone.pages_read + 2 * 24,
+        "{} pages read meeting a commit, {} alone",
+        d.pages_read,
+        alone.pages_read
+    );
+    assert_eq!(
+        rows(&mut b, "SELECT count(*), sum(w), min(w), max(w) FROM a.pt"),
+        ["20001,40147,0,101"]
+    );
+}
+
+#[test]
+fn a_partitioned_table_s_write_meeting_a_commit_that_moved_its_row_is_refused_and_writes_nothing() {
+    // 18.6's answer (`ledgers/costs.md`, Y15 item 2): the row the commit took to another partition
+    // is refused as 18.6 refuses to lock it, SQLSTATE 40001, and nothing of the statement is written.
+    let path = made("partitioned-moved");
+    let mut b = Snail::open_writing(&path).unwrap();
+    for st in [
+        "CREATE TABLE a.pt (id integer NOT NULL, w integer, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+        "CREATE TABLE a.pt1 PARTITION OF a.pt FOR VALUES FROM (1) TO (10001)",
+        "CREATE TABLE a.pt2 PARTITION OF a.pt FOR VALUES FROM (10001) TO (30001)",
+        "INSERT INTO a.pt SELECT g, 1 FROM generate_series(1, 20000) g",
+    ] {
+        run(&mut b, st);
+    }
+    run(&mut b, "BEGIN");
+    run(&mut b, "UPDATE a.pt SET id = 25000 WHERE id = 5");
+    let a = later_unheld(&path, vec!["UPDATE a.pt SET w = w + 1 WHERE w >= 1".into()]);
+    assert!(waits(&a), "a writer of a block another holds did not wait");
+    run(&mut b, "COMMIT");
+    let refused = next(&a).unwrap_err();
+    drop(a);
+    assert_eq!(
+        refused,
+        "tuple to be locked was already moved to another partition due to concurrent update"
+    );
+    assert_eq!(
+        rows(&mut b, "SELECT count(*), sum(w), min(w), max(w) FROM a.pt"),
+        ["20000,20000,1,1"]
+    );
+    assert_eq!(rows(&mut b, "SELECT id, w FROM a.pt2 WHERE id = 25000"), ["25000,1"]);
+}
+
+#[test]
+fn a_write_calling_a_stable_reading_function_meeting_a_commit_reads_again_only_the_rows_the_commit_wrote() {
+    // 18.6's answer (`ledgers/costs.md`, Y15 item 2): the row read again on its newest version, and
+    // the call's body reading the statement's snapshot for it too (k = 1, not the commit's 5).
+    let (alone, d, mut b) = met_unheld(
+        "stable-once",
+        &[
+            "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.kk (id integer NOT NULL, k integer, PRIMARY KEY (id))",
+            "INSERT INTO a.kk VALUES (1, 1)",
+            "CREATE FUNCTION a.lim() RETURNS integer LANGUAGE sql STABLE AS 'SELECT min(k) FROM a.kk'",
+        ],
+        "UPDATE a.twin SET w = w + a.lim() WHERE w >= a.lim()",
+        &[
+            "UPDATE a.big SET w = 100 WHERE id = 20000",
+            "UPDATE a.big SET w = 0 WHERE id = 19999",
+            "UPDATE a.kk SET k = 5",
+        ],
+        "UPDATE a.big SET w = w + a.lim() WHERE w >= a.lim()",
+    );
+    assert_eq!(d.rows, 19999);
+    assert!(
+        d.pages_read <= alone.pages_read + 24,
+        "{} pages read meeting a commit, {} alone",
+        d.pages_read,
+        alone.pages_read
+    );
+    assert_eq!(
+        rows(&mut b, "SELECT count(*), sum(w), min(w), max(w) FROM a.big"),
+        ["20000,40097,0,101"]
+    );
+}
+
+#[test]
+fn a_write_calling_a_volatile_reading_function_meeting_a_commit_reads_the_commit_only_for_the_rows_read_again() {
+    // 18.6's answer (`ledgers/costs.md`, Y13 item 1, Y19 item 1): the rows written before the wait
+    // call the body on what was committed then (k = 1), the row read again after it on the
+    // commit's (k = 5); the row moved out of the conditions left.
+    let (alone, d, mut b) = met_unheld(
+        "volatile-once",
+        &[
+            "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.kk (id integer NOT NULL, k integer, PRIMARY KEY (id))",
+            "INSERT INTO a.kk VALUES (1, 1)",
+            "CREATE FUNCTION a.vlim() RETURNS integer LANGUAGE sql VOLATILE AS 'SELECT min(k) FROM a.kk'",
+        ],
+        "UPDATE a.twin SET w = w + a.vlim() WHERE w >= 1",
+        &[
+            "UPDATE a.big SET w = 100 WHERE id = 20000",
+            "UPDATE a.big SET w = 0 WHERE id = 19999",
+            "UPDATE a.kk SET k = 5",
+        ],
+        "UPDATE a.big SET w = w + a.vlim() WHERE w >= 1",
+    );
+    assert_eq!(d.rows, 19999);
+    assert!(
+        d.pages_read <= alone.pages_read + 24,
+        "{} pages read meeting a commit, {} alone",
+        d.pages_read,
+        alone.pages_read
+    );
+    assert_eq!(
+        rows(&mut b, "SELECT w, count(*) FROM a.big GROUP BY 1 ORDER BY 1"),
+        ["0,1", "2,19998", "105,1"]
+    );
+}
+
+#[test]
+fn a_write_drawing_from_a_sequence_meeting_a_commit_draws_again_only_for_the_rows_read_again() {
+    // 18.6's answer (`ledgers/costs.md`, Y13 item 1, Y19 item 2): every row first found draws, the
+    // row moved out of the conditions too, and the row read again draws once more: `last_value`
+    // 20001, rows 19998, 19999 and 20000 at 19998, 0 and 20001.
+    let (alone, d, mut b) = met_unheld(
+        "draw-once",
+        &[
+            "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE SEQUENCE a.sq",
+            "CREATE SEQUENCE a.sq2",
+        ],
+        "UPDATE a.twin SET w = nextval('a.sq2') WHERE w >= 1",
+        &["UPDATE a.big SET w = 100 WHERE id = 20000", "UPDATE a.big SET w = 0 WHERE id = 19999"],
+        "UPDATE a.big SET w = nextval('a.sq') WHERE w >= 1",
+    );
+    assert_eq!(d.rows, 19999);
+    assert!(
+        d.pages_read <= alone.pages_read + 24,
+        "{} pages read meeting a commit, {} alone",
+        d.pages_read,
+        alone.pages_read
+    );
+    assert_eq!(
+        rows(&mut b, "SELECT count(*), sum(w), min(w), max(w) FROM a.big"),
+        ["20000,199990002,0,20001"]
+    );
+    assert_eq!(rows(&mut b, "SELECT last_value FROM a.sq"), ["20001"]);
+    assert_eq!(
+        rows(&mut b, "SELECT id, w FROM a.big WHERE id >= 19998 ORDER BY id"),
+        ["19998,19998", "19999,0", "20000,20001"]
+    );
+}
+
+#[test]
+fn a_write_met_by_a_commit_in_its_middle_reads_the_commit_for_the_row_read_again_and_draws_in_place() {
+    // 18.6's answers (`ledgers/costs.md`, Y19 follow-up, `tmp/y19/ask1.out`): the draw of the row
+    // read again falls in its place, the rows after it drawing on (row 10000 at 10001, 10001 at
+    // 10002, `last_value` 20001). The VOLATILE call: 18.6 gives the commit's k = 5 to every row
+    // after the wait in its heap's order (10001 to 20000 at 6); the snail, holding no heap order,
+    // to the row the commit changed alone (a reading for Kenny).
+    let (_, d, mut b) = met_unheld(
+        "middle-once",
+        &[
+            "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE SEQUENCE a.sq",
+            "CREATE SEQUENCE a.sq2",
+        ],
+        "UPDATE a.twin SET w = nextval('a.sq2') WHERE w >= 1",
+        &["UPDATE a.big SET w = 100 WHERE id = 10000"],
+        "UPDATE a.big SET w = nextval('a.sq') WHERE w >= 1",
+    );
+    assert_eq!(d.rows, 20000);
+    assert_eq!(
+        rows(&mut b, "SELECT count(*), sum(w), min(w), max(w) FROM a.big"),
+        ["20000,200020001,1,20001"]
+    );
+    assert_eq!(rows(&mut b, "SELECT last_value FROM a.sq"), ["20001"]);
+    assert_eq!(
+        rows(&mut b, "SELECT id, w FROM a.big WHERE id BETWEEN 9999 AND 10001 OR id = 20000 ORDER BY id"),
+        ["9999,9999", "10000,10001", "10001,10002", "20000,20001"]
+    );
+    let (_, _, mut b) = met_unheld(
+        "middle-volatile",
+        &[
+            "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.kk (id integer NOT NULL, k integer, PRIMARY KEY (id))",
+            "INSERT INTO a.kk VALUES (1, 1)",
+            "CREATE FUNCTION a.vlim() RETURNS integer LANGUAGE sql VOLATILE AS 'SELECT min(k) FROM a.kk'",
+        ],
+        "UPDATE a.twin SET w = w + a.vlim() WHERE w >= 1",
+        &["UPDATE a.big SET w = 100 WHERE id = 10000", "UPDATE a.kk SET k = 5"],
+        "UPDATE a.big SET w = w + a.vlim() WHERE w >= 1",
+    );
+    assert_eq!(
+        rows(&mut b, "SELECT w, count(*), min(id), max(id) FROM a.big GROUP BY 1 ORDER BY 1"),
+        ["2,19999,1,20000", "105,1,10000,10000"]
+    );
+}
+
+#[test]
+fn a_volatile_call_reading_the_table_written_met_by_a_commit_reads_the_commit_only_for_the_row_read_again() {
+    // 18.6's answers (`ledgers/costs.md`, Y19 follow-up, `tmp/y19/ask1.out`): each call counts the
+    // rows at 2 or more as its statement sees them, the statement's own writes before it among
+    // them: alone every row 0; met by a commit setting 20000 to 100, the rows before the wait 0,
+    // the row read again 1.
+    let (alone, _, mut b) = met_unheld(
+        "volatile-own",
+        &[
+            "CREATE TABLE a.big (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.big SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE TABLE a.twin (id integer NOT NULL, w integer, PRIMARY KEY (id))",
+            "INSERT INTO a.twin SELECT g, 1 FROM generate_series(1, 20000) g",
+            "CREATE FUNCTION a.vtwo() RETURNS bigint LANGUAGE sql VOLATILE AS 'SELECT count(*) FROM a.big WHERE w >= 2'",
+            "CREATE FUNCTION a.wtwo() RETURNS bigint LANGUAGE sql VOLATILE AS 'SELECT count(*) FROM a.twin WHERE w >= 2'",
+        ],
+        "UPDATE a.twin SET w = a.wtwo() WHERE id >= 19990",
+        &["UPDATE a.big SET w = 100 WHERE id = 20000"],
+        "UPDATE a.big SET w = a.vtwo() WHERE id >= 19990",
+    );
+    assert_eq!(alone.rows, 11);
+    assert_eq!(
+        rows(&mut b, "SELECT id, w FROM a.twin WHERE id >= 19998 ORDER BY id"),
+        ["19998,0", "19999,0", "20000,0"]
+    );
+    assert_eq!(
+        rows(&mut b, "SELECT id, w FROM a.big WHERE id >= 19988 ORDER BY id"),
+        [
+            "19988,1", "19989,1", "19990,0", "19991,0", "19992,0", "19993,0", "19994,0", "19995,0",
+            "19996,0", "19997,0", "19998,0", "19999,0", "20000,1"
+        ]
+    );
+}
+
+#[test]
+fn a_locking_read_under_a_limit_sorts_a_run_at_a_time_unbounded_along_the_order() {
+    // 18.6's answers (`ledgers/costs.md`, Y33 item 3, W445): under its LockRows the Incremental Sort
+    // takes no bound, so it reads 32 rows and on to where `a` changes, `a` = 26 its last; a row it
+    // never reaches divides by zero unread, one it reaches refuses.
+    let path = made("unbounded");
+    let mut w = Snail::open_writing(&path).unwrap();
+    run(&mut w, "CREATE TABLE a.k (a integer, b integer, v integer, PRIMARY KEY (a, b))");
+    run(&mut w, "INSERT INTO a.k SELECT g / 10, g % 10, g FROM generate_series(1, 300) g");
+    let q = |v: i32, order: &str, tail: &str| {
+        format!("SELECT k.a, k.v FROM a.k k WHERE 1 / (k.v - {v}) < 1 ORDER BY {order} LIMIT 3{tail}")
+    };
+    for tail in [
+        " FOR UPDATE",
+        " FOR SHARE",
+        " FOR NO KEY UPDATE",
+        " FOR KEY SHARE",
+        " FOR UPDATE SKIP LOCKED",
+        " FOR UPDATE NOWAIT",
+    ] {
+        assert_eq!(rows(&mut w, &q(11, "1 DESC, 2", tail)), ["30,300", "29,290", "29,291"], "{tail}");
+    }
+    assert_eq!(rows(&mut w, &q(21, "1 DESC, 2", " FOR UPDATE")), ["30,300", "29,290", "29,291"]);
+    assert_eq!(refused(&mut w, &q(281, "1 DESC, 2", " FOR UPDATE")), "division by zero");
+    assert_eq!(rows(&mut w, &q(281, "1 DESC, 2", "")), ["30,300", "29,290", "29,291"]);
+    assert_eq!(rows(&mut w, &q(290, "1, 2 DESC", " FOR UPDATE")), ["0,9", "0,8", "0,7"]);
+    assert_eq!(rows(&mut w, &q(11, "1 DESC, 2 DESC", " FOR UPDATE")), ["30,300", "29,299", "29,298"]);
+    assert_eq!(
+        rows(&mut w, "SELECT k.a, k.v FROM a.k k WHERE 1 / (k.v - 11) < 1 ORDER BY 1 DESC, 2 LIMIT 3 OFFSET 2 FOR UPDATE"),
+        ["29,291", "29,292", "29,293"]
+    );
+    assert_eq!(
+        rows(&mut w, "SELECT k.a, k.b FROM a.k k WHERE 1 / (k.v - 11) < 1 ORDER BY 1 DESC, 2 LIMIT 3 FOR UPDATE"),
+        ["30,0", "29,0", "29,1"]
+    );
+}
+
+#[test]
+fn a_limit_ordered_by_an_items_place_alone_reads_the_order_no_further_than_its_rows() {
+    // 18.6's answers (`ledgers/costs.md`, Y34, W459): its Index Scan Backward under its
+    // Limit reads three rows, ties in the order's own direction; a row past them divides by zero
+    // unread, with FOR UPDATE or without.
+    let path = made("place_alone");
+    let mut w = Snail::open_writing(&path).unwrap();
+    run(&mut w, "CREATE TABLE a.k (a integer, b integer, v integer, PRIMARY KEY (a, b))");
+    run(&mut w, "INSERT INTO a.k SELECT g / 10, g % 10, g FROM generate_series(1, 300) g");
+    run(&mut w, "CREATE TABLE a.n (id integer PRIMARY KEY)");
+    run(&mut w, "INSERT INTO a.n SELECT g FROM generate_series(1, 3000) g");
+    for tail in ["", " FOR UPDATE"] {
+        let k = |items: &str, v: i32, order: &str, rest: &str| {
+            format!("SELECT {items} FROM a.k k WHERE 1 / (k.v - {v}) < 1 ORDER BY {order} LIMIT {rest}{tail}")
+        };
+        assert_eq!(rows(&mut w, &k("k.a, k.v", 11, "1 DESC", "3")), ["30,300", "29,299", "29,298"], "{tail}");
+        assert_eq!(
+            rows(&mut w, &k("k.a, k.b, k.v", 11, "1 DESC", "3")),
+            ["30,0,300", "29,9,299", "29,8,298"],
+            "{tail}"
+        );
+        assert_eq!(rows(&mut w, &k("k.a AS x, k.v", 11, "x DESC", "3")), ["30,300", "29,299", "29,298"], "{tail}");
+        assert_eq!(rows(&mut w, &k("k.a, k.v", 11, "1 DESC", "3 OFFSET 2")), ["29,298", "29,297", "29,296"], "{tail}");
+        let n = |v: i32, order: &str| {
+            format!("SELECT n.id FROM a.n n WHERE 1 / (n.id - {v}) < 1 ORDER BY {order} LIMIT 3{tail}")
+        };
+        assert_eq!(rows(&mut w, &n(11, "1 DESC")), ["3000", "2999", "2998"], "{tail}");
+    }
+    assert_eq!(
+        rows(&mut w, "SELECT k.a, k.v FROM a.k k WHERE 1 / (k.v - 11) < 1 ORDER BY 1 DESC LIMIT 15")[11..],
+        ["28,289", "28,288", "28,287", "28,286"]
+    );
+    assert_eq!(
+        refused(&mut w, "SELECT k.a, k.v FROM a.k k WHERE 1 / (k.v - 11) < 1 ORDER BY 1 DESC NULLS LAST LIMIT 3"),
+        "division by zero"
+    );
+    assert_eq!(
+        rows(&mut w, "SELECT k.v AS a, k.a FROM a.k k WHERE 1 / (k.v - 11) < 1 ORDER BY k.a DESC LIMIT 3"),
+        ["300,30", "299,29", "298,29"]
+    );
+    assert_eq!(
+        refused(&mut w, "SELECT k.v AS a, k.b FROM a.k k WHERE 1 / (k.v - 11) < 1 ORDER BY a DESC LIMIT 3"),
+        "division by zero"
+    );
+}
+
+#[test]
+fn a_limit_ordered_by_an_items_place_alone_ascending_reads_the_order_no_further_than_its_rows() {
+    // 18.6's answers (`ledgers/costs.md`, Y35, W462): its Index Scan under its Limit reads three
+    // rows, ties in the order's own direction; a row past them divides by zero unread, with FOR
+    // UPDATE or without.
+    let path = made("place_alone_up");
+    let mut w = Snail::open_writing(&path).unwrap();
+    run(&mut w, "CREATE TABLE a.k (a integer, b integer, v integer, PRIMARY KEY (a, b))");
+    run(&mut w, "INSERT INTO a.k SELECT g / 10, g % 10, g FROM generate_series(1, 300) g");
+    run(&mut w, "CREATE TABLE a.n (id integer PRIMARY KEY)");
+    run(&mut w, "INSERT INTO a.n SELECT g FROM generate_series(1, 3000) g");
+    for tail in ["", " FOR UPDATE"] {
+        let k = |items: &str, order: &str, rest: &str| {
+            format!("SELECT {items} FROM a.k k WHERE 1 / (k.v - 290) < 1 ORDER BY {order} LIMIT {rest}{tail}")
+        };
+        assert_eq!(rows(&mut w, &k("k.a, k.v", "1", "3")), ["0,1", "0,2", "0,3"], "{tail}");
+        assert_eq!(rows(&mut w, &k("k.a, k.b, k.v", "1", "3")), ["0,1,1", "0,2,2", "0,3,3"], "{tail}");
+        assert_eq!(rows(&mut w, &k("k.a AS x, k.v", "x", "3")), ["0,1", "0,2", "0,3"], "{tail}");
+        assert_eq!(rows(&mut w, &k("k.a, k.v", "1", "3 OFFSET 2")), ["0,3", "0,4", "0,5"], "{tail}");
+        assert_eq!(rows(&mut w, &k("k.v AS a, k.a", "k.a", "3")), ["1,0", "2,0", "3,0"], "{tail}");
+        let n = |order: &str, rest: &str| {
+            format!("SELECT n.id AS y FROM a.n n WHERE 1 / (n.id - 2990) < 1 ORDER BY {order} LIMIT {rest}{tail}")
+        };
+        assert_eq!(rows(&mut w, &n("1", "3")), ["1", "2", "3"], "{tail}");
+        assert_eq!(rows(&mut w, &n("y", "3 OFFSET 1")), ["2", "3", "4"], "{tail}");
+    }
+    assert_eq!(
+        rows(&mut w, "SELECT k.a, k.v FROM a.k k WHERE 1 / (k.v - 290) < 1 ORDER BY 1 LIMIT 15")[8..],
+        ["0,9", "1,10", "1,11", "1,12", "1,13", "1,14", "1,15"]
+    );
+    assert_eq!(
+        refused(&mut w, "SELECT k.a, k.v FROM a.k k WHERE 1 / (k.v - 290) < 1 ORDER BY 1 NULLS FIRST LIMIT 3"),
+        "division by zero"
+    );
+    assert_eq!(
+        refused(&mut w, "SELECT k.v AS a, k.b FROM a.k k WHERE 1 / (k.v - 290) < 1 ORDER BY a LIMIT 3"),
+        "division by zero"
+    );
 }

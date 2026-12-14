@@ -86,12 +86,14 @@ fn defaults_identities_and_serials_fill_a_row_as_postgresql_fills_it() {
     refused(
         &mut w,
         "INSERT INTO s.t (id, q) VALUES (9, 1)",
-        "cannot insert a non-DEFAULT value into column \"id\"",
+        "cannot insert a non-DEFAULT value into column \"id\"\nDETAIL:  Column \"id\" is an identity \
+         column defined as GENERATED ALWAYS.\nHINT:  Use OVERRIDING SYSTEM VALUE to override.",
     );
     refused(
         &mut w,
         "UPDATE s.t SET id = 9 WHERE id = 1",
-        "can only be updated to DEFAULT",
+        "column \"id\" can only be updated to DEFAULT\nDETAIL:  Column \"id\" is an identity column \
+         defined as GENERATED ALWAYS.",
     );
     drop(w);
     let mut s = Snail::open(&path).unwrap();
@@ -223,12 +225,14 @@ fn a_generated_column_is_computed_at_the_write_where_stored_and_at_the_read_wher
     refused(
         &mut w,
         "INSERT INTO s.t (id, q, p, gross) VALUES (3, 1, 1, 9)",
-        "cannot insert a non-DEFAULT value into column \"gross\"",
+        "cannot insert a non-DEFAULT value into column \"gross\"\nDETAIL:  Column \"gross\" is a \
+         generated column.",
     );
     refused(
         &mut w,
         "UPDATE s.t SET next = 9 WHERE id = 1",
-        "can only be updated to DEFAULT",
+        "column \"next\" can only be updated to DEFAULT\nDETAIL:  Column \"next\" is a generated \
+         column.",
     );
     drop(w);
     let mut s = Snail::open(&path).unwrap();
@@ -568,7 +572,7 @@ fn a_quote_doubled_inside_a_string_is_kept_in_a_statement_and_in_the_ddl_the_fil
 fn not_null(column: &str, relation: &str, row: &str) -> String {
     format!(
         "null value in column \"{column}\" of relation \"{relation}\" violates not-null \
-         constraint: Failing row contains {row}."
+         constraint\nDETAIL:  Failing row contains {row}."
     )
 }
 
@@ -626,7 +630,7 @@ fn a_null_in_a_not_null_column_is_refused_in_postgresql_s_words_with_the_row_it_
         ),
         (
             "INSERT INTO s.nn (id, a, b, e) VALUES (3, -1, 'y', 1), (4, NULL, 'z', 1)".to_string(),
-            "new row for relation \"nn\" violates check constraint \"nn_c\": Failing row contains \
+            "new row for relation \"nn\" violates check constraint \"nn_c\"\nDETAIL:  Failing row contains \
              (3, -1, y, null, null, 1.00, -2, virtual, virtual, null, 1)."
                 .to_string(),
         ),
@@ -1212,6 +1216,143 @@ fn a_sequence_restarted_in_a_transaction_stands_and_hands_out_values_there() {
 }
 
 #[test]
+fn a_sequence_altered_in_a_transaction_holds_its_draws_and_its_cache_there() {
+    // Each answered as PostgreSQL 18.6 did on 28818 (2026-12-03), W127, W128 and W129: every
+    // option but OWNED BY writes the sequence afresh for the transaction, the draws since and the
+    // values the session holds of them let go by a ROLLBACK, or a ROLLBACK TO before it; any
+    // option lets go the values the session held.
+    let path = made(
+        "altered",
+        "CREATE SEQUENCE sa INCREMENT 2 START 30;
+         CREATE SEQUENCE sb;
+         CREATE SEQUENCE sk CACHE 10;
+         CREATE SEQUENCE sk2 CACHE 10;
+         CREATE SEQUENCE sk4 CACHE 5;
+         CREATE SEQUENCE sk5 CACHE 10;
+         CREATE SEQUENCE sc CACHE 5;
+         CREATE SEQUENCE sk7 CACHE 10;
+         CREATE TABLE td (id bigint DEFAULT nextval('sb'), v integer);",
+    );
+    let mut w = Snail::open_writing(&path).unwrap();
+    let said = |w: &mut Snail, sql: &str| -> String {
+        let d = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let b = d.answer.expect("an answer");
+        w.text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    let state = |s: &str| format!("SELECT last_value, log_cnt, is_called FROM {s}");
+    assert_eq!(said(&mut w, "SELECT nextval('sa'), nextval('sa'), nextval('sa')"), "30|32|34");
+    run(&mut w, "BEGIN");
+    run(&mut w, "ALTER SEQUENCE sa INCREMENT 3");
+    assert_eq!(said(&mut w, "SELECT nextval('sa')"), "37");
+    assert_eq!(said(&mut w, &state("sa")), "37|32|t");
+    run(&mut w, "ROLLBACK");
+    assert_eq!(said(&mut w, &state("sa")), "34|30|t");
+    assert_eq!(said(&mut w, "SELECT nextval('sa')"), "36");
+    assert_eq!(said(&mut w, &state("sa")), "36|29|t");
+    // Each option, rolled back.
+    assert_eq!(said(&mut w, "SELECT nextval('sb')"), "1");
+    for (option, drawn) in [
+        ("MAXVALUE 100", "2"),
+        ("MINVALUE 0", "2"),
+        ("CACHE 5", "2"),
+        ("CYCLE", "2"),
+        ("START 50", "2"),
+        ("AS integer", "2"),
+        ("RESTART 7", "7"),
+    ] {
+        run(&mut w, "BEGIN");
+        run(&mut w, &format!("ALTER SEQUENCE sb {option}"));
+        assert_eq!(said(&mut w, "SELECT nextval('sb')"), drawn, "{option}");
+        run(&mut w, "ROLLBACK");
+        assert_eq!(said(&mut w, &state("sb")), "1|32|t", "{option}");
+    }
+    run(&mut w, "BEGIN");
+    run(&mut w, "ALTER SEQUENCE sb OWNED BY NONE");
+    assert_eq!(said(&mut w, "SELECT nextval('sb')"), "2");
+    run(&mut w, "ROLLBACK");
+    assert_eq!(said(&mut w, &state("sb")), "2|31|t");
+    run(&mut w, "BEGIN");
+    run(&mut w, "ALTER SEQUENCE sb INCREMENT 10");
+    assert_eq!(said(&mut w, "SELECT nextval('sb')"), "12");
+    run(&mut w, "COMMIT");
+    assert_eq!(said(&mut w, &state("sb")), "12|32|t");
+    // A ROLLBACK TO before the ALTER lets its draws go; one after it keeps them.
+    run(&mut w, "BEGIN");
+    run(&mut w, "SAVEPOINT a");
+    run(&mut w, "ALTER SEQUENCE sb INCREMENT 1");
+    assert_eq!(said(&mut w, "SELECT nextval('sb')"), "13");
+    run(&mut w, "ROLLBACK TO a");
+    assert_eq!(said(&mut w, &state("sb")), "12|32|t");
+    assert_eq!(said(&mut w, "SELECT nextval('sb')"), "22");
+    run(&mut w, "ALTER SEQUENCE sb INCREMENT 1");
+    run(&mut w, "SAVEPOINT b");
+    assert_eq!(said(&mut w, "SELECT nextval('sb')"), "23");
+    run(&mut w, "ROLLBACK TO b");
+    assert_eq!(said(&mut w, &state("sb")), "23|32|t");
+    assert_eq!(said(&mut w, "SELECT setval('sb', 500), nextval('sb')"), "500|501");
+    assert_eq!(said(&mut w, "INSERT INTO td (v) VALUES (1), (2) RETURNING id"), "502;503");
+    run(&mut w, "ROLLBACK");
+    assert_eq!(said(&mut w, &state("sb")), "22|31|t");
+    // A restart's CACHE: the sequence stands on the run it fetched, the session holding the rest
+    // after the COMMIT.
+    run(&mut w, "BEGIN");
+    run(&mut w, "ALTER SEQUENCE sk RESTART");
+    assert_eq!(said(&mut w, "SELECT nextval('sk')"), "1");
+    assert_eq!(said(&mut w, &state("sk")), "10|32|t");
+    assert_eq!(said(&mut w, "SELECT nextval('sk')"), "2");
+    run(&mut w, "COMMIT");
+    assert_eq!(said(&mut w, "SELECT nextval('sk'), nextval('sk')"), "3|4");
+    assert_eq!(said(&mut w, &state("sk")), "10|32|t");
+    // Rolled back, the run fetched in the transaction is let go with the values held before it.
+    assert_eq!(said(&mut w, "SELECT nextval('sk4')"), "1");
+    run(&mut w, "BEGIN");
+    run(&mut w, "ALTER SEQUENCE sk4 INCREMENT 2");
+    assert_eq!(said(&mut w, "SELECT nextval('sk4')"), "7");
+    assert_eq!(said(&mut w, &state("sk4")), "15|32|t");
+    run(&mut w, "ROLLBACK");
+    assert_eq!(said(&mut w, &state("sk4")), "5|32|t");
+    assert_eq!(said(&mut w, "SELECT nextval('sk4')"), "6");
+    run(&mut w, "BEGIN");
+    run(&mut w, "ALTER SEQUENCE sc INCREMENT 2");
+    run(&mut w, "SAVEPOINT a");
+    assert_eq!(said(&mut w, "SELECT nextval('sc')"), "1");
+    run(&mut w, "ROLLBACK TO a");
+    assert_eq!(said(&mut w, &state("sc")), "9|32|t");
+    assert_eq!(said(&mut w, "SELECT nextval('sc')"), "3");
+    run(&mut w, "COMMIT");
+    assert_eq!(said(&mut w, "SELECT nextval('sc')"), "5");
+    // Outside a block: the session's values let go by any option, currval kept.
+    assert_eq!(said(&mut w, "SELECT nextval('sk2')"), "1");
+    run(&mut w, "ALTER SEQUENCE sk2 RESTART");
+    assert_eq!(said(&mut w, "SELECT currval('sk2')"), "1");
+    assert_eq!(said(&mut w, "SELECT nextval('sk2')"), "1");
+    assert_eq!(said(&mut w, &state("sk2")), "10|32|t");
+    assert_eq!(said(&mut w, "SELECT nextval('sk5')"), "1");
+    run(&mut w, "ALTER SEQUENCE sk5 OWNED BY NONE");
+    assert_eq!(said(&mut w, "SELECT nextval('sk5')"), "11");
+    run(&mut w, "ALTER SEQUENCE sk5 INCREMENT 1");
+    assert_eq!(said(&mut w, "SELECT nextval('sk5')"), "21");
+    assert_eq!(said(&mut w, &state("sk5")), "30|32|t");
+    // A ROLLBACK TO a savepoint named before the ALTER lets go the CACHE run drawn since.
+    assert_eq!(said(&mut w, "SELECT nextval('sk7')"), "1");
+    run(&mut w, "BEGIN");
+    run(&mut w, "SAVEPOINT a");
+    run(&mut w, "ALTER SEQUENCE sk7 INCREMENT 1");
+    assert_eq!(said(&mut w, "SELECT nextval('sk7')"), "11");
+    assert_eq!(said(&mut w, "SELECT nextval('sk7')"), "12");
+    run(&mut w, "ROLLBACK TO a");
+    assert_eq!(said(&mut w, "SELECT nextval('sk7')"), "11");
+    assert_eq!(said(&mut w, "SELECT nextval('sk7')"), "12");
+    run(&mut w, "COMMIT");
+    assert_eq!(said(&mut w, &state("sk7")), "20|22|t");
+}
+
+#[test]
 fn truncate_empties_its_tables_and_restarts_what_they_own_as_postgresql_does() {
     // Each taken, answered or refused as PostgreSQL 18.6 did on 28818 (2026-11-20), R114 and W122.
     let path = made(
@@ -1315,4 +1456,181 @@ fn truncate_empties_its_tables_and_restarts_what_they_own_as_postgresql_does() {
         assert_eq!((e.sqlstate(), e.to_string().as_str()), (Some(code), words), "{sql}");
         run(&mut w, "ROLLBACK");
     }
+}
+
+/// A statement's answer, each row its cells as arrow writes them joined by `|`, NULL as empty, in
+/// its order.
+fn answered(w: &mut Snail, sql: &str) -> Vec<String> {
+    let done = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let Some(b) = done.answer else {
+        return Vec::new();
+    };
+    (0..b.num_rows())
+        .map(|r| {
+            b.columns()
+                .iter()
+                .map(|a| match a.is_null(r) {
+                    true => String::new(),
+                    false => arrow::util::display::array_value_to_string(a, r).unwrap(),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+#[test]
+fn a_sequence_renamed_keeps_where_it_stands_and_what_names_it_follows() {
+    // As 18.6 answered each on 28818 (2026-12-03, `tmp/wrong30c/r282d.probe`, `r282e.probe`): the
+    // session's values of it kept, read as it stands within the transaction that renamed it, a
+    // DEFAULT, an identity and a body in SQL's own words following it, a quoted body keeping the
+    // old name; renamed by ALTER SEQUENCE, ALTER INDEX or ALTER TABLE; a ROLLBACK, or a
+    // ROLLBACK TO, putting the name back and keeping every value drawn.
+    let path = made("renamed-sequence", "CREATE SCHEMA sq; CREATE TABLE sq.z (x integer);");
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "CREATE SEQUENCE sq.sk5 CACHE 10",
+        "CREATE TABLE sq.tk (id bigint DEFAULT nextval('sq.sk5'), v integer)",
+        "CREATE TABLE sq.ti (id integer GENERATED ALWAYS AS IDENTITY, v integer)",
+        "CREATE FUNCTION sq.fq() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''sq.sk5'')'",
+        "CREATE FUNCTION sq.fa() RETURNS bigint LANGUAGE sql RETURN nextval('sq.sk5')",
+    ] {
+        run(&mut w, sql);
+    }
+    for (sql, want) in [
+        ("SELECT nextval('sq.sk5')", &["1"][..]),
+        ("ALTER SEQUENCE sq.sk5 RENAME TO sk6", &[]),
+        ("SELECT nextval('sq.sk6'), currval('sq.sk6'), lastval()", &["2|2|2"]),
+        ("INSERT INTO sq.tk (v) VALUES (1) RETURNING id", &["3"]),
+        ("SELECT sq.fa()", &["4"]),
+        ("SELECT last_value, log_cnt, is_called FROM sq.sk6", &["10|32|true"]),
+        ("SELECT pg_get_functiondef('sq.fa'::regproc) LIKE '%sk6%'", &["true"]),
+        ("SELECT sequencename, last_value FROM pg_sequences WHERE schemaname = 'sq' ORDER BY 1", &["sk6|10", "ti_id_seq|"]),
+        ("ALTER SEQUENCE sq.ti_id_seq RENAME TO tis", &[]),
+        ("INSERT INTO sq.ti (v) VALUES (1), (2) RETURNING id", &["1", "2"]),
+        ("SELECT pg_get_serial_sequence('sq.ti', 'id')", &["sq.tis"]),
+        ("BEGIN", &[]),
+        ("ALTER SEQUENCE sq.sk6 RENAME TO sk7", &[]),
+        ("SELECT nextval('sq.sk7')", &["5"]),
+        ("SELECT last_value, is_called FROM sq.sk7", &["10|true"]),
+        ("ROLLBACK", &[]),
+        ("SELECT nextval('sq.sk6'), currval('sq.sk6')", &["6|6"]),
+        ("BEGIN", &[]),
+        ("SAVEPOINT a", &[]),
+        ("ALTER INDEX sq.sk6 RENAME TO sk8", &[]),
+        ("SELECT nextval('sq.sk8')", &["7"]),
+        ("ROLLBACK TO a", &[]),
+        ("SELECT nextval('sq.sk6')", &["8"]),
+        ("COMMIT", &[]),
+        ("ALTER TABLE sq.sk6 RENAME TO sk9", &[]),
+        ("SELECT nextval('sq.sk9')", &["9"]),
+    ] {
+        assert_eq!(answered(&mut w, sql), want, "{sql}");
+    }
+    for (sql, code, words) in [
+        ("SELECT sq.fq()", "42P01", "relation \"sq.sk5\" does not exist"),
+        ("SELECT nextval('sq.sk5')", "42P01", "relation \"sq.sk5\" does not exist"),
+        ("ALTER SEQUENCE sq.sk9 RENAME TO tk", "42P07", "relation \"tk\" already exists"),
+        ("ALTER SEQUENCE sq.tk RENAME TO x", "42809", "\"tk\" is not a sequence"),
+        ("ALTER SEQUENCE sq.nosuch RENAME TO x", "42P01", "relation \"sq.nosuch\" does not exist"),
+    ] {
+        let e = w.execute(sql).err().unwrap_or_else(|| panic!("{sql} was taken"));
+        assert_eq!((e.sqlstate(), e.to_string().as_str()), (Some(code), words), "{sql}");
+    }
+    let done = w.execute("ALTER SEQUENCE IF EXISTS sq.nosuch RENAME TO x").unwrap();
+    assert_eq!(done.notices, ["NOTICE:  relation \"nosuch\" does not exist, skipping"]);
+    // The file holds it under its new name where the session left it.
+    drop(w);
+    let mut w = Snail::open_writing(&path).unwrap();
+    assert_eq!(answered(&mut w, "SELECT last_value, is_called FROM sq.sk9"), ["10|true"]);
+    assert_eq!(answered(&mut w, "SELECT nextval('sq.sk9')"), ["11"]);
+}
+
+#[test]
+fn a_check_s_name_is_its_own_table_s_alone_as_18_6_holds_it() {
+    // Two tables' CHECKs may share a name; a name the table's own constraint holds is refused.
+    let path = made(
+        "check-names",
+        "CREATE SCHEMA s; CREATE TABLE s.k1 (a int); CREATE TABLE s.k2 (a int PRIMARY KEY);",
+    );
+    let mut w = Snail::open_writing(&path).unwrap();
+    run(&mut w, "ALTER TABLE s.k1 ADD CONSTRAINT kk CHECK (a > 0)");
+    run(&mut w, "ALTER TABLE s.k2 ADD CONSTRAINT kk CHECK (a > 0)");
+    run(&mut w, "ALTER TABLE s.k1 ADD CONSTRAINT k2_pkey CHECK (a < 9)");
+    refused(&mut w, "ALTER TABLE s.k2 ADD CONSTRAINT kk CHECK (a < 9)", "constraint \"kk\" for relation \"k2\" already exists");
+    refused(&mut w, "ALTER TABLE s.k2 ADD CONSTRAINT k2_pkey CHECK (a < 9)", "constraint \"k2_pkey\" for relation \"k2\" already exists");
+    assert_eq!(
+        rows(&mut w, "SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE contype = 'c' AND connamespace = 's'::regnamespace ORDER BY 1, 2"),
+        [row(&["s.k1", "k2_pkey"]), row(&["s.k1", "kk"]), row(&["s.k2", "kk"])]
+    );
+}
+
+#[test]
+fn an_extension_an_access_method_and_a_foreign_table_are_refused_by_name() {
+    // Each does its work through a function written in C.
+    let path = made("beside-schemas", "CREATE SCHEMA s; CREATE TABLE s.t (a int);");
+    let mut w = Snail::open_writing(&path).unwrap();
+    for (sql, what) in [
+        ("CREATE EXTENSION hstore", "CREATE EXTENSION"),
+        ("CREATE EXTENSION IF NOT EXISTS plpgsql", "CREATE EXTENSION"),
+        ("ALTER EXTENSION plpgsql UPDATE", "ALTER EXTENSION"),
+        ("DROP EXTENSION nosuch", "DROP EXTENSION"),
+        ("CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler", "CREATE ACCESS METHOD"),
+        ("DROP ACCESS METHOD heap2", "DROP ACCESS METHOD"),
+        ("CREATE FOREIGN TABLE s.ft (a int) SERVER sv", "CREATE FOREIGN TABLE"),
+    ] {
+        refused(&mut w, sql, &format!("{what} is refused: "));
+        refused(&mut w, sql, "written in C, which a snail does not run");
+    }
+    refused(&mut w, "IMPORT FOREIGN SCHEMA x FROM SERVER sv INTO s", "IMPORT FOREIGN SCHEMA is refused: ");
+    assert_eq!(rows(&mut w, "SELECT count(*) FROM pg_foreign_data_wrapper"), [row(&["0"])]);
+}
+
+#[test]
+fn a_check_or_generated_column_naming_what_its_table_does_not_hold_is_refused_as_18_6_refuses_it() {
+    // As 18.6 refused or took each on 28818 (2026-12-13, `tmp/p35i/i5v.sql`, `i9.sql`).
+    let mut w = Snail::open_writing(&made("named-in", "CREATE SCHEMA s; CREATE TABLE s.k (id integer);")).unwrap();
+    let column = |c: &str| Some(("42703", format!("column {c} does not exist")));
+    let missing = |t: &str| Some(("42P01", format!("missing FROM-clause entry for table \"{t}\"")));
+    let invalid = "invalid reference to FROM-clause entry for table \"u13\"\nDETAIL:  There is an entry for \
+                   table \"u13\", but it cannot be referenced from this part of the query.";
+    for (sql, want) in [
+        ("CREATE TABLE s.u1 (a int CHECK (nope > 0))", column("\"nope\"")),
+        ("CREATE TABLE s.u2 (a int CHECK (u2.nope > 0))", column("u2.nope")),
+        ("CREATE TABLE s.u3 (a int CHECK (x.a > 0))", missing("x")),
+        ("CREATE TABLE s.u4 (a int CHECK (s.u4.nope > 0))", column("u4.nope")),
+        ("CREATE TABLE s.u5 (a int GENERATED ALWAYS AS (nope + 1) STORED)", column("\"nope\"")),
+        ("CREATE TABLE s.u6 (a int, b int GENERATED ALWAYS AS (x.a + 1) STORED)", missing("x")),
+        ("CREATE TABLE s.u7 (a int, b int GENERATED ALWAYS AS (u7.nope + 1) STORED)", column("u7.nope")),
+        ("CREATE TABLE s.u8 (a int CHECK (u8.a > 0), b int CHECK (s.u8.b > 0))", None),
+        ("CREATE TABLE s.u9 (a int, CHECK (x.a > 0))", missing("x")),
+        ("CREATE TABLE s.u10 (a int, CHECK (nope > 0))", column("\"nope\"")),
+        ("CREATE TABLE s.u11 (a int, b int GENERATED ALWAYS AS (u11.a + 1) STORED)", None),
+        ("CREATE TABLE s.u12 (a int CHECK (k.id > 0))", missing("k")),
+        ("CREATE TABLE s.u13 (a int CHECK (q.u13.a > 0))", Some(("42P01", invalid.to_string()))),
+        ("CREATE TABLE s.u14 (a int CHECK (u14.a.b > 0))", missing("a")),
+        ("CREATE TABLE s.u15 (a int)", None),
+        ("ALTER TABLE s.u15 ADD CHECK (x.a > 0)", missing("x")),
+        ("ALTER TABLE s.u15 ADD CHECK (nope > 0)", column("\"nope\"")),
+        ("ALTER TABLE s.u15 ADD CHECK (u15.nope > 0)", column("u15.nope")),
+        ("ALTER TABLE s.u15 ADD COLUMN b int GENERATED ALWAYS AS (x.a) STORED", missing("x")),
+        ("ALTER TABLE s.u15 ADD COLUMN c int CHECK (x.c > 0)", missing("x")),
+        ("CREATE TABLE s.u16 (a int, b int GENERATED ALWAYS AS (a + 1) STORED)", None),
+        ("ALTER TABLE s.u16 ALTER COLUMN b SET EXPRESSION AS (x.a + 2)", missing("x")),
+        ("ALTER TABLE s.u16 ALTER COLUMN b SET EXPRESSION AS (u16.nope + 2)", column("u16.nope")),
+        ("ALTER TABLE s.u16 ALTER COLUMN b SET EXPRESSION AS (u16.a + 2)", None),
+        ("ALTER TABLE s.u16 ADD CHECK (s.u16.a > 0)", None),
+        ("ALTER TABLE s.u16 ADD COLUMN c int CHECK (u16.nope > 0)", column("u16.nope")),
+        ("ALTER TABLE s.u16 ADD COLUMN d int CHECK (u16.d > 0)", None),
+    ] {
+        let got = w.execute(sql).err().map(|e| (e.sqlstate(), e.to_string()));
+        assert_eq!(got, want.map(|(c, m)| (Some(c), m)), "{sql}");
+    }
+    run(&mut w, "INSERT INTO s.u8 VALUES (1, 1)");
+    let defs = "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 's.u16'::regclass \
+                ORDER BY 1";
+    let want = [["u16_a_check", "CHECK ((a > 0))"], ["u16_d_check", "CHECK ((d > 0))"]];
+    let want: Vec<Vec<Option<String>>> =
+        want.iter().map(|r| r.iter().map(|v| Some(v.to_string())).collect()).collect();
+    assert_eq!(rows(&mut w, defs), want);
 }

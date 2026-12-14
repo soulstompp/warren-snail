@@ -2,7 +2,7 @@
 name = "warren-snail"
 version = "0.1.1"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "MIT OR Apache-2.0"
 authors = ["Kenneth Allen Flegal"]
 description = "A database in one file, read a column at a time, declared and asked in PostgreSQL's SQL"
 rust-version = "1.88"
@@ -10,7 +10,7 @@ repository = "https://github.com/soulstompp/warren-snail"
 readme = "README.md"
 keywords = ["database", "parquet", "postgresql", "sql", "columnar"]
 categories = ["database-implementations", "command-line-utilities"]
-include = ["build.rs", "src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"]
+include = ["build.rs", "src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE"]
 
 [lib]
 name = "warren_snail"

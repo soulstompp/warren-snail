@@ -1,14 +1,15 @@
 //! Text search's configurations as PostgreSQL 19 runs them: the default parser's tokens, each of
-//! a type the configuration maps through its dictionary, `simple` or `english_stem`, into
+//! a type the configuration maps through its dictionary, `simple` or a Snowball stemmer's, into
 //! lexemes at positions (`ts_parse.c`, `dict_simple.c`, `dict_snowball.c`); and from them a
 //! tsvector (`to_tsany.c`), a tsquery (`tsquery.c`'s parser with `pushval_morph`, cleaned of stop
 //! words by `tsquery_cleanup.c`), `ts_parse`, `ts_token_type`, `ts_lexize` and `ts_debug`
-//! (`wparser.c`, `dict.c`, `system_functions.sql`). Only `simple` and `english` (and the
-//! dictionaries and parser they use) are read; any other is refused by name.
+//! (`wparser.c`, `dict.c`, `system_functions.sql`). Only `simple` and the configurations of the
+//! Snowball languages the snail stems (and the dictionaries and parser they use) are read; any other
+//! is refused by name.
 
 use super::funcs::{flat, Kind, Node};
 use super::parser::{self, TOKEN_TYPES};
-use super::snowball::english_stem;
+use super::snowball::Language;
 use super::{
     data_bytes, infix, is_operator, is_space, token_as, too_long, vector_text, Entry, Item, Op,
     Reader, Tok, ALLOC_MAX, HEADER, ITEM, LEXEME_MAX, POSITIONS_MAX, POSITION_MAX, STACK_DEPTH,
@@ -17,11 +18,65 @@ use super::{
 use crate::catalog::Casing;
 use crate::{Error, Result};
 
-/// A configuration the snail reads.
+/// A configuration the snail reads: a built-in one, or the file's own by the dictionary that
+/// decides each token type it maps (the first: each dictionary read takes every token).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Config {
     Simple,
-    English,
+    Stemmed(Language),
+    Own([Option<Dict>; 24]),
+}
+
+std::thread_local! {
+    /// The file's own configurations while a statement over it runs.
+    static OWN: std::cell::RefCell<std::rc::Rc<Vec<crate::catalog::TsConfig>>> =
+        std::cell::RefCell::new(std::rc::Rc::new(Vec::new()));
+    /// The session's `default_text_search_config` while a statement runs, where it sets one.
+    static SET: std::cell::RefCell<Option<std::rc::Rc<str>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The session's `default_text_search_config` held for the statement until dropped.
+pub(crate) struct Set(Option<std::rc::Rc<str>>);
+
+/// Holds the session's `default_text_search_config`, none where it sets none, for what runs.
+pub(crate) fn set_held(value: Option<&str>) -> Set {
+    Set(SET.with(|s| s.replace(value.map(std::rc::Rc::from))))
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        SET.with(|s| *s.borrow_mut() = before);
+    }
+}
+
+/// The session's `default_text_search_config` held, where it sets one.
+pub(crate) fn set_now() -> Option<String> {
+    SET.with_borrow(|s| s.as_deref().map(str::to_string))
+}
+
+/// The file's configurations held for the statement until dropped.
+pub(crate) struct Holding(Option<std::rc::Rc<Vec<crate::catalog::TsConfig>>>);
+
+/// Holds a file's own configurations for a statement's calls naming them.
+pub(crate) fn holding(configs: &[crate::catalog::TsConfig]) -> Holding {
+    if configs.is_empty() && OWN.with_borrow(|o| o.is_empty()) {
+        return Holding(None);
+    }
+    Holding(Some(OWN.with(|o| o.replace(std::rc::Rc::new(configs.to_vec())))))
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            OWN.with(|o| *o.borrow_mut() = before);
+        }
+    }
+}
+
+/// A token type of the default parser by its alias.
+pub(crate) fn token_type_of(alias: &str) -> Option<i32> {
+    TOKEN_TYPES.iter().find(|t| t.1 == alias).map(|t| t.0)
 }
 
 /// What a file records of `default_text_search_config`: the configuration a call naming none reads,
@@ -31,7 +86,7 @@ pub(crate) enum Config {
 pub enum TextSearch {
     #[default]
     Simple,
-    English,
+    Stemmed(Language),
 }
 
 impl TextSearch {
@@ -40,7 +95,12 @@ impl TextSearch {
     pub fn open(name: &str) -> Result<TextSearch> {
         Ok(match config_of(name)? {
             Config::Simple => TextSearch::Simple,
-            Config::English => TextSearch::English,
+            Config::Stemmed(l) => TextSearch::Stemmed(l),
+            Config::Own(..) => {
+                return Err(Error::new(format!(
+                    "default_text_search_config naming the file's own text search configuration \"{name}\" is not read"
+                )))
+            }
         })
     }
 
@@ -48,7 +108,7 @@ impl TextSearch {
     pub fn name(self) -> &'static str {
         match self {
             TextSearch::Simple => "pg_catalog.simple",
-            TextSearch::English => "pg_catalog.english",
+            TextSearch::Stemmed(l) => l.qualified(),
         }
     }
 
@@ -56,7 +116,7 @@ impl TextSearch {
     pub fn config(self) -> &'static str {
         match self {
             TextSearch::Simple => "simple",
-            TextSearch::English => "english",
+            TextSearch::Stemmed(l) => l.config(),
         }
     }
 }
@@ -65,21 +125,20 @@ impl TextSearch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dict {
     Simple,
-    EnglishStem,
+    Stem(Language),
 }
 
 impl Dict {
     fn name(self) -> &'static str {
         match self {
             Dict::Simple => "simple",
-            Dict::EnglishStem => "english_stem",
+            Dict::Stem(l) => l.dict(),
         }
     }
 }
 
-/// An object's name as `stringToQualifiedNameList` reads it: each part lower-cased unless quoted,
-/// a schema of `pg_catalog` dropped; none where it names another schema.
-fn object_name(name: &str) -> Option<String> {
+/// An object's name as `stringToQualifiedNameList` reads it: its parts, each lower-cased unless quoted.
+fn name_parts(name: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut it = name.trim().chars().peekable();
     loop {
@@ -111,7 +170,13 @@ fn object_name(name: &str) -> Option<String> {
             _ => break,
         }
     }
-    match parts.as_slice() {
+    parts
+}
+
+/// An object's name in `pg_catalog`, that schema dropped where it is named; none where it names
+/// another schema.
+fn object_name(name: &str) -> Option<String> {
+    match name_parts(name).as_slice() {
         [n] => Some(n.clone()),
         [s, n] if s == "pg_catalog" => Some(n.clone()),
         _ => None,
@@ -122,21 +187,110 @@ fn not_read(what: &str, name: &str) -> Error {
     Error::new(format!("text search {what} \"{name}\" is not read"))
 }
 
-/// A configuration by its name: `simple` or `english`, in `pg_catalog`.
+/// A configuration by its name: `simple` or a stemmed language's, in `pg_catalog`, or the file's own, by its
+/// schema or the first schema the search path finds holding it. One mapping a dictionary the
+/// snail does not read is refused by name.
 pub(crate) fn config_of(name: &str) -> Result<Config> {
     match object_name(name).as_deref() {
-        Some("simple") => Ok(Config::Simple),
-        Some("english") => Ok(Config::English),
-        _ => Err(not_read("configuration", name)),
+        Some("simple") => return Ok(Config::Simple),
+        Some(n) => {
+            if let Some(l) = Language::of_config(n) {
+                return Ok(Config::Stemmed(l));
+            }
+        }
+        None => {}
+    }
+    let Some(c) = own_found(name) else {
+        return Err(not_found(name));
+    };
+    let mut map = [None; 24];
+    for (t, dicts) in &c.map {
+        if let (Some(first), Some(at)) = (dicts.first(), map.get_mut(*t as usize)) {
+            *at = Some(dict_of(first)?);
+        }
+    }
+    Ok(Config::Own(map))
+}
+
+/// The file's own configuration a name finds: by its schema, or the first schema along the search
+/// path holding it.
+fn own_found(name: &str) -> Option<crate::catalog::TsConfig> {
+    let own = OWN.with_borrow(|o| o.clone());
+    let holds = |f: &str| own.iter().any(|c| c.name == f);
+    let found = match name_parts(name).as_slice() {
+        [s, n] => Some(format!("{s}.{n}")).filter(|f| holds(f)),
+        [n] => crate::path::full_found(n, holds),
+        _ => None,
+    }?;
+    own.iter().find(|c| c.name == found).cloned()
+}
+
+/// Whether a name neither the snail reads nor the file holds is one of the release's built-in
+/// configurations.
+fn built_in(name: &str) -> bool {
+    use crate::regs::{built_in, RegKind, LATEST};
+    object_name(name).is_some_and(|n| built_in(RegKind::Config, "pg_catalog", &n, LATEST))
+}
+
+/// A configuration the snail does not read refused by name where the release holds it built in;
+/// any other as 18.6 finds none.
+fn not_found(name: &str) -> Error {
+    match built_in(name) {
+        true => not_read("configuration", name),
+        false => Error::new(format!("text search configuration \"{name}\" does not exist")),
     }
 }
 
-/// A dictionary by its name: `simple` or `english_stem`, in `pg_catalog`.
+/// A configuration's name as `regconfigout` prints it: bare where the search path finds it by its
+/// name alone, qualified by its schema otherwise.
+pub(crate) fn config_shown(name: &str) -> Result<String> {
+    let q = crate::read::calls::quote_ident;
+    if let Some(n) = object_name(name).filter(|_| built_in(name)) {
+        return Ok(n);
+    }
+    let Some(c) = own_found(name) else {
+        return Err(not_found(name));
+    };
+    let (s, n) = c.name.split_once('.').expect("a configuration's schema");
+    let bare = !built_in(&q(n)) && own_found(&q(n)).is_some_and(|f| f.name == c.name);
+    Ok(match bare {
+        true => q(n),
+        false => format!("{}.{}", q(s), q(n)),
+    })
+}
+
+/// `default_text_search_config` set to `name`, as 18.6's check takes it: the configuration it
+/// finds, written as its schema and its name, each quoted where it must be. A built-in one the
+/// snail does not read is taken, a call reading it refused by name.
+pub(crate) fn setting_of(name: &str) -> Result<String> {
+    let parts = name_parts(name);
+    if parts.len() == 3 {
+        return Err(Error::new(format!(
+            "cross-database references are not implemented: {name}"
+        )));
+    }
+    if let Some(n) = object_name(name).filter(|_| built_in(name)) {
+        return Ok(format!("pg_catalog.{n}"));
+    }
+    if let Some(c) = own_found(name) {
+        let q = crate::read::calls::quote_ident;
+        let (s, n) = c.name.split_once('.').expect("a configuration's schema");
+        return Ok(format!("{}.{}", q(s), q(n)));
+    }
+    Err(Error::new(format!(
+        "invalid value for parameter \"default_text_search_config\": \"{name}\""
+    )))
+}
+
+
+/// A dictionary by its name: `simple` or a stemmed language's, in `pg_catalog`.
 pub(crate) fn dict_of(name: &str) -> Result<Dict> {
     match object_name(name).as_deref() {
         Some("simple") => Ok(Dict::Simple),
-        Some("english_stem") => Ok(Dict::EnglishStem),
-        _ => Err(not_read("dictionary", name)),
+        Some(n) => Language::of_dict(n)
+            .map(Dict::Stem)
+            .ok_or_else(|| not_read("dictionary", name)),
+        None => Err(not_read("dictionary", name)),
     }
 }
 
@@ -151,150 +305,25 @@ fn parser_of(name: &str) -> Result<()> {
 }
 
 /// The dictionary a configuration maps a token type to, or none where it passes the type over
-/// (`pg_ts_config_map`): `english` stems words of letters and their parts, and leaves the rest to
-/// `simple`; `simple` takes every type it maps itself. Neither maps blanks, tags, protocols or
-/// entities.
+/// (`pg_ts_config_map`): a stemmed language stems words of letters and their parts, those of ASCII
+/// letters alone by its ASCII dictionary, and leaves the rest to `simple`; `simple` takes every type it maps itself. Neither maps blanks, tags, protocols or
+/// entities. A file's own maps each type as it was made to.
 pub(super) fn map(c: Config, tokid: i32) -> Option<Dict> {
+    if let Config::Own(map) = c {
+        return map.get(tokid as usize).copied().flatten();
+    }
     match tokid {
         1 | 2 | 10 | 11 | 16 | 17 => Some(match c {
             Config::Simple => Dict::Simple,
-            Config::English => Dict::EnglishStem,
+            Config::Stemmed(l) if matches!(tokid, 1 | 11 | 16) => Dict::Stem(l.ascii()),
+            Config::Stemmed(l) => Dict::Stem(l),
+            Config::Own(..) => unreachable!("mapped above"),
         }),
         3..=9 | 15 | 18..=22 => Some(Dict::Simple),
         _ => None,
     }
 }
 
-/// The stop words of `english_stem`: `src/backend/snowball/stopwords/english.stop`, sorted.
-const ENGLISH_STOP: [&str; 127] = [
-    "a",
-    "about",
-    "above",
-    "after",
-    "again",
-    "against",
-    "all",
-    "am",
-    "an",
-    "and",
-    "any",
-    "are",
-    "as",
-    "at",
-    "be",
-    "because",
-    "been",
-    "before",
-    "being",
-    "below",
-    "between",
-    "both",
-    "but",
-    "by",
-    "can",
-    "did",
-    "do",
-    "does",
-    "doing",
-    "don",
-    "down",
-    "during",
-    "each",
-    "few",
-    "for",
-    "from",
-    "further",
-    "had",
-    "has",
-    "have",
-    "having",
-    "he",
-    "her",
-    "here",
-    "hers",
-    "herself",
-    "him",
-    "himself",
-    "his",
-    "how",
-    "i",
-    "if",
-    "in",
-    "into",
-    "is",
-    "it",
-    "its",
-    "itself",
-    "just",
-    "me",
-    "more",
-    "most",
-    "my",
-    "myself",
-    "no",
-    "nor",
-    "not",
-    "now",
-    "of",
-    "off",
-    "on",
-    "once",
-    "only",
-    "or",
-    "other",
-    "our",
-    "ours",
-    "ourselves",
-    "out",
-    "over",
-    "own",
-    "s",
-    "same",
-    "she",
-    "should",
-    "so",
-    "some",
-    "such",
-    "t",
-    "than",
-    "that",
-    "the",
-    "their",
-    "theirs",
-    "them",
-    "themselves",
-    "then",
-    "there",
-    "these",
-    "they",
-    "this",
-    "those",
-    "through",
-    "to",
-    "too",
-    "under",
-    "until",
-    "up",
-    "very",
-    "was",
-    "we",
-    "were",
-    "what",
-    "when",
-    "where",
-    "which",
-    "while",
-    "who",
-    "whom",
-    "why",
-    "will",
-    "with",
-    "you",
-    "your",
-    "yours",
-    "yourself",
-    "yourselves",
-];
 
 /// A text lower-cased as `str_tolower` does under the database's collation, glibc's C.UTF-8.
 pub(crate) fn lower(s: &str) -> Result<String> {
@@ -303,19 +332,15 @@ pub(crate) fn lower(s: &str) -> Result<String> {
 
 /// A token's lexemes from a dictionary: none where it does not know the token, an empty list for
 /// a stop word: `dsimple_lexize` (the simple dictionary accepts every token) and
-/// `dsnowball_lexize` (a token past 1000 bytes lower-cased alone, else stemmed).
+/// `dsnowball_lexize` (a token past 1000 bytes lower-cased alone, a stop word none, else stemmed).
 pub(super) fn lexize(d: Dict, token: &str) -> Result<Option<Vec<String>>> {
     let txt = lower(token)?;
     Ok(Some(match d {
         Dict::Simple if txt.is_empty() => vec![],
         Dict::Simple => vec![txt],
-        Dict::EnglishStem if token.len() > 1000 => vec![txt],
-        Dict::EnglishStem
-            if txt.is_empty() || ENGLISH_STOP.binary_search(&txt.as_str()).is_ok() =>
-        {
-            vec![]
-        }
-        Dict::EnglishStem => vec![english_stem(&txt)],
+        Dict::Stem(_) if token.len() > 1000 => vec![txt],
+        Dict::Stem(l) if txt.is_empty() || l.stops(&txt) => vec![],
+        Dict::Stem(l) => vec![l.stem(&txt)],
     }))
 }
 
@@ -331,7 +356,13 @@ struct Word {
 /// past 2047 bytes is passed over.
 fn parsetext(c: Config, text: &str) -> Result<Vec<Word>> {
     let mut words = Vec::new();
-    let mut pos: u32 = 0;
+    parsetext_on(c, text, &mut 0, &mut words)?;
+    Ok(words)
+}
+
+/// `parsetext` on one text of several, its positions going on from `pos`, as one `ParsedText`
+/// carries them from text to text.
+fn parsetext_on(c: Config, text: &str, pos: &mut u32, words: &mut Vec<Word>) -> Result<()> {
     for (tokid, token) in parser::parse(text) {
         if token.len() > LEXEME_MAX {
             continue;
@@ -342,18 +373,18 @@ fn parsetext(c: Config, text: &str) -> Result<Vec<Word>> {
         let Some(lexemes) = lexize(d, &token)? else {
             continue;
         };
-        pos += 1;
+        *pos += 1;
         for word in lexemes {
             if word.len() > LEXEME_MAX {
                 continue;
             }
             words.push(Word {
                 word,
-                pos: pos.min(POSITION_MAX as u32),
+                pos: (*pos).min(POSITION_MAX as u32),
             });
         }
     }
-    Ok(words)
+    Ok(())
 }
 
 /// A tsvector from a text's lexemes: `make_tsvector` (to_tsany.c), each lexeme's positions sorted,
@@ -392,6 +423,17 @@ fn make_tsvector(mut words: Vec<Word>) -> Result<Vec<Entry>> {
 pub fn to_tsvector(config: &str, text: &str) -> Result<String> {
     let c = config_of(config)?;
     Ok(vector_text(&make_tsvector(parsetext(c, text)?)?))
+}
+
+/// The tsvector of several texts parsed one after another, their positions running on, as
+/// `tsvector_update_trigger` parses its text columns.
+pub fn to_tsvector_of(config: &str, texts: &[&str]) -> Result<String> {
+    let c = config_of(config)?;
+    let (mut words, mut pos) = (Vec::new(), 0);
+    for t in texts {
+        parsetext_on(c, t, &mut pos, &mut words)?;
+    }
+    Ok(vector_text(&make_tsvector(words)?))
 }
 
 /// `ts_lexize(regdictionary, text)`: the lexemes the dictionary gives the token, an empty array
@@ -433,6 +475,8 @@ pub struct Debugged {
 /// function `ts_debug` (system_functions.sql) gives them.
 pub fn ts_debug(config: &str, text: &str) -> Result<Vec<Debugged>> {
     let c = config_of(config)?;
+    // The file's own maps each type to every dictionary it names, the first deciding.
+    let own = own_found(config).filter(|_| matches!(c, Config::Own(_)));
     let mut rows = Vec::new();
     for (tokid, token) in parser::parse(text) {
         let (_, alias, description) = TOKEN_TYPES
@@ -448,7 +492,14 @@ pub fn ts_debug(config: &str, text: &str) -> Result<Vec<Debugged>> {
             alias: alias.to_string(),
             description: description.to_string(),
             token,
-            dictionaries: d.iter().map(|d| d.name().to_string()).collect(),
+            dictionaries: match &own {
+                Some(o) => o
+                    .map
+                    .iter()
+                    .find(|(t, _)| *t == tokid)
+                    .map_or_else(Vec::new, |(_, dicts)| dicts.clone()),
+                None => d.iter().map(|d| d.name().to_string()).collect(),
+            },
             dictionary: d
                 .filter(|_| lexemes.is_some())
                 .map(|d| d.name().to_string()),
@@ -1000,12 +1051,12 @@ mod tests {
         let long = "ab".repeat(501);
         assert_eq!(ts_lexize("english_stem", &long).unwrap(), Some(vec![long]));
         assert_eq!(
-            ts_lexize("french_stem", "x").unwrap_err().0,
-            "text search dictionary \"french_stem\" is not read"
+            ts_lexize("polish_stem", "x").unwrap_err().0,
+            "text search dictionary \"polish_stem\" is not read"
         );
         assert_eq!(
-            to_tsvector("french", "x").unwrap_err().0,
-            "text search configuration \"french\" is not read"
+            to_tsvector("polish", "x").unwrap_err().0,
+            "text search configuration \"polish\" is not read"
         );
         assert_eq!(to_tsvector("English", "Cats").unwrap(), "'cat':1");
         let rows = ts_debug("english", "foo-bar ").unwrap();
@@ -1068,6 +1119,23 @@ mod tests {
         assert_eq!(
             to_tsquery("english", "(a").unwrap_err().0,
             "syntax error in tsquery: \"(a\""
+        );
+    }
+
+    // Read on 18.6: a word of ASCII letters goes to `english_stem` under Russian and Hindi.
+    #[test]
+    fn russian_and_hindi_stem_their_ascii_words_as_english() {
+        assert_eq!(
+            to_tsvector("russian", "Running queries бегущие запросы").unwrap(),
+            "'queri':2 'run':1 'бегущ':3 'запрос':4"
+        );
+        assert_eq!(
+            to_tsvector("hindi", "running queries चलते प्रश्न").unwrap(),
+            "'queri':2 'run':1 'चल':3 'प्रश्न':4"
+        );
+        assert_eq!(
+            to_tsvector("russian", "co-operation sub-запросы").unwrap(),
+            "'co':2 'co-oper':1 'oper':3 'sub':5 'sub-запрос':4 'запрос':6"
         );
     }
 }

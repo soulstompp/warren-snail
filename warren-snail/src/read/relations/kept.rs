@@ -392,7 +392,9 @@ impl Reading<'_> {
         made_at: usize,
         nulls_meet: bool,
     ) -> Result<Option<Keep>> {
-        if pairs.is_empty() {
+        // Rows written past the room are not read back for their keys: the table is read whole and
+        // met with them by hash, each row written read back once.
+        if pairs.is_empty() || !made.held_whole() {
             return Ok(None);
         }
         Keep::of_rows(

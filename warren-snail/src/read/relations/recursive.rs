@@ -330,8 +330,7 @@ fn bare(name: &ObjectName) -> Option<String> {
 /// Each relation a query's text names by one bare name in a FROM, with whether the name lies
 /// inside a subquery of an expression rather than in a FROM's own relations.
 fn named(text: &str) -> Result<Vec<(String, bool)>> {
-    let tokens: Vec<Token> = Tokenizer::new(&PostgreSqlDialect {}, text)
-        .tokenize()?
+    let tokens: Vec<Token> = crate::read::image::read_plain(text)?
         .into_iter()
         .filter(|t| !matches!(t, Token::Whitespace(_)))
         .collect();

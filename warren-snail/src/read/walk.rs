@@ -56,6 +56,10 @@ pub trait Sink {
     fn stopped(&self) -> bool {
         false
     }
+    /// Whether it reads the blocks last first.
+    fn backward(&self) -> bool {
+        false
+    }
 }
 
 /// A table read alone hands its rows to the answer, its columns the answer's inputs in order.
@@ -817,10 +821,14 @@ pub struct Plan {
     held_read: Counted<u64>,
     /// The bytes of the pages it reads of each leaf.
     written: Vec<u64>,
-    /// The directory pages each block's map adds to `map_pages` as the read reaches it.
+    /// The directory pages each block's map adds to `map_pages` as the read reaches it, and as a
+    /// read of the blocks last first reaches it.
     map_steps: Vec<u64>,
-    /// Where its read stopped, its reader reading no more: the blocks before it read.
+    map_steps_back: RefCell<Vec<u64>>,
+    /// Where its read stopped, its reader reading no more: the blocks before it read, the last
+    /// first where it read them so.
     stopped_at: Counted<Option<usize>>,
+    read_back: Counted<bool>,
 }
 
 /// What a read its reader stopped read and left: the blocks it read, and of those it left, their
@@ -836,11 +844,16 @@ impl Plan {
     /// Where its read stopped before its last block, what it read and what it left.
     pub(super) fn stopped(&self) -> Option<Stopped> {
         let at = self.stopped_at.get()?;
+        let back = self.map_steps_back.borrow();
+        let (left, steps): (_, &[u64]) = match self.read_back.get() {
+            true => (0..self.reads.len() - at, &back[..]),
+            false => (at..self.reads.len(), &self.map_steps[..]),
+        };
         Some(Stopped {
             blocks_read: at as u64,
-            column_pages: self.reads[at..].iter().map(|br| u64::from(br.pages)).sum(),
-            map_pages: self.map_steps[at..].iter().sum(),
-            left: self.reads[at..].iter().map(|br| br.child).collect(),
+            column_pages: self.reads[left.clone()].iter().map(|br| u64::from(br.pages)).sum(),
+            map_pages: steps[left.clone()].iter().sum(),
+            left: self.reads[left].iter().map(|br| br.child).collect(),
         })
     }
 
@@ -884,27 +897,41 @@ impl Plan {
     /// The directory pages reaching its blocks touches, each block's map found among those the plan
     /// holds or those last read.
     fn count_map_pages(&mut self) {
-        let mut last: Option<(u64, u64)> = None;
-        let mut n = 0;
-        let maps = &self.maps.get_mut().pages;
-        self.map_steps.clear();
-        for br in &self.reads {
-            let run = map_run_of(br.child).0;
-            let pages = run.pages();
-            let enough = pages * PAGE as u64;
-            let held = maps
-                .get(&run.start)
-                .is_some_and(|b| b.len() as u64 >= enough);
-            if held || matches!(last, Some((s, p)) if s == run.start && p >= pages) {
-                self.map_steps.push(0);
-                continue;
-            }
-            n += pages;
-            self.map_steps.push(pages);
-            last = Some((run.start, pages));
-        }
-        self.map_pages = n;
+        self.map_steps = map_steps(&self.maps.get_mut().pages, &mut self.reads.iter());
+        self.map_pages = self.map_steps.iter().sum();
     }
+
+    /// The directory pages each block's map adds as a read of the blocks last first reaches it.
+    fn count_map_pages_back(&self) {
+        let mut steps = map_steps(&self.maps.borrow().pages, &mut self.reads.iter().rev());
+        steps.reverse();
+        *self.map_steps_back.borrow_mut() = steps;
+    }
+}
+
+/// The directory pages each block's map adds as a read reaches the blocks in turn, each found among
+/// those `maps` holds or those last read.
+fn map_steps(
+    maps: &BTreeMap<u64, Vec<u8>>,
+    reads: &mut dyn Iterator<Item = &BlockRead>,
+) -> Vec<u64> {
+    let mut last: Option<(u64, u64)> = None;
+    let mut out = Vec::new();
+    for br in reads {
+        let run = map_run_of(br.child).0;
+        let pages = run.pages();
+        let enough = pages * PAGE as u64;
+        let held = maps
+            .get(&run.start)
+            .is_some_and(|b| b.len() as u64 >= enough);
+        if held || matches!(last, Some((s, p)) if s == run.start && p >= pages) {
+            out.push(0);
+            continue;
+        }
+        out.push(pages);
+        last = Some((run.start, pages));
+    }
+    out
 }
 
 /// The pages of a block's map a read reads of a leaf, ascending, and the disk pages among them read
@@ -1499,7 +1526,9 @@ impl Snail {
             held_read: Default::default(),
             written,
             map_steps: Vec::new(),
+            map_steps_back: RefCell::new(Vec::new()),
             stopped_at: Default::default(),
+            read_back: Default::default(),
         };
         plan.count_map_pages();
         Ok(plan)
@@ -1730,7 +1759,17 @@ impl Snail {
         let descs = crate::write::leaf_descriptors(table, order)?;
         let tag = super::order_tag(want.side.table, plan.walk.order);
         let first = blocks.start;
-        for (i, br) in plan.reads[blocks].iter().enumerate() {
+        // Blocks read last first where the sink reads them so.
+        let back = sink.backward();
+        plan.read_back.set(back);
+        if back {
+            plan.count_map_pages_back();
+        }
+        let blocks: Vec<usize> = match back {
+            true => blocks.rev().collect(),
+            false => blocks.collect(),
+        };
+        for (i, br) in blocks.iter().map(|&b| &plan.reads[b]).enumerate() {
             // Whoever reads the rows reads no more: no block past it is reached.
             if sink.stopped() {
                 plan.stopped_at.set(Some(first + i));

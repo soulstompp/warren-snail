@@ -233,3 +233,177 @@ pub(super) fn written_args(f: &Function) -> Vec<&Expr> {
         .map(|w| w.into_iter().map(|(_, x)| x).collect())
         .unwrap_or_default()
 }
+
+/// The columns a call in FROM of a built-in function gives, as 18.6's parse analysis names them:
+/// each OUT parameter's name where it has several; one column of its one OUT parameter's name, or
+/// of none (named by the alias or the function) where it returns one value. None where it returns
+/// a record of no OUT parameters or a composite, whose columns its call or its type gives.
+type Columns = Option<Vec<Option<String>>>;
+
+/// A form of a built-in function as a call of it in FROM reads it: its IN parameters' types, its
+/// columns, and whether it returns a polymorphic type, whose columns its arguments decide.
+struct FromForm {
+    args: Vec<u32>,
+    columns: Columns,
+    polymorphic: bool,
+}
+
+/// A type as a polymorphic parameter reads it: its name, typtype, typcategory and element.
+type Kind = (String, char, char, u32);
+
+/// The polymorphic types a parameter or a result may be of.
+const POLYMORPHIC: &[&str] = &[
+    "anyelement",
+    "anyarray",
+    "anynonarray",
+    "anyenum",
+    "anyrange",
+    "anymultirange",
+    "anycompatible",
+    "anycompatiblearray",
+    "anycompatiblenonarray",
+    "anycompatiblerange",
+    "anycompatiblemultirange",
+];
+
+/// anyarray's OID: an argument known to be an array of a type not known.
+pub(super) const ANYARRAY: u32 = 2277;
+
+/// The forms and the types `from_forms` holds.
+type Held = std::sync::Arc<(HashMap<String, Vec<FromForm>>, HashMap<u32, Kind>)>;
+
+/// Each built-in function's forms by its name, and each built-in type by its OID, of a release.
+fn from_forms(release: u8) -> Held {
+    static ALL: OnceLock<Mutex<HashMap<u8, Held>>> = OnceLock::new();
+    let all = ALL.get_or_init(Default::default);
+    let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+    all.entry(release)
+        .or_insert_with(|| {
+            let field = |r: &HashMap<&'static str, Option<String>>, c: &str| {
+                r.get(c).cloned().flatten().unwrap_or_default()
+            };
+            let number = |s: String| s.parse::<u32>().unwrap_or(0);
+            let letter = |s: String| s.chars().next().unwrap_or(' ');
+            let kinds: HashMap<u32, Kind> = crate::pgcatalog::built_in("pg_type", release)
+                .iter()
+                .map(|r| {
+                    let kind = (
+                        field(r, "typname"),
+                        letter(field(r, "typtype")),
+                        letter(field(r, "typcategory")),
+                        number(field(r, "typelem")),
+                    );
+                    (number(field(r, "oid")), kind)
+                })
+                .collect();
+            let mut forms: HashMap<String, Vec<FromForm>> = HashMap::new();
+            for r in crate::pgcatalog::built_in("pg_proc", release) {
+                if field(&r, "prokind") != "f" {
+                    continue;
+                }
+                let names = elements(&field(&r, "proargnames"));
+                let modes = elements(&field(&r, "proargmodes"));
+                let outs: Vec<Option<String>> = modes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| matches!(m.as_str(), "o" | "b" | "t"))
+                    .map(|(i, _)| names.get(i).filter(|n| !n.is_empty()).cloned())
+                    .collect();
+                let returns = kinds.get(&number(field(&r, "prorettype")));
+                let columns = match outs.len() {
+                    0 if returns.is_some_and(|k| matches!(k.1, 'c' | 'p')) => None,
+                    0 => Some(vec![None]),
+                    1 => Some(outs),
+                    _ if outs.iter().all(Option::is_some) => Some(outs),
+                    _ => None,
+                };
+                let form = FromForm {
+                    args: field(&r, "proargtypes")
+                        .split_whitespace()
+                        .map(|a| a.parse().unwrap_or(0))
+                        .collect(),
+                    columns,
+                    polymorphic: modes.is_empty()
+                        && returns.is_some_and(|k| POLYMORPHIC.contains(&k.0.as_str())),
+                };
+                forms.entry(field(&r, "proname")).or_default().push(form);
+            }
+            std::sync::Arc::new((forms, kinds))
+        })
+        .clone()
+}
+
+/// The columns a call in FROM of a built-in function gives (`Columns`), where every form of that
+/// name gives the same.
+pub(super) fn from_columns(name: &str, release: u8) -> Option<Vec<Option<String>>> {
+    let held = from_forms(release);
+    let forms = held.0.get(name)?;
+    let first = &forms.first()?.columns;
+    forms.iter().all(|f| f.columns == *first).then(|| first.clone()).flatten()
+}
+
+/// Whether the release defines a function of that name, and the columns a call in FROM of any of
+/// its forms may give (`Columns`), each once: none where a form's its call or its arguments decide.
+pub(super) fn from_columns_any(name: &str, release: u8) -> Option<Option<Vec<Option<String>>>> {
+    let held = from_forms(release);
+    let forms = held.0.get(name)?;
+    let mut out: Vec<Option<String>> = Vec::new();
+    for f in forms {
+        let Some(columns) = f.columns.as_ref().filter(|_| !f.polymorphic) else {
+            return Some(None);
+        };
+        for c in columns {
+            if !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+    }
+    Some(Some(out))
+}
+
+/// The columns a call in FROM gives (`Columns`), of the forms of its name the types of its
+/// arguments choose: a form's parameter of a known argument's type, of a polymorphic type taking
+/// it, or of its category; an argument of no known type taken by any. A polymorphic result over
+/// arguments all known, none a composite nor an array of one, is one column.
+pub(super) fn from_columns_for(
+    name: &str,
+    release: u8,
+    args: &[Option<u32>],
+) -> Option<Vec<Option<String>>> {
+    let held = from_forms(release);
+    let (forms, kinds) = (&held.0, &held.1);
+    let composite = |t: u32| {
+        let kind = |t: u32| kinds.get(&t).map(|k| k.1);
+        kind(t) == Some('c') || kinds.get(&t).is_some_and(|k| k.3 != 0 && kind(k.3) == Some('c'))
+    };
+    let takes = |declared: u32, given: u32| {
+        if declared == given {
+            return true;
+        }
+        let (Some((name, _, category, _)), Some((_, kind, given_category, _))) =
+            (kinds.get(&declared), kinds.get(&given))
+        else {
+            return false;
+        };
+        let array = *given_category == 'A' || given == ANYARRAY;
+        match name.as_str() {
+            "any" | "anyelement" | "anycompatible" => true,
+            "anyarray" | "anycompatiblearray" => array,
+            "anynonarray" | "anycompatiblenonarray" => !array,
+            "anyrange" | "anycompatiblerange" => *kind == 'r',
+            "anymultirange" | "anycompatiblemultirange" => *kind == 'm',
+            "anyenum" => *kind == 'e',
+            _ => category == given_category || *category == 'A' && given == ANYARRAY,
+        }
+    };
+    let mut chosen = forms.get(name)?.iter().filter(|f| {
+        f.args.len() == args.len()
+            && f.args.iter().zip(args).all(|(&d, g)| g.is_none_or(|g| takes(d, g)))
+    });
+    let columns = |f: &FromForm| match f.polymorphic {
+        true if args.iter().all(|a| a.is_some_and(|a| !composite(a))) => Some(vec![None]),
+        _ => f.columns.clone(),
+    };
+    let first = columns(chosen.next()?);
+    chosen.all(|f| columns(f) == first).then_some(first).flatten()
+}

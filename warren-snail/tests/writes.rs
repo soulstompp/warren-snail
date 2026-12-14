@@ -394,9 +394,9 @@ fn a_round_reads_the_file_as_it_stood_when_the_round_began() {
     let d = w
         .execute("DELETE FROM weather.readings WHERE network_id < 500")
         .unwrap();
-    // Opened before the write, its first round reads the generation it opened on; the next reads
-    // the one written since.
-    assert_eq!(one(&before.ask(q, None).unwrap().0), 5_000);
+    // Opened before the write, its first round reads what was committed when the round began, as
+    // 18.6 takes a statement's snapshot at its start; so does the next.
+    assert_eq!(one(&before.ask(q, None).unwrap().0), 5_000 - d.rows as i64);
     assert_eq!(one(&before.ask(q, None).unwrap().0), 5_000 - d.rows as i64);
     assert_eq!(one(&w.ask(q, None).unwrap().0), 5_000 - d.rows as i64);
 }
@@ -505,7 +505,7 @@ fn pages_a_running_round_names_are_never_freed_and_are_reused_once_it_ends() {
     // file's end in several.
     let free = held.census().unwrap().free;
     let mut w = Snail::open_writing(&path).unwrap();
-    let (first, _) = w.ask(&q, None).unwrap();
+    w.ask(&q, None).unwrap();
     let mut reused = 0;
     for i in 0..20 {
         reused += w.execute(&set(i)).unwrap().pages_reused;
@@ -514,9 +514,9 @@ fn pages_a_running_round_names_are_never_freed_and_are_reused_once_it_ends() {
         reused <= free,
         "a round holds the first generation: {reused} pages reused, {free} free before it"
     );
-    // Its first round reads the generation it opened on, every page still as it was.
+    // Its first round reads what was committed when the round began, the newest generation.
     let (got, _) = held.ask(&q, None).unwrap();
-    assert_eq!(bag(&got), bag(&first));
+    assert_eq!(bag(&got), vec![vec![Some(id.to_string()), Some("f19".to_string())]]);
     drop(held);
     let len = snail_bytes(&path);
     for i in 20..40 {
@@ -553,6 +553,97 @@ fn pages_a_running_round_names_are_never_freed_and_are_reused_once_it_ends() {
         .ask("SELECT count(*) FROM weather.readings r", None)
         .unwrap();
     assert_eq!(one(&all), 20_000);
+}
+
+// A session holds no generation once opened, nor once its transaction ends, as 18.6's session
+// holds no snapshot then: another writer's commits free and reuse the pages its snapshot named
+// (`ledgers/costs.md`, Y16 item 5).
+#[test]
+#[cfg(feature = "standalone")]
+fn a_session_holds_no_generation_once_opened_or_once_its_transaction_ends() {
+    let s = sample(20_000);
+    let order = in_order(&s);
+    let id = order[10].2;
+    let set = |i: u32| format!("UPDATE weather.readings SET feed = 'f{i}' WHERE reading_id = {id}");
+    let q = format!("SELECT r.feed FROM weather.readings r WHERE r.reading_id = {id}");
+    for ended in [false, true] {
+        let path = snail(&format!("let-go-{ended}"), &s);
+        let mut w = Snail::open_writing(&path).unwrap();
+        let free = w.census().unwrap().free;
+        let mut other = Snail::open_writing(&path).unwrap();
+        if ended {
+            other.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+            other.execute(&q).unwrap();
+            other.execute("COMMIT").unwrap();
+        }
+        let mut reused = 0;
+        for i in 0..20 {
+            reused += w.execute(&set(i)).unwrap().pages_reused;
+        }
+        assert!(
+            reused > free,
+            "ended {ended}: {reused} pages reused, {free} free before, the session holding none"
+        );
+        assert_eq!(feed_of(&mut other, id), "f19");
+    }
+}
+
+// A question asked alone, and a READ COMMITTED transaction between its statements, hold no
+// generation, as 18.6 holds no snapshot then; one that wrote holds it, as 18.6's holds back the
+// dead rows of those who commit after it, and a REPEATABLE READ transaction holds its own
+// (`ledgers/costs.md`, Y17 item 2).
+#[test]
+#[cfg(feature = "standalone")]
+fn a_question_alone_and_a_read_committed_transaction_between_statements_hold_no_generation() {
+    let s = sample(20_000);
+    let order = in_order(&s);
+    let (id, far) = (order[10].2, order[19_000].2);
+    let set = |i: u32| format!("UPDATE weather.readings SET feed = 'f{i}' WHERE reading_id = {id}");
+    let q = format!("SELECT r.feed FROM weather.readings r WHERE r.reading_id = {id}");
+    let far_set = format!("UPDATE weather.readings SET feed = 'x' WHERE reading_id = {far}");
+    for case in ["asked", "read committed read", "read committed write", "repeatable read"] {
+        let path = snail(&format!("let-go-{}", case.replace(' ', "-")), &s);
+        let mut w = Snail::open_writing(&path).unwrap();
+        let free = w.census().unwrap().free;
+        let mut other = Snail::open_writing(&path).unwrap();
+        let before = Snail::open(&path).map(|mut r| feed_of(&mut r, id)).unwrap();
+        match case {
+            "asked" => {
+                other.ask(&q, None).unwrap();
+            }
+            "read committed read" => {
+                other.execute("BEGIN").unwrap();
+                other.execute(&q).unwrap();
+            }
+            "read committed write" => {
+                other.execute("BEGIN").unwrap();
+                other.execute(&far_set).unwrap();
+            }
+            _ => {
+                other.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+                other.execute(&q).unwrap();
+            }
+        }
+        let mut reused = 0;
+        for i in 0..20 {
+            reused += w.execute(&set(i)).unwrap().pages_reused;
+        }
+        match case {
+            "read committed write" | "repeatable read" => {
+                assert!(reused <= free, "{case}: {reused} reused, {free} free")
+            }
+            _ => assert!(reused > free, "{case}: {reused} reused, {free} free, none held"),
+        }
+        let seen = match case {
+            "repeatable read" => before.clone(),
+            _ => "f19".to_string(),
+        };
+        assert_eq!(feed_of(&mut other, id), seen, "{case}");
+        if case != "asked" {
+            other.execute("COMMIT").unwrap();
+        }
+        assert_eq!(feed_of(&mut other, id), "f19");
+    }
 }
 
 #[test]
@@ -755,6 +846,42 @@ fn exec_going_on_counts_the_pages_a_refused_statement_s_draws_wrote() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{said} {}", String::from_utf8_lossy(&out.stderr));
     assert!(said.contains("2 statements, 4 pages written"), "{said}");
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn exec_reads_a_copy_from_stdin_s_rows_among_its_statements_as_psql_does() {
+    // A COPY … FROM STDIN takes the lines after it up to `\.`, among statements before and after
+    // it, those after it naming no STDIN.
+    let path = tmp("exec-copy.snail");
+    let ddl = "CREATE TABLE t (id integer PRIMARY KEY, v text);";
+    let catalog = warren_snail::catalog::Catalog::parse(ddl).unwrap();
+    warren_snail::write::write_released(&path, &catalog, &[], &[], span(), 18).unwrap();
+    let statements = tmp("exec-copy.sql");
+    let mut text = String::from("INSERT INTO t VALUES (1, 'a;');\nINSERT INTO t\n VALUES (2, 'b');\n");
+    text.push_str("COPY t FROM STDIN;\n3\tc\n4\td;\n\\.\n");
+    for k in 5..=40 {
+        text.push_str(&format!("INSERT INTO t VALUES ({k}, 'e');\n"));
+    }
+    std::fs::write(&statements, text).unwrap();
+    let done = tmp("exec-copy.parquet");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warren-snail"))
+        .args(["exec", path.to_str().unwrap(), statements.to_str().unwrap(), "--out"])
+        .arg(&done)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("39 statements"), "{said}");
+    let mut r = Snail::open(&path).unwrap();
+    let (b, _) = r
+        .ask("SELECT count(*), sum(id), string_agg(v, '' ORDER BY id) FROM t", None)
+        .unwrap();
+    let want = format!("a;bcd;{}", "e".repeat(36));
+    assert_eq!(
+        bag(&b),
+        [vec![Some("40".to_string()), Some("820".to_string()), Some(want)]]
+    );
 }
 
 /// Each statement in a transaction rolled back, then the questions after it inside the same
@@ -1234,6 +1361,57 @@ fn a_write_s_returning_reads_the_relations_its_from_or_using_joined_it_with() {
              WHEN MATCHED THEN UPDATE SET g = 0 RETURNING t.id, pg_typeof(s.g2)::text",
             "1|integer;2|integer",
         ),
+        // Through a WITH around the write, each of its columns of that type too (W104's rest).
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 0 FROM (SELECT id, g * 2 AS g2 FROM fo.z) s WHERE t.id = s.id \
+             RETURNING t.id, s.g2) SELECT id, pg_typeof(g2)::text FROM x",
+            "1|integer;2|integer",
+        ),
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 0 FROM (SELECT id, g * 2 AS g2 FROM fo.z) s WHERE t.id = s.id \
+             RETURNING t.id, pg_typeof(s.g2)::text AS ty) SELECT * FROM x",
+            "1|integer;2|integer",
+        ),
+        (
+            "WITH x AS (DELETE FROM fo.a t USING (SELECT id, g + 1 AS g1, g::smallint AS gs FROM fo.z) s \
+             WHERE t.id = s.id RETURNING t.id, s.g1, s.gs) SELECT id, pg_typeof(g1)::text, pg_typeof(gs)::text FROM x",
+            "1|integer|smallint;2|integer|smallint",
+        ),
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 0 FROM (SELECT id, count(*) AS c, sum(g) AS sg FROM fo.z GROUP BY id) s \
+             WHERE t.id = s.id RETURNING t.id, s.c, s.sg) SELECT id, pg_typeof(c)::text, pg_typeof(sg)::text FROM x",
+            "1|bigint|bigint;2|bigint|bigint",
+        ),
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 0 FROM (SELECT id, g * 2 AS g2 FROM fo.z) s WHERE t.id = s.id \
+             RETURNING t.id, s.g2) SELECT id, g2 + 2147483647 FROM x",
+            "22003: integer out of range",
+        ),
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 0 FROM (SELECT id, g * 2 AS g2 FROM fo.z) s WHERE t.id = s.id \
+             RETURNING t.id, s.g2) INSERT INTO fo.z SELECT id + 10, g2 FROM x RETURNING id, pg_typeof(g)::text",
+            "11|integer;12|integer",
+        ),
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 0 FROM (SELECT id, g * 2 AS g2 FROM fo.z) s WHERE t.id = s.id \
+             RETURNING t.id, s.g2, nextval('fo.q') > 0 AS n) SELECT id, pg_typeof(g2)::text, n FROM x",
+            "1|integer|t;2|integer|t",
+        ),
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 0 FROM (SELECT id, g * 2 AS g2, nextval('fo.q') AS n FROM fo.z) s \
+             WHERE t.id = s.id RETURNING t.id, s.g2) SELECT id, pg_typeof(g2)::text FROM x",
+            "1|integer;2|integer",
+        ),
+        (
+            "WITH x AS (DELETE FROM fo.a t USING (SELECT id, g::smallint AS gs FROM fo.z) s WHERE t.id = s.id \
+             RETURNING t.id, s.gs, nextval('fo.q') > 0 AS n) SELECT id, pg_typeof(gs)::text, n FROM x",
+            "1|smallint|t;2|smallint|t",
+        ),
+        (
+            "WITH x AS (UPDATE fo.a t SET g = 0 FROM (SELECT id, g * 2 AS g2 FROM fo.z) s WHERE t.id = s.id \
+             RETURNING t.id, s.g2) SELECT id, pg_typeof(g2)::text, nextval('fo.q') > 0 FROM x",
+            "1|integer|t;2|integer|t",
+        ),
     ];
     for (sql, want) in asked {
         let got = rolled(&mut w, sql, &[]);
@@ -1243,6 +1421,75 @@ fn a_write_s_returning_reads_the_relations_its_from_or_using_joined_it_with() {
         let mut wanted: Vec<&str> = want.split(';').collect();
         wanted.sort();
         assert_eq!(rows, wanted, "{sql}");
+    }
+}
+
+// A name alone in a write's RETURNING read over every relation of its FROM or USING, as 18.6 reads a
+// select list's (asked 2026-12-13 in `warren_snail_probe_line6`, `tmp/wrong34y/w392c.probe`,
+// `sel.probe`), W392: a derived table's, a VALUES list's, a WITH query's, a table's and a call's
+// column definition list's column, inside an expression and a subquery too; ambiguous where two
+// relations bear it; a column of the name before a relation's whole row.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_name_alone_in_a_write_s_returning_reads_every_relation_of_its_from_or_using() {
+    let path = tmp("writes-returned-alone.snail");
+    let ddl = "CREATE SCHEMA s;
+         CREATE TABLE s.u (id integer PRIMARY KEY, w text, n integer);
+         CREATE TABLE s.dv (k integer PRIMARY KEY, v integer, w integer);
+         CREATE FUNCTION s.vs(n integer) RETURNS SETOF record LANGUAGE sql AS 'SELECT id, w FROM s.u WHERE id <= n';";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for sql in [
+        "INSERT INTO s.u VALUES (1, 'q', 1), (2, 'r', 2), (3, 's', 3)",
+        "INSERT INTO s.dv VALUES (1, 1, 1), (2, 2, 2)",
+    ] {
+        w.execute(sql).unwrap();
+    }
+    for (sql, want) in [
+        ("UPDATE s.u SET n = 5 FROM (SELECT 7 AS z) q WHERE id = 1 RETURNING z", "7"),
+        ("UPDATE s.u SET n = 5 FROM (VALUES (8)) v(z) WHERE id = 1 RETURNING z", "8"),
+        ("DELETE FROM s.u USING (VALUES (8)) v(z) WHERE id = 1 RETURNING z, id", "8|1"),
+        ("UPDATE s.u SET n = 5 FROM (SELECT 7 AS z) q WHERE id = 1 RETURNING z + 1, id", "8|1"),
+        ("UPDATE s.u SET n = 5 FROM (VALUES (8, 9)) v(z, y) WHERE id = 1 RETURNING y, z", "9|8"),
+        ("UPDATE s.u SET n = 5 FROM (VALUES (8)) AS v WHERE id = 1 RETURNING column1", "8"),
+        ("UPDATE s.u SET n = 5 FROM (VALUES (8)) v(z) WHERE id = 1 RETURNING (SELECT z)", "8"),
+        (
+            "UPDATE s.u SET n = 5 FROM (SELECT 7 AS z) q WHERE id = 1 RETURNING (SELECT z FROM s.dv LIMIT 1)",
+            "7",
+        ),
+        ("UPDATE s.u SET n = 5 FROM (VALUES (8)) v(z) WHERE id = 1 RETURNING old.n, new.n, z", "1|5|8"),
+        (
+            "WITH w AS (UPDATE s.u SET n = 5 FROM (VALUES (8)) v(z) WHERE id = 1 RETURNING z) SELECT * FROM w",
+            "8",
+        ),
+        ("WITH c AS (SELECT 4 AS z) UPDATE s.u SET n = 5 FROM c WHERE id = 1 RETURNING z", "4"),
+        ("UPDATE s.u SET n = 5 FROM s.dv WHERE id = 1 AND dv.k = 1 RETURNING k", "1"),
+        (
+            "UPDATE s.u SET n = 5 FROM s.vs(1) AS f(a integer, b text) WHERE id = 1 RETURNING a, b",
+            "1|q",
+        ),
+        (
+            "UPDATE s.u SET n = 5 FROM (VALUES (8)) v(z) JOIN s.dv ON dv.k = v.z - 7 WHERE id = 1 RETURNING z, v",
+            "8|1",
+        ),
+        (
+            "UPDATE s.u SET n = 5 FROM (VALUES (8)) v(n) WHERE id = 1 RETURNING n",
+            "42702: column reference \"n\" is ambiguous",
+        ),
+        (
+            "UPDATE s.u SET n = 5 FROM (SELECT 7 AS z) q, (SELECT 6 AS z) r WHERE id = 1 RETURNING z",
+            "42702: column reference \"z\" is ambiguous",
+        ),
+        (
+            "UPDATE s.u SET n = 5 FROM s.dv WHERE id = 1 AND dv.k = 1 RETURNING v, w",
+            "42702: column reference \"w\" is ambiguous",
+        ),
+        (
+            "UPDATE s.u SET n = 5 FROM (VALUES (8)) v(z) WHERE id = 1 RETURNING nosuch",
+            "42703: column \"nosuch\" does not exist",
+        ),
+    ] {
+        assert_eq!(rolled(&mut w, sql, &[]), vec![want.to_string()], "{sql}");
     }
 }
 
@@ -1669,7 +1916,7 @@ fn a_materialized_view_holds_its_question_s_rows_as_made_at_its_create_and_at_ea
                 "",
                 "5|1;6|2;7|3;8|4",
                 "",
-                "2BP01: cannot drop materialized view fo.mv8 because other objects depend on it: view \
+                "2BP01: cannot drop materialized view fo.mv8 because other objects depend on it\nDETAIL:  view \
                  fo.v8 depends on materialized view fo.mv8\nHINT:  Use DROP ... CASCADE to drop the \
                  dependent objects too.",
             ],
@@ -1688,7 +1935,7 @@ fn a_materialized_view_holds_its_question_s_rows_as_made_at_its_create_and_at_ea
             vec!["DROP TABLE fo.a"],
             vec![
                 "",
-                "2BP01: cannot drop table fo.a because other objects depend on it: materialized view \
+                "2BP01: cannot drop table fo.a because other objects depend on it\nDETAIL:  materialized view \
                  fo.mv2 depends on table fo.a\nHINT:  Use DROP ... CASCADE to drop the dependent \
                  objects too.",
             ],
@@ -1896,4 +2143,803 @@ fn a_merge_takes_for_each_row_the_first_clause_of_its_kind_whose_condition_holds
         .unwrap();
     assert_eq!((done.statement, done.rows, done.answer.is_none()), ("MERGE", 4, true));
     w.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_s_returning_reads_each_row_s_ctid_where_a_select_finds_the_row() {
+    let path = tmp("writes-returned-ctid.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, a text, n numeric);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO fo.t VALUES (1, 'a', 1.0), (2, 'b', NULL), (3, 'c', 3)").unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        let mut out: Vec<String> = w
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        out.sort();
+        out
+    };
+    // A DELETE's at the places a SELECT before it found them.
+    let before = rows(&mut w, "SELECT t.ctid, id FROM fo.t t WHERE id >= 3");
+    assert_eq!(rows(&mut w, "DELETE FROM fo.t t WHERE id >= 3 RETURNING t.ctid, id"), before);
+    // An UPDATE's rows and an INSERT's at the places a SELECT after it finds them in its
+    // transaction.
+    w.execute("BEGIN").unwrap();
+    let updated = rows(&mut w, "UPDATE fo.t SET a = 'z' RETURNING ctid, id");
+    assert_eq!(updated, rows(&mut w, "SELECT ctid, id FROM fo.t"));
+    let returned = rows(&mut w, "INSERT INTO fo.t VALUES (9, 'n', 2.50) RETURNING ctid, tableoid::regclass");
+    assert_eq!(returned, rows(&mut w, "SELECT ctid, tableoid::regclass FROM fo.t WHERE id = 9"));
+    w.execute("COMMIT").unwrap();
+    for r in returned.iter().chain(&before).chain(&updated) {
+        assert!(!r.starts_with('|'), "{r}: a row with no place");
+    }
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_row_s_ctid_stands_in_a_transaction_until_a_write_moves_it() {
+    let path = tmp("writes-ctid-stands.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, a text, n numeric);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO fo.t VALUES (1, 'a', 1.0), (2, 'b', NULL)").unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        w.text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect()
+    };
+    let offsets = |r: &[String]| -> Vec<String> {
+        r.iter().map(|x| x.split_once(',').map_or(x.clone(), |(_, o)| o.to_string())).collect()
+    };
+    let q = "SELECT ctid, id FROM fo.t ORDER BY id";
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO fo.t (id) VALUES (9)").unwrap();
+    let first = rows(&mut w, q);
+    assert_eq!(offsets(&first), ["1)|1", "2)|2", "3)|9"]);
+    assert_eq!(rows(&mut w, q), first);
+    rows(&mut w, "SELECT count(*) FROM fo.t");
+    assert_eq!(rows(&mut w, q), first);
+    w.execute("UPDATE fo.t SET a = 'q' WHERE id = 2").unwrap();
+    let updated = rows(&mut w, q);
+    assert_eq!(offsets(&updated), ["1)|1", "4)|2", "3)|9"]);
+    assert_eq!(rows(&mut w, q), updated);
+    w.execute("COMMIT").unwrap();
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_alone_returns_each_row_s_ctid_where_the_next_select_finds_it() {
+    // As 18.6 answered on 28818 (2026-12-05, `tmp/wrong34i/w296a.probe`): a write alone's
+    // RETURNING reads each row's place as the SELECT after it finds the row, its other entries
+    // read once.
+    let path = tmp("writes-ctid-alone.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, a text, n numeric);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO fo.t VALUES (1, 'a', 1.0), (2, 'b', NULL)").unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        let mut out: Vec<String> = w
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        out.sort();
+        out
+    };
+    for (write, after) in [
+        ("INSERT INTO fo.t (id) VALUES (9) RETURNING ctid, id", "SELECT ctid, id FROM fo.t WHERE id = 9"),
+        (
+            "UPDATE fo.t SET a = 'q' WHERE id = 2 RETURNING ctid, id, ctid::text AS c",
+            "SELECT ctid, id, ctid::text FROM fo.t WHERE id = 2",
+        ),
+        (
+            "UPDATE fo.t SET a = 'r' FROM (VALUES (1, 'z')) v(id, x) WHERE t.id = v.id RETURNING t.ctid, v.x, t.*",
+            "SELECT ctid, 'z', * FROM fo.t WHERE id = 1",
+        ),
+        (
+            "INSERT INTO fo.t (id) VALUES (10), (11) RETURNING id, ctid",
+            "SELECT id, ctid FROM fo.t WHERE id >= 10",
+        ),
+    ] {
+        let returned = rows(&mut w, write);
+        assert_eq!(returned, rows(&mut w, after), "{write}");
+        assert!(returned.iter().all(|r| !r.starts_with('|')), "{write}: a row with no place");
+    }
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_alone_s_returning_reading_ctid_fails_before_its_root_and_writes_nothing() {
+    // As 18.6 answered on 28818 (2026-12-08, `tmp/y18/ask1.sh`): an error in an entry reading
+    // `ctid` is the statement's, its rows written nowhere.
+    let path = tmp("writes-ctid-before-root.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, a text);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO fo.t VALUES (1, 'a'), (2, 'b')").unwrap();
+    let one = |w: &mut Snail, sql: &str| -> String {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        w.text_of(&b).unwrap().concat().into_iter().map(Option::unwrap_or_default).collect()
+    };
+    let generation = w.generation();
+    for (write, after, was) in [
+        (
+            "INSERT INTO fo.t VALUES (20, 'e') RETURNING id, 1 / (CASE WHEN ctid IS NOT NULL THEN 0 ELSE 1 END)",
+            "SELECT count(*) FROM fo.t WHERE id = 20",
+            "0",
+        ),
+        (
+            "UPDATE fo.t SET a = 'z' WHERE id = 1 RETURNING 1 / (CASE WHEN ctid IS NOT NULL THEN 0 ELSE 1 END)",
+            "SELECT a FROM fo.t WHERE id = 1",
+            "a",
+        ),
+    ] {
+        let e = w.execute(write).expect_err(write).to_string();
+        assert!(e.contains("division by zero"), "{write}: {e}");
+        assert_eq!(one(&mut w, after), was, "{write}");
+    }
+    assert_eq!(w.generation(), generation, "a root written");
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_alone_s_returning_reading_ctid_reads_its_table_s_places_once() {
+    // Each entry read once, before the root: the places of the rows it changed found once, on the
+    // root its commit lays out, where the next SELECT finds them.
+    let path = tmp("writes-ctid-once.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, a text);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO fo.t SELECT g, 'r' || g FROM generate_series(1, 20000) g").unwrap();
+    let touched = |w: &mut Snail, sql: &str| -> (u64, Vec<String>) {
+        let (read, held) = (w.pages_read(), w.pages_held());
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        let rows = w
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        (w.pages_read() - read + w.pages_held() - held, rows)
+    };
+    let (whole, _) = touched(&mut w, "SELECT ctid, id, a FROM fo.t");
+    for (plain, placed, after) in [
+        (
+            "INSERT INTO fo.t VALUES (20001, 'x') RETURNING id",
+            "INSERT INTO fo.t VALUES (20002, 'x') RETURNING ctid, id",
+            "SELECT ctid, id FROM fo.t WHERE id = 20002",
+        ),
+        (
+            "UPDATE fo.t SET a = 'q' WHERE id = 5 RETURNING id",
+            "UPDATE fo.t SET a = 'q' WHERE id = 6 RETURNING ctid, id",
+            "SELECT ctid, id FROM fo.t WHERE id = 6",
+        ),
+    ] {
+        let (alone, _) = touched(&mut w, plain);
+        let (once, returned) = touched(&mut w, placed);
+        assert_eq!(returned, touched(&mut w, after).1, "{placed}");
+        // The table's places read once, the new root's directory beside them.
+        assert!(
+            once <= alone + whole + whole / 10,
+            "{placed}: {once} pages, alone {alone}, the table {whole}"
+        );
+    }
+    // A write that changed no row returns none.
+    assert!(touched(&mut w, "UPDATE fo.t SET a = 'q' WHERE id = 0 RETURNING ctid, id").1.is_empty());
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_s_returning_reads_old_ctid_and_new_ctid_as_18_6_reads_them() {
+    // As 18.6 answered on 28818 (2026-12-06, `tmp/wrong34m/w305n.probe`): `old.ctid` the place a
+    // row lay at as the write began, `new.ctid` the place it lies at as the write left it, NULL
+    // where that side holds no row.
+    let path = tmp("writes-old-new-ctid.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, a text); \
+               CREATE TABLE fo.d (id integer, a text);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO fo.t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+    w.execute("INSERT INTO fo.d VALUES (1, 'a'), (1, 'a')").unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        let mut out: Vec<String> = w
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        out.sort();
+        out
+    };
+    let place = |w: &mut Snail, id: i32| rows(w, &format!("SELECT ctid FROM fo.t WHERE id = {id}")).join(";");
+    // An UPDATE's where a SELECT before it found the row and one after finds it, alone and in a
+    // transaction.
+    let before = place(&mut w, 1);
+    let updated = rows(
+        &mut w,
+        "UPDATE fo.t SET id = 5 WHERE id = 1 RETURNING old.ctid, new.ctid, old.id, new.id, \
+         old.ctid IS NOT NULL AND new.ctid IS NOT NULL",
+    );
+    assert_eq!(updated, [format!("{before}|{}|1|5|t", place(&mut w, 5))]);
+    w.execute("BEGIN").unwrap();
+    let before = place(&mut w, 5);
+    let updated = rows(&mut w, "UPDATE fo.t SET id = 6 WHERE id = 5 RETURNING new.ctid = ctid, old.ctid");
+    assert_eq!(updated, [format!("t|{before}")]);
+    w.execute("COMMIT").unwrap();
+    // Beside a subquery, its rows held unapplied as the list is read.
+    let before = place(&mut w, 6);
+    assert_eq!(
+        rows(&mut w, "UPDATE fo.t SET id = 7 WHERE id = 6 RETURNING old.ctid = (SELECT ctid FROM fo.t WHERE id = 6), old.ctid"),
+        [format!("t|{before}")]
+    );
+    // A DELETE's where it found the row, and none after.
+    let before = place(&mut w, 2);
+    assert_eq!(
+        rows(&mut w, "DELETE FROM fo.t WHERE id = 2 RETURNING old.ctid, new.ctid, ctid = old.ctid"),
+        [format!("{before}||t")]
+    );
+    // An INSERT's none before; ON CONFLICT DO UPDATE's where its conflict found a row.
+    assert_eq!(rows(&mut w, "INSERT INTO fo.t VALUES (8, 'h') RETURNING old.ctid, new.ctid IS NOT NULL, new.ctid = ctid"), ["|t|t"]);
+    let before = place(&mut w, 3);
+    assert_eq!(
+        rows(&mut w, "INSERT INTO fo.t VALUES (3, 'x') ON CONFLICT (id) DO UPDATE SET id = 4 RETURNING old.ctid, new.ctid IS NOT NULL, old.id, new.id"),
+        [format!("{before}|t|3|4")]
+    );
+    assert_eq!(
+        rows(&mut w, "INSERT INTO fo.t VALUES (20, 'x') ON CONFLICT (id) DO UPDATE SET id = 21 RETURNING old.ctid IS NULL, new.ctid IS NOT NULL, old.id, new.id"),
+        ["t|t||20"]
+    );
+    // A conflicting row whose every column is NULL lies at its place all the same.
+    w.execute("CREATE TABLE fo.n (a integer)").unwrap();
+    w.execute("CREATE UNIQUE INDEX n_a ON fo.n ((coalesce(a, 0)))").unwrap();
+    w.execute("INSERT INTO fo.n VALUES (NULL)").unwrap();
+    assert_eq!(
+        rows(&mut w, "INSERT INTO fo.n VALUES (NULL) ON CONFLICT ((coalesce(a, 0))) DO UPDATE SET a = excluded.a RETURNING a, old.ctid IS NOT NULL, old.a IS NULL"),
+        ["|t|t"]
+    );
+    // A table read by the name `old` reads its own.
+    assert_eq!(rows(&mut w, "UPDATE fo.t AS old SET id = 22 WHERE id = 20 RETURNING old.ctid IS NOT NULL, old.id"), ["t|22"]);
+    // Rows alike, each at its own place: through a WITH, beside a subquery's own `ctid`, alone.
+    let before = rows(&mut w, "SELECT ctid FROM fo.d");
+    assert_eq!(rows(&mut w, "WITH w AS (UPDATE fo.d SET a = 'b' RETURNING old.ctid AS c) SELECT c FROM w"), before);
+    assert_eq!(
+        rows(&mut w, "WITH w AS (UPDATE fo.d SET a = 'c' RETURNING old.ctid AS c) SELECT count(DISTINCT c), count(*) FROM w"),
+        ["2|2"]
+    );
+    assert_eq!(rows(&mut w, "UPDATE fo.d SET a = 'd' RETURNING old.ctid = ANY (SELECT ctid FROM fo.d), a"), ["t|d", "t|d"]);
+    let before = rows(&mut w, "SELECT ctid FROM fo.d");
+    assert_eq!(rows(&mut w, "DELETE FROM fo.d RETURNING old.ctid"), before);
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_s_returning_reads_the_whole_old_and_new_rows_as_18_6_reads_them() {
+    // As 18.6 answered on 28818 (2026-12-06, `tmp/wrong34m/w306m.probe`, `x5.probe`): `old` and
+    // `new` bare are that side's whole row, of the table's row type, NULL where that side holds
+    // none; a column of that name is the column.
+    let path = tmp("writes-old-new-rows.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.p (id integer PRIMARY KEY); \
+               CREATE TABLE fo.f (id integer PRIMARY KEY, pid integer, x integer); \
+               CREATE TABLE fo.l (id integer, what text); CREATE TABLE fo.o (id integer, old integer, new text);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("SET search_path = fo, public").unwrap();
+    w.execute("INSERT INTO p VALUES (1), (2)").unwrap();
+    w.execute("INSERT INTO f VALUES (1, 1, 0), (2, 2, 0)").unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        let mut out: Vec<String> = w
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        out.sort();
+        out
+    };
+    for (sql, want) in [
+        ("INSERT INTO p VALUES (1) ON CONFLICT (id) DO UPDATE SET id = excluded.id RETURNING old IS NULL, new IS NULL, id", "f|f|1"),
+        ("INSERT INTO p VALUES (9) ON CONFLICT (id) DO UPDATE SET id = excluded.id RETURNING old IS NULL, old, new", "t||(9)"),
+        ("DELETE FROM p WHERE id = 2 RETURNING old, new IS NULL, new", "(2)|t|"),
+        (
+            "UPDATE f SET x = 3 WHERE id = 1 RETURNING old, new, old IS NULL, new IS NULL, old::text, new::text",
+            "(1,1,0)|(1,1,3)|f|f|(1,1,0)|(1,1,3)",
+        ),
+        ("UPDATE f SET x = 4 WHERE id = 1 RETURNING pg_typeof(old), pg_typeof(new), (old).x, (new).x", "f|f|3|4"),
+        ("UPDATE f SET x = 5 WHERE id = 1 RETURNING (old).*, (new).*", "1|1|4|1|1|5"),
+        ("UPDATE f SET x = 6 WHERE id = 2 RETURNING old = new, old < new", "f|t"),
+        ("INSERT INTO l VALUES (NULL, NULL) RETURNING old IS NULL, new IS NULL, new, new IS NOT NULL", "t|t|(,)|f"),
+        ("DELETE FROM l RETURNING old IS NULL, old, old IS NOT NULL", "t|(,)|f"),
+        ("INSERT INTO o VALUES (1, 2, 'n') RETURNING old, new", "2|n"),
+        ("UPDATE o SET id = 2 RETURNING old, new, old.old, new.new", "2|n|2|n"),
+    ] {
+        assert_eq!(rows(&mut w, sql), [want], "{sql}");
+    }
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_s_returning_reads_its_relation_s_whole_row_as_18_6_reads_it() {
+    // As 18.6 answered on 28818 (2026-12-06, `tmp/wrong34m/w307t.probe`, `w307m.probe`, `w307n.probe`): the name
+    // the write reads its table by, bare, is the row the write left (found, for a DELETE), of the
+    // table's row type; a subquery's own relation of that name is its own.
+    let path = tmp("writes-whole-row.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.p (id integer PRIMARY KEY); \
+               CREATE TABLE fo.f (id integer PRIMARY KEY, pid integer, x integer); \
+               CREATE TABLE fo.l (id integer, what text);";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("SET search_path = fo, public").unwrap();
+    w.execute("INSERT INTO p VALUES (1), (2), (7)").unwrap();
+    w.execute("INSERT INTO f VALUES (1, 1, 0), (2, 2, 0)").unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        let mut out: Vec<String> = w
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        out.sort();
+        out
+    };
+    for (sql, want) in [
+        ("UPDATE p SET id = 6 WHERE id = 1 RETURNING p, pg_typeof(p), p::text, (p).id, p IS NULL", vec!["(6)|p|(6)|6|f"]),
+        ("DELETE FROM f WHERE id = 2 RETURNING f, f::text", vec!["(2,2,0)|(2,2,0)"]),
+        ("INSERT INTO f VALUES (5, 7, 1) RETURNING f, f.*, (f).pid", vec!["(5,7,1)|5|7|1|7"]),
+        ("UPDATE f AS z SET x = 9 WHERE id = 5 RETURNING z, z IS NULL, pg_typeof(z)", vec!["(5,7,9)|f|f"]),
+        ("INSERT INTO l VALUES (NULL, NULL) RETURNING l, l IS NULL", vec!["(,)|t"]),
+        ("INSERT INTO p VALUES (40) ON CONFLICT (id) DO UPDATE SET id = 41 RETURNING p, old, new", vec!["(40)||(40)"]),
+        ("INSERT INTO p VALUES (40) ON CONFLICT (id) DO UPDATE SET id = 41 RETURNING p, old, new", vec!["(41)|(40)|(41)"]),
+        ("UPDATE p AS old SET id = 8 WHERE id = 6 RETURNING old, old.id, new", vec!["(8)|8|(8)"]),
+        (
+            "UPDATE p SET id = 9 WHERE id = 8 RETURNING p, (SELECT count(*) FROM p WHERE p IS NOT NULL), (SELECT max(p::text) FROM p)",
+            vec!["(9)|4|(8)"],
+        ),
+    ] {
+        assert_eq!(rows(&mut w, sql), want, "{sql}");
+    }
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn an_on_conflict_meets_a_null_key_its_nulls_not_distinct_as_18_6_meets_it() {
+    // As 18.6 answered on 28818 (2026-12-06, `tmp/wrong34n/w308.probe`, `w308b.probe`): under NULLS
+    // NOT DISTINCT a proposed row's NULL meets a held row's NULL on its arbiter, in a key of one
+    // column or several, on a partitioned table, under a unique index; NULLs kept distinct meet none.
+    let path = tmp("writes-nulls-not-distinct.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.pn (a integer UNIQUE NULLS NOT DISTINCT); \
+               CREATE TABLE fo.pt (a text UNIQUE NULLS NOT DISTINCT, b integer); \
+               CREATE TABLE fo.pm (a integer, b integer, c text, UNIQUE NULLS NOT DISTINCT (a, b)); \
+               CREATE TABLE fo.pd (a integer UNIQUE, b integer); \
+               CREATE TABLE fo.pp (a integer, b integer, c text, UNIQUE NULLS NOT DISTINCT (a, b)) PARTITION BY LIST (b); \
+               CREATE TABLE fo.pp1 PARTITION OF fo.pp FOR VALUES IN (1); \
+               CREATE TABLE fo.pp2 PARTITION OF fo.pp FOR VALUES IN (2); \
+               CREATE TABLE fo.pi (a integer, c text); \
+               CREATE UNIQUE INDEX pi_a ON fo.pi (a) NULLS NOT DISTINCT;";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("SET search_path = fo, public").unwrap();
+    for sql in [
+        "INSERT INTO pn VALUES (NULL)",
+        "INSERT INTO pt VALUES (NULL, 1)",
+        "INSERT INTO pm VALUES (NULL, 1, 'x'), (NULL, NULL, 'y'), (1, NULL, 'z')",
+        "INSERT INTO pd VALUES (NULL, 1)",
+        "INSERT INTO pp VALUES (NULL, 1, 'x'), (NULL, 2, 'y')",
+        "INSERT INTO pi VALUES (NULL, 'x')",
+    ] {
+        w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        let mut out: Vec<String> = w
+            .text_of(&b)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        out.sort();
+        out
+    };
+    for (sql, want) in [
+        ("INSERT INTO pn VALUES (NULL) ON CONFLICT (a) DO UPDATE SET a = excluded.a RETURNING a, old.a IS NULL", vec!["|t"]),
+        ("INSERT INTO pn VALUES (NULL) ON CONFLICT (a) DO NOTHING RETURNING a", vec![]),
+        ("SELECT count(*) FROM pn", vec!["1"]),
+        ("INSERT INTO pt VALUES (NULL, 2) ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING a, b", vec!["|2"]),
+        ("SELECT a, b FROM pt", vec!["|2"]),
+        (
+            "INSERT INTO pm VALUES (NULL, 1, 'x2'), (NULL, NULL, 'y2'), (1, NULL, 'z2'), (2, NULL, 'w') \
+             ON CONFLICT (a, b) DO UPDATE SET c = pm.c || excluded.c RETURNING a, b, c, old.c",
+            vec!["1||zz2|z", "2||w|", "|1|xx2|x", "||yy2|y"],
+        ),
+        ("INSERT INTO pm VALUES (NULL, 1, 'q'), (NULL, 2, 'r') ON CONFLICT DO NOTHING RETURNING a, b, c", vec!["|2|r"]),
+        ("INSERT INTO pm VALUES (NULL, NULL, 'v') ON CONFLICT (a, b) DO UPDATE SET c = 'u' WHERE pm.c = 'nope' RETURNING c", vec![]),
+        ("SELECT a, b, c FROM pm", vec!["1||zz2", "2||w", "|1|xx2", "|2|r", "||yy2"]),
+        ("INSERT INTO pd VALUES (NULL, 2) ON CONFLICT (a) DO UPDATE SET b = 9 RETURNING a, b", vec!["|2"]),
+        ("SELECT a, b FROM pd", vec!["|1", "|2"]),
+        ("INSERT INTO pp VALUES (NULL, 2, 'y2') ON CONFLICT (a, b) DO UPDATE SET c = excluded.c RETURNING a, b, c, old.c", vec!["|2|y2|y"]),
+        ("SELECT a, b, c FROM pp", vec!["|1|x", "|2|y2"]),
+        ("INSERT INTO pi SELECT NULL, 'y' ON CONFLICT (a) DO UPDATE SET c = excluded.c RETURNING c, old.c", vec!["y|x"]),
+    ] {
+        assert_eq!(rows(&mut w, sql), want, "{sql}");
+    }
+    for (sql, want) in [
+        (
+            "INSERT INTO pm VALUES (NULL, 3, 'a'), (NULL, 3, 'b') ON CONFLICT (a, b) DO UPDATE SET c = excluded.c RETURNING c",
+            "ON CONFLICT DO UPDATE command cannot affect row a second time",
+        ),
+        ("INSERT INTO pn VALUES (NULL)", "duplicate key value violates unique constraint \"pn_a_key\""),
+        ("INSERT INTO pi SELECT NULL::int, 'z' FROM generate_series(1, 1)", "duplicate key value violates unique constraint \"pi_a\""),
+    ] {
+        let e = w.execute(sql).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(want), "{sql}: {e}");
+    }
+}
+
+// ON CONFLICT writes its proposed rows a chunk at a time within the room, each looked up among the
+// rows written before it, as 18.6 writes each before it looks up the next: the table 18.6 leaves after
+// DO UPDATE and DO NOTHING, past the room and within it; a row the statement wrote, or set by DO
+// UPDATE to what it held, met again by DO UPDATE refused.
+#[test]
+#[cfg(feature = "standalone")]
+fn on_conflict_writes_each_row_before_the_next_past_the_room_and_within_it() {
+    use warren_snail::catalog::Catalog;
+    use warren_snail::room::Sizes;
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.u (k bigint PRIMARY KEY, v bigint NOT NULL, w text);";
+    for (name, room) in [("writes-on-conflict-64k.snail", Some(65_536)), ("writes-on-conflict.snail", None)] {
+        let path = tmp(name);
+        write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+        let mut w = Snail::open_writing(&path).unwrap();
+        if let Some(b) = room {
+            w.size_rounds(Sizes::of(b));
+        }
+        w.execute("INSERT INTO s.u SELECT i * 2, i, 'w' || i FROM generate_series(0, 9999) i")
+            .unwrap();
+        let asked = |w: &mut Snail, q: &str| -> Vec<String> {
+            let (b, _) = w.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+            w.text_of(&b)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+                .collect()
+        };
+        let d = w
+            .execute(
+                "INSERT INTO s.u SELECT i, -i, 'n' || i FROM generate_series(0, 19999) i \
+                 ON CONFLICT (k) DO UPDATE SET v = s.u.v + excluded.v, w = excluded.w \
+                 WHERE s.u.k % 4 = 0",
+            )
+            .unwrap();
+        assert_eq!(d.rows, 15_000, "{name}");
+        let (staged, most) = w.held_most();
+        eprintln!("{name}: pages written {}, staged most {staged}, room most {most}", d.pages_written);
+        // Past the room its pages are sent to the file as D5 sends them, its rows held a chunk at a
+        // time, at most a chunk past the room, so it writes near what it writes within the room.
+        assert!(room.is_none_or(|b| staged <= b && most <= b + 16_384), "{name}: {staged} {most}");
+        assert!(d.pages_written < 1_000, "{name}: {}", d.pages_written);
+        assert_eq!(
+            asked(&mut w, "SELECT count(*), sum(v), sum(length(w)), count(*) FILTER (WHERE w LIKE 'n%') FROM s.u"),
+            vec!["20000|-99995000|106112|15000"],
+            "{name}"
+        );
+        let d = w
+            .execute("INSERT INTO s.u SELECT i, i, 'm' FROM generate_series(19990, 20009) i ON CONFLICT DO NOTHING")
+            .unwrap();
+        assert_eq!(d.rows, 10, "{name}");
+        assert_eq!(asked(&mut w, "SELECT count(*), sum(v) FROM s.u"), vec!["20010|-99794955"], "{name}");
+        let d = w
+            .execute("INSERT INTO s.u SELECT i % 5 + 30000, i, 'd' FROM generate_series(0, 19) i ON CONFLICT DO NOTHING")
+            .unwrap();
+        assert_eq!(d.rows, 5, "{name}");
+        assert_eq!(asked(&mut w, "SELECT count(*), sum(v) FROM s.u WHERE k >= 30000"), vec!["5|10"], "{name}");
+        for q in [
+            "INSERT INTO s.u SELECT i % 5 + 40000, i, 'd' FROM generate_series(0, 19) i ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+            "INSERT INTO s.u VALUES (50000, 1, 'a'), (50000, 1, 'a') ON CONFLICT (k) DO UPDATE SET v = s.u.v",
+            "INSERT INTO s.u VALUES (2, 1, 'a'), (2, 1, 'a') ON CONFLICT (k) DO UPDATE SET v = s.u.v",
+        ] {
+            let e = w.execute(q).unwrap_err().to_string();
+            assert!(e.contains("ON CONFLICT DO UPDATE command cannot affect row a second time"), "{q}: {e}");
+        }
+        assert_eq!(asked(&mut w, "SELECT count(*), sum(v) FROM s.u"), vec!["20015|-99794945"], "{name}");
+        let d = w
+            .execute(
+                "INSERT INTO s.u SELECT i, 7, 'r' FROM generate_series(1, 5) i \
+                 ON CONFLICT (k) DO UPDATE SET v = s.u.v + 1 RETURNING k, v, w",
+            )
+            .unwrap();
+        let returned: Vec<String> = w
+            .text_of(&d.answer.unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+            .collect();
+        assert_eq!(returned, vec!["1|0|n1", "2|2|w1", "3|-2|n3", "4|-1|n4", "5|-4|n5"], "{name}");
+        // A key proposed again 19,999 rows after its first, chunks written between: held and set to
+        // what it held, or new; then DO NOTHING passing over it.
+        for q in [
+            "INSERT INTO s.u SELECT CASE WHEN i IN (0, 19999) THEN 2 ELSE i + 100000 END, 1, 'a' \
+             FROM generate_series(0, 19999) i ON CONFLICT (k) DO UPDATE SET v = s.u.v",
+            "INSERT INTO s.u SELECT CASE WHEN i IN (0, 19999) THEN 60000 ELSE i + 100000 END, 1, 'a' \
+             FROM generate_series(0, 19999) i ON CONFLICT (k) DO UPDATE SET v = s.u.v + 1",
+        ] {
+            let e = w.execute(q).unwrap_err().to_string();
+            assert!(e.contains("ON CONFLICT DO UPDATE command cannot affect row a second time"), "{q}: {e}");
+        }
+        let d = w
+            .execute(
+                "INSERT INTO s.u SELECT CASE WHEN i IN (0, 19999) THEN 60000 ELSE i + 100000 END, 1, 'a' \
+                 FROM generate_series(0, 19999) i ON CONFLICT DO NOTHING",
+            )
+            .unwrap();
+        assert_eq!(d.rows, 19_999, "{name}");
+        assert_eq!(asked(&mut w, "SELECT count(*), sum(v) FROM s.u WHERE k >= 60000"), vec!["19999|19999"], "{name}");
+    }
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_alone_s_returning_reading_ctid_beside_a_draw_draws_once_a_row() {
+    // As 18.6 answered on 28818 (2026-12-08, `tmp/y18/ask1.sh`; W354): each row's entry true, the
+    // sequence drawn once a row, `last_value` 2 after the INSERT and 4 after the UPDATE.
+    let path = tmp("writes-ctid-draw.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, a text); CREATE SEQUENCE fo.s;";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO fo.t VALUES (1, 'a'), (2, 'b')").unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        w.text_of(&b)
+            .unwrap()
+            .concat()
+            .chunks(b.num_columns())
+            .map(|r| r.iter().map(|v| v.clone().unwrap_or_default()).collect::<Vec<_>>().join("|"))
+            .collect()
+    };
+    assert_eq!(
+        rows(&mut w, "INSERT INTO fo.t VALUES (9, 'x'), (10, 'y') RETURNING ctid = ctid, nextval('fo.s') > 0, id"),
+        ["t|t|9", "t|t|10"]
+    );
+    assert_eq!(rows(&mut w, "SELECT last_value FROM fo.s"), ["2"]);
+    assert_eq!(
+        rows(&mut w, "UPDATE fo.t SET a = 'q' WHERE id <= 2 RETURNING ctid::text <> '', nextval('fo.s') > 0, id"),
+        ["t|t|1", "t|t|2"]
+    );
+    assert_eq!(rows(&mut w, "SELECT last_value FROM fo.s"), ["4"]);
+    // Each ctid where the next SELECT finds its row.
+    let returned = rows(&mut w, "UPDATE fo.t SET a = 'r' WHERE id = 9 RETURNING ctid, nextval('fo.s')");
+    let found = rows(&mut w, "SELECT ctid FROM fo.t WHERE id = 9");
+    assert_eq!(returned, [format!("{}|5", found[0])]);
+    let returned = rows(&mut w, "INSERT INTO fo.t VALUES (11, 'z') RETURNING ctid, nextval('fo.s')");
+    let found = rows(&mut w, "SELECT ctid FROM fo.t WHERE id = 11");
+    assert_eq!(returned, [format!("{}|6", found[0])]);
+    // A DELETE's, where it finds its rows (`tmp/y19/ask1.out`).
+    assert_eq!(
+        rows(&mut w, "DELETE FROM fo.t WHERE id = 9 RETURNING ctid IS NOT NULL, nextval('fo.s'), id"),
+        ["t|7|9"]
+    );
+    assert_eq!(rows(&mut w, "SELECT last_value FROM fo.s"), ["7"]);
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_write_alone_joined_to_a_from_returning_ctid_beside_a_draw_draws_once_a_row() {
+    // As 18.6 answered on 28818 (2026-12-12, `tmp/y20/ask2.sh`; W364): each row's FROM value beside
+    // it, the sequence drawn once a row, each ctid where the next SELECT finds its row.
+    let path = tmp("writes-from-ctid-draw.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, x text); \
+               CREATE TABLE fo.u (id integer PRIMARY KEY, y text); CREATE SEQUENCE fo.s;";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        w.text_of(&b)
+            .unwrap()
+            .concat()
+            .chunks(b.num_columns())
+            .map(|r| r.iter().map(|v| v.clone().unwrap_or_default()).collect::<Vec<_>>().join("|"))
+            .collect()
+    };
+    let fresh = |w: &mut Snail| {
+        w.execute("DELETE FROM fo.t").unwrap();
+        w.execute("DELETE FROM fo.u").unwrap();
+        w.execute("INSERT INTO fo.t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+        w.execute("INSERT INTO fo.u VALUES (1, 'p'), (2, 'q'), (5, 'r')").unwrap();
+        w.execute("SELECT setval('fo.s', 1, false)").unwrap();
+    };
+    fresh(&mut w);
+    let returned = rows(
+        &mut w,
+        "UPDATE fo.t SET x = x || u.y FROM fo.u WHERE u.id = t.id RETURNING t.ctid, nextval('fo.s'), t.id, t.x, u.y",
+    );
+    let found = rows(&mut w, "SELECT ctid FROM fo.t WHERE id <= 2 ORDER BY id");
+    assert_eq!(
+        returned,
+        [format!("{}|1|1|ap|p", found[0]), format!("{}|2|2|bq|q", found[1])]
+    );
+    assert_eq!(rows(&mut w, "SELECT last_value FROM fo.s"), ["2"]);
+    fresh(&mut w);
+    let found = rows(&mut w, "SELECT ctid FROM fo.t WHERE id <= 2 ORDER BY id");
+    assert_eq!(
+        rows(&mut w, "DELETE FROM fo.t USING fo.u WHERE u.id = t.id RETURNING t.ctid, nextval('fo.s'), t.id, u.y"),
+        [format!("{}|1|1|p", found[0]), format!("{}|2|2|q", found[1])]
+    );
+    assert_eq!(rows(&mut w, "SELECT last_value FROM fo.s"), ["2"]);
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn a_returning_entry_whose_draw_turns_on_ctid_is_refused_by_name() {
+    // W354 reading 2, refused by name (Kenny, 2026-12-12): 18.6 decides each such draw on the row's
+    // place (`tmp/y20/ask2.sh`); refused, nothing written and nothing drawn.
+    let path = tmp("writes-ctid-turns.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, x text); \
+               CREATE TABLE fo.u (id integer PRIMARY KEY, y text); CREATE SEQUENCE fo.s;";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO fo.t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+    w.execute("INSERT INTO fo.u VALUES (1, 'p'), (2, 'q'), (5, 'r')").unwrap();
+    for sql in [
+        "INSERT INTO fo.t VALUES (7, 'z') RETURNING ctid, CASE WHEN ctid IS NULL THEN nextval('fo.s') END",
+        "INSERT INTO fo.t VALUES (7, 'z') RETURNING ctid, CASE WHEN ctid = '(0,4)' THEN nextval('fo.s') ELSE 0 END",
+        "UPDATE fo.t SET x = 'n' WHERE id = 1 RETURNING ctid, CASE WHEN ctid IS NOT NULL THEN nextval('fo.s') END",
+        "DELETE FROM fo.t WHERE id = 1 RETURNING ctid, COALESCE(ctid::text, nextval('fo.s')::text)",
+        "UPDATE fo.t SET x = 'n' FROM fo.u WHERE u.id = t.id RETURNING t.ctid, CASE WHEN t.ctid IS NOT NULL THEN nextval('fo.s') END",
+        "DELETE FROM fo.t USING fo.u WHERE u.id = t.id RETURNING t.ctid, t.ctid IS NULL OR nextval('fo.s') > 0",
+        // Widened (Kenny, 2026-12-12): a draw beside any comparison reading ctid under an AND or
+        // an OR (`tmp/y21/ask0.sh`).
+        "INSERT INTO fo.t VALUES (7, 'z'), (8, 'w') RETURNING ctid, ctid = '(0,4)' AND nextval('fo.s') > 0",
+        "INSERT INTO fo.t VALUES (7, 'z'), (8, 'w') RETURNING ctid, ctid = ctid AND nextval('fo.s') > 0",
+        "UPDATE fo.t SET x = 'n' WHERE id <= 2 RETURNING ctid, (ctid::text <> '') AND nextval('fo.s') > 0",
+        "UPDATE fo.t SET x = 'n' WHERE id <= 2 RETURNING ctid, ctid <> '(0,5)' OR nextval('fo.s') > 0",
+        "DELETE FROM fo.t WHERE id <= 2 RETURNING ctid, nextval('fo.s') > 0 AND ctid = '(0,1)'",
+        "UPDATE fo.t SET x = 'n' FROM fo.u WHERE u.id = t.id RETURNING t.ctid, t.ctid > '(0,4)' AND nextval('fo.s') > 0",
+        "DELETE FROM fo.t USING fo.u WHERE u.id = t.id RETURNING t.ctid, t.ctid = '(0,2)' OR nextval('fo.s') > 0",
+    ] {
+        let e = w.execute(sql).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("whose draw turns on ctid"), "{sql}: {e}");
+    }
+    let b = w.execute("SELECT string_agg(id || x, ',' ORDER BY id) FROM fo.t").unwrap().answer.unwrap();
+    assert_eq!(w.text_of(&b).unwrap().concat(), [Some("1a,2b,3c".to_string())]);
+    let b = w.execute("SELECT is_called FROM fo.s").unwrap().answer.unwrap();
+    assert_eq!(w.text_of(&b).unwrap().concat(), [Some("f".to_string())]);
+}
+
+/// A WITH's writes' changes, held unapplied until its question is answered, and their RETURNING's
+/// rows, held until it reads them, counted in the round's room and written past it to the round's
+/// own file, once, and read back once as they apply or are read: the answers 18.6's past a room of
+/// 64 KiB and within 128 MiB.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_with_s_held_changes_are_counted_and_spilled_past_the_room() {
+    use warren_snail::catalog::Catalog;
+    use warren_snail::room::Sizes;
+    let ddl = "CREATE SCHEMA s; CREATE TABLE s.u (k bigint PRIMARY KEY, v bigint NOT NULL, w text);";
+    for (name, room) in [("writes-with-held-64k.snail", Some(65_536)), ("writes-with-held.snail", None)] {
+        let path = tmp(name);
+        write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+        let mut w = Snail::open_writing(&path).unwrap();
+        if let Some(b) = room {
+            w.size_rounds(Sizes::of(b));
+        }
+        w.execute("INSERT INTO s.u SELECT i, i, 'w' || i FROM generate_series(1, 20000) i")
+            .unwrap();
+        let text = |w: &Snail, b: &arrow::array::RecordBatch| -> Vec<String> {
+            w.text_of(b)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+                .collect()
+        };
+        let asked = |w: &mut Snail, q: &str| -> Vec<String> {
+            let (b, _) = w.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+            text(w, &b)
+        };
+        let d = w
+            .execute(
+                "WITH d AS (UPDATE s.u SET v = v + 1, w = w || 'x' WHERE k % 2 = 0 RETURNING k, v, w), \
+                 e AS (DELETE FROM s.u WHERE k % 3 = 0 RETURNING k, v) \
+                 SELECT (SELECT count(*) FROM d), (SELECT sum(v) FROM d), (SELECT sum(length(w)) FROM d), \
+                 (SELECT count(*) FROM e), (SELECT sum(v) FROM e)",
+            )
+            .unwrap();
+        assert_eq!(text(&w, &d.answer.unwrap()), vec!["10000|100020000|64449|3333|33326667"], "{name}");
+        let (written, read) = w.spilled();
+        let (_, most) = w.held_most();
+        eprintln!("{name}: spilled {written}/{read}, most {most}");
+        match room {
+            // Past the room its held changes and its writes' RETURNING rows go to the round's file
+            // once and come back once, the room's most the room and a chunk past it.
+            Some(b) => assert!(written >= 450 && read >= written && most < 2 * b, "{name}: {written} {read} {most}"),
+            // Within it nothing is written, and the most counts the changes held.
+            None => assert!((written, read) == (0, 0) && most > 4 << 20, "{name}: {written} {read} {most}"),
+        }
+        assert_eq!(asked(&mut w, "SELECT count(*), sum(v), sum(length(w)) FROM s.u"), vec!["16667|166693333|100749"], "{name}");
+        let d = w
+            .execute(
+                "WITH i AS (INSERT INTO s.u SELECT i, -i, 'n' || i FROM generate_series(20001, 30000) i RETURNING k, v) \
+                 UPDATE s.u SET v = s.u.v * 2 FROM (SELECT count(*) c, sum(v) s FROM i) x WHERE s.u.k = 1 \
+                 RETURNING s.u.k, s.u.v, x.c, x.s",
+            )
+            .unwrap();
+        assert_eq!(text(&w, &d.answer.unwrap()), vec!["1|2|10000|-250005000"], "{name}");
+        let (written, read) = w.spilled();
+        let (_, most) = w.held_most();
+        eprintln!("{name}: spilled {written}/{read}, most {most}");
+        assert_eq!(asked(&mut w, "SELECT count(*), sum(v), sum(length(w)) FROM s.u"), vec!["26667|-83311666|160749"], "{name}");
+    }
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn an_update_joined_to_a_from_drawing_in_set_and_returning_draws_row_by_row() {
+    // As 18.6 answered on 28818 (2026-12-12, `tmp/y21/ask2.sh`; W366): each row's SET draws, then
+    // its RETURNING's, row by row.
+    let path = tmp("writes-from-set-draw.snail");
+    let ddl = "CREATE SCHEMA fo; CREATE TABLE fo.t (id integer PRIMARY KEY, x text); \
+               CREATE TABLE fo.u (id integer PRIMARY KEY, y text); CREATE SEQUENCE fo.s;";
+    write(&path, &warren_snail::catalog::Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    let rows = |w: &mut Snail, sql: &str| -> Vec<String> {
+        let b = w.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).answer.unwrap();
+        w.text_of(&b)
+            .unwrap()
+            .concat()
+            .chunks(b.num_columns())
+            .map(|r| r.iter().map(|v| v.clone().unwrap_or_default()).collect::<Vec<_>>().join("|"))
+            .collect()
+    };
+    let fresh = |w: &mut Snail| {
+        w.execute("DELETE FROM fo.t").unwrap();
+        w.execute("DELETE FROM fo.u").unwrap();
+        w.execute("INSERT INTO fo.t VALUES (1, 'a'), (2, 'b'), (3, 'c')").unwrap();
+        w.execute("INSERT INTO fo.u VALUES (1, 'p'), (2, 'q'), (5, 'r')").unwrap();
+        w.execute("SELECT setval('fo.s', 1, false)").unwrap();
+    };
+    for (sql, answer, table) in [
+        (
+            "UPDATE fo.t SET x = x || nextval('fo.s') FROM fo.u WHERE u.id = t.id RETURNING t.x, u.y, nextval('fo.s')",
+            ["a1|p|2", "b3|q|4"],
+            ["1|a1", "2|b3", "3|c"],
+        ),
+        (
+            "UPDATE fo.t SET x = y || nextval('fo.s') FROM fo.u WHERE u.id = t.id RETURNING t.x, nextval('fo.s')",
+            ["p1|2", "q3|4"],
+            ["1|p1", "2|q3", "3|c"],
+        ),
+        (
+            "UPDATE fo.t SET x = u.y || nextval('fo.s'), id = t.id + 10 FROM fo.u WHERE u.id = t.id \
+             RETURNING t.id, t.x, nextval('fo.s')",
+            ["11|p1|2", "12|q3|4"],
+            ["3|c", "11|p1", "12|q3"],
+        ),
+        (
+            "WITH w AS (UPDATE fo.t SET x = x || nextval('fo.s') FROM fo.u WHERE u.id = t.id \
+             RETURNING t.x, u.y, nextval('fo.s') AS n) SELECT * FROM w ORDER BY n",
+            ["a1|p|2", "b3|q|4"],
+            ["1|a1", "2|b3", "3|c"],
+        ),
+        // The statement drawing outside its WITH too (`tmp/y21/ask2b.sh`).
+        (
+            "WITH w AS (UPDATE fo.t SET x = x || nextval('fo.s') FROM fo.u WHERE u.id = t.id \
+             RETURNING t.x, u.y) SELECT x, y, nextval('fo.s') FROM w",
+            ["a1|p|2", "b3|q|4"],
+            ["1|a1", "2|b3", "3|c"],
+        ),
+    ] {
+        fresh(&mut w);
+        assert_eq!(rows(&mut w, sql), answer, "{sql}");
+        assert_eq!(rows(&mut w, "SELECT last_value FROM fo.s"), ["4"], "{sql}");
+        assert_eq!(rows(&mut w, "SELECT id, x FROM fo.t ORDER BY id"), table, "{sql}");
+    }
 }

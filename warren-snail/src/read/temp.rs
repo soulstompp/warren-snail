@@ -488,7 +488,7 @@ pub(super) fn dropped_all(catalog: &crate::catalog::Catalog) -> Vec<String> {
         out.push(format!("DROP SEQUENCE IF EXISTS {} CASCADE", names(sequences)));
     }
     for f in &catalog.functions {
-        let args: Vec<String> = f.args.iter().map(|t| t.pg_name()).collect();
+        let args = f.arg_types_named();
         out.push(format!(
             "DROP FUNCTION IF EXISTS {}({}) CASCADE",
             crate::path::spelled(&f.name),

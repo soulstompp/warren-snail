@@ -191,6 +191,19 @@ fn type_row(r: &Raw) -> Type {
     }
 }
 
+fn oper_row(r: &Raw) -> Oper {
+    Oper {
+        oid: num(r, "oid"),
+        name: field(r, "oprname").to_string(),
+        namespace: num(r, "oprnamespace"),
+        kind: letter(r, "oprkind"),
+        left: num(r, "oprleft"),
+        right: num(r, "oprright"),
+        result: num(r, "oprresult"),
+        code: num(r, "oprcode"),
+    }
+}
+
 fn proc_row(r: &Raw) -> Proc {
     let oids = |k: &str| -> Vec<u32> {
         field(r, k)
@@ -230,6 +243,11 @@ impl Rows {
         self.procs.insert(p.oid, p);
     }
 
+    fn add_oper(&mut self, o: Oper) {
+        self.opers_named.entry(o.name.clone()).or_default().push(o.oid);
+        self.opers.insert(o.oid, o);
+    }
+
     fn carried(release: u8) -> Rows {
         let mut rows = Rows::default();
         for r in crate::pgcatalog::built_in("pg_type", release) {
@@ -239,18 +257,7 @@ impl Rows {
             rows.add_proc(proc_row(&r));
         }
         for r in crate::pgcatalog::built_in("pg_operator", release) {
-            let o = Oper {
-                oid: num(&r, "oid"),
-                name: field(&r, "oprname").to_string(),
-                namespace: num(&r, "oprnamespace"),
-                kind: letter(&r, "oprkind"),
-                left: num(&r, "oprleft"),
-                right: num(&r, "oprright"),
-                result: num(&r, "oprresult"),
-                code: num(&r, "oprcode"),
-            };
-            rows.opers_named.entry(o.name.clone()).or_default().push(o.oid);
-            rows.opers.insert(o.oid, o);
+            rows.add_oper(oper_row(&r));
         }
         for r in crate::pgcatalog::built_in("pg_cast", release) {
             rows.casts.insert(
@@ -299,6 +306,9 @@ impl<'a> Cat<'a> {
         for r in crate::pgcatalog::file_rows(catalog, "pg_proc") {
             own.add_proc(proc_row(&r));
         }
+        for r in crate::pgcatalog::file_rows(catalog, "pg_operator") {
+            own.add_oper(oper_row(&r));
+        }
         for r in crate::pgcatalog::file_rows(catalog, "pg_namespace") {
             own.namespaces
                 .insert(num(&r, "oid"), field(&r, "nspname").to_string());
@@ -335,7 +345,7 @@ impl<'a> Cat<'a> {
     }
 
     pub(crate) fn oper(&self, oid: u32) -> Option<&Oper> {
-        self.carried.opers.get(&oid)
+        self.own.opers.get(&oid).or_else(|| self.carried.opers.get(&oid))
     }
 
     pub(crate) fn proc(&self, oid: u32) -> Option<&Proc> {
@@ -375,7 +385,13 @@ impl<'a> Cat<'a> {
     /// one's of the same arguments; or those of the schema named.
     pub(crate) fn opers_named(&self, name: &str, kind: char, schema: Option<u32>) -> Vec<&Oper> {
         let mut out: Vec<&Oper> = Vec::new();
-        let ids = self.carried.opers_named.get(name).into_iter().flatten();
+        let ids = self
+            .own
+            .opers_named
+            .get(name)
+            .into_iter()
+            .flatten()
+            .chain(self.carried.opers_named.get(name).into_iter().flatten());
         let mut all: Vec<&Oper> = ids.filter_map(|o| self.oper(*o)).filter(|o| o.kind == kind).collect();
         let rank = |ns: u32| self.path().iter().position(|p| *p == ns);
         match schema {

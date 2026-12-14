@@ -13,6 +13,7 @@
 
 use super::change::{datum_typed, found_rows, key_of, pick, rows_of, Change, Waiting};
 use super::fill;
+use super::fired::{self, Event, Timing};
 use super::statement::{Datum, Row};
 use super::Snail;
 use crate::catalog::{Action, Catalog, ColumnType, ForeignKey, Table};
@@ -27,21 +28,42 @@ use std::collections::{BTreeMap, BTreeSet};
 /// the child's foreign keys.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Touched {
-    /// The rows written into a child, each still as the round leaves it.
-    written: BTreeMap<(usize, usize), Vec<Row>>,
-    /// The keys taken from a parent: its row as it was, and as it is where its key changed.
-    taken: BTreeMap<(usize, usize), Vec<(Row, Option<Row>)>>,
+    /// The rows written into a child, each still as the round leaves it, by its place in the
+    /// queue of the transaction's AFTER events.
+    written: BTreeMap<(usize, usize), Vec<(u64, Row)>>,
+    /// The keys taken from a parent, by their place in the queue: its row as it was, and as it is
+    /// where its key changed.
+    taken: BTreeMap<(usize, usize), Vec<(u64, Row, Option<Row>)>>,
     /// The rows written into an EXCLUDE's strand, by its table and order, each as the round leaves it.
     excluded: BTreeMap<(usize, usize), Vec<Row>>,
     /// The keys a statement deferred a check of to the commit, by the side it was deferred on: the
     /// child a row was written into, or the parent a key was taken from (true). Kept though the rows
     /// it was deferred for are forgotten since, as 18.6 keeps a trigger event queued until it fires.
     queued: BTreeSet<((usize, usize), bool)>,
+    /// The AFTER triggers a constraint trigger fired that its transaction deferred, each refusing as
+    /// its function does, by its table and its constraint, with the place in the queue the keys'
+    /// checks before it hold; and the constraint triggers SET CONSTRAINTS defers, or makes
+    /// immediate, until the transaction ends.
+    pub(super) fired: Vec<(Error, Option<(String, String)>, u64)>,
+    pub(super) trigger_modes: BTreeMap<(String, String), bool>,
 }
 
 impl Touched {
     pub(super) fn is_empty(&self) -> bool {
         self.written.values().all(Vec::is_empty) && self.taken.values().all(Vec::is_empty)
+    }
+
+    /// The rows and keys queued before a place in the queue, alone.
+    fn before(&self, place: u64) -> Touched {
+        Touched {
+            written: (self.written.iter())
+                .map(|(&at, rows)| (at, rows.iter().filter(|r| r.0 < place).cloned().collect()))
+                .collect(),
+            taken: (self.taken.iter())
+                .map(|(&at, rows)| (at, rows.iter().filter(|r| r.0 < place).cloned().collect()))
+                .collect(),
+            ..Touched::default()
+        }
     }
 
     /// Each key and each order moved to its place in a catalog declared since, as `key` and `order`
@@ -64,6 +86,8 @@ impl Touched {
                 .into_iter()
                 .filter_map(|(k, parent)| Some((key(k)?, parent)))
                 .collect(),
+            fired: self.fired,
+            trigger_modes: self.trigger_modes,
         }
     }
 }
@@ -114,7 +138,7 @@ fn forget(t: &mut Touched, at: (usize, usize), row: &Row) -> bool {
     let Some(rows) = t.written.get_mut(&at) else {
         return false;
     };
-    match rows.iter().position(|r| r == row) {
+    match rows.iter().position(|(_, r)| r == row) {
         Some(i) => {
             rows.swap_remove(i);
             true
@@ -130,26 +154,48 @@ fn quoted(name: &str) -> String {
 }
 
 /// A value written as a literal the question reads as a value of a column of type `ty`.
-fn literal(d: &Datum, ty: ColumnType) -> String {
+pub(super) fn literal(d: &Datum, ty: ColumnType) -> String {
+    let text = || {
+        format!(
+            "'{}'",
+            fill::text_of(d, ty).unwrap_or_default().replace('\'', "''")
+        )
+    };
     match (d, ty) {
         (Datum::Int(v), ColumnType::Int2 | ColumnType::Int4 | ColumnType::Int8) => v.to_string(),
         (Datum::Int(v), ColumnType::Reg(..)) => {
             format!("'{}'", crate::scalars::scalar_text(ColumnType::Oid, *v))
         }
-        _ => format!(
-            "'{}'",
-            fill::text_of(d, ty).unwrap_or_default().replace('\'', "''")
-        ),
+        // A row of a named composite type cast to it: a quoted literal beside it is not read as one,
+        // and an anonymous record takes no input.
+        (_, ColumnType::Composed(r)) => match r.def() {
+            crate::composed::Composed::Record { name, .. } if !name.is_empty() => {
+                format!("CAST({} AS {})", text(), crate::path::spelled(&r.def().pg_name()))
+            }
+            _ => text(),
+        },
+        _ => text(),
     }
 }
 
 /// A key's columns and values as PostgreSQL's DETAIL writes them, each value by its type's output
 /// function: `(a, b)=(1, t)`, a NULL as `null`.
 pub(crate) fn shown(t: &Table, columns: &[usize], key: &[Datum]) -> String {
-    let names: Vec<&str> = columns
-        .iter()
-        .map(|&c| t.columns[c].name.as_str())
-        .collect();
+    let names: Vec<String> = columns.iter().map(|&c| t.columns[c].name.clone()).collect();
+    shown_as(t, &names, columns, key)
+}
+
+/// A key as a refusal's DETAIL names it after `Key`: ` (a, b)=(1, t)`, nothing where the table's
+/// rows are hidden.
+fn key_shown(t: &Table, columns: &[usize], key: &[Datum]) -> String {
+    match super::fill::rows_hidden(t) {
+        true => String::new(),
+        false => format!(" {}", shown(t, columns, key)),
+    }
+}
+
+/// A key's values as `shown` writes them, its columns written as `names` gives them.
+pub(crate) fn shown_as(t: &Table, names: &[String], columns: &[usize], key: &[Datum]) -> String {
     let values: Vec<String> = columns
         .iter()
         .zip(key)
@@ -159,6 +205,23 @@ pub(crate) fn shown(t: &Table, columns: &[usize], key: &[Datum]) -> String {
         })
         .collect();
     format!("({})=({})", names.join(", "), values.join(", "))
+}
+
+/// The table and the foreign key a refusal on the referenced side names for `k` of `table`: where
+/// it is a partition's key standing for its partitioned table's, that one's, up to the top of the
+/// hierarchy; otherwise its own.
+fn named_from_the_top<'c>(catalog: &'c Catalog, table: &'c str, k: &'c ForeignKey) -> (&'c str, &'c str) {
+    let (mut table, mut k) = (table, k);
+    while let Some((above, _)) = catalog.hierarchy.bound(table) {
+        let Some(f) = catalog
+            .table(above)
+            .and_then(|p| p.foreign_keys.iter().find(|f| k.stands_for(&f.name)))
+        else {
+            break;
+        };
+        (table, k) = (above, f);
+    }
+    (table, &k.name)
 }
 
 fn bare(name: &str) -> &str {
@@ -178,6 +241,8 @@ pub(super) enum Named<'c> {
     Order(&'c Table, &'c crate::catalog::Order, bool),
     /// A table's CHECK or a domain's, which is never DEFERRABLE.
     Check,
+    /// A constraint trigger's constraint: its table and its name.
+    Trigger((String, String), bool),
 }
 
 /// What a name SET CONSTRAINTS gives finds, as PostgreSQL's AfterTriggerSetState finds it: its
@@ -240,6 +305,13 @@ fn named_in<'c>(catalog: &'c Catalog, s: &str, bare: &str) -> Vec<Named<'c>> {
             found.push(Named::Check);
         }
     }
+    for x in &catalog.triggers {
+        if let Some(c) = x.constraint.as_ref().filter(|c| c.name == bare) {
+            if schema_of(&x.table) == s {
+                found.push(Named::Trigger((x.table.clone(), c.name.clone()), c.deferrable));
+            }
+        }
+    }
     for d in &catalog.domains {
         if schema_of(&d.name) == s && d.checks.iter().any(|k| k.name == bare) {
             found.push(Named::Check);
@@ -253,8 +325,9 @@ impl Snail {
     /// written into a child, and a key taken from a parent, the parent's row holding no NULL in it.
     /// Under `session_replication_role` replica a change is recorded nowhere, as PostgreSQL fires
     /// none of a key's triggers then; a row it deletes or replaces is still let go from what the
-    /// round had recorded, since a check finding its row gone checks nothing.
-    pub(super) fn touch(&mut self, ti: usize, changes: &[Change]) {
+    /// round had recorded, since a check finding its row gone checks nothing. Each change takes its
+    /// place in the queue from `from` on, in turn.
+    pub(super) fn touch(&mut self, ti: usize, changes: &[Change], from: u64) {
         let replica = self.replica_role();
         let name = &self.catalog.tables[ti].name;
         for (ci, child) in self.catalog.tables.iter().enumerate() {
@@ -264,11 +337,11 @@ impl Snail {
                 }
                 let at = (ci, fi);
                 if ci == ti {
-                    for c in changes {
+                    for (q, c) in (from..).zip(changes) {
                         match c {
                             Change::Insert(_) if replica => {}
                             Change::Insert(r) => {
-                                self.touched.written.entry(at).or_default().push(r.clone())
+                                self.touched.written.entry(at).or_default().push((q, r.clone()))
                             }
                             Change::Delete(o) => {
                                 if !forget(&mut self.touched, at, o) {
@@ -281,7 +354,7 @@ impl Snail {
                                 let ours = forget(&mut self.touched, at, o)
                                     || forget(&mut self.pending, at, o);
                                 if !replica && (ours || !same_reference(child, k, o, n)) {
-                                    self.touched.written.entry(at).or_default().push(n.clone());
+                                    self.touched.written.entry(at).or_default().push((q, n.clone()));
                                 }
                             }
                         }
@@ -289,14 +362,14 @@ impl Snail {
                 }
                 if k.parent == *name && !replica {
                     let keyed = |r: &Row| k.parent_columns.iter().all(|&p| r[p] != Datum::Null);
-                    for c in changes {
+                    for (q, c) in (from..).zip(changes) {
                         match c {
                             Change::Delete(o) if keyed(o) => self
                                 .touched
                                 .taken
                                 .entry(at)
                                 .or_default()
-                                .push((o.clone(), None)),
+                                .push((q, o.clone(), None)),
                             Change::Replace(o, n)
                                 if keyed(o) && k.parent_columns.iter().any(|&p| o[p] != n[p]) =>
                             {
@@ -304,7 +377,7 @@ impl Snail {
                                     .taken
                                     .entry(at)
                                     .or_default()
-                                    .push((o.clone(), Some(n.clone())))
+                                    .push((q, o.clone(), Some(n.clone())))
                             }
                             _ => {}
                         }
@@ -329,7 +402,7 @@ impl Snail {
 
     /// Whether the session's `session_replication_role` is replica, under which no foreign key
     /// checks or acts; origin and local fire them alike.
-    fn replica_role(&self) -> bool {
+    pub(super) fn replica_role(&self) -> bool {
         self.session
             .settings
             .all()
@@ -366,7 +439,7 @@ impl Snail {
         }
         for (at, taken) in touched.taken {
             let k = &self.catalog.tables[at.0].foreign_keys[at.1];
-            for (o, n) in taken {
+            for (q, o, n) in taken {
                 let action = if n.is_some() {
                     &k.on_update
                 } else {
@@ -380,15 +453,25 @@ impl Snail {
                     }
                     _ => &mut now,
                 };
-                to.taken.entry(at).or_default().push((o, n));
+                to.taken.entry(at).or_default().push((q, o, n));
+            }
+        }
+        // An AFTER ROW trigger refusing is raised in its place in the queue: after the keys'
+        // checks queued before it, before the rest.
+        if let Some(place) = self.fired.as_ref().map(|f| f.1) {
+            if !self.keys_checked(&now.before(place))? {
+                return Ok(false);
+            }
+            if let Some((e, _)) = self.fired.take() {
+                return Err(e);
             }
         }
         self.keys_checked(&now)
     }
 
     /// The foreign keys deferred to the commit, checked before it on the newest root, with the
-    /// transaction's own changes in place.
-    pub(super) fn keys_at_commit(&mut self) -> Result<()> {
+    /// transaction's own changes in place: those queued before `before` alone, where it is given.
+    pub(super) fn keys_at_commit(&mut self, before: Option<u64>) -> Result<()> {
         let all: Vec<(usize, usize)> = self
             .pending
             .written
@@ -396,12 +479,13 @@ impl Snail {
             .chain(self.pending.taken.keys())
             .copied()
             .collect();
-        self.keys_now(&all)
+        self.keys_now(&all, before)
     }
 
     /// The deferred changes of the keys given checked now, and dropped from those the commit
-    /// checks: at the commit, or where SET CONSTRAINTS makes them immediate.
-    fn keys_now(&mut self, keys: &[(usize, usize)]) -> Result<()> {
+    /// checks: at the commit, or where SET CONSTRAINTS makes them immediate; those queued before
+    /// `before` alone, where it is given.
+    fn keys_now(&mut self, keys: &[(usize, usize)], before: Option<u64>) -> Result<()> {
         let mut due = Touched::default();
         self.pending.queued.retain(|(at, _)| !keys.contains(at));
         for at in keys {
@@ -411,6 +495,9 @@ impl Snail {
             if let Some(t) = self.pending.taken.remove(at) {
                 due.taken.insert(*at, t);
             }
+        }
+        if let Some(place) = before {
+            due = due.before(place);
         }
         if due.is_empty() {
             return Ok(());
@@ -442,12 +529,18 @@ impl Snail {
     /// nothing, as PostgreSQL warns.
     pub(super) fn constrained(&mut self, names: Option<Vec<String>>, deferred: bool) -> Result<()> {
         let mut keys: Vec<(usize, usize)> = Vec::new();
+        let mut triggers: Vec<(String, String)> = Vec::new();
         let key_deferrable = |o: &crate::catalog::Order| {
             (o.constraint.as_ref().map(|k| k.deferrable))
                 .or(o.exclusion.as_ref().map(|e| e.deferrable))
         };
         match &names {
             None => {
+                for x in &self.catalog.triggers {
+                    if let Some(c) = x.constraint.as_ref().filter(|c| c.deferrable) {
+                        triggers.push((x.table.clone(), c.name.clone()));
+                    }
+                }
                 for (ci, t) in self.catalog.tables.iter().enumerate() {
                     for (fi, k) in t.foreign_keys.iter().enumerate() {
                         if k.deferrable {
@@ -473,6 +566,7 @@ impl Snail {
                     for c in found {
                         match c {
                             Named::Key(at, true) => keys.push(at),
+                            Named::Trigger(at, true) => triggers.push(at),
                             Named::Order(t, o, true) if deferred => {
                                 return Err(Error::new(format!(
                                     "SET CONSTRAINTS {n} DEFERRED: {}.{} is a DEFERRABLE key, and \
@@ -480,7 +574,12 @@ impl Snail {
                                     t.name, o.name
                                 )))
                             }
-                            Named::Key(_, false) | Named::Order(..) | Named::Check if deferred => {
+                            Named::Key(_, false)
+                            | Named::Order(..)
+                            | Named::Check
+                            | Named::Trigger(_, false)
+                                if deferred =>
+                            {
                                 return Err(not_deferrable())
                             }
                             _ => {}
@@ -495,10 +594,27 @@ impl Snail {
         for &at in &keys {
             self.modes.insert(at, deferred);
         }
+        for at in &triggers {
+            self.pending.trigger_modes.insert(at.clone(), deferred);
+        }
         if deferred {
             return Ok(());
         }
-        self.keys_now(&keys)
+        // The keys' checks queued before the first trigger's refusal checked first.
+        let place = (self.pending.fired.iter())
+            .find(|(_, at, _)| at.as_ref().is_some_and(|a| triggers.contains(a)))
+            .map(|f| f.2);
+        self.keys_now(&keys, place)?;
+        self.triggers_now(&triggers)
+    }
+
+    /// The deferred AFTER triggers of the constraint triggers given fired now, the first refusing as
+    /// its function does: at the commit, or where SET CONSTRAINTS makes them immediate.
+    pub(super) fn triggers_now(&mut self, triggers: &[(String, String)]) -> Result<()> {
+        let due = |at: &Option<(String, String)>| at.as_ref().is_some_and(|a| triggers.contains(a));
+        let first = self.pending.fired.iter().find(|(_, at, _)| due(at)).map(|f| f.0.clone());
+        self.pending.fired.retain(|(_, at, _)| !due(at));
+        first.map_or(Ok(()), Err)
     }
 
     /// Writes the actions the keys taken call for, CASCADE, SET NULL and SET DEFAULT, in turn, each
@@ -511,7 +627,7 @@ impl Snail {
                 let d = done.get(&at).copied().unwrap_or(0);
                 (d < list.len()).then(|| (at, d, list[d].clone()))
             });
-            let Some((at, d, (old, new))) = next else {
+            let Some((at, d, (_, old, new))) = next else {
                 return Ok(true);
             };
             done.insert(at, d + 1);
@@ -529,12 +645,28 @@ impl Snail {
             let Some(rows) = self.children(ci, &k, &key)? else {
                 return Ok(false);
             };
+            // The action is a statement on the child, firing its triggers as one: its statement's
+            // though it meets no row, and each row's.
+            let t = self.catalog.tables[ci].clone();
+            let replica = self.replica_role();
+            let (event, set) = match (&action, &new) {
+                (Action::Cascade, None) => (Event::Delete, Vec::new()),
+                (Action::Cascade, Some(_)) => (Event::Update, k.columns.clone()),
+                _ => (Event::Update, k.set_by(&action)),
+            };
+            fired::statement(&self.catalog, &t, event, Timing::Before, &set, replica)?;
             if rows.is_empty() {
+                fired::statement(&self.catalog, &t, event, Timing::After, &set, replica)?;
                 continue;
             }
-            let t = self.catalog.tables[ci].clone();
             let changes = match (&action, &new) {
-                (Action::Cascade, None) => rows.into_iter().map(Change::Delete).collect(),
+                (Action::Cascade, None) => {
+                    for r in &rows {
+                        let c = &self.catalog;
+                        fired::before_row(c, &t, event, Some(r), r.clone(), &[], replica)?;
+                    }
+                    rows.into_iter().map(Change::Delete).collect()
+                }
                 _ => {
                     let p = self.parent_of(&k).clone();
                     let set = k.set_by(&action);
@@ -570,6 +702,11 @@ impl Snail {
                                 }
                             }
                         }
+                        let Some(mut m) =
+                            fired::before_row(&self.catalog, &t, event, Some(&r), m, &set, replica)?
+                        else {
+                            continue;
+                        };
                         fill::generate(&t, &mut m)?;
                         fill::check_domains(&self.catalog.domains, &t, &m)?;
                         fill::check(&t, &m)?;
@@ -583,6 +720,7 @@ impl Snail {
             if self.stale {
                 return Ok(false);
             }
+            fired::statement(&self.catalog, &t, event, Timing::After, &set, replica)?;
         }
     }
 
@@ -599,9 +737,12 @@ impl Snail {
         for (&(ci, fi), rows) in &t.written {
             let k = self.catalog.tables[ci].foreign_keys[fi].clone();
             let child = &self.catalog.tables[ci];
-            // Each reference once, as `=` sees it, in the order of its classes.
-            let mut keys: Vec<(Vec<Datum>, Vec<Datum>)> = Vec::new();
-            for r in rows {
+            // Each reference once, as `=` sees it, in the order its rows were queued.
+            let mut queued: Vec<&(u64, Row)> = rows.iter().collect();
+            queued.sort_by_key(|r| r.0);
+            let mut seen: BTreeSet<Vec<Datum>> = BTreeSet::new();
+            let mut keys: Vec<Vec<Datum>> = Vec::new();
+            for (_, r) in queued {
                 let key = reference(&k, r);
                 let nulls = key.iter().filter(|d| **d == Datum::Null).count();
                 if nulls == key.len() {
@@ -611,7 +752,7 @@ impl Snail {
                     if k.full {
                         return Err(Error::new(format!(
                             "insert or update on table \"{}\" violates foreign key constraint \
-                             \"{}\": MATCH FULL does not allow mixing of null and nonnull key \
+                             \"{}\"\nDETAIL:  MATCH FULL does not allow mixing of null and nonnull key \
                              values.",
                             bare(&child.name),
                             k.name
@@ -619,11 +760,11 @@ impl Snail {
                     }
                     continue;
                 }
-                keys.push((key.iter().map(class).collect(), key));
+                if seen.insert(key.iter().map(class).collect()) {
+                    keys.push(key);
+                }
             }
-            keys.sort();
-            keys.dedup_by(|a, b| a.0 == b.0);
-            for (_, key) in keys {
+            for key in keys {
                 let held = if k.period {
                     self.holds_period(&k, &key)?
                 } else {
@@ -636,10 +777,10 @@ impl Snail {
                         let child = &self.catalog.tables[ci];
                         return Err(Error::new(format!(
                             "insert or update on table \"{}\" violates foreign key constraint \
-                             \"{}\": Key {} is not present in table \"{}\".",
+                             \"{}\"\nDETAIL:  Key{} is not present in table \"{}\".",
                             bare(&child.name),
                             k.name,
-                            shown(child, &k.columns, &key),
+                            key_shown(child, &k.columns, &key),
                             bare(&k.parent)
                         )));
                     }
@@ -648,7 +789,7 @@ impl Snail {
         }
         for (&(ci, fi), taken) in &t.taken {
             let k = self.catalog.tables[ci].foreign_keys[fi].clone();
-            for (old, new) in taken {
+            for (_, old, new) in taken {
                 let action = if new.is_some() {
                     &k.on_update
                 } else {
@@ -676,14 +817,15 @@ impl Snail {
                             Action::Restrict => ("RESTRICT setting of foreign key", ""),
                             _ => ("foreign key", "still "),
                         };
+                        let (table, name) =
+                            named_from_the_top(&self.catalog, &self.catalog.tables[ci].name, &k);
                         return Err(Error::new(format!(
-                            "update or delete on table \"{}\" violates {setting} constraint \"{}\" \
-                             on table \"{}\": Key {} is {still}referenced from table \"{}\".",
+                            "update or delete on table \"{}\" violates {setting} constraint \"{name}\" \
+                             on table \"{}\"\nDETAIL:  Key{} is {still}referenced from table \"{}\".",
                             bare(&p.name),
-                            k.name,
-                            bare(&self.catalog.tables[ci].name),
-                            shown(p, &k.parent_columns, &key),
-                            bare(&self.catalog.tables[ci].name)
+                            bare(table),
+                            key_shown(p, &k.parent_columns, &key),
+                            bare(table)
                         )));
                     }
                 }
@@ -1070,23 +1212,26 @@ impl Snail {
     }
 
     /// The conditions on a table's columns that keep it to one key, as a question writes them;
-    /// under a PERIOD, its last column by `&&`.
-    fn conditions(t: &Table, columns: &[usize], key: &[Datum], period: bool) -> String {
+    /// under a PERIOD, its last column by `&&`; a level of `record_image_ops` by its
+    /// images, `*=`; a NULL of a key whose NULLs are not distinct by `IS NULL`.
+    fn conditions(t: &Table, columns: &[usize], key: &[Datum], period: bool, image: &[bool]) -> String {
         columns
             .iter()
             .zip(key)
             .enumerate()
             .map(|(i, (&c, d))| {
+                let name = t.columns[c].name.replace('"', "\"\"");
+                if *d == Datum::Null {
+                    return format!("r.\"{name}\" IS NULL");
+                }
                 let op = if period && i + 1 == columns.len() {
                     "&&"
+                } else if image.get(i) == Some(&true) {
+                    "*="
                 } else {
                     "="
                 };
-                format!(
-                    "r.\"{}\" {op} {}",
-                    t.columns[c].name.replace('"', "\"\""),
-                    literal(d, t.columns[c].ty)
-                )
+                format!("r.\"{name}\" {op} {}", literal(d, t.columns[c].ty))
             })
             .collect::<Vec<_>>()
             .join(" AND ")
@@ -1098,7 +1243,7 @@ impl Snail {
         let sql = format!(
             "SELECT count(*) FROM {} r WHERE {}",
             quoted(&t.name),
-            Snail::conditions(t, columns, key, false)
+            Snail::conditions(t, columns, key, false, &[])
         );
         let (b, _) = self.answer(&sql, None)?;
         Ok(b.column(0)
@@ -1117,6 +1262,18 @@ impl Snail {
         key: &[Datum],
         period: bool,
     ) -> Result<Vec<Row>> {
+        self.rows_imaged(ti, columns, key, period, &[])
+    }
+
+    /// `rows_where`, a column `image` marks compared by its images, as `record_image_ops` compares.
+    pub(super) fn rows_imaged(
+        &self,
+        ti: usize,
+        columns: &[usize],
+        key: &[Datum],
+        period: bool,
+        image: &[bool],
+    ) -> Result<Vec<Row>> {
         let t = &self.catalog.tables[ti];
         let stored = t
             .columns
@@ -1131,7 +1288,7 @@ impl Snail {
             format!(
                 "SELECT {stored} FROM {} r WHERE {}",
                 quoted(&t.name),
-                Snail::conditions(t, columns, key, period)
+                Snail::conditions(t, columns, key, period, image)
             )
         };
         let (b, _) = self.answer(&sql, None)?;
@@ -1143,7 +1300,7 @@ impl Snail {
     pub(super) fn key_validated(&mut self, ci: usize, fi: usize) -> Result<bool> {
         let rows = self.rows_where(ci, &[], &[], false)?;
         let mut t = Touched::default();
-        t.written.insert((ci, fi), rows);
+        t.written.insert((ci, fi), rows.into_iter().map(|r| (0, r)).collect());
         self.keys_checked(&t)
     }
 
@@ -1216,8 +1373,8 @@ impl Snail {
     }
 
     /// The question that finds the rows conflicting with a row on an EXCLUDE's strand, and the
-    /// columns it returns, which tell a row from another: the table's key, or every column the strand
-    /// holds where the table's order is no unique key.
+    /// columns which tell a row from another: the table's key, or every column the strand holds where
+    /// the table's order is no unique key. Each row it returns holds them, then the strand's levels.
     fn exclusion_asked(&self, ti: usize, oi: usize, r: &Row) -> (String, Vec<usize>) {
         let t = &self.catalog.tables[ti];
         let o = &t.orders[oi];
@@ -1247,12 +1404,21 @@ impl Snail {
         let sql = format!(
             "SELECT {} FROM {} r WHERE {conditions}{admitted}",
             key.iter()
+                .chain(&columns)
                 .map(|&c| column(c))
                 .collect::<Vec<_>>()
                 .join(", "),
             quoted(&t.name)
         );
         (sql, key)
+    }
+
+    /// A row's refusal by an EXCLUDE's strand, beside the levels of the row it conflicts with.
+    fn excluded(&self, ti: usize, oi: usize, r: &Row, other: &[Datum]) -> Error {
+        let t = &self.catalog.tables[ti];
+        let o = &t.orders[oi];
+        let mine: Vec<Datum> = o.levels.iter().map(|l| r[l.column()].clone()).collect();
+        crate::write::key_excluded(t, o, &mine, other)
     }
 
     /// One row held against an EXCLUDE's strand.
@@ -1278,16 +1444,13 @@ impl Snail {
         let (b, _) = self.answer(&sql, Some(&o.name))?;
         let mine: Vec<Datum> = key.iter().map(|&c| r[c].clone()).collect();
         let mut held = rows_of(&b)?;
-        if let Some(at) = held.iter().position(|other| *other == mine) {
+        if let Some(at) = held.iter().position(|other| other[..key.len()] == mine[..]) {
             held.swap_remove(at);
         }
-        if !held.is_empty() {
-            return Err(Error::new(format!(
-                "conflicting key value violates exclusion constraint \"{}\"",
-                o.name
-            )));
+        match held.first() {
+            Some(other) => Err(self.excluded(ti, oi, r, &other[key.len()..])),
+            None => Ok(true),
         }
-        Ok(true)
     }
 
     /// One row held against an EXCLUDE's strand, at REPEATABLE READ or SERIALIZABLE, as PostgreSQL's
@@ -1306,14 +1469,18 @@ impl Snail {
         let own = self.own.get(&self.catalog.tables[ti].name);
         let taken: Vec<Vec<Datum>> = own.map_or(Vec::new(), |o| o.taken().map(keyed).collect());
         let wrote: Vec<Vec<Datum>> = own.map_or(Vec::new(), |o| o.wrote().map(keyed).collect());
-        let met = newest.iter().any(|k| *k != mine && !taken.contains(k))
-            || seen.iter().any(|k| *k != mine && wrote.contains(k));
-        if met {
-            return Err(Error::new(format!(
-                "conflicting key value violates exclusion constraint \"{name}\""
-            )));
+        let n = key.len();
+        let met = newest
+            .iter()
+            .find(|k| k[..n] != mine[..] && !taken.iter().any(|t| t[..] == k[..n]))
+            .or_else(|| {
+                seen.iter()
+                    .find(|k| k[..n] != mine[..] && wrote.iter().any(|w| w[..] == k[..n]))
+            });
+        match met {
+            Some(other) => Err(self.excluded(ti, oi, r, &other[n..])),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// The blocks of an EXCLUDE's strand whose rows may conflict with a row: each spanned level's
@@ -1419,7 +1586,7 @@ pub(crate) fn rows_held(catalog: &Catalog, tables: &[(String, Rows)]) -> Result<
                 }
                 if nulls > 0 {
                     return Err(Error::new(format!(
-                        "insert or update on table \"{}\" violates foreign key constraint \"{}\": \
+                        "insert or update on table \"{}\" violates foreign key constraint \"{}\"\nDETAIL:  \
                          MATCH FULL does not allow mixing of null and nonnull key values.",
                         bare(&child.name),
                         k.name
@@ -1454,11 +1621,11 @@ pub(crate) fn rows_held(catalog: &Catalog, tables: &[(String, Rows)]) -> Result<
                 };
                 if !found {
                     return Err(Error::new(format!(
-                        "insert or update on table \"{}\" violates foreign key constraint \"{}\": \
-                         Key {} is not present in table \"{}\".",
+                        "insert or update on table \"{}\" violates foreign key constraint \"{}\"\nDETAIL:  \
+                         Key{} is not present in table \"{}\".",
                         bare(&child.name),
                         k.name,
-                        shown(child, &k.columns, key),
+                        key_shown(child, &k.columns, key),
                         bare(&parent.name)
                     )));
                 }
