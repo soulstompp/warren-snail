@@ -555,6 +555,150 @@ fn a_bit_string_is_read_as_bit_in_reads_it_and_held_to_its_length() {
     }
 }
 
+/// 18.6: a literal written to a column of `bit` or `"char"` is that built-in type's, read by its
+/// input, beside a table of the type's name and whatever the search path holds; a quoted `"bit"`
+/// written in a statement is the table's row type where the path finds the table's schema first.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_literal_written_to_a_built_in_type_is_read_so_beside_a_table_of_its_name() {
+    let path = tmp("bits-named-bit.snail");
+    let ddl = "CREATE SCHEMA types; CREATE TABLE types.bit (id integer PRIMARY KEY, v bit); \
+               CREATE TABLE types.\"char\" (id integer PRIMARY KEY, v \"char\");";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for st in [
+        "INSERT INTO types.bit (id, v) VALUES (1, '1'), (2, NULL), (3, '0')",
+        "INSERT INTO types.\"char\" (id, v) VALUES (1, 'a'), (2, NULL), (3, 'bc')",
+        "UPDATE types.bit SET v = '0' WHERE id = 1",
+        "SET search_path = types, pg_catalog",
+        "INSERT INTO types.\"char\" (id, v) VALUES (4, 'z')",
+        "INSERT INTO types.bit (id, v) VALUES (5, '1')",
+    ] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    let mut asked = |q: &str| -> Vec<Vec<Option<String>>> {
+        let (b, _) = w.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        (0..b.num_columns()).map(|c| texts(&b, c)).collect()
+    };
+    let s = |v: &[&str]| -> Vec<Option<String>> {
+        v.iter()
+            .map(|x| (!x.is_empty()).then(|| x.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        asked("SELECT id::text AS i, v::text AS v, length(v)::text AS n FROM types.bit ORDER BY id"),
+        [s(&["1", "2", "3", "5"]), s(&["0", "", "0", "1"]), s(&["1", "", "1", "1"])]
+    );
+    assert_eq!(
+        asked("SELECT v::text AS v FROM types.\"char\" ORDER BY id"),
+        [s(&["a", "", "b", "z"])]
+    );
+    assert_eq!(
+        asked("SELECT id::text AS i FROM types.bit WHERE v = '1'"),
+        [s(&["5"])]
+    );
+    assert_eq!(asked("SELECT '1'::bit::text AS b"), [s(&["1"])]);
+    let e = w.execute("SELECT '1'::\"bit\"").unwrap_err().to_string();
+    assert!(e.contains("malformed record literal: \"1\""), "{e}");
+}
+
+/// 18.6: `bit` named in pg_catalog carries no length, so a literal cast to it keeps its own, where
+/// `bit` alone is bit(1); written to a column it is assigned as any bit string is. A column of it,
+/// a bit string of any length, is refused by name.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_literal_cast_to_pg_catalog_s_bit_keeps_its_own_length() {
+    let path = tmp("bits-pg-catalog.snail");
+    let ddl = "CREATE SCHEMA types; \
+               CREATE TABLE types.c (id integer PRIMARY KEY, x bit, w pg_catalog.varbit);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    for st in [
+        "INSERT INTO types.c (id, x, w) VALUES (1, '1', '101'), (2, '0', '1')",
+        "INSERT INTO types.c (id, x, w) VALUES (3, '1'::pg_catalog.bit, '1101'::pg_catalog.bit)",
+    ] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    let e = w
+        .execute("INSERT INTO types.c (id, x, w) VALUES (4, '11'::pg_catalog.bit, '1')")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("bit string length 2 does not match type bit(1)"), "{e}");
+    let mut asked = |q: &str| -> Vec<Vec<Option<String>>> {
+        let (b, _) = w.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        (0..b.num_columns()).map(|c| texts(&b, c)).collect()
+    };
+    let s = |v: &[&str]| -> Vec<Option<String>> { v.iter().map(|x| Some(x.to_string())).collect() };
+    assert_eq!(
+        asked("SELECT id::text AS i, x::text AS x, w::text AS w FROM types.c ORDER BY id"),
+        [s(&["1", "2", "3"]), s(&["1", "0", "1"]), s(&["101", "1", "1101"])]
+    );
+    assert_eq!(
+        asked(
+            "SELECT '101'::pg_catalog.bit::text AS a, CAST('101' AS pg_catalog.bit)::text AS b, \
+             '101'::bit::text AS c, '101'::pg_catalog.varbit::text AS d, \
+             length('101'::pg_catalog.bit)::text AS l, '101'::pg_catalog.bit(2)::text AS u, \
+             5::pg_catalog.bit::text AS i, X'A'::pg_catalog.bit::text AS h"
+        ),
+        [
+            s(&["101"]),
+            s(&["101"]),
+            s(&["1"]),
+            s(&["101"]),
+            s(&["3"]),
+            s(&["10"]),
+            s(&["1"]),
+            s(&["1010"])
+        ]
+    );
+    assert_eq!(
+        asked("SELECT id::text AS i FROM types.c WHERE w = '101'::pg_catalog.bit"),
+        [s(&["1"])]
+    );
+    let e = Catalog::parse(
+        "CREATE SCHEMA types; CREATE TABLE types.d (id integer PRIMARY KEY, v pg_catalog.bit);",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("a bit string of any length"), "{e}");
+}
+
+/// 18.6: `"bit"` and `"varbit"` quoted are the built-in types, carrying no length, beside a table of
+/// either name, where the search path searches pg_catalog first; where it finds the table's schema
+/// first, `"bit"` is the table's row type.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_literal_cast_to_the_quoted_bit_or_varbit_is_the_built_in_type() {
+    let path = tmp("bits-quoted.snail");
+    let ddl = "CREATE SCHEMA types; CREATE TABLE types.bit (id integer PRIMARY KEY, v bit); \
+               CREATE TABLE types.varbit (id integer PRIMARY KEY, v varbit);";
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO types.varbit (id, v) VALUES (1, '101'), (2, '1101')")
+        .unwrap();
+    let asked = |w: &mut Snail, q: &str| -> Vec<Vec<Option<String>>> {
+        let (b, _) = w.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        (0..b.num_columns()).map(|c| texts(&b, c)).collect()
+    };
+    let s = |v: &[&str]| -> Vec<Option<String>> { v.iter().map(|x| Some(x.to_string())).collect() };
+    assert_eq!(
+        asked(
+            &mut w,
+            "SELECT '1101'::\"bit\"::text AS a, '1101'::\"varbit\"::text AS b, \
+             CAST('1101' AS \"bit\")::text AS c, '1101'::pg_catalog.\"bit\"::text AS d, \
+             length('1101'::\"bit\")::text AS l"
+        ),
+        [s(&["1101"]), s(&["1101"]), s(&["1101"]), s(&["1101"]), s(&["4"])]
+    );
+    assert_eq!(
+        asked(&mut w, "SELECT id::text AS i FROM types.varbit WHERE v = '101'::\"bit\""),
+        [s(&["1"])]
+    );
+    w.execute("SET search_path = types, pg_catalog").unwrap();
+    let e = w.execute("SELECT '101'::\"bit\"").unwrap_err().to_string();
+    assert!(e.contains("malformed record literal: \"101\""), "{e}");
+}
+
 #[test]
 fn a_bit_string_is_ordered_as_bit_cmp_orders_it_each_bit_a_place_of_three() {
     let path = bits_snail("bits-order");

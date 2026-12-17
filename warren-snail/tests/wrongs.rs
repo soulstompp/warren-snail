@@ -227,29 +227,6 @@ fn words_are_read_as_postgresql_s_scanner_reads_them() {
     ] {
         assert_eq!(refused(&mut s, sql), pg, "{sql}");
     }
-    // Before 16 a number is its decimal digits: 15 refuses a name written against one, and 14
-    // reads the name as the next word (the release notes of 15 and 16).
-    for release in [14, 15] {
-        let path = tmp(&format!("wrongs-scanned-{release}.snail"));
-        let catalog = Catalog::parse(DDL).unwrap();
-        warren_snail::write::write_released(&path, &catalog, &[], &[], weather::span(), release)
-            .unwrap();
-        let mut s = Snail::open(&path).unwrap();
-        match release {
-            14 => {
-                assert_eq!(column(&mut s, "SELECT 0x10"), "0");
-                assert_eq!(column(&mut s, "SELECT 1_000"), "1");
-            }
-            _ => {
-                for n in ["0x10", "1_000"] {
-                    assert_eq!(
-                        refused(&mut s, &format!("SELECT {n}")),
-                        format!("trailing junk after numeric literal at or near \"{n}\"")
-                    );
-                }
-            }
-        }
-    }
 }
 
 #[test]

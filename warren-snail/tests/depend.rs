@@ -1,8 +1,8 @@
 //! pg_depend over a snail's catalog: each of the file's objects depends on what PostgreSQL 18.6
 //! records it depends on, by the same kind of dependency; information_schema's views over it name
-//! what 18.6 names; a view's rule depends on its own view before 16 and not from 16; a domain, a
+//! what 18.6 names; a view's rule depends on its own view only internally; a domain, a
 //! range or a composite naming a collation the file does not hold is refused as PostgreSQL refuses
-//! it. Every expected row was given by PostgreSQL after the same DDL (15.19 and 16.15 for the
+//! it. Every expected row was given by PostgreSQL after the same DDL (16.15 for the
 //! rules), each row of pg_depend by the names of its two objects, since the OIDs differ: a trigger
 //! by its table, its constraint and the function it calls. A constraint's triggers are in
 //! pg_trigger as 18.6 makes them, each named by its own OID.
@@ -228,15 +228,15 @@ fn information_schemas_views_over_pg_depend_name_what_postgresql_names() {
 }
 
 #[test]
-fn a_views_rule_depends_on_its_own_view_before_16_and_not_from_16() {
+fn a_views_rule_depends_on_its_own_view_only_internally() {
     let ddl = "CREATE TABLE t (id integer PRIMARY KEY, n text); CREATE VIEW v AS SELECT id FROM t;";
     let q = "SELECT c.relname::text || '.' || d.refobjsubid::text || ' ' || d.deptype::text FROM pg_depend d \
              JOIN pg_rewrite r ON r.oid = d.objid JOIN pg_class c ON c.oid = d.refobjid \
              WHERE d.classid = 'pg_rewrite'::regclass AND d.objid >= 16384 ORDER BY 1";
-    let mut fifteen = opened("depend-rule-15", ddl, 15);
-    assert_eq!(texts(&rows(&mut fifteen, q)), ["t.1 n", "v.0 i", "v.0 n"]);
-    let mut sixteen = opened("depend-rule-16", ddl, 16);
-    assert_eq!(texts(&rows(&mut sixteen, q)), ["t.1 n", "v.0 i"]);
+    for release in 16..=19 {
+        let mut snail = opened(&format!("depend-rule-{release}"), ddl, release);
+        assert_eq!(texts(&rows(&mut snail, q)), ["t.1 n", "v.0 i"], "{release}");
+    }
 }
 
 #[test]

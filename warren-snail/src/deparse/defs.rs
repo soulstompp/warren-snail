@@ -685,10 +685,6 @@ pub(crate) fn constraintdef(cat: &Cat, oid: u32, pretty: bool) -> Result<Option<
 /// information_schema's two domain CHECKs in the words each release's information_schema.sql
 /// writes them in, by release.
 const INFORMATION_SCHEMA_CHECKS: &[(u8, &str, &str)] = &[
-    (14, "cardinal_number_domain_check", "value >= 0"),
-    (14, "yes_or_no_check", "value IN ('YES', 'NO')"),
-    (15, "cardinal_number_domain_check", "value >= 0"),
-    (15, "yes_or_no_check", "value IN ('YES', 'NO')"),
     (16, "cardinal_number_domain_check", "value >= 0"),
     (16, "yes_or_no_check", "value IN ('YES', 'NO')"),
     (17, "cardinal_number_domain_check", "value >= 0"),

@@ -269,8 +269,8 @@ fn every_row_type_of_every_release_is_held_as_its_catalog_s_or_refused_for_its_p
         ),
     ];
     // The census's count of each release's composites in pg_catalog.
-    let counts = [134, 139, 140, 142, 144, 150];
-    for (release, count) in (14u8..=19).zip(counts) {
+    let counts = [140, 142, 144, 150];
+    for (release, count) in (16u8..=19).zip(counts) {
         let listed: Vec<&str> = all(Kind::Type)
             .iter()
             .filter(|t| t.in_release(release) && t.family == "composite types")
@@ -347,11 +347,7 @@ fn a_type_of_the_file_s_release_reaches_every_part_that_names_a_catalog() {
     // The name of OID 3813 is another function's by release, through an array and a row type.
     let ddl = "CREATE SCHEMA s; CREATE TYPE s.p AS (r regproc);
          CREATE TABLE s.t (k integer PRIMARY KEY, a regproc[], c pg_am, d pg_am[], e s.p);";
-    for (release, shown) in [
-        (14u8, "pg_is_in_backup"),
-        (15, "3813"),
-        (17, "xmltext"),
-    ] {
+    for (release, shown) in [(16u8, "3813"), (17, "xmltext")] {
         let mut catalog = Catalog::parse(ddl).unwrap();
         catalog.with_release(release).unwrap();
         let ty = catalog.tables[0].columns[1].ty;
@@ -563,7 +559,7 @@ mod written {
     #[test]
     fn a_file_of_another_release_s_fields_is_no_value_of_the_row_type() {
         let (old, new) = (
-            row_type_at("pg_database", 14).unwrap(),
+            row_type_at("pg_database", 16).unwrap(),
             row_type_at("pg_database", 19).unwrap(),
         );
         let ColumnType::Composed(r) = old else { panic!() };
@@ -797,9 +793,9 @@ mod written {
 
     #[test]
     fn a_row_type_whose_fields_differ_is_read_as_each_file_s_release_says() {
-        // pg_database holds datlastsysoid on 14 alone, and datlocprovider from 15.
+        // pg_database holds daticulocale on 16 alone, and datlocale from 17.
         let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, c pg_database);";
-        let old = snail_at("row-14.snail", ddl, 14, &[]);
+        let old = snail_at("row-16.snail", ddl, 16, &[]);
         let new = snail_at("row-19.snail", ddl, 19, &[]);
         let fields = |n: usize| {
             let ty = row_type_at("pg_database", n as u8).unwrap();
@@ -809,8 +805,8 @@ mod written {
             };
             fields.len()
         };
-        let (f14, f19) = (fields(14), fields(19));
-        assert_ne!(f14, f19);
+        let (f16, f19) = (fields(16), fields(19));
+        assert_ne!(f16, f19);
         let literal = |n: usize| {
             let mut parts = vec!["1", "db"];
             parts.resize(n, "");
@@ -823,29 +819,29 @@ mod written {
                 .map(|_| ())
         };
         assert!(insert(&old, f19).unwrap_err().to_string().contains("malformed record literal"));
-        assert!(insert(&new, f14).unwrap_err().to_string().contains("malformed record literal"));
-        insert(&old, f14).unwrap();
+        assert!(insert(&new, f16).unwrap_err().to_string().contains("malformed record literal"));
+        insert(&old, f16).unwrap();
         insert(&new, f19).unwrap();
         let step = "WITH t AS (SELECT id, c FROM s.t)";
-        let lastsys = format!("{step} SELECT (c).datlastsysoid::text AS x FROM t");
-        assert_eq!(asked(&old, &lastsys), [None]);
-        assert!(refused(&new, &lastsys).contains("column \"datlastsysoid\" not found in data type pg_database"));
-        let provider = format!("{step} SELECT (c).datlocprovider::text AS x FROM t");
-        assert!(refused(&old, &provider).contains("column \"datlocprovider\" not found in data type pg_database"));
-        assert_eq!(asked(&new, &provider), [None]);
+        let icu = format!("{step} SELECT (c).daticulocale::text AS x FROM t");
+        assert_eq!(asked(&old, &icu), [None]);
+        assert!(refused(&new, &icu).contains("column \"daticulocale\" not found in data type pg_database"));
+        let locale = format!("{step} SELECT (c).datlocale::text AS x FROM t");
+        assert!(refused(&old, &locale).contains("column \"datlocale\" not found in data type pg_database"));
+        assert_eq!(asked(&new, &locale), [None]);
         let name = format!("{step} SELECT (c).datname::text AS x FROM t");
         assert_eq!(asked(&old, &name), [Some("db".to_string())]);
         assert_eq!(asked(&new, &name), [Some("db".to_string())]);
         // A cast names the file's row type too.
-        let cast = format!("SELECT '{}'::pg_database::text AS x", literal(f14));
+        let cast = format!("SELECT '{}'::pg_database::text AS x", literal(f16));
         assert!(refused(&new, &cast).contains("malformed record literal"));
         assert_eq!(asked(&old, &cast).len(), 1);
         // Out, then back: under its own release, and refused under another.
-        let dir = tmp("row-14-out");
+        let dir = tmp("row-16-out");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Snail::open_writing(&old).unwrap().out(&dir).unwrap();
-        let back = tmp("row-14-back.snail");
+        let back = tmp("row-16-back.snail");
         warren_snail::write::write_parquet(
             &back,
             &Catalog::parse(ddl).unwrap(),
@@ -855,7 +851,7 @@ mod written {
             None,
         )
         .unwrap();
-        assert_eq!(Snail::open(&back).unwrap().release(), 14);
+        assert_eq!(Snail::open(&back).unwrap().release(), 16);
         assert_eq!(asked(&back, &name), [Some("db".to_string())]);
     }
 

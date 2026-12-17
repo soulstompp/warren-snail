@@ -122,8 +122,8 @@ pub(crate) fn column_marks(written: &str) -> (&str, bool, Option<&str>) {
 }
 
 /// The statement as PostgreSQL's scanner and grammar read its words, where sqlparser's tokenizer
-/// reads them otherwise, under `release`: a number in its bases and with its underscores from 16
-/// on, a name written against it refused as trailing junk from 15 on; strings a newline apart as one
+/// reads them otherwise, under `release`: a number in its bases and with its underscores, a name
+/// written against it refused as trailing junk; strings a newline apart as one
 /// string; `x ISNULL` and `x NOTNULL`; an interval's literal as the cast its grammar makes of it, its
 /// precision or its fields, and the fields of its type, refused where its grammar refuses them; a
 /// TABLESAMPLE clause carried in a call's name (`SAMPLED`), with a seed drawn for the statement where
@@ -146,8 +146,8 @@ pub(crate) fn scanned(sql: &str, release: u8) -> Result<Cow<'_, str>> {
 
 /// The spellings PostgreSQL's grammar reads that sqlparser does not, written as sqlparser reads
 /// what they mean: ONLY before a relation, and a star after one, the relation itself, as no snail
-/// holds an inherited table; TRIM with no characters named, a blank; a JOIN … USING's alias from
-/// 14 on, one more name of its list (`USING_ALIAS`); `AT LOCAL` from 17 on, the session's
+/// holds an inherited table; TRIM with no characters named, a blank; a JOIN … USING's alias, one
+/// more name of its list (`USING_ALIAS`); `AT LOCAL` from 17 on, the session's
 /// zone; FETCH FIRST of an expression in parentheses, its LIMIT; SELECT with nothing after
 /// it, a row of no columns; and a VALUES list in parentheses where an expression stands, a
 /// subquery of the list.
@@ -348,7 +348,7 @@ pub(crate) fn grammar_spelled(sql: &str, release: u8) -> Result<Option<String>> 
             }
             // JOIN … USING (columns) AS alias: the alias one more name of the list, marked. A
             // DELETE's USING of a subquery and its alias is no such list.
-            Some("USING") if release >= 14 && token(i + 1) == Some(&Token::LParen) => {
+            Some("USING") if token(i + 1) == Some(&Token::LParen) => {
                 let Some(after) = closed(i + 1) else { continue };
                 let listed = (i + 2..after - 1).count() % 2 == 1
                     && (i + 2..after - 1).enumerate().all(|(n, k)| match n % 2 {
@@ -493,7 +493,7 @@ fn scanned_seeding(
     casts: bool,
     rows: bool,
 ) -> Result<Cow<'_, str>> {
-    let mut out = numbered(sql, release)?;
+    let mut out = numbered(sql)?;
     if let Some(next) = worded(&out, seeded, casts, rows, release)? {
         out = Cow::Owned(next);
     }
@@ -690,29 +690,8 @@ fn number_at(b: &[u8], i: usize, text: &str) -> Result<(usize, Cow<'static, str>
     }
 }
 
-/// The number at `i` as PostgreSQL before 16 reads it: its digits alone, a name after it its own.
-fn number_before_16(b: &[u8], i: usize) -> usize {
-    let digits = |mut j: usize| {
-        while b.get(j).is_some_and(u8::is_ascii_digit) {
-            j += 1;
-        }
-        j
-    };
-    let mut end = digits(i);
-    if b.get(end) == Some(&b'.') && !(b.get(end + 1) == Some(&b'.')) {
-        end = digits(end + 1);
-    }
-    if matches!(b.get(end), Some(b'e' | b'E')) {
-        let sign = usize::from(matches!(b.get(end + 1), Some(b'-' | b'+')));
-        if b.get(end + 1 + sign).is_some_and(u8::is_ascii_digit) {
-            end = digits(end + 1 + sign);
-        }
-    }
-    end
-}
-
 /// The statement with its numbers and its strings as PostgreSQL's scanner reads them.
-fn numbered(sql: &str, release: u8) -> Result<Cow<'_, str>> {
+fn numbered(sql: &str) -> Result<Cow<'_, str>> {
     let b = sql.as_bytes();
     let mut out = String::new();
     let mut copied = 0;
@@ -808,17 +787,13 @@ fn numbered(sql: &str, release: u8) -> Result<Cow<'_, str>> {
                         j += 1;
                     }
                     if b.get(j).copied().is_some_and(ident_start) {
-                        let digits = j;
                         while b.get(j).copied().is_some_and(ident_cont) {
                             j += 1;
                         }
-                        if release >= 16 {
-                            return Err(Error::new(format!(
-                                "trailing junk after parameter at or near \"{}\"",
-                                &sql[i..j]
-                            )));
-                        }
-                        swap(&mut out, digits, digits, " ", &mut copied);
+                        return Err(Error::new(format!(
+                            "trailing junk after parameter at or near \"{}\"",
+                            &sql[i..j]
+                        )));
                     }
                     i = j;
                 } else {
@@ -837,30 +812,11 @@ fn numbered(sql: &str, release: u8) -> Result<Cow<'_, str>> {
                 }
             }
             c if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) => {
-                if release >= 16 {
-                    let (end, with) = number_at(b, i, sql)?;
-                    if with != sql[i..end] {
-                        swap(&mut out, i, end, &with, &mut copied);
-                    }
-                    i = end;
-                } else {
-                    let end = number_before_16(b, i);
-                    if b.get(end).copied().is_some_and(ident_start) {
-                        // 15 refuses a name written against a number, 14 reads it as the next word.
-                        if release == 15 {
-                            let mut j = end;
-                            while b.get(j).copied().is_some_and(ident_cont) {
-                                j += 1;
-                            }
-                            return Err(Error::new(format!(
-                                "trailing junk after numeric literal at or near \"{}\"",
-                                &sql[i..j]
-                            )));
-                        }
-                        swap(&mut out, end, end, " ", &mut copied);
-                    }
-                    i = end;
+                let (end, with) = number_at(b, i, sql)?;
+                if with != sql[i..end] {
+                    swap(&mut out, i, end, &with, &mut copied);
                 }
+                i = end;
             }
             c if ident_start(c) => {
                 while b.get(i).copied().is_some_and(ident_cont) {

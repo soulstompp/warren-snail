@@ -160,11 +160,54 @@ pub fn span() -> u64 {
         .unwrap_or(warren_snail::file::FILE_PAGES)
 }
 
-/// A path for a test's file, nothing left at it.
+/// A path for a test's file, nothing left at it nor at any of its further files.
 pub fn tmp(name: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = std::fs::remove_file(&path);
-    path
+    removed(&PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name))
+}
+
+/// Every file of a snail: the first, then `<path>.1` and on.
+pub fn files_of(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    for n in 1.. {
+        let mut p = path.as_os_str().to_owned();
+        p.push(format!(".{n}"));
+        let p = PathBuf::from(p);
+        if !p.exists() {
+            break;
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Whether two snails' files are the same, file for file and byte for byte.
+pub fn same_bytes(a: &Path, b: &Path) -> bool {
+    let (x, y) = (files_of(a), files_of(b));
+    x.len() == y.len()
+        && x.iter()
+            .zip(&y)
+            .all(|(p, q)| std::fs::read(p).unwrap() == std::fs::read(q).unwrap())
+}
+
+/// Nothing left at a snail's path, nor at any of its further files.
+pub fn removed(path: &Path) -> PathBuf {
+    for p in files_of(path) {
+        let _ = std::fs::remove_file(p);
+    }
+    path.to_path_buf()
+}
+
+/// A copy of a snail's files, made with no snail open on them.
+pub fn copied(from: &Path, to: &Path) -> PathBuf {
+    removed(to);
+    for (n, p) in files_of(from).iter().enumerate() {
+        let mut q = to.as_os_str().to_owned();
+        if n > 0 {
+            q.push(format!(".{n}"));
+        }
+        std::fs::copy(p, PathBuf::from(q)).unwrap();
+    }
+    to.to_path_buf()
 }
 
 /// A new snail, its pages in files of the tests' span.

@@ -606,10 +606,12 @@ fn a_correlated_set_operation_reads_its_arms_tables_once_for_every_row() {
     let pages = |r: &Round| (r.directory_pages, r.column_pages_read, r.spill_pages_written);
     eprintln!("one arm {:?}, two {:?}, under EXISTS {:?}", pages(&one), pages(&both), pages(&exists));
     // Each row's arms named anew, the set operation's rows read again for every row: 2,402 and 1,202
-    // directory pages (`ledgers/costs.md`, Y23 item 2).
+    // directory pages (`ledgers/costs.md`, Y23 item 2). In files of 64 pages the directories lie in
+    // more pages: 10, 18 and 10 read.
+    let (d1, d2) = if weather::span() >= 128 { (8, 14) } else { (10, 18) };
     assert_eq!(
         (pages(&one), pages(&both), pages(&exists)),
-        ((8, 158, 0), (14, 158, 0), (8, 12, 0))
+        ((d1, 158, 0), (d2, 158, 0), (d1, 12, 0))
     );
 }
 

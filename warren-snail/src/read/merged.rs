@@ -65,7 +65,7 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
         .and_then(|k| catalog.table(&k))
         .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
         .unwrap_or_default();
-    let source = m.source.to_string();
+    let source = super::image::written(&m.source);
     let from = match &m.source {
         TableFactor::Table { name, alias, .. } => match alias {
             Some(a) => a.name.to_string(),
@@ -79,7 +79,7 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
         Ok(Expr::Identifier(i)) => crate::catalog::ident(&i),
         _ => from.clone(),
     };
-    let on = m.on.to_string();
+    let on = super::image::written(&*m.on);
     let returned: Option<Vec<SelectItem>> = match &m.output {
         None => None,
         Some(OutputClause::Returning { select_items, .. }) => Some(select_items.clone()),
@@ -105,7 +105,7 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
         if closed[kind] {
             continue;
         }
-        let own = c.predicate.as_ref().map(|p| p.to_string());
+        let own = c.predicate.as_ref().map(super::image::written);
         let mut cond: Vec<String> = taken[kind].iter().map(|p| format!("({p}) IS NOT TRUE")).collect();
         if let Some(p) = &own {
             cond.push(format!("({p})"));
@@ -194,7 +194,7 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
                                 "DEFAULT among a MERGE's INSERT values is not read",
                             ));
                         }
-                        v.rows[0].content.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ")
+                        v.rows[0].content.iter().map(super::image::written).collect::<Vec<_>>().join(", ")
                     }
                     other => return Err(Error::new(format!("a MERGE's INSERT {other} is not read"))),
                 };
@@ -267,7 +267,7 @@ pub(super) fn read(catalog: &crate::catalog::Catalog, sql: &str) -> Result<Optio
 /// An UPDATE's SET list, as written.
 fn sets(kind: &MergeUpdateKind) -> Result<String> {
     match kind {
-        MergeUpdateKind::Set(a) => Ok(a.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")),
+        MergeUpdateKind::Set(a) => Ok(a.iter().map(super::image::written).collect::<Vec<_>>().join(", ")),
         #[allow(unreachable_patterns)]
         other => Err(Error::new(format!("UPDATE {other} in a MERGE is not read"))),
     }
@@ -312,7 +312,7 @@ fn acted(
                 .iter()
                 .map(|c| format!("{alias}.\"{}\"", c.replace('"', "\"\"")))
                 .collect(),
-            other => vec![other.to_string()],
+            other => vec![super::image::written(other)],
         })
         .collect::<Vec<_>>()
         .join(", ")

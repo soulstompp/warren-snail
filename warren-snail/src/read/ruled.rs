@@ -163,7 +163,7 @@ fn with_refused(catalog: &Catalog, sql: &str, replica: bool) -> Result<()> {
     };
     let write = |body: &SetExpr| match body {
         SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) => {
-            written(catalog, &s.to_string())
+            written(catalog, &super::image::written(&*s))
         }
         _ => None,
     };
@@ -277,7 +277,7 @@ pub(super) fn instead(catalog: &Catalog, sql: &str) -> Result<Option<Ruled>> {
         true => (statement, key, sql.to_string()),
         false => match super::updatable::to_instead(catalog, &statement) {
             Some((s, under)) if under != key => {
-                let text = s.to_string();
+                let text = super::image::written(&s);
                 (s, under, text)
             }
             _ => return Ok(None),
@@ -490,7 +490,7 @@ impl Snail {
         let cast = |e: &str, ty: &str| format!("CAST({e} AS {ty})");
         match &r.statement {
             Statement::Insert(i) => {
-                let source = i.source.as_ref().map(|q| q.to_string());
+                let source = i.source.as_deref().map(super::image::written);
                 let width = match &i.source {
                     None => 0,
                     Some(q) => match &*q.body {
@@ -562,7 +562,7 @@ impl Snail {
                 for a in &u.assignments {
                     match &a.target {
                         AssignmentTarget::ColumnName(n) => {
-                            set.push((last_of(n).unwrap_or_default(), a.value.to_string()))
+                            set.push((last_of(n).unwrap_or_default(), super::image::written(&a.value)))
                         }
                         AssignmentTarget::Tuple(_) => {
                             return Err(Error::new(format!(
@@ -583,12 +583,12 @@ impl Snail {
                 }
                 let from = match &u.from {
                     Some(UpdateTableFromKind::AfterSet(f) | UpdateTableFromKind::BeforeSet(f)) => {
-                        f.iter().map(|t| format!(", {t}")).collect::<String>()
+                        f.iter().map(|t| format!(", {}", super::image::written(t))).collect::<String>()
                     }
                     None => String::new(),
                 };
                 let narrowed = u.selection.is_some() || u.from.is_some();
-                Ok(self.ruled_old(columns, &alias, &u.table.to_string(), &from, &u.selection, new, narrowed))
+                Ok(self.ruled_old(columns, &alias, &super::image::written(&u.table), &from, &u.selection, new, narrowed))
             }
             Statement::Delete(d) => {
                 let (FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t)) = &d.from;
@@ -598,10 +598,10 @@ impl Snail {
                     .using
                     .iter()
                     .flatten()
-                    .map(|t| format!(", {t}"))
+                    .map(|t| format!(", {}", super::image::written(t)))
                     .collect::<String>();
                 let narrowed = d.selection.is_some() || d.using.is_some();
-                Ok(self.ruled_old(columns, &alias, &table.to_string(), &from, &d.selection, Vec::new(), narrowed))
+                Ok(self.ruled_old(columns, &alias, &super::image::written(table), &from, &d.selection, Vec::new(), narrowed))
             }
             _ => Err(Error::new("no write")),
         }
@@ -624,7 +624,7 @@ impl Snail {
             .map(|(c, _, _)| format!("{}.{} AS {}", quoted(alias), quoted(c), quoted(&format!("old {c}"))))
             .collect();
         list.extend(new.iter().map(|(c, e)| format!("{e} AS {}", quoted(&format!("new {c}")))));
-        let filter = selection.as_ref().map(|s| format!(" WHERE {s}")).unwrap_or_default();
+        let filter = selection.as_ref().map(|s| format!(" WHERE {}", super::image::written(s))).unwrap_or_default();
         Met {
             derived: format!("(SELECT {} FROM {table}{from}{filter}) AS \"?rule\"", list.join(", ")),
             narrowed,
@@ -835,7 +835,7 @@ impl Snail {
         let rows = format!("(SELECT {row} FROM {}) AS {}", met.derived, quoted(&alias));
         let (answer, count) = match returning {
             Some(items) => {
-                let list = items.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                let list = items.iter().map(super::image::written).collect::<Vec<_>>().join(", ");
                 let (b, _) = self.ask_given(&format!("SELECT {list} FROM {rows}"), None, params)?;
                 let n = b.num_rows() as u64;
                 (Some(b), n)
@@ -989,12 +989,12 @@ fn action(text: &str, qual: Option<&str>, met: &Met, event: char) -> Result<(Str
                 SetExpr::Values(v) => {
                     // Each row of its VALUES a SELECT over the rows met, the rest of the INSERT as
                     // written: its columns, its alias, ON CONFLICT and RETURNING.
-                    let filter = qual.as_ref().map(|q| format!(" WHERE {q}")).unwrap_or_default();
+                    let filter = qual.as_ref().map(|q| format!(" WHERE {}", super::image::written(q))).unwrap_or_default();
                     let selects: Vec<String> = v
                         .rows
                         .iter()
                         .map(|row| {
-                            let list = row.content.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+                            let list = row.content.iter().map(super::image::written).collect::<Vec<_>>();
                             format!("SELECT {} FROM {rows}{filter}", list.join(", "))
                         })
                         .collect();
@@ -1059,7 +1059,7 @@ fn action(text: &str, qual: Option<&str>, met: &Met, event: char) -> Result<(Str
             )))
         }
     };
-    Ok((st.to_string(), kind))
+    Ok((super::image::written(&st), kind))
 }
 
 /// The write kept to the rows no conditional INSTEAD rule takes: each rule's WHERE, read inside the
@@ -1090,7 +1090,7 @@ fn inverted(r: &Ruled, conditional: &[&Rule], met: &Met) -> Result<String> {
                 .returning
                 .as_ref()
                 .map(|r| {
-                    format!(" RETURNING {}", r.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "))
+                    format!(" RETURNING {}", r.iter().map(super::image::written).collect::<Vec<_>>().join(", "))
                 })
                 .unwrap_or_default();
             let columns = match i.columns.is_empty() {
@@ -1104,16 +1104,17 @@ fn inverted(r: &Ruled, conditional: &[&Rule], met: &Met) -> Result<String> {
                 "INSERT INTO {}{columns} SELECT {} FROM ({source}) AS \"?in\"({names}) WHERE \
                  {kept}{returning}",
                 i.table,
-                met.listed.join(", ")
+                met.listed.join(", "),
+                kept = super::image::written(&kept),
             ))
         }
         Statement::Update(u) => {
             u.selection = Some(and(u.selection.take(), kept));
-            Ok(st.to_string())
+            Ok(super::image::written(&st))
         }
         Statement::Delete(d) => {
             d.selection = Some(and(d.selection.take(), kept));
-            Ok(st.to_string())
+            Ok(super::image::written(&st))
         }
         _ => Err(Error::new("no write")),
     }

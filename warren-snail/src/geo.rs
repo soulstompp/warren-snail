@@ -2282,6 +2282,21 @@ fn fp_order(op: &str, a: f64, b: f64) -> bool {
     }
 }
 
+/// Whether pg_cast holds a cast from `from` to `to`, the casts `geo_cast` computes; a type to itself.
+pub fn casts_to(from: GeoKind, to: GeoKind) -> bool {
+    use GeoKind as K;
+    from == to
+        || matches!(
+            (from, to),
+            (K::Point, K::Box)
+                | (K::Lseg, K::Point)
+                | (K::Path, K::Polygon)
+                | (K::Box, K::Point | K::Lseg | K::Polygon | K::Circle)
+                | (K::Polygon, K::Point | K::Path | K::Box | K::Circle)
+                | (K::Circle, K::Point | K::Box | K::Polygon)
+        )
+}
+
 /// `a` cast to type `to` as PostgreSQL's pg_cast holds the cast on 19, computed by its function:
 /// point to box (point_box), lseg to point (lseg_center), path to polygon (path_poly, refused for
 /// an open path), box to point (box_center), lseg (box_diagonal), polygon (box_poly) or circle

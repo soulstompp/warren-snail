@@ -310,7 +310,7 @@ impl Cursor {
 pub(crate) fn text(tokens: &[Token]) -> String {
     tokens
         .iter()
-        .map(|t| t.to_string())
+        .map(token_written)
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -3675,7 +3675,7 @@ fn view_text_renamed(renamed: &crate::pinned::Renamed, text: &str) -> String {
 /// A view's question as its text keeps it, each relation `only_named` places written after ONLY.
 fn only_kept(q: &sqlparser::ast::Query, only: &[usize]) -> String {
     if only.is_empty() {
-        return q.to_string();
+        return crate::read::image::written(q);
     }
     let mut marked = q.clone();
     let mut written = Vec::new();
@@ -3689,7 +3689,7 @@ fn only_kept(q: &sqlparser::ast::Query, only: &[usize]) -> String {
         at += 1;
         std::ops::ControlFlow::<()>::Continue(())
     });
-    let mut text = marked.to_string();
+    let mut text = crate::read::image::written(&marked);
     for (mark, name) in written {
         text = text.replacen(&mark, &name, 1);
     }
@@ -3765,7 +3765,7 @@ pub(crate) fn written(tokens: &[Token]) -> String {
 
 /// A token as it reads again as itself: a quoted string, or a quoted name, its quotes inside it
 /// doubled, or escaped in an E'' string, where sqlparser 0.63 prints them bare.
-fn token_written(t: &Token) -> String {
+pub(crate) fn token_written(t: &Token) -> String {
     match t {
         Token::SingleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
         Token::NationalStringLiteral(s) => format!("N'{}'", s.replace('\'', "''")),
@@ -4048,7 +4048,7 @@ pub(crate) fn read_as_written(tokens: &[Token], st: &Statement, what: &str) -> R
 /// `read_as_written` of a statement writing `bare` labels without AS, which sqlparser prints after
 /// one.
 fn read_as_labelled(tokens: &[Token], st: &Statement, what: &str, bare: usize) -> Result<()> {
-    let back: Vec<Token> = crate::read::image::tokens(&st.to_string())?
+    let back: Vec<Token> = crate::read::image::tokens(&crate::read::image::written(st))?
         .into_iter()
         .map(|t| t.token)
         .collect();
@@ -4588,7 +4588,7 @@ pub(crate) fn body_chosen(catalog: &Catalog, sql: &str) -> Vec<(u64, String, (St
     for a in made.args.iter().flatten().filter(|_| f.form != BodyForm::Atomic) {
         if let Some(e) = &a.default_expr {
             each_expr(e, &mut |x| before += u64::from(matches!(x, Expr::Function(_))));
-            defaults.push(e.to_string());
+            defaults.push(crate::read::image::written(e));
         }
     }
     let mut chosen = Vec::new();
@@ -6372,9 +6372,15 @@ impl Draft {
                 }
             }
         }
-        held_type(dt)
-            .map(|t| (t, None))
-            .map_err(|e| Error::new(format!("{what}: {e}")))
+        match held_type(dt) {
+            // The name carries no length: a bit string of any, which no column holds.
+            Ok(ColumnType::Bit(0)) => Err(refused(format!(
+                "{dt}, a bit string of any length, is not held as a column's type"
+            ))),
+            held => held
+                .map(|t| (t, None))
+                .map_err(|e| Error::new(format!("{what}: {e}"))),
+        }
     }
 
     /// A type the DDL declares, as the snail holds it.
@@ -7548,7 +7554,7 @@ impl Draft {
         let made = match crate::read::view_columns(&self.so_far(), &crate::grammar::query(&v.query))
         {
             Ok(made) => made,
-            Err(e) if self.kept || self.names_elsewhere(&v.query.to_string()) => {
+            Err(e) if self.kept || self.names_elsewhere(&crate::read::image::written(&*v.query)) => {
                 count_in(&mut self.relations, in_schema(schema_of(&name), bare(&name)));
                 self.views.push(View {
                     name,
@@ -7668,7 +7674,7 @@ impl Draft {
             view: View {
                 name: made.name.clone(),
                 columns: m.columns,
-                query: v.query.to_string(),
+                query: crate::read::image::written(&*v.query),
                 check_option: None,
                 options: Vec::new(),
                 elsewhere: None,
@@ -8504,6 +8510,8 @@ impl Draft {
     /// following it, its OIDs kept.
     fn rename_index(&mut self, schema: &str, own: &str, to: &str) -> Result<()> {
         use crate::oids::{full, trigger, Object as O};
+        let schema = in_schema(schema, "").0;
+        let schema = schema.as_str();
         if self.relation_kind(schema, to).is_some() {
             return Err(Error::coded("42P07", format!("relation \"{to}\" already exists")));
         }
@@ -8548,6 +8556,8 @@ impl Draft {
         if t.clustered.as_deref() == Some(own) {
             t.clustered = Some(to.to_string());
         }
+        count_out(&mut self.relations, &in_schema(schema, own));
+        count_in(&mut self.relations, in_schema(schema, to));
         self.hierarchy.index_renamed(&table, own, to);
         for (_, on, index) in &mut self.strands_at {
             if *on == table && *index == own {
@@ -11984,10 +11994,12 @@ impl Draft {
                 d.push_str(&format!(" CONSTRAINT {} NOT NULL", q(&t.not_null_name(i))));
             }
             match (&c.default, &c.generated, &c.identity) {
-                (Some(e), None, None) if has("defaults") => d.push_str(&format!(" DEFAULT {e}")),
+                (Some(e), None, None) if has("defaults") => {
+                    d.push_str(&format!(" DEFAULT {}", crate::read::image::written(e)))
+                }
                 (_, Some(g), _) if has("generated") => d.push_str(&format!(
                     " GENERATED ALWAYS AS ({}) {}",
-                    g.expr,
+                    crate::read::image::written(&g.expr),
                     if g.stored { "STORED" } else { "VIRTUAL" }
                 )),
                 (_, _, Some(id)) if has("identity") => {
@@ -12026,7 +12038,11 @@ impl Draft {
         if has("constraints") {
             for k in &t.checks {
                 let unenforced = if k.enforced { "" } else { " NOT ENFORCED" };
-                let check = format!("CONSTRAINT {} CHECK ({}){unenforced}", q(&k.name), k.expr);
+                let check = format!(
+                    "CONSTRAINT {} CHECK ({}){unenforced}",
+                    q(&k.name),
+                    crate::read::image::written(&k.expr)
+                );
                 liked.checks.push(check);
                 if has("comments") {
                     liked.after.extend(constraint_comment(&k.name));
@@ -12166,7 +12182,7 @@ impl Draft {
         );
         if plain.to_string() != st.to_string() {
             let spoken = |s: &Statement| -> Result<Vec<Token>> {
-                Ok(crate::read::image::tokens(&s.to_string())?
+                Ok(crate::read::image::tokens(&crate::read::image::written(s))?
                     .into_iter()
                     .map(|t| t.token)
                     .collect())
@@ -13392,7 +13408,7 @@ impl Draft {
                 }
                 // The predicate is read as a question's WHERE on the table alone.
                 let alone = self.alone(&t.name, &columns);
-                let text = p.to_string();
+                let text = crate::read::image::written(p);
                 // A fold's copy of the statement is read by the literal each mark stands for.
                 let read_as = crate::deparse::analyze::unmarked(&text);
                 let read = crate::read::partial::Predicate::read(&alone, &alone.tables[0], &read_as)
@@ -14187,9 +14203,45 @@ fn truth(b: bool) -> String {
     if b { "true" } else { "false" }.to_string()
 }
 
+/// An expression as 18.6's pg_get_expr writes it under an empty search path: a function of
+/// pg_catalog by its name alone, any other by its schema and name, a quoted name quoted only where
+/// it must be and a keyword's form (CURRENT_TIMESTAMP) as written.
+fn listed(e: &Expr) -> String {
+    let mut e = e.clone();
+    let _ = sqlparser::ast::visit_expressions_mut(&mut e, |x| {
+        if let Expr::Function(f) = x {
+            let parts = &mut f.name.0;
+            if parts.len() == 2
+                && matches!(&parts[0], ObjectNamePart::Identifier(i) if i.value == "pg_catalog")
+            {
+                parts.remove(0);
+            }
+            for p in parts.iter_mut() {
+                if let ObjectNamePart::Identifier(i) = p {
+                    if i.quote_style.is_none() {
+                        continue;
+                    }
+                    i.quote_style =
+                        (crate::read::calls::quote_ident(&i.value) != i.value).then_some('"');
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    e.to_string()
+}
+
+/// An index's keys as `listed` writes each, where it is an expression.
+fn listed_keys(keys: &[String]) -> String {
+    keys.iter()
+        .map(|k| crate::deparse::parse_expr(k).map_or_else(|_| k.clone(), |e| listed(&e)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Every fact of a catalog: its tables' columns, keys, CHECKs and indexes, and its types, domains,
-/// sequences and collations. An expression is given as written; the comparison reads both sides'
-/// alike.
+/// sequences and collations, a materialized view's table no table, as 18.6's pg_class holds it.
+/// An expression is given as 18.6's pg_get_expr writes it; the comparison reads both sides' alike.
 pub(crate) fn facts(c: &Catalog) -> Vec<Fact> {
     let mut out = Vec::new();
     let mut fact = |kind: &str, object: &str, fact: &str, value: String| {
@@ -14201,8 +14253,11 @@ pub(crate) fn facts(c: &Catalog) -> Vec<Fact> {
         })
     };
     for t in c.tables.iter().filter(|t| t.declared()) {
-        fact("table", &t.name, "columns", t.own_columns().len().to_string());
-        for (i, col) in t.own_columns().iter().enumerate() {
+        let table = c.materialized(&t.name).is_none();
+        if table {
+            fact("table", &t.name, "columns", t.own_columns().len().to_string());
+        }
+        for (i, col) in t.own_columns().iter().enumerate().filter(|_| table) {
             let o = format!("{}.{}", t.name, col.name);
             fact("column", &o, "position", t.number(i).to_string());
             fact(
@@ -14213,12 +14268,12 @@ pub(crate) fn facts(c: &Catalog) -> Vec<Fact> {
             );
             fact("column", &o, "not_null", truth(col.not_null));
             if let Some(d) = &col.default {
-                fact("column", &o, "default", d.to_string());
+                fact("column", &o, "default", listed(d));
             }
             if let Some(g) = &col.generated {
                 let s = if g.stored { "stored" } else { "virtual" };
                 fact("column", &o, "generated", s.into());
-                fact("column", &o, "generation", g.expr.to_string());
+                fact("column", &o, "generation", listed(&g.expr));
             }
             if let Some(id) = &col.identity {
                 let s = if id.always { "always" } else { "by default" };
@@ -14291,7 +14346,7 @@ pub(crate) fn facts(c: &Catalog) -> Vec<Fact> {
                 "primary",
                 truth(o.constraint.as_ref().is_some_and(|k| k.primary)),
             );
-            fact("index", &obj, "keys", o.keys.join(","));
+            fact("index", &obj, "keys", listed_keys(&o.keys));
             fact(
                 "index",
                 &obj,
@@ -14389,7 +14444,7 @@ pub(crate) fn facts(c: &Catalog) -> Vec<Fact> {
             fact("index", &obj, "method", Method::Brin.name().into());
             fact("index", &obj, "unique", truth(false));
             fact("index", &obj, "primary", truth(false));
-            fact("index", &obj, "keys", b.keys.join(","));
+            fact("index", &obj, "keys", listed_keys(&b.keys));
             fact("index", &obj, "desc", none());
             fact("index", &obj, "nulls_first", none());
             fact("index", &obj, "opclasses", b.opclasses.join(","));
@@ -14410,7 +14465,7 @@ pub(crate) fn facts(c: &Catalog) -> Vec<Fact> {
         for k in &t.checks {
             let obj = format!("{}.{}", t.name, k.name);
             fact("constraint", &obj, "type", "c".into());
-            fact("constraint", &obj, "check", k.expr.to_string());
+            fact("constraint", &obj, "check", listed(&k.expr));
             fact("constraint", &obj, "enforced", truth(k.enforced));
             fact("constraint", &obj, "validated", truth(k.valid));
         }
@@ -14515,14 +14570,14 @@ pub(crate) fn facts(c: &Catalog) -> Vec<Fact> {
         fact("domain", &d.name, "base", d.base.clone());
         fact("domain", &d.name, "not_null", truth(d.not_null));
         if let Some(e) = &d.default {
-            fact("domain", &d.name, "default", e.to_string());
+            fact("domain", &d.name, "default", listed(e));
         }
         if let Some(k) = &d.collation {
             fact("domain", &d.name, "collation", k.clone());
         }
         for k in &d.checks {
             let obj = format!("{}.{}", d.name, k.name);
-            fact("domain constraint", &obj, "check", k.check.to_string());
+            fact("domain constraint", &obj, "check", listed(&k.check));
             fact("domain constraint", &obj, "validated", truth(k.valid));
         }
     }

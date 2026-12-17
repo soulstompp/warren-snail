@@ -1052,6 +1052,7 @@ impl Snails {
                 part.pages_written = written;
             }
         }
+        round.local_pages_written += self.temp_made_pages();
         round.bytes_held = room.most();
         (round.spill_pages_written, round.spill_pages_read) = room.spill_pages();
         Ok((batch, round))
@@ -1407,6 +1408,7 @@ impl Snails {
                 .map_or((0, 0), |t| (s.snails[t].pages_read(), s.snails[t].written()))
         };
         let local_before = local(self);
+        let made = self.temp_made_pages();
         let before = totals(self);
         let settings = self.snails[0].session.settings.clone();
         let done = self.execute_across(sql);
@@ -1424,7 +1426,7 @@ impl Snails {
         done.pages_reused = after.2 - before.2;
         let local_after = local(self);
         done.local_pages_read = local_after.0.saturating_sub(local_before.0);
-        done.local_pages_written = local_after.1.saturating_sub(local_before.1);
+        done.local_pages_written = local_after.1.saturating_sub(local_before.1) + made;
         Ok(done)
     }
 
@@ -3377,6 +3379,12 @@ impl Snails {
     /// Where the session's TEMP snail stands among them, where its first CREATE TEMP made one.
     fn temp_at(&self) -> Option<usize> {
         self.temp.as_ref().map(|_| self.snails.len() - 1)
+    }
+
+    /// The pages the session's TEMP file took as it was made, handed once, to the statement or the
+    /// question that made it.
+    fn temp_made_pages(&mut self) -> u64 {
+        self.temp.as_mut().map_or(0, |t| std::mem::take(&mut t.made_pages))
     }
 
     /// The session's TEMP schema held while a statement runs, where it has one.

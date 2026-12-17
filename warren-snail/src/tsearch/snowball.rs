@@ -1,7 +1,7 @@
 //! The Snowball stemmers the snail reads, each language's run on the one `Env` below with
 //! the parts of `utilities.c` and `api.c` it calls; each other language in a module of its own.
 //!
-//! Each stemmer is the one the file's release builds: 18.6's (Snowball 2.2.0) for releases 14 to
+//! Each stemmer is the one the file's release builds: 18.6's (Snowball 2.2.0) for releases 16 to
 //! 18, 19's (Snowball 3.0.0) for 19. 18.6's English is a module of its own, 19's below; of the
 //! others, those 19 builds otherwise are in `release19`.
 //!

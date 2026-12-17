@@ -1252,5 +1252,5 @@ fn when_renamed(when: &str, from: &str, to: &str) -> Result<String> {
             out[i] = Token::make_word(to, Some('"'));
         }
     }
-    Ok(out.iter().map(|t| t.to_string()).collect())
+    Ok(out.iter().map(super::token_written).collect())
 }

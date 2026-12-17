@@ -221,11 +221,7 @@ fn int(v: &Value) -> Result<Option<i32>> {
     Ok(match v {
         v if v.is_null() => None,
         Value::Int(x) => Some(i32::try_from(*x).map_err(|_| Error::new("integer out of range"))?),
-        Value::Text(s) => {
-            Some(s.trim().parse().map_err(|_| {
-                Error::new(format!("invalid input syntax for type integer: \"{s}\""))
-            })?)
-        }
+        Value::Text(s) => Some(crate::composed::int_in(s, 32)? as i32),
         other => return Err(Error::new(format!("{other:?} is no integer"))),
     })
 }

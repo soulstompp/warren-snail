@@ -82,13 +82,6 @@ fn station(no: i64, name: &str) -> String {
     )
 }
 
-/// A copy of a snail's file, made with no snail open on it.
-fn copied(from: &Path, to: &Path) -> PathBuf {
-    let _ = std::fs::remove_file(to);
-    std::fs::copy(from, to).unwrap();
-    to.to_path_buf()
-}
-
 #[test]
 fn a_transactions_root_carries_its_hosts_tag_and_is_taken_only_where_its_host_says_it_committed() {
     let s = sample(2_000);
@@ -306,6 +299,11 @@ fn replayed(path: &Path, c: &Commit) -> Replayed {
     carry::replay(path, c, &mut |_| Ok(())).unwrap()
 }
 
+/// Every file of a snail, its bytes.
+fn bytes(path: &Path) -> Vec<Vec<u8>> {
+    files_of(path).iter().map(|p| std::fs::read(p).unwrap()).collect()
+}
+
 #[test]
 fn a_replay_lands_a_commit_on_its_parent_and_leaves_one_it_finds_landed_or_passed() {
     let s = sample(2_000);
@@ -323,18 +321,15 @@ fn a_replay_lands_a_commit_on_its_parent_and_leaves_one_it_finds_landed_or_passe
         // Read again from the log, it is found landed.
         assert_eq!(replayed(&follower, c), Replayed::Already);
     }
-    assert_eq!(
-        std::fs::read(&follower).unwrap(),
-        std::fs::read(&leader).unwrap()
-    );
+    assert!(same_bytes(&follower, &leader));
     // Read again from the log's start, every commit is landed or passed, and nothing moves.
-    let before = std::fs::read(&follower).unwrap();
+    let before = bytes(&follower);
     let again: Vec<Replayed> = log.iter().map(|c| replayed(&follower, c)).collect();
     assert_eq!(
         again,
         [Replayed::Passed, Replayed::Already, Replayed::Already]
     );
-    assert_eq!(std::fs::read(&follower).unwrap(), before);
+    assert_eq!(bytes(&follower), before);
     assert_eq!(read_as(&follower, Some(&said), "Sagres 9").1, 1);
     // A commit that begins past where the follower stands is refused by name.
     let behind = copied(&base, &tmp("hosted-replay-behind.snail"));
@@ -343,6 +338,22 @@ fn a_replay_lands_a_commit_on_its_parent_and_leaves_one_it_finds_landed_or_passe
         e.to_string().contains("and the snail stands at generation"),
         "{e}"
     );
+}
+
+#[test]
+fn a_replay_on_a_snail_past_one_file_lands_its_pages_in_every_file() {
+    let s = sample(2_000);
+    let base = snail_spanned("hosted-files", &s, 64);
+    assert!(files_of(&base).len() > 1);
+    let statements = vec![station(1, "Sagres 1"), station(2, "Sagres 2")];
+    let (leader, log, said) = logged(&base, "hosted-files", &statements);
+    assert!(log.iter().flat_map(|c| &c.pages).any(|p| p.file > 0));
+    let follower = copied(&base, &tmp("hosted-files-follower.snail"));
+    for c in &log {
+        assert_eq!(replayed(&follower, c), Replayed::Landed);
+    }
+    assert!(same_bytes(&follower, &leader));
+    assert_eq!(read_as(&follower, Some(&said), "Sagres 2").1, 1);
 }
 
 #[test]
@@ -369,19 +380,13 @@ fn a_replay_lands_a_later_root_of_one_generation_over_an_earlier_one_its_host_ne
     let follower = copied(&base, &tmp("hosted-siblings-follower.snail"));
     assert_eq!(replayed(&follower, &a), Replayed::Landed);
     assert_eq!(replayed(&follower, &b), Replayed::Landed);
-    assert_eq!(
-        std::fs::read(&follower).unwrap(),
-        std::fs::read(&leader).unwrap()
-    );
+    assert!(same_bytes(&follower, &leader));
     // A follower that took the later one already, its log read again from the earlier: the
     // earlier lands over it, and the later over that, as the log ran.
     assert_eq!(replayed(&follower, &a), Replayed::Landed);
     assert_eq!(read_as(&follower, Some(&said), "Sagres 3").1, 0);
     assert_eq!(replayed(&follower, &b), Replayed::Landed);
-    assert_eq!(
-        std::fs::read(&follower).unwrap(),
-        std::fs::read(&leader).unwrap()
-    );
+    assert!(same_bytes(&follower, &leader));
     assert_eq!(
         read_as(&follower, Some(&said), "Sagres 3"),
         (b.generation, 1)

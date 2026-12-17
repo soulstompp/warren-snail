@@ -238,3 +238,47 @@ fn the_regular_expressions_sets_make_a_row_a_match() {
         ["one", "two"]
     );
 }
+
+#[test]
+fn an_array_of_arrays_read_from_a_table_is_of_one_more_dimension() {
+    // 18.6's answers (W503): an element of an array type makes the ARRAY one of more dimensions,
+    // read from the table as from a step.
+    let mut s = arrays("of-arrays");
+    let (b, _) = s
+        .ask(
+            "SELECT id, (ARRAY[a]::text[])::text AS x, array_ndims(ARRAY[a]) AS y, \
+             array_dims(ARRAY[a]) AS z FROM s.t ORDER BY id",
+            None,
+        )
+        .unwrap();
+    let got: Vec<String> = rows(&b)
+        .into_iter()
+        .map(|r| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|"))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "1|{{1,2,3}}|2|[1:1][1:3]",
+            "2|{}||",
+            "3|{}||",
+            "4|[1:1][2:3]={{7,8}}|2|[1:1][2:3]"
+        ]
+    );
+    let (b, _) = s
+        .ask(
+            "SELECT (ARRAY['{1,2}'::int[]]::text[])::text AS x, \
+             (ARRAY[NULL::int[]]::text[])::text AS y, (ARRAY[ARRAY[1], '{2}'::int[]])::text AS z",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&b)[0],
+        ["{{1,2}}", "{}", "{{1},{2}}"].map(|s| Some(s.to_string()))
+    );
+    for (q, why) in [
+        ("SELECT ARRAY[a, 1] FROM s.t", "ARRAY types integer[] and integer cannot be matched"),
+    ] {
+        let e = s.ask(q, None).unwrap_err().to_string();
+        assert!(e.contains(why), "{q}: {e}");
+    }
+}

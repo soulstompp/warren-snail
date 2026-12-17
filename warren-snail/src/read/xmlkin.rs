@@ -40,7 +40,7 @@ fn unsupported() -> Error {
 
 /// Whether a question calls one of the kin that runs a question by its text.
 pub(super) fn runs_text(q: &sqlparser::ast::Query) -> bool {
-    super::relations::words(&q.to_string())
+    super::relations::words(&super::image::written(q))
         .iter()
         .any(|w| KIN[..3].contains(&w.as_str()))
 }

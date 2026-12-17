@@ -1,5 +1,5 @@
 //! The reg* types: an oid that PostgreSQL prints and reads as the name of the object it names. The
-//! snail carries the built-in objects of each release from 14 to 19, the OIDs below 12000 each
+//! snail carries the built-in objects of each release from 16 to 19, the OIDs below 12000 each
 //! release fixes the same on every machine (`regs.txt`), and names them by the release the file's
 //! OIDs came from; the file's own objects it names by the names its DDL gave them (`crate::oids`).
 //! Any other OID, every role's among them, prints bare, and a name neither holds is refused.
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// The releases whose built-in objects the snail carries.
-pub const RELEASES: std::ops::RangeInclusive<u8> = 14..=19;
+pub const RELEASES: std::ops::RangeInclusive<u8> = 16..=19;
 
 /// The release a file's OIDs came from unless it names another: the newest.
 pub const LATEST: u8 = 19;
@@ -79,7 +79,7 @@ impl RegKind {
     pub fn since(self) -> u8 {
         match self {
             RegKind::Database => 19,
-            _ => 14,
+            _ => 16,
         }
     }
 
@@ -128,11 +128,11 @@ pub fn casts_between(a: RegKind, b: RegKind) -> bool {
     )
 }
 
-/// Refuses a release the snail carries no catalog for, or one a kind is not yet in.
+/// Refuses a release the snail does not read or write, or one a kind is not yet in.
 pub fn check_release(kind: Option<RegKind>, release: u8) -> Result<()> {
     if !RELEASES.contains(&release) {
         return Err(Error::new(format!(
-            "PostgreSQL {release}: the snail carries the built-in objects of {} to {} only",
+            "PostgreSQL {release}: the snail reads and writes {} to {} only",
             RELEASES.start(),
             RELEASES.end()
         )));
@@ -147,7 +147,7 @@ pub fn check_release(kind: Option<RegKind>, release: u8) -> Result<()> {
     }
 }
 
-/// One row of the carried catalog: an OID, the releases that print it so, a bit a release from 14,
+/// One row of the carried catalog: an OID, the releases that print it so, a bit a release from 16,
 /// and its text.
 struct Row {
     oid: u32,
@@ -155,7 +155,7 @@ struct Row {
     text: &'static str,
 }
 
-/// The releases a row's header names: all of them, or ranges such as `14-15,17`.
+/// The releases a row's header names: all of them, or ranges such as `16-17,19`.
 pub(crate) fn releases_of(spec: Option<&str>) -> u8 {
     let bit = |r: u8| 1u8 << (r - RELEASES.start());
     match spec {
@@ -1104,9 +1104,10 @@ pub fn reg_parse(kind: RegKind, s: &str, release: u8) -> Result<u32> {
             }
             let section = kind.section().unwrap();
             if kind == RegKind::Namespace && parts[0] == "public" {
-                // public as the held file has it: the release's, or the one made again.
-                if let Some(public) = crate::oids::held_each(|o| o.public()) {
-                    return public.ok_or_else(|| no_schema("public"));
+                // public as the held file has it: the release's, or the one made again; the
+                // release's where the snail is another schema, as a built-in object is named.
+                if let Some(Some(public)) = crate::oids::held_each(|o| o.public()) {
+                    return Ok(public);
                 }
             }
             if let Some(oid) = n
@@ -1994,10 +1995,10 @@ mod tests {
         assert_eq!(reg_text(RegKind::Oper, 0, 19), "0");
         assert_eq!(reg_text(RegKind::Role, 10, 19), "10");
         assert_eq!(reg_text(RegKind::Role, 3373, 19), "pg_monitor");
-        assert_eq!(reg_text(RegKind::Role, 4544, 14), "4544");
+        assert_eq!(reg_text(RegKind::Role, 6337, 16), "6337");
         assert_eq!(reg_text(RegKind::Database, 5, 19), "postgres");
         assert_eq!(reg_text(RegKind::Proc, 1394, 19), "pg_catalog.abs");
-        assert_eq!(reg_text(RegKind::Procedure, 3813, 14), "pg_is_in_backup()");
+        assert_eq!(reg_text(RegKind::Procedure, 3813, 16), "3813");
         assert_eq!(reg_text(RegKind::Procedure, 3813, 19), "xmltext(text)");
     }
 
@@ -2040,7 +2041,7 @@ mod tests {
         assert_eq!(r(RegKind::Dictionary, "english_stem").unwrap(), 13290);
         assert_eq!(r(RegKind::Role, "pg_monitor").unwrap(), 3373);
         assert!(r(RegKind::Role, "nobody").is_err());
-        assert!(reg_parse(RegKind::Role, "pg_checkpoint", 14).is_err());
+        assert!(reg_parse(RegKind::Role, "pg_maintain", 16).is_err());
         assert_eq!(r(RegKind::Role, "3373").unwrap(), 3373);
         assert!(reg_parse(RegKind::Database, "postgres", 18).is_err());
     }

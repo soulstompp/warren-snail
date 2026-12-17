@@ -284,11 +284,7 @@ fn a_reg_value_standing_alone_prints_a_built_in_object_s_name_and_any_other_oid_
 #[cfg(feature = "standalone")]
 fn the_file_records_the_release_its_oids_came_from_and_names_them_by_its_catalog() {
     let ddl = "CREATE SCHEMA s; CREATE TABLE s.p (n integer NOT NULL, pr regprocedure, PRIMARY KEY (n));";
-    for (release, text) in [
-        (14, "pg_is_in_backup()"),
-        (16, "3813"),
-        (19, "xmltext(text)"),
-    ] {
+    for (release, text) in [(16, "3813"), (19, "xmltext(text)")] {
         let path = tmp(&format!("regs-release-{release}.snail"));
         let catalog = Catalog::parse(ddl).unwrap();
         warren_snail::write::write_released(&path, &catalog, &[], &[], weather::span(), release)
@@ -328,16 +324,76 @@ fn the_file_records_the_release_its_oids_came_from_and_names_them_by_its_catalog
         e.to_string().contains("regdatabase is PostgreSQL 19's"),
         "{e}"
     );
-    let path = tmp("regs-release-13.snail");
-    assert!(warren_snail::write::write_released(
-        &path,
-        &Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.e (n integer NOT NULL, PRIMARY KEY (n));").unwrap(),
-        &[],
-        &[],
-        weather::span(),
-        13
-    )
-    .is_err());
+    for release in 13..=15 {
+        let path = tmp(&format!("regs-release-{release}.snail"));
+        let e = warren_snail::write::write_released(
+            &path,
+            &Catalog::parse("CREATE SCHEMA s; CREATE TABLE s.e (n integer NOT NULL, PRIMARY KEY (n));")
+                .unwrap(),
+            &[],
+            &[],
+            weather::span(),
+            release,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!("PostgreSQL {release}: the snail reads and writes 16 to 19 only")
+        );
+    }
+}
+
+/// A release before 16, as `--release` names it to each command that takes one, is refused by
+/// name, as 13 is, and 16 is taken.
+#[test]
+#[cfg(feature = "standalone")]
+fn a_release_before_16_is_refused_by_name_by_every_command() {
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_warren-snail"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ddl = tmp("regs-release-flag.sql");
+    std::fs::write(&ddl, "CREATE SCHEMA s; CREATE TABLE s.e (n integer NOT NULL, PRIMARY KEY (n));")
+        .unwrap();
+    for release in ["13", "14", "15", "16"] {
+        for command in ["functions", "types", "operators", "opclasses"] {
+            let out = tmp(&format!("regs-release-{command}-{release}.parquet"));
+            let done = run(&[command, "--release", release, "--out", out.to_str().unwrap()]);
+            let said = String::from_utf8_lossy(&done.stderr);
+            if release == "16" {
+                assert!(done.status.success(), "{command} {release}: {said}");
+            } else {
+                assert!(!done.status.success(), "{command} {release}");
+                assert!(
+                    said.contains(&format!("--release {release}: the list holds 16 to 19")),
+                    "{command} {release}: {said}"
+                );
+            }
+        }
+        let file = tmp(&format!("regs-release-write-{release}.snail"));
+        let done = run(&[
+            "write",
+            file.to_str().unwrap(),
+            "--ddl",
+            ddl.to_str().unwrap(),
+            "--release",
+            release,
+        ]);
+        let said = String::from_utf8_lossy(&done.stderr);
+        if release == "16" {
+            assert!(done.status.success(), "write {release}: {said}");
+        } else {
+            assert!(!done.status.success(), "write {release}");
+            assert!(
+                said.contains(&format!(
+                    "PostgreSQL {release}: the snail reads and writes 16 to 19 only"
+                )),
+                "write {release}: {said}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -525,4 +581,79 @@ fn a_reg_type_is_cut_by_its_bits_as_an_oid_is_and_goes_out_naming_its_release() 
     };
     assert_eq!(release("s.c"), Some("16".to_string()));
     assert_eq!(release("s.o"), Some("16".to_string()));
+}
+
+/// 18.6: `public` read as a regnamespace is its built-in schema, OID 2200, printed back by its name,
+/// on a snail of another schema too.
+#[test]
+#[cfg(feature = "standalone")]
+fn public_as_a_regnamespace_is_the_release_s_built_in_schema_on_a_snail_of_another() {
+    let ddl = "CREATE SCHEMA types; \
+               CREATE TABLE types.regnamespace (id integer PRIMARY KEY, v regnamespace); \
+               CREATE TABLE types.regnamespace_array (id integer PRIMARY KEY, v regnamespace[]);";
+    for release in 16..=19 {
+        let path = tmp(&format!("regs-public-{release}.snail"));
+        let catalog = Catalog::parse(ddl).unwrap();
+        warren_snail::write::write_released(&path, &catalog, &[], &[], weather::span(), release)
+            .unwrap();
+        let mut w = Snail::open_writing(&path).unwrap();
+        w.execute(
+            "INSERT INTO types.regnamespace (id, v) VALUES (1, 'pg_catalog'), (2, NULL), \
+             (3, '4294967295'), (4, '-'), (5, '99999999'), (6, 'public'), (7, 'pg_toast')",
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO types.regnamespace_array (id, v) VALUES (1, '{pg_catalog,public}'), \
+             (2, NULL), (3, '{-}')",
+        )
+        .unwrap();
+        drop(w);
+        let mut snail = Snail::open(&path).unwrap();
+        let texts = |snail: &mut Snail, q: &str| -> Vec<Vec<Option<String>>> {
+            let (b, _) = snail.ask(q, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+            (0..b.num_columns())
+                .map(|i| texts(b.column(i).as_ref()))
+                .collect()
+        };
+        let s = |v: &[&str]| -> Vec<Option<String>> {
+            v.iter()
+                .map(|x| (!x.is_empty()).then(|| x.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            texts(
+                &mut snail,
+                "SELECT v::text AS v, v::oid::text AS o FROM types.regnamespace ORDER BY id"
+            ),
+            [
+                s(&["pg_catalog", "", "4294967295", "-", "99999999", "public", "pg_toast"]),
+                s(&["11", "", "4294967295", "0", "99999999", "2200", "99"]),
+            ],
+            "{release}"
+        );
+        assert_eq!(
+            texts(
+                &mut snail,
+                "SELECT v::text AS v FROM types.regnamespace_array ORDER BY id"
+            ),
+            [s(&["{pg_catalog,public}", "", "{-}"])],
+            "{release}"
+        );
+        assert_eq!(
+            texts(
+                &mut snail,
+                "SELECT CAST('\"public\"' AS regnamespace)::text AS a, \
+                 'public'::regnamespace::oid::text AS b, \
+                 '{pg_catalog,public}'::regnamespace[]::text AS c, \
+                 2200::regnamespace::text AS d"
+            ),
+            [
+                s(&["public"]),
+                s(&["2200"]),
+                s(&["{pg_catalog,public}"]),
+                s(&["public"])
+            ],
+            "{release}"
+        );
+    }
 }

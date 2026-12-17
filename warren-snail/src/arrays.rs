@@ -133,6 +133,20 @@ fn comparison(elem: ColumnType) -> Result<()> {
     }
 }
 
+/// Refused where the value sought and an element, both values, are compared as far as a row
+/// constructor's field of no equality.
+fn sought(elem: ColumnType, x: &Item, e: &Item) -> Result<()> {
+    if x.is_null() || e.is_null() {
+        return Ok(());
+    }
+    match composed::reached(elem, x, elem, e, true) {
+        Some(part) => Err(Error::new(format!(
+            "could not identify an equality operator for type {part}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// An element's key, none for a NULL.
 fn key_of(elem: ColumnType, e: &Item) -> Option<Vec<u8>> {
     (!e.is_null()).then(|| composed::key(elem, e))
@@ -330,6 +344,7 @@ pub fn position(
         if at < from {
             continue;
         }
+        sought(elem, x, e)?;
         if key_of(elem, e) == wanted {
             return Ok(Some(at as i32));
         }
@@ -355,12 +370,13 @@ pub fn positions(elem: ColumnType, a: &Item, x: &Item) -> Result<Item> {
     }
     equality(elem)?;
     let wanted = key_of(elem, x);
-    let found = elements
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| key_of(elem, e) == wanted)
-        .map(|(i, _)| int4((i64::from(lower[0]) + i as i64) as i32))
-        .collect();
+    let mut found = Vec::new();
+    for (i, e) in elements.iter().enumerate() {
+        sought(elem, x, e)?;
+        if key_of(elem, e) == wanted {
+            found.push(int4((i64::from(lower[0]) + i as i64) as i32));
+        }
+    }
     Ok(one_dimensional(found))
 }
 
@@ -392,6 +408,7 @@ fn replaced(elem: ColumnType, a: &Item, x: &Item, to: Option<&Item>) -> Result<I
     let mut out = Vec::with_capacity(elements.len());
     let mut changed = false;
     for e in elements {
+        sought(elem, x, e)?;
         if key_of(elem, e) != wanted {
             out.push(e.clone());
             continue;

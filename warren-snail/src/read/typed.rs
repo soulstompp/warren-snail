@@ -658,6 +658,48 @@ fn fields_named(t: ColumnType, parts: &[&Expr]) -> ColumnType {
     })
 }
 
+/// The type an ARRAY's elements take, as PostgreSQL's transformArrayExpr finds it: their common
+/// type, row constructors' records that differ all `record`, alone or in arrays, each element then
+/// held as one of them.
+pub(super) fn array_element_type(ts: &[Option<ColumnType>]) -> Result<ColumnType> {
+    use crate::composed::{is_vector, shapes, Composed, SHAPED};
+    let anonymous = |t: ColumnType| {
+        matches!(t, ColumnType::Composed(r)
+            if matches!(r.def(), Composed::Record { name, .. } if name == "record" || name == SHAPED))
+    };
+    let own = |t: ColumnType| element_of(t).filter(|_| !is_vector(t)).unwrap_or(t);
+    let mut held: Vec<ColumnType> = Vec::new();
+    for t in ts.iter().flatten().map(|&t| own(t)).filter(|&t| anonymous(t)) {
+        for s in shapes(t).unwrap_or_else(|| vec![t]) {
+            if !held.contains(&s) {
+                held.push(s);
+            }
+        }
+    }
+    let Some(&first) = held.first().filter(|_| held.len() > 1) else {
+        return common_type(ts, "ARRAY");
+    };
+    let met: Vec<Option<ColumnType>> = ts
+        .iter()
+        .map(|t| {
+            t.map(|t| match own(t) {
+                e if e != t && anonymous(e) => array_of(first),
+                e if anonymous(e) => first,
+                _ => t,
+            })
+        })
+        .collect();
+    let t = common_type(&met, "ARRAY")?;
+    let shaped = crate::composed::shaped_of(&held);
+    Ok(if t == first {
+        shaped
+    } else if t == array_of(first) {
+        array_of(shaped)
+    } else {
+        t
+    })
+}
+
 /// An array of a type.
 pub(crate) fn array_of(element: ColumnType) -> ColumnType {
     crate::composed::type_of(crate::composed::Composed::Array {
@@ -964,9 +1006,22 @@ impl Typing<'_> {
                 self.type_of(super::pipeline::row_and_subquery(e).unwrap().0)?;
                 Some(ColumnType::Boolean)
             }
-            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
-                self.type_of(left)?;
-                self.type_of(right)?;
+            Expr::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            }
+            | Expr::AllOp {
+                left,
+                compare_op,
+                right,
+            } => {
+                let a = self.type_of(left)?;
+                // A record beside an array's element of another type, its elements or none.
+                if let Some(element) = self.type_of(right)?.and_then(element_of) {
+                    record_beside(&compare_op.to_string(), a, Some(element))?;
+                }
                 Some(ColumnType::Boolean)
             }
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => self.column(e),
@@ -987,6 +1042,18 @@ impl Typing<'_> {
                 SqlValue::Boolean(_) => Some(ColumnType::Boolean),
                 _ => None,
             },
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::DoubleColon,
+                expr,
+                data_type,
+                ..
+            } if empty_records(expr, data_type).is_some() => empty_records(expr, data_type),
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::DoubleColon,
+                expr,
+                data_type,
+                ..
+            } if names_records(data_type) => Some(records_cast(self.type_of(expr)?)?),
             Expr::Cast {
                 kind: CastKind::Cast | CastKind::DoubleColon,
                 expr,
@@ -1025,16 +1092,22 @@ impl Typing<'_> {
                     bare = x;
                 }
                 let unknown = match bare {
-                    Expr::Function(f) => super::own::selected::records_of_none(f),
+                    Expr::Function(f) if super::own::selected::records_of_none(f) => true,
                     Expr::Subquery(_) => true,
-                    _ => false,
+                    _ => super::image::nameless(root, self.columns),
                 };
                 match t {
                     Some(ColumnType::Composed(r)) => match r.def() {
                         crate::composed::Composed::Record { name, fields } => {
                             let n = crate::catalog::ident(i);
-                            let anonymous = name == "record";
-                            match fields.iter().find(|f| f.name == n).filter(|_| !(anonymous && unknown)) {
+                            // One of several records has no field the parser knows either.
+                            let shaped = name == crate::composed::SHAPED;
+                            let anonymous = name == "record" || shaped;
+                            match fields
+                                .iter()
+                                .find(|f| f.name == n)
+                                .filter(|_| !(anonymous && unknown || shaped))
+                            {
                                 Some(f) => Some(f.ty),
                                 None if anonymous => {
                                     return Err(Error::coded(
@@ -1055,6 +1128,40 @@ impl Typing<'_> {
                     Some(_) => return Err(not_composite(i, self.domain(root), t)),
                     None => None,
                 }
+            }
+            // A field of a field, refused where the record before a name is one no type names.
+            Expr::CompoundFieldAccess { root, access_chain }
+                if access_chain.len() > 1
+                    && access_chain
+                        .iter()
+                        .all(|a| matches!(a, sqlparser::ast::AccessExpr::Dot(Expr::Identifier(_)))) =>
+            {
+                let mut t = self.type_of(root)?;
+                let mut unknown = super::image::nameless(root, self.columns);
+                // A field of a relation's whole row is its column.
+                let whole = super::image::whole_row(root, self.columns);
+                for (k, a) in access_chain.iter().enumerate() {
+                    let sqlparser::ast::AccessExpr::Dot(Expr::Identifier(i)) = a else {
+                        unreachable!()
+                    };
+                    let Some(ColumnType::Composed(r)) = t else {
+                        break;
+                    };
+                    let crate::composed::Composed::Record { name, fields } = r.def() else {
+                        break;
+                    };
+                    let n = crate::catalog::ident(i);
+                    let anonymous = name == "record" || name == crate::composed::SHAPED;
+                    if anonymous && (unknown || name == crate::composed::SHAPED) {
+                        return Err(Error::coded(
+                            "42703",
+                            format!("could not identify column \"{n}\" in record data type"),
+                        ));
+                    }
+                    t = fields.iter().find(|f| f.name == n).map(|f| f.ty);
+                    unknown = !(k == 0 && whole);
+                }
+                None
             }
             // An element of an array by its subscripts; a slice among them, the array.
             Expr::CompoundFieldAccess { root, access_chain }
@@ -1096,7 +1203,7 @@ impl Typing<'_> {
                 if a.elem.is_empty() {
                     None
                 } else {
-                    let t = common_type(&ts, "ARRAY")?;
+                    let t = array_element_type(&ts)?;
                     let columns = self.columns.iter().map(|(cq, cn, _)| (cq.as_deref(), cn.as_str()));
                     // A vector among them is an element, as PostgreSQL's parser takes it; values
                     // all of one domain make an array of the domain.
@@ -1222,7 +1329,8 @@ impl Typing<'_> {
                                 "input of anonymous composite types is not implemented",
                             )),
                             (None, Some(u)) => Err(Error::new(format!(
-                                "operator does not exist: record = {}{NO_OPERATOR}",
+                                "operator does not exist: record {} {}{NO_OPERATOR}",
+                                if *negated { "<>" } else { "=" },
                                 type_name(u)
                             ))),
                             (None, None) => Ok(()),
@@ -1769,11 +1877,8 @@ impl Typing<'_> {
                     if let Some(t) = numbers(&name, &types)? {
                         return Ok(t);
                     }
-                    // generate_series names its zone from 16 on; the abbreviations' function is
-                    // pg_timezone_abbrevs before 18, and from 18 on the set's and the zone's apart.
-                    if name == "generate_series" && types.len() == 4 && self.release < 16 {
-                        return Err(no_form(&name, &types));
-                    }
+                    // The abbreviations' function is pg_timezone_abbrevs before 18, and from 18 on
+                    // the set's and the zone's apart.
                     let abbreviations = match name.as_str() {
                         "pg_timezone_abbrevs" => Some(self.release < 18),
                         "pg_timezone_abbrevs_abbrevs" | "pg_timezone_abbrevs_zone" => {
@@ -1857,13 +1962,24 @@ impl Typing<'_> {
                         if row && string {
                             return Err(no_form(&name, &types));
                         }
+                        // A geometric type's name over a value no cast takes to it, a number to a
+                        // point, is no cast either: only a string or a geometric type pg_cast holds.
+                        if let (Some(ColumnType::Geometric(k)), Some(Some(t))) = (to, types.first()) {
+                            let cast = match t {
+                                ColumnType::Geometric(g) => crate::geo::casts_to(*g, k),
+                                t => t.is_string(),
+                            };
+                            if !cast {
+                                return Err(no_form(&name, &types));
+                            }
+                        }
                         return Ok(to);
                     }
                     if name == "pg_listening_channels" && types.is_empty() {
                         return Ok(Some(ColumnType::Text(None)));
                     }
                     if name == super::published::NAME || name == super::published::BY_OID {
-                        return Ok(Some(super::published::record(self.release)));
+                        return Ok(Some(super::published::record()));
                     }
                     if name == super::image::SYSTEM_USER && types.is_empty() {
                         return Ok(Some(ColumnType::Text(None)));
@@ -2767,7 +2883,7 @@ fn written(t: Option<ColumnType>) -> Result<()> {
 }
 
 /// A type without its modifier, as PostgreSQL's polymorphic forms match it.
-pub(super) fn unmodified(ty: ColumnType) -> ColumnType {
+pub(crate) fn unmodified(ty: ColumnType) -> ColumnType {
     match super::clock::base(ty) {
         t if t.is_numeric() => NUMERIC,
         ColumnType::Text(Some(_)) => ColumnType::Text(Some(ColumnType::VARCHAR)),
@@ -2957,6 +3073,7 @@ fn compared(
             }
         }
     }
+    record_beside(op, a, b)?;
     match (a, b) {
         (Some(x), Some(y)) if x.is_string() && number(y) || number(x) && y.is_string() => {
             Err(Error::new(format!(
@@ -2973,6 +3090,27 @@ fn compared(
                 type_name(y)
             )))
         }
+        _ => Ok(()),
+    }
+}
+
+/// A record, a row's or a composite's, beside a value of a type that is not one: no operator of
+/// PostgreSQL's takes the two, so refused in its words before any row, whether or not a row is
+/// ever compared.
+fn record_beside(op: &str, a: Option<ColumnType>, b: Option<ColumnType>) -> Result<()> {
+    let record = |t: ColumnType| {
+        matches!(t, ColumnType::Composed(r) if matches!(r.def(), crate::composed::Composed::Record { .. }))
+    };
+    let shown = |t: ColumnType| match record(t) {
+        true => arg_name(Some(t)),
+        false => type_name(t),
+    };
+    match (a, b) {
+        (Some(x), Some(y)) if record(x) != record(y) => Err(Error::new(format!(
+            "operator does not exist: {} {op} {}{NO_OPERATOR}",
+            shown(x),
+            shown(y)
+        ))),
         _ => Ok(()),
     }
 }
@@ -3088,4 +3226,40 @@ fn chosen(name: &str, args: &[&Expr], types: &[Option<ColumnType>]) -> Result<Op
         }
     }
     Ok(Some(ty))
+}
+/// An ARRAY of no elements cast to `record[]`: an array of a record no type names, holding none, as
+/// 18.6 takes it.
+pub(super) fn empty_records(expr: &Expr, data_type: &sqlparser::ast::DataType) -> Option<ColumnType> {
+    let empty = matches!(expr, Expr::Array(a) if a.elem.is_empty());
+    (empty && names_records(data_type)).then(|| array_of(super::image::anonymous(&[])))
+}
+
+/// Whether a type is named `record[]`, an array of records no type names.
+pub(super) fn names_records(data_type: &sqlparser::ast::DataType) -> bool {
+    data_type.to_string().eq_ignore_ascii_case("record[]")
+}
+
+/// The type a cast to `record[]` gives a value of type `from`: an array of records its own; a
+/// string, or a literal of no type, an array of a record no type names. Refused for any other, in
+/// 18.6's words.
+pub(super) fn records_cast(from: Option<ColumnType>) -> Result<ColumnType> {
+    let record = |t: ColumnType| {
+        matches!(t, ColumnType::Composed(r)
+            if matches!(r.def(), crate::composed::Composed::Record { .. }))
+    };
+    match from {
+        None => Ok(array_of(super::image::anonymous(&[]))),
+        Some(t) if t.is_string() => Ok(array_of(super::image::anonymous(&[]))),
+        Some(t) => match element_of(t) {
+            Some(e) if record(e) => Ok(t),
+            Some(e) => Err(Error::new(format!(
+                "cannot cast type {} to record",
+                e.pg_name()
+            ))),
+            None => Err(Error::new(format!(
+                "cannot cast type {} to record[]",
+                t.pg_name()
+            ))),
+        },
+    }
 }

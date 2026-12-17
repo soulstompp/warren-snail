@@ -213,7 +213,7 @@ pub(super) fn compare_values(
 /// Two values in the order min and max keep them: a vector's as an array's, as `array_smaller` and
 /// `array_larger` take it, whatever comparison its own type has.
 fn extreme_order(under: Option<Casing>, a: &Value, b: &Value) -> Result<Option<Ordering>> {
-    if let (Value::Composed(ty, x), Value::Composed(_, y)) = (a, b) {
+    if let (Value::Composed(ty, x), Value::Composed(tb, y)) = (a, b) {
         if crate::composed::is_vector(*ty) {
             let (x, y) = (
                 crate::composed::array_order_key(*ty, x),
@@ -221,11 +221,11 @@ fn extreme_order(under: Option<Casing>, a: &Value, b: &Value) -> Result<Option<O
             );
             return Ok(Some(x.cmp(&y)));
         }
+        if let Some(part) = crate::composed::reached(*ty, &x.item, *tb, &y.item, false) {
+            return Err(no_comparison(&part));
+        }
         if let Some(part) = crate::composed::compare_reaches(*ty, &x.item, &y.item) {
-            return Err(Error::new(format!(
-                "could not identify a comparison function for type {}",
-                part.pg_name()
-            )));
+            return Err(no_comparison(&part.pg_name()));
         }
     }
     compare_under(under, a, b)
@@ -235,6 +235,17 @@ fn extreme_order(under: Option<Casing>, a: &Value, b: &Value) -> Result<Option<O
 fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>> {
     if a.is_null() || b.is_null() {
         return Ok(None);
+    }
+    if let Some(a) = own_record(a) {
+        return compare(&a, b);
+    }
+    if let Some(b) = own_record(b) {
+        return compare(a, &b);
+    }
+    if let (Value::Composed(ta, x), Value::Composed(tb, y)) = (a, b) {
+        if let Some(o) = record_arrays_compared(*ta, x, *tb, y) {
+            return o.map(Some);
+        }
     }
     if let (Some((x, sx)), Some((y, sy))) = (a.numeric(), b.numeric()) {
         let s = sx.max(sy);
@@ -451,6 +462,89 @@ pub(super) fn held_key(v: &Value) -> Key {
     }
 }
 
+/// A value of one of several records as its own record; none where it is no such value.
+fn own_record(v: &Value) -> Option<Value> {
+    let Value::Composed(ty, c) = v else {
+        return None;
+    };
+    let (t, own) = crate::composed::shaped(*ty, &c.item)?;
+    Some(composed(t, own.clone()))
+}
+
+/// Two arrays of records, one of them of several records or the two of unlike records, compared
+/// as array_eq and array_cmp compare them: element by element, two NULLs equal and a NULL after any
+/// value, each pair as two records; then by their counts, dimensions and bounds. Of unlike
+/// dimensions, two records that cannot be compared leave them to those, as array_eq compares no
+/// element of them. None where either is no such array.
+fn record_arrays_compared(
+    a: ColumnType,
+    x: &crate::composed::Compound,
+    b: ColumnType,
+    y: &crate::composed::Compound,
+) -> Option<Result<Ordering>> {
+    use crate::composed::{is_vector, shapes, Item};
+    use super::typed::element_of;
+    let records = |t: ColumnType| {
+        element_of(t)
+            .filter(|_| !is_vector(t))
+            .is_some_and(is_record)
+    };
+    let shaped = |t: ColumnType| element_of(t).and_then(shapes).is_some();
+    if !(records(a) && records(b)) || a == b && !shaped(a) {
+        return None;
+    }
+    let (
+        Item::Array {
+            elements: ex,
+            dims: d1,
+            lower: l1,
+        },
+        Item::Array {
+            elements: ey,
+            dims: d2,
+            lower: l2,
+        },
+    ) = (&x.item, &y.item)
+    else {
+        return None;
+    };
+    let (ea, eb) = (element_of(a)?, element_of(b)?);
+    let shape = || {
+        ex.len()
+            .cmp(&ey.len())
+            .then(d1.len().cmp(&d2.len()))
+            .then(d1.cmp(d2))
+            .then(l1.cmp(l2))
+    };
+    let walked = || -> Result<Ordering> {
+        for (p, q) in ex.iter().zip(ey) {
+            let o = match (p.is_null(), q.is_null()) {
+                (true, true) => continue,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    let (v, w) = (part_value(ea, p), part_value(eb, q));
+                    match (own_record(&v).unwrap_or(v), own_record(&w).unwrap_or(w)) {
+                        (Value::Composed(s, c), Value::Composed(t, d)) => {
+                            records_compared(s, &c, t, &d)?
+                        }
+                        _ => Ordering::Equal,
+                    }
+                }
+            };
+            if o != Ordering::Equal {
+                return Ok(o);
+            }
+        }
+        Ok(shape())
+    };
+    Some(if d1 == d2 && l1 == l2 {
+        walked()
+    } else {
+        Ok(walked().unwrap_or_else(|_| shape()))
+    })
+}
+
 /// Two rows of two composite types compared as record_eq and record_cmp compare them: field by
 /// field until two differ, a NULL after any value; refused at the first two fields of two types, or
 /// where the narrower's fields are all equal and the widths differ.
@@ -509,9 +603,14 @@ fn records_compared(
 
 /// Why a value of a type PostgreSQL finds no equality for is compared by none.
 fn unequal(part: ColumnType) -> Error {
+    no_equality(&part.pg_name())
+}
+
+/// PostgreSQL's refusal of an equality of two values that reaches a part of the type it names,
+/// which it finds no equality for.
+pub(super) fn no_equality(part: &str) -> Error {
     Error::new(format!(
-        "could not identify an equality operator for type {}",
-        part.pg_name()
+        "could not identify an equality operator for type {part}"
     ))
 }
 
@@ -533,32 +632,89 @@ pub(super) fn anonymous_record(ty: ColumnType) -> bool {
         if matches!(r.def(), crate::composed::Composed::Record { name, .. } if name == "record"))
 }
 
-/// PostgreSQL's refusal of a comparison of two records that reaches a field of a type it compares
-/// by no function.
-pub(super) fn no_comparison(part: ColumnType) -> Error {
+/// PostgreSQL's refusal of a comparison of two records that reaches a field of the type it names,
+/// which it compares by no function.
+pub(super) fn no_comparison(part: &str) -> Error {
     Error::new(format!(
-        "could not identify a comparison function for type {}",
-        part.pg_name()
+        "could not identify a comparison function for type {part}"
     ))
 }
 
+/// Two values compared by an equality (`equal`) or an ordering, refused where comparing them reaches
+/// a row constructor's field of no function for it, as PostgreSQL refuses it there.
+pub(super) fn reaching(equal: bool, x: &Value, y: &Value) -> Result<()> {
+    let (Value::Composed(a, p), Value::Composed(b, q)) = (x, y) else {
+        return Ok(());
+    };
+    match crate::composed::reached(*a, &p.item, *b, &q.item, equal) {
+        Some(part) if equal => Err(no_equality(&part)),
+        Some(part) => Err(no_comparison(&part)),
+        None => Ok(()),
+    }
+}
+
+/// How far a comparison of a value of `ty` reaches before a row constructor's field of no
+/// comparison, walked as record_cmp and array_cmp walk it: its parts' keys before it, written into
+/// `reach`, and the field's type named; none where it holds none.
+fn reach_into(ty: ColumnType, item: &crate::composed::Item, reach: &mut Vec<Key>) -> Option<String> {
+    use crate::composed::{shaped, Composed, Item};
+    let (ty, item) = shaped(ty, item).unwrap_or((ty, item));
+    let ColumnType::Composed(r) = ty else {
+        return None;
+    };
+    // Each part's NULL, then the part walked into, else its key.
+    let part = |t: ColumnType, p: &Item, reach: &mut Vec<Key>| -> Option<String> {
+        reach.push(Key::Bytes(vec![u8::from(p.is_null())]));
+        if p.is_null() {
+            return None;
+        }
+        match crate::composed::holds_unreached(t, false) {
+            true => reach_into(t, p, reach),
+            false => {
+                reach.push(Key::Bytes(crate::composed::key(t, p)));
+                None
+            }
+        }
+    };
+    match (r.def(), item) {
+        (Composed::Record { name, fields }, Item::Record(values)) => {
+            // Records of several shapes part where their shapes do.
+            reach.push(Key::Num(i128::from(r.place()), 0));
+            for (f, v) in fields.iter().zip(values) {
+                if name == "record" && crate::composed::unknown_field(f) {
+                    return Some("unknown".into());
+                }
+                if name == "record" && !f.ty.ordered() {
+                    return Some(f.ty.pg_name());
+                }
+                if let Some(at) = part(f.ty, v, reach) {
+                    return Some(at);
+                }
+            }
+            None
+        }
+        (Composed::Array { element, .. }, Item::Array { elements, .. }) => {
+            for e in elements {
+                if let Some(at) = part(*element, e, reach) {
+                    return Some(at);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// How far a comparison of two rows of these values reaches before a row constructor's field of
-/// no comparison: the keys of the values and fields before it, and the field's type. Two rows
-/// alike that far are compared there, as they meet.
-fn reached_part(values: &[Value]) -> Option<(Vec<Key>, ColumnType)> {
+/// no comparison, in a value or inside it: the keys of the values and parts before it, and the
+/// field's type named. Two rows alike that far are compared there, as they meet.
+fn reached_part(values: &[Value]) -> Option<(Vec<Key>, String)> {
     let mut reach = Vec::new();
     for v in values {
-        if let Value::Composed(ty @ ColumnType::Composed(r), c) = v {
-            if let (true, crate::composed::Composed::Record { fields, .. }, crate::composed::Item::Record(items)) =
-                (anonymous_record(*ty), r.def(), &c.item)
-            {
-                for (f, x) in fields.iter().zip(items) {
-                    if !f.ty.ordered() {
-                        return Some((reach, f.ty));
-                    }
-                    let mut k = vec![u8::from(x.is_null())];
-                    k.extend(crate::composed::key(f.ty, x));
-                    reach.push(Key::Bytes(k));
+        if let Value::Composed(ty, c) = v {
+            if crate::composed::holds_unreached(*ty, false) {
+                if let Some(part) = reach_into(*ty, &c.item, &mut reach) {
+                    return Some((reach, part));
                 }
             }
         }
@@ -569,7 +725,7 @@ fn reached_part(values: &[Value]) -> Option<(Vec<Key>, ColumnType)> {
 
 /// The rows a DISTINCT or a GROUP BY has met, as far as comparing them reaches into a row
 /// constructor's record: refused at the first two alike up to a field of no comparison.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Met(std::collections::HashSet<Vec<Key>>);
 
 impl Met {
@@ -577,7 +733,7 @@ impl Met {
         match reached_part(values) {
             Some((reach, part)) => match self.0.insert(reach) {
                 true => Ok(()),
-                false => Err(no_comparison(part)),
+                false => Err(no_comparison(&part)),
             },
             None => Ok(()),
         }
@@ -3044,6 +3200,9 @@ fn cast_on(
     if v.is_null() {
         return Ok(Value::Null);
     }
+    if super::typed::names_records(to) {
+        return records_of(v);
+    }
     // A vector is cast to an array or a string, and to nothing else.
     if let Value::Composed(from, _) = &v {
         let to_string = matches!(crate::catalog::held_type(to), Ok(t) if t.is_string());
@@ -3149,21 +3308,12 @@ fn cast_on(
             // Read by the type's input, which refuses a number past its range, and in its words
             // anything else that is not an integer.
             Value::Text(t) => {
-                let (name, lo, hi) = integer_range(&base);
-                let digits = t.trim().trim_start_matches(['+', '-']);
-                match numeric_literal(&t) {
-                    Ok(Value::Int(x)) if (lo..=hi).contains(&x) => Value::Int(x),
-                    Ok(_) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-                        return Err(Error::new(format!(
-                            "value \"{t}\" is out of range for type {name}"
-                        )))
-                    }
-                    _ => {
-                        return Err(Error::new(format!(
-                            "invalid input syntax for type {name}: \"{t}\""
-                        )))
-                    }
-                }
+                let bits = match integer_range(&base).0 {
+                    "smallint" => 16,
+                    "integer" => 32,
+                    _ => 64,
+                };
+                Value::Int(crate::composed::int_in(&t, bits)?)
             }
             // As int4(boolean): true 1, false 0; to no other integer.
             Value::Bool(b) if matches!(base, "integer" | "int" | "int4") => {
@@ -3429,11 +3579,12 @@ pub(crate) fn string_cast(v: Value, ty: ColumnType, explicit: bool) -> Result<Va
 /// rightmost n of its two's complement, into bit(n).
 pub(crate) fn bits_cast(v: Value, ty: ColumnType, explicit: bool) -> Result<Value> {
     let (n, varying) = match ty {
+        ColumnType::Bit(0) => (None, false),
         ColumnType::Bit(n) => (Some(n), false),
         ColumnType::Varbit(n) => (n, true),
         _ => unreachable!("a bit string's type"),
     };
-    Ok(match v {
+    let cast = match v {
         Value::Null => Value::Null,
         Value::Bits(_, k) => Value::Bits(ty, crate::strings::bits_cast(&k, n, varying, explicit)?),
         Value::Text(t) if explicit => {
@@ -3465,6 +3616,13 @@ pub(crate) fn bits_cast(v: Value, ty: ColumnType, explicit: bool) -> Result<Valu
                 ty.pg_name()
             )))
         }
+    };
+    // A bit string of no length is typed by its own.
+    Ok(match cast {
+        Value::Bits(ColumnType::Bit(0), k) => {
+            Value::Bits(ColumnType::Bit(crate::strings::bits_of_key(&k).0), k)
+        }
+        cast => cast,
     })
 }
 
@@ -3489,6 +3647,50 @@ fn bits_integer(k: &[u8], bits: u32) -> Result<Value> {
     } else {
         v as i64
     }))
+}
+
+/// A value cast to `record[]`: an array of records as it is; a string read by the array's input,
+/// which reads no record, so that it takes only NULL elements. Any other refused as the typer
+/// refuses it.
+fn records_of(v: Value) -> Result<Value> {
+    use crate::composed::Item;
+    match v {
+        Value::Composed(from, _) if super::typed::records_cast(Some(from)).is_ok() => Ok(v),
+        Value::Text(t) => {
+            let texts = composed_value(super::typed::array_of(ColumnType::Text(None)), &t)?;
+            let Value::Composed(_, c) = texts else {
+                return Ok(Value::Null);
+            };
+            let Item::Array {
+                elements,
+                dims,
+                lower,
+            } = &c.item
+            else {
+                return Ok(Value::Null);
+            };
+            if elements.iter().any(|p| !matches!(p, Item::Null)) {
+                return Err(Error::new(
+                    "input of anonymous composite types is not implemented",
+                ));
+            }
+            Ok(composed(
+                super::typed::array_of(super::image::anonymous(&[])),
+                Item::Array {
+                    elements: elements.clone(),
+                    dims: dims.clone(),
+                    lower: lower.clone(),
+                },
+            ))
+        }
+        other => {
+            super::typed::records_cast(type_of_value(&other))?;
+            Err(Error::new(format!(
+                "cannot cast type {} to record[]",
+                kind_name(&other)
+            )))
+        }
+    }
 }
 
 /// The name PostgreSQL gives a value's type: an integer's by its range.
@@ -3669,6 +3871,7 @@ fn compared(op: &BinaryOperator, x: &Value, y: &Value) -> Result<()> {
         let equal = matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq);
         // A composite is refused only where the two reach a field of no B-tree.
         if let (Value::Composed(ty, a), Value::Composed(_, b)) = (x, y) {
+            reaching(equal, x, y)?;
             if is_record(*ty) && !equal {
                 return match crate::composed::compare_reaches(*ty, &a.item, &b.item) {
                     Some(part) => Err(Error::new(format!(
@@ -5389,6 +5592,20 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
             }
             other => return Err(Error::new(format!("the literal {other} is not read"))),
         },
+        // An ARRAY of no elements cast to record[]: an array of no records.
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type,
+            ..
+        } if super::typed::empty_records(expr, data_type).is_some() => composed(
+            super::typed::empty_records(expr, data_type).unwrap(),
+            crate::composed::Item::Array {
+                elements: Vec::new(),
+                dims: Vec::new(),
+                lower: Vec::new(),
+            },
+        ),
         // An ARRAY cast to an array type takes that type, each element cast to its element type.
         Expr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
@@ -5954,7 +6171,8 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
                         "input of anonymous composite types is not implemented",
                     )),
                     None => Err(Error::new(format!(
-                        "operator does not exist: record = {}{NO_OPERATOR}",
+                        "operator does not exist: record {} {}{NO_OPERATOR}",
+                        if *negated { "<>" } else { "=" },
                         kind_name(&ev(x)?)
                     ))),
                 })?;
@@ -5967,6 +6185,7 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
             let mut unknown = false;
             for x in list {
                 let (a, b) = beside(written_beside(frame, expr, v.clone(), x), ev(x)?, expr, x)?;
+                reaching(true, &a, &b)?;
                 // Each value compared under the collation the list settles, a NULL under none.
                 let under = match b.is_null() {
                     true => None,
@@ -6024,6 +6243,7 @@ fn eval_whole(e: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
             let same = match (x.is_null(), y.is_null()) {
                 (true, true) => true,
                 (false, false) => {
+                    reaching(true, &x, &y)?;
                     compare_under(frame.casings.compared(e, "string comparison")?, &x, &y)?
                         == Some(Ordering::Equal)
                 }
@@ -7518,6 +7738,8 @@ enum Acc {
         under: Vec<Option<Casing>>,
         /// The bytes its values and their keys hold.
         held: u64,
+        /// Its values as far as their sort reaches a row constructor's field of no comparison.
+        met: Met,
         of: Box<Acc>,
     },
     /// An aggregate whose rows come in the order its ORDER BY gives: each row's arguments, then
@@ -7673,6 +7895,7 @@ impl Acc {
                 values: Default::default(),
                 under: Vec::new(),
                 held: 0,
+                met: Met::default(),
                 of: Box::new(acc),
             }
         } else if !by.is_empty() {
@@ -7767,6 +7990,7 @@ impl Acc {
                 values: kept,
                 under: kept_under,
                 held,
+                met,
                 of,
             } => {
                 if values.iter().any(Value::is_null)
@@ -7774,6 +7998,7 @@ impl Acc {
                 {
                     return Ok(());
                 }
+                met.meet(&values)?;
                 kept_under.clear();
                 kept_under.extend_from_slice(under);
                 let k: Vec<Key> = values
@@ -9113,7 +9338,7 @@ fn set_values(c: &Expr, row: &[Value], frame: &Frame, computed: &Computed) -> Re
     match name.as_str() {
         "ts_stat" => return super::tsearch::stat(&values, frame.reads),
         super::published::NAME | super::published::BY_OID => {
-            return super::published::rows(&name, &values, frame.reads, frame.release)
+            return super::published::rows(&name, &values, frame.reads)
         }
         "pg_listening_channels" => return Ok(Vec::new()),
         _ => {}
@@ -15129,6 +15354,11 @@ pub(super) fn part_of(ty: ColumnType, v: Value, quoted: bool) -> Result<crate::c
     let d = match v {
         Value::Null => return Ok(Item::Null),
         v if v.is_null() => return Ok(Item::Null),
+        Value::Composed(from, c) if crate::composed::shapes(ty).is_some() => {
+            return crate::composed::reshaped(ty, from, &c.item).ok_or_else(|| {
+                Error::new(format!("cannot cast type {} to record", from.pg_name()))
+            })
+        }
         Value::Text(s) if quoted => crate::composed::scalar_in(ty, &s)?,
         v => super::fill::assign_value(v, ty, "")?,
     };
@@ -15820,6 +16050,7 @@ pub(super) fn compared_each(
     let mut unknown = false;
     for v in values {
         let (a, b) = beside(x.clone(), v, left, &Expr::value(SqlValue::Null))?;
+        reaching(matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq), &a, &b)?;
         let t = match compare(&a, &b)? {
             None => None,
             Some(o) => Some(match op {
@@ -15910,8 +16141,9 @@ pub fn tests_null_by_rows(catalog: &crate::catalog::Catalog, q: &Query) -> bool 
 /// A value tested for NULL as PostgreSQL tests it: a composite by its fields, NULL where every one
 /// is, and NOT NULL only where none is.
 fn null_test(v: &Value, not: bool) -> bool {
-    if let Value::Composed(_, c) = v {
-        if let crate::composed::Item::Record(fields) = &c.item {
+    if let Value::Composed(ty, c) = v {
+        let own = crate::composed::shaped(*ty, &c.item).map_or(&c.item, |(_, own)| own);
+        if let crate::composed::Item::Record(fields) = own {
             return if not {
                 fields.iter().all(|f| !f.is_null())
             } else {

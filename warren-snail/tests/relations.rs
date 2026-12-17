@@ -787,6 +787,8 @@ fn a_lateral_set_operation_reads_its_arms_tables_once_for_every_row() {
     eprintln!("one arm {:?}, two {:?}", pages(&one), pages(&both));
     // Each row's arms named anew, the set operation's rows read again for every distinct row and
     // kept past the room: 53,788 directory pages and 112,996 written past the room for the same
-    // rows in a snail `exec` wrote (`ledgers/costs.md`, Y22 item 3).
-    assert_eq!((pages(&one), pages(&both)), ((8, 158, 0), (14, 158, 0)));
+    // rows in a snail `exec` wrote (`ledgers/costs.md`, Y22 item 3). In files of 64 pages the
+    // directories lie in more pages: 10 and 18 read.
+    let (d1, d2) = if weather::span() >= 128 { (8, 14) } else { (10, 18) };
+    assert_eq!((pages(&one), pages(&both)), ((d1, 158, 0), (d2, 158, 0)));
 }

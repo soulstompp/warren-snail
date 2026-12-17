@@ -173,8 +173,8 @@ pg_group		composite types
 pg_group[]		array types
 pg_hba_file_rules		composite types
 pg_hba_file_rules[]		array types
-pg_ident_file_mappings	15-19	composite types
-pg_ident_file_mappings[]	15-19	array types
+pg_ident_file_mappings		composite types
+pg_ident_file_mappings[]		array types
 pg_index		composite types
 pg_index[]		array types
 pg_indexes		composite types
@@ -206,8 +206,8 @@ pg_operator		composite types
 pg_operator[]		array types
 pg_opfamily		composite types
 pg_opfamily[]		array types
-pg_parameter_acl	15-19	composite types
-pg_parameter_acl[]	15-19	array types
+pg_parameter_acl		composite types
+pg_parameter_acl[]		array types
 pg_partitioned_table		composite types
 pg_partitioned_table[]		array types
 pg_policies		composite types
@@ -222,8 +222,8 @@ pg_proc		composite types
 pg_proc[]		array types
 pg_publication		composite types
 pg_publication[]		array types
-pg_publication_namespace	15-19	composite types
-pg_publication_namespace[]	15-19	array types
+pg_publication_namespace		composite types
+pg_publication_namespace[]		array types
 pg_publication_rel		composite types
 pg_publication_rel[]		array types
 pg_publication_sequences	19	composite types
@@ -288,8 +288,8 @@ pg_stat_database_conflicts		composite types
 pg_stat_database_conflicts[]		array types
 pg_stat_gssapi		composite types
 pg_stat_gssapi[]		array types
-pg_stat_io	16-19	composite types
-pg_stat_io[]	16-19	array types
+pg_stat_io		composite types
+pg_stat_io[]		array types
 pg_stat_lock	19	composite types
 pg_stat_lock[]	19	array types
 pg_stat_progress_analyze		composite types
@@ -308,8 +308,8 @@ pg_stat_progress_vacuum		composite types
 pg_stat_progress_vacuum[]		array types
 pg_stat_recovery	19	composite types
 pg_stat_recovery[]	19	array types
-pg_stat_recovery_prefetch	15-19	composite types
-pg_stat_recovery_prefetch[]	15-19	array types
+pg_stat_recovery_prefetch		composite types
+pg_stat_recovery_prefetch[]		array types
 pg_stat_replication		composite types
 pg_stat_replication[]		array types
 pg_stat_replication_slots		composite types
@@ -320,8 +320,8 @@ pg_stat_ssl		composite types
 pg_stat_ssl[]		array types
 pg_stat_subscription		composite types
 pg_stat_subscription[]		array types
-pg_stat_subscription_stats	15-19	composite types
-pg_stat_subscription_stats[]	15-19	array types
+pg_stat_subscription_stats		composite types
+pg_stat_subscription_stats[]		array types
 pg_stat_sys_indexes		composite types
 pg_stat_sys_indexes[]		array types
 pg_stat_sys_tables		composite types

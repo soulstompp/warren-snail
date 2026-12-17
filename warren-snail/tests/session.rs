@@ -1315,6 +1315,53 @@ fn alter_index_and_alter_view_rename_and_set_over_the_rows_a_table_holds() {
 }
 
 #[test]
+fn a_renamed_index_s_name_is_taken_and_its_old_name_let_go() {
+    // Each taken, answered or refused as PostgreSQL 18.6 did on 28818 (2026-12-16), W494.
+    let path = weather::tmp("session-renamed-index.snail");
+    let catalog = warren_snail::catalog::Catalog::parse(
+        "CREATE TABLE a (id integer PRIMARY KEY, g integer);
+         CREATE TABLE b (id integer PRIMARY KEY, a_id integer REFERENCES a (id), v integer);
+         CREATE INDEX b_a ON b (a_id);",
+    )
+    .unwrap();
+    weather::write(&path, &catalog, &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    let refused = |w: &mut Snail, st: &str, words: &str| {
+        let e = w.execute(st).err().unwrap_or_else(|| panic!("{st} was taken"));
+        assert_eq!((e.sqlstate(), e.to_string().as_str()), (Some("42P07"), words), "{st}");
+    };
+    for st in ["ALTER INDEX b_a RENAME TO b_a2", "ALTER INDEX IF EXISTS b_a2 RENAME TO b_a3"] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    for st in [
+        "CREATE TABLE b_a3 (x int)",
+        "CREATE VIEW b_a3 AS SELECT 1 AS x",
+        "CREATE SEQUENCE b_a3",
+        "CREATE INDEX b_a3 ON b (v)",
+    ] {
+        refused(&mut w, st, "relation \"b_a3\" already exists");
+    }
+    for st in [
+        "CREATE INDEX b_a ON b (v)",
+        "CREATE TABLE b_a2 (x int)",
+        "DROP INDEX b_a",
+        "ALTER TABLE b RENAME CONSTRAINT b_pkey TO b_pk",
+        "CREATE TABLE b_pkey (x int)",
+    ] {
+        w.execute(st).unwrap_or_else(|e| panic!("{st}: {e}"));
+    }
+    refused(&mut w, "CREATE TABLE b_pk (x int)", "relation \"b_pk\" already exists");
+    let q = "SELECT relname::text AS r FROM pg_class WHERE relnamespace = 'public'::regnamespace \
+             ORDER BY 1";
+    let names = ["a", "a_pkey", "b", "b_a2", "b_a3", "b_pk", "b_pkey"];
+    assert_eq!(printed(&mut w, q), names);
+    drop(w);
+    let mut w = Snail::open_writing(&path).unwrap();
+    assert_eq!(printed(&mut w, q), names);
+    refused(&mut w, "CREATE TABLE b_a3 (x int)", "relation \"b_a3\" already exists");
+}
+
+#[test]
 fn unlogged_tables_and_sequences_are_marked_as_postgresql_marks_them() {
     // Each taken, answered or refused as PostgreSQL 18.6 did on 28818 (2026-11-20), R132.
     let path = weather::tmp("session-unlogged.snail");

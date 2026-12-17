@@ -940,9 +940,10 @@ pub struct Staged {
     most: u64,
     /// The pages written to the file, since the snail opened.
     filed_ever: u64,
-    /// The room its pages in memory count in, and the snail's path and span, once a page is staged.
+    /// The room its pages in memory count in, and where the snail's files are opened again, once a
+    /// page is staged.
     room: Option<Rc<crate::room::Room>>,
-    at: Option<(PathBuf, u64)>,
+    at: Option<Again>,
     /// Each staged page written to the file, by its page there.
     filed: BTreeMap<u64, u64>,
     taken: Option<Taken>,
@@ -1122,15 +1123,14 @@ impl Staged {
     fn file_page(&mut self) -> Result<Option<u64>> {
         if self.taken.as_ref().is_none_or(|t| t.left == 0) {
             let turned = crate::lock::in_root_turn();
-            let Some((path, span)) = self.at.clone() else {
+            let Some(again) = self.at.clone() else {
                 return Ok(None);
             };
             if self.taken.is_none() {
-                let Ok(files) = Files::open(&path, true, false) else {
+                let Ok(files) = Files::open_again(&again, true) else {
                     self.at = None;
                     return Ok(None);
                 };
-                files.span.set(span);
                 self.taken = Some(Taken {
                     files,
                     runs: Vec::new(),
@@ -1274,6 +1274,9 @@ impl Stage {
 /// pages. Until the span is known from the root, every page is the first file's.
 pub(crate) struct Files {
     path: PathBuf,
+    /// The path the files past the first are named from: the snail's own, wherever the first was
+    /// opened from.
+    named: PathBuf,
     pub(crate) first: File,
     rest: RefCell<Vec<Option<File>>>,
     pub(crate) span: Cell<u64>,
@@ -1292,6 +1295,7 @@ impl Files {
             .map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
         Ok(Files {
             path: path.to_path_buf(),
+            named: path.to_path_buf(),
             first,
             rest: RefCell::new(Vec::new()),
             span: Cell::new(0),
@@ -1302,7 +1306,47 @@ impl Files {
 
     /// The path of the `n`th file.
     fn path_of(&self, n: u64) -> PathBuf {
-        path_of(&self.path, n)
+        path_of(&self.named, n)
+    }
+
+    /// Where these files are opened again: each by its path, or by its descriptor where no path
+    /// names it any longer, as a session's TEMP file.
+    pub(crate) fn again(&self) -> Again {
+        let by = |p: PathBuf, f: &File| match p.exists() {
+            true => p,
+            false => PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd())),
+        };
+        let rest = self.rest.borrow();
+        Again {
+            first: by(self.path.clone(), &self.first),
+            named: self.named.clone(),
+            rest: (rest.iter().enumerate())
+                .map(|(i, f)| f.as_ref().map(|f| by(self.path_of(i as u64 + 1), f)))
+                .collect(),
+            span: self.span.get(),
+        }
+    }
+
+    /// The files `at` names, opened again: those past the first named from the snail's own path.
+    pub(crate) fn open_again(at: &Again, write: bool) -> Result<Files> {
+        let mut files = Files::open(&at.first, write, false)?;
+        files.named = at.named.clone();
+        files.span.set(at.span);
+        let mut rest = Vec::with_capacity(at.rest.len());
+        for p in &at.rest {
+            rest.push(match p {
+                Some(p) => Some(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(write)
+                        .open(p)
+                        .map_err(|e| Error::new(format!("{}: {e}", p.display())))?,
+                ),
+                None => None,
+            });
+        }
+        *files.rest.get_mut() = rest;
+        Ok(files)
     }
 
     fn with<T>(&self, n: u64, f: impl FnOnce(&File) -> std::io::Result<T>) -> Result<T> {
@@ -1372,6 +1416,16 @@ impl Files {
         }
         Ok(())
     }
+}
+
+/// Where a snail's open files are opened again: the first, the path the rest are named from, each
+/// of the rest already open, and the span.
+#[derive(Clone)]
+pub(crate) struct Again {
+    first: PathBuf,
+    named: PathBuf,
+    rest: Vec<Option<PathBuf>>,
+    span: u64,
 }
 
 /// A snail's file by what it is, whatever path names it: its device and inode.
@@ -1452,8 +1506,12 @@ impl Reader {
 
     /// A reader that holds no page between rounds.
     pub fn open(path: &Path) -> Result<Reader> {
-        Ok(Reader {
-            files: Files::open(path, false, false)?,
+        Ok(Reader::of_files(Files::open(path, false, false)?))
+    }
+
+    fn of_files(files: Files) -> Reader {
+        Reader {
+            files,
             pages: Cell::new(0),
             turn: Cell::new(0),
             round: Cell::new(None),
@@ -1470,7 +1528,7 @@ impl Reader {
             room: RefCell::new(crate::room::Room::new(Default::default())),
             id: READERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             listed: Default::default(),
-        })
+        }
     }
 
     /// A reader that holds up to `pages` pages between rounds.
@@ -1485,12 +1543,7 @@ impl Reader {
     /// A reader of the same file beside this one, sharing its staged pages, the pages it holds and
     /// its room.
     pub(crate) fn beside(&self) -> Result<Reader> {
-        let path = match self.files.path.exists() {
-            true => self.files.path.clone(),
-            false => PathBuf::from(format!("/proc/self/fd/{}", self.files.first.as_raw_fd())),
-        };
-        let mut r = Reader::open(&path)?;
-        r.files.span.set(self.files.span.get());
+        let mut r = Reader::of_files(Files::open_again(&self.files.again(), false)?);
         r.staged = self.staged.clone();
         #[cfg(feature = "standalone")]
         {
@@ -1518,10 +1571,7 @@ impl Reader {
         let Some(turn) = self.round.get() else {
             return Ok(None);
         };
-        let path = match self.files.path.exists() {
-            true => self.files.path.clone(),
-            false => PathBuf::from(format!("/proc/self/fd/{}", self.files.first.as_raw_fd())),
-        };
+        let path = self.files.again().first;
         let file = OpenOptions::new()
             .read(true)
             .open(&path)
@@ -1574,13 +1624,7 @@ impl Reader {
             let mut s = self.staged.borrow_mut();
             if s.room.is_none() {
                 s.room = Some(self.room());
-                // A file no path names any longer, as a session's TEMP file, is opened again by its
-                // descriptor.
-                let path = match self.files.path.exists() {
-                    true => self.files.path.clone(),
-                    false => PathBuf::from(format!("/proc/self/fd/{}", self.files.first.as_raw_fd())),
-                };
-                s.at = Some((path, self.files.span.get()));
+                s.at = Some(self.files.again());
             }
         }
         Stage(self.staged.clone())
@@ -2538,7 +2582,8 @@ impl Writer {
         Ok(Writer {
             files,
             next: 2,
-            written: 0,
+            // The root's two pages, written as zeros.
+            written: 2,
             stop: None,
             free: Vec::new(),
             taken: Vec::new(),

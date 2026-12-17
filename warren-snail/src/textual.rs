@@ -463,22 +463,22 @@ const ACL_RIGHTS: &[u8] = b"arwdDxtXUCTcsAm";
 const BOOTSTRAP_SUPERUSER: u32 = 10;
 
 /// PostgreSQL's built-in roles but the bootstrap superuser, whose name each server gives: each
-/// role's OID, its name and the first release that holds it, as each release's postgres.bki
-/// writes them (14 to 19).
+/// role's OID, its name and the first release of 16 to 19 that holds it, as each release's
+/// postgres.bki writes them.
 const BUILT_IN_ROLES: [(u32, &str, u8); 16] = [
-    (3373, "pg_monitor", 14),
-    (3374, "pg_read_all_settings", 14),
-    (3375, "pg_read_all_stats", 14),
-    (3377, "pg_stat_scan_tables", 14),
-    (4200, "pg_signal_backend", 14),
-    (4544, "pg_checkpoint", 15),
+    (3373, "pg_monitor", 16),
+    (3374, "pg_read_all_settings", 16),
+    (3375, "pg_read_all_stats", 16),
+    (3377, "pg_stat_scan_tables", 16),
+    (4200, "pg_signal_backend", 16),
+    (4544, "pg_checkpoint", 16),
     (4550, "pg_use_reserved_connections", 16),
-    (4569, "pg_read_server_files", 14),
-    (4570, "pg_write_server_files", 14),
-    (4571, "pg_execute_server_program", 14),
-    (6171, "pg_database_owner", 14),
-    (6181, "pg_read_all_data", 14),
-    (6182, "pg_write_all_data", 14),
+    (4569, "pg_read_server_files", 16),
+    (4570, "pg_write_server_files", 16),
+    (4571, "pg_execute_server_program", 16),
+    (6171, "pg_database_owner", 16),
+    (6181, "pg_read_all_data", 16),
+    (6182, "pg_write_all_data", 16),
     (6304, "pg_create_subscription", 16),
     (6337, "pg_maintain", 17),
     (6392, "pg_signal_autovacuum_worker", 18),

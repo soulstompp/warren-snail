@@ -3029,8 +3029,10 @@ fn a_join_past_the_room_is_bounded_from_its_directories_and_reads_no_page_twice(
             ),
         }
         assert_eq!(round.reads.len() > 1, room < 1 << 20, "{room}: {round:?}");
+        // In files of 64 pages the directories lie in more pages, 20 read.
         if room > 1 << 20 {
-            assert_eq!(round.directory_pages, 17, "{round:?}");
+            let directory = if weather::span() >= 128 { 17 } else { 20 };
+            assert_eq!(round.directory_pages, directory, "{round:?}");
         }
     }
 }

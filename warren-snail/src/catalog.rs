@@ -3164,6 +3164,9 @@ pub fn held_type(dt: &DataType) -> Result<ColumnType> {
                 "pg_lsn" => ColumnType::PgLsn,
                 // Quoted, as unquoted it is the keyword for character(1).
                 "char" => ColumnType::Char,
+                // Quoted or qualified, the name carries no length: a bit string of any.
+                "bit" => ColumnType::Bit(0),
+                "varbit" => ColumnType::Varbit(None),
                 "money" => ColumnType::Money(crate::monetary::Monetary::C),
                 "macaddr" => ColumnType::Macaddr,
                 "macaddr8" => ColumnType::Macaddr8,
@@ -3262,6 +3265,10 @@ pub(crate) fn in_pg_catalog(name: &sqlparser::ast::ObjectName, args: &[String]) 
         return None;
     };
     if ident(schema) != "pg_catalog" || bare.quote_style.is_some() {
+        return None;
+    }
+    // bit alone is the grammar's bit(1); named in pg_catalog it carries no length.
+    if args.is_empty() && ident(bare) == "bit" {
         return None;
     }
     let written = match args {

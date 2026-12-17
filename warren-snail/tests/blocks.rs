@@ -874,7 +874,9 @@ fn a_table_one_update_rewrote_keeps_its_page_maps_near_the_pages_its_insert_took
     eprintln!("blocks, map pages, directory pages read, sum: inserted {inserted:?}, updated {updated:?}");
     // Each block's map packed with its neighbours' at the commit: 18 maps in 2 directory pages read
     // with the top, then 3, where the maps lying alone took 19 and 116 (`ledgers/costs.md`, Y22 item
-    // 2); the map pages are each block's map run, a shared page counted once for each map in it.
-    assert_eq!(inserted, (18, 18, 2, Some(20_000)));
+    // 2); the map pages are each block's map run, a shared page counted once for each map in it. In
+    // files of 64 pages the inserted maps lie in a second page, 3 read.
+    let inserted_directory = if weather::span() >= 128 { 2 } else { 3 };
+    assert_eq!(inserted, (18, 18, inserted_directory, Some(20_000)));
     assert_eq!(updated, (18, 18, 3, Some(40_000)));
 }

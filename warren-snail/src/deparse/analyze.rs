@@ -2258,9 +2258,13 @@ impl Analyzer<'_, '_> {
 
     fn array(&self, elems: &[Expr], e: &Expr) -> Result<Node> {
         let nodes = elems.iter().map(|x| self.expr(x)).collect::<Result<Vec<_>>>()?;
-        let multidims = elems
-            .iter()
-            .any(|x| matches!(x, Expr::Array(_)));
+        // Of more dimensions where an element is an ARRAY written within it or a value of an array
+        // type, a vector apart, as transformArrayExpr reads it.
+        let multidims = elems.iter().any(|x| matches!(x, Expr::Array(_)))
+            || nodes.iter().any(|n| {
+                let t = n.ty();
+                t != cat::OIDVECTOR && t != cat::INT2VECTOR && self.cat.element(t) != 0
+            });
         if nodes.is_empty() {
             return Err(Error::new(format!("cannot determine type of empty array: {e}")));
         }

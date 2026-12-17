@@ -1078,7 +1078,7 @@ fn finder(table: &Table, relation: &dyn std::fmt::Display, selection: Option<&Ex
         .collect::<Vec<_>>()
         .join(", ");
     match selection {
-        Some(w) => format!("SELECT {columns} FROM {relation} WHERE {w}"),
+        Some(w) => format!("SELECT {columns} FROM {relation} WHERE {}", super::image::written(w)),
         None => format!("SELECT {columns} FROM {relation}"),
     }
 }
@@ -1205,7 +1205,7 @@ fn with_on_a_write(q: &Query) -> Option<String> {
             let _ = j.join_operator.visit(&mut given);
         }
     }
-    Some(body.to_string())
+    Some(super::image::written(&body))
 }
 
 /// An INSERT under a WITH of questions alone, written with that WITH on each part of it that reads
@@ -1286,13 +1286,13 @@ fn with_on_its_question(q: &Query) -> Option<String> {
         }
     }
     if defaults {
-        return Some(Sql::Insert(insert).to_string());
+        return Some(super::image::written(&Sql::Insert(insert)));
     }
     let mut merged = with.clone();
     if let Some(own) = &source.with {
         let shared = own.cte_tables.iter().any(|c| names.contains(&ident(&c.alias.name)));
         if shared || own.recursive || with.recursive {
-            let wrapped = super::image::parse_sql(&format!("SELECT * FROM ({source}) AS \"*SELECT*\"")).ok()?;
+            let wrapped = super::image::parse_sql(&format!("SELECT * FROM ({}) AS \"*SELECT*\"", super::image::written(&**source))).ok()?;
             let [sqlparser::ast::Statement::Query(q)] = wrapped.as_slice() else {
                 return None;
             };
@@ -1302,7 +1302,7 @@ fn with_on_its_question(q: &Query) -> Option<String> {
         }
     }
     source.with = Some(merged);
-    Some(Sql::Insert(insert).to_string())
+    Some(super::image::written(&Sql::Insert(insert)))
 }
 
 /// Each collation a statement's COLLATEs name looked up as the statement is read, before any row:
@@ -1582,11 +1582,11 @@ fn drawn_beside(
                 '"',
                 format!("{}{}", super::change::ASKED, asked.len()),
             ));
-            asked.push(format!("({})", std::mem::replace(x, named)));
+            asked.push(format!("({})", super::image::written(&std::mem::replace(x, named))));
         }
         std::ops::ControlFlow::<()>::Continue(())
     });
-    Ok(Some(e.to_string()))
+    Ok(Some(super::image::written(&e)))
 }
 
 /// The name a write's table is read by: its alias, or its own name without its schema.
@@ -1623,12 +1623,12 @@ fn joined_finder(
         .chain(std::iter::once(format!("{by}.ctid")))
         .collect::<Vec<_>>()
         .join(", ");
-    let relations = std::iter::once(relation.to_string())
-        .chain(from.iter().map(|f| f.to_string()))
+    let relations = std::iter::once(super::image::written(relation))
+        .chain(from.iter().map(super::image::written))
         .collect::<Vec<_>>()
         .join(", ");
     match selection {
-        Some(w) => format!("SELECT {columns} FROM {relations} WHERE {w}"),
+        Some(w) => format!("SELECT {columns} FROM {relations} WHERE {}", super::image::written(w)),
         None => format!("SELECT {columns} FROM {relations}"),
     }
 }
@@ -2498,7 +2498,7 @@ fn rows_named(catalog: &Catalog, q: &Query) -> Result<Option<Query>> {
             }
             let types = super::pipeline::typed_on(x, &columns, catalog.release)?;
             if let Some(fields) =
-                super::image::fields_written(x, types.get(&(x as *const Expr)).copied())?
+                super::image::fields_written(x, types.get(&(x as *const Expr)).copied(), &columns)?
             {
                 out.extend(fields.into_iter().map(|(expr, name)| SelectItem::ExprWithAlias {
                     expr,
@@ -3335,7 +3335,7 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                             Some(d) => Fill::Literal(d),
                             None => {
                                 computed = true;
-                                Fill::Expression(e.to_string())
+                                Fill::Expression(super::image::written(e))
                             }
                         }
                     };
@@ -3430,7 +3430,7 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
                 s.projection = kept;
             }
             Source::Select {
-                question: reduced.to_string(),
+                question: super::image::written(&reduced),
                 fill,
             }
         }
@@ -3469,7 +3469,7 @@ fn insert(catalog: &Catalog, i: &Insert) -> Result<Statement> {
             // ON CONFLICT reads each value on the proposed and existing rows, no question asked; a
             // list's sub-SELECT asked once for each row it sets.
             let (sets, rows) = sets_of(catalog, table, &table.name, &d.assignments)?;
-            Some((sets, d.selection.as_ref().map(|e| e.to_string()), rows))
+            Some((sets, d.selection.as_ref().map(super::image::written), rows))
         }
     };
     let bare = table.name.rsplit('.').next().unwrap_or(&table.name);
@@ -3577,7 +3577,7 @@ fn one_select_row(
         match i {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
                 match super::image::expanded(e) {
-                    None => items.push(e.to_string()),
+                    None => items.push(super::image::written(e)),
                     // Its fields, by the names the expansion gives them.
                     Some(sqlparser::ast::FunctionArgExpr::Expr(x)) => {
                         let mut one = q.clone();
@@ -3591,7 +3591,7 @@ fn one_select_row(
                             x = inner;
                         }
                         items.extend(fields.iter().map(|(f, _)| {
-                            format!("({x}).{}", super::relations::quote(f))
+                            format!("({}).{}", super::image::written(x), super::relations::quote(f))
                         }));
                     }
                     Some(_) => return Err(one_select_refused()),
@@ -3704,7 +3704,7 @@ fn sets_of(
             // A literal its column does not read is computed and assigned, as an INSERT's is.
             match literal_or_computed(&a.value, table, c)? {
                 Some(d) => sets.push((c, Fill::Literal(d))),
-                None => sets.push((c, Fill::Expression(a.value.to_string()))),
+                None => sets.push((c, Fill::Expression(super::image::written(&a.value)))),
             }
         }
     }
@@ -3977,8 +3977,8 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
     if super::updatable::writes_a_view(catalog, s) {
         let (st, checks) = super::updatable::rewritten(catalog, s)?;
         let checks: Vec<(String, String)> =
-            checks.into_iter().map(|(v, e)| (v, e.to_string())).collect();
-        return Ok(checked(parse(catalog, &st.to_string())?, checks));
+            checks.into_iter().map(|(v, e)| (v, super::image::written(&e))).collect();
+        return Ok(checked(parse(catalog, &super::image::written(&st))?, checks));
     }
     // A write on a table whose row-level security policies act, read through them.
     if let Some((text, checks)) = super::policed::write(catalog, s)? {
@@ -4067,7 +4067,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
                         continue;
                     }
                     asked.extend(parts.iter().map(|p| format!("({p})")));
-                    *f = Fill::Expression(e.to_string());
+                    *f = Fill::Expression(super::image::written(&e));
                 }
                 if !asked.is_empty() && mixed {
                     let find = joined_finder(table, &u.table, &[], &asked, u.selection.as_ref());
@@ -4188,7 +4188,7 @@ pub fn parse(catalog: &Catalog, sql: &str) -> Result<Statement> {
                     SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s)
                         if c.query.with.is_none() =>
                     {
-                        s.to_string()
+                        super::image::written(s)
                     }
                     SetExpr::Merge(_) => return Err(refused("MERGE in a WITH")),
                     _ => return Err(refused("a WITH of its own on a write inside WITH")),

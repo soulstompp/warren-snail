@@ -1127,6 +1127,21 @@ fn a_composed_value_s_operators_answer_as_postgresql_s() {
         ),
         [1]
     );
+    // So too read through a step and beside a join (18.6, 28818, 2026-12-14); beside a bare NULL,
+    // IS NOT DISTINCT FROM tests the value itself.
+    for (q, want) in [
+        (format!("{step} SELECT id FROM q WHERE p IS NULL ORDER BY id"), &[2i64, 3][..]),
+        (format!("{step} SELECT id FROM q WHERE p IS NOT NULL ORDER BY id"), &[1]),
+        (format!("{step} SELECT id FROM q WHERE NOT (p IS NULL) ORDER BY id"), &[1, 4]),
+        (format!("{step} SELECT id FROM q WHERE id > 1 AND p IS NULL ORDER BY id"), &[2, 3]),
+        (format!("{step} SELECT id FROM q WHERE p IS NOT DISTINCT FROM NULL ORDER BY id"), &[3]),
+        ("SELECT x.id FROM s.t x JOIN s.t y ON y.id = x.id WHERE x.p IS NULL ORDER BY 1".to_string(), &[2, 3]),
+        ("SELECT x.id FROM s.t x JOIN s.t y ON y.id = x.id WHERE x.p IS NOT NULL ORDER BY 1".to_string(), &[1]),
+        ("SELECT id FROM s.t WHERE p IS NOT DISTINCT FROM NULL ORDER BY id".to_string(), &[3]),
+        ("SELECT id FROM s.t WHERE p IS DISTINCT FROM NULL ORDER BY id".to_string(), &[1, 2, 4]),
+    ] {
+        assert_eq!(ids(&q, &mut snail), want, "{q}");
+    }
     // min and max of an array by its key, and its NULLs counted with no column page read.
     let (b, _) = snail
         .ask("SELECT min(a) AS x, max(a) AS y FROM s.t", None)

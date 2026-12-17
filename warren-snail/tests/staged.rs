@@ -71,18 +71,20 @@ fn staged_pages_past_the_room_go_to_the_file_and_memory_holds_only_the_room() {
     // transaction drops the pages its later statements replace as each ends, those still in memory
     // never written; past the room many went to the file before they were replaced
     // (`ledgers/costs.md`, Y3, Y6, Y7, Y8). A block written whole packs its map with the commit's
-    // others (Y22 item 2): 346, 349, 345, 753, 340, 400, 337 and 337 before.
+    // others (Y22 item 2): 346, 349, 345, 753, 340, 400, 337 and 337 before. In files of 64 pages a
+    // commit of pages held in memory writes more: 322, 324, 321 and 319.
+    let (a, b, c, d) = if span() >= 128 { (315, 318, 315, 318) } else { (322, 324, 321, 319) };
     assert_eq!(
         seen,
         [
-            (1_409_024, 315),
-            (1_519_616, 318),
+            (1_409_024, a),
+            (1_519_616, b),
             (65_536, 344),
             (65_536, 753),
             (262_144, 335),
             (262_144, 397),
-            (1_048_576, 315),
-            (1_048_576, 318)
+            (1_048_576, c),
+            (1_048_576, d)
         ]
     );
 }
@@ -159,19 +161,25 @@ const READING_2: &str = "INSERT INTO weather.readings (reading_id, network_id, s
 
 #[test]
 fn a_file_no_path_names_takes_its_staged_pages_past_the_room_through_its_descriptor() {
-    // A file removed as it is open, as a session's TEMP file is.
-    let path = snail("staged-unnamed", &sample(200));
-    let mut w = Snail::open_writing(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    w.size_rounds(Sizes::of(SMALL_ROOM));
-    w.execute("BEGIN").unwrap();
-    for k in 0..4 {
-        w.execute(&rows(k * 2_500 + 1, (k + 1) * 2_500)).unwrap();
+    // A file removed as it is open, as a session's TEMP file is; in one file, and past one, its
+    // further files named from its own path.
+    for span in [span(), 64] {
+        let path = snail_spanned(&format!("staged-unnamed-{span}"), &sample(200), span);
+        let mut w = Snail::open_writing(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        w.size_rounds(Sizes::of(SMALL_ROOM));
+        w.execute("BEGIN").unwrap();
+        for k in 0..4 {
+            w.execute(&rows(k * 2_500 + 1, (k + 1) * 2_500)).unwrap();
+        }
+        w.execute("COMMIT").unwrap();
+        let (staged, _) = w.held_most();
+        assert!(staged <= SMALL_ROOM, "{staged} bytes staged in memory");
+        assert_eq!(count(&mut w), 10_000);
+        if span == 64 {
+            assert!(files_of(&path).len() > 1);
+        }
     }
-    w.execute("COMMIT").unwrap();
-    let (staged, _) = w.held_most();
-    assert!(staged <= SMALL_ROOM, "{staged} bytes staged in memory");
-    assert_eq!(count(&mut w), 10_000);
 }
 
 #[test]

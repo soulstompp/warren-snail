@@ -3104,6 +3104,12 @@ fn read_conjunct(from: &From, p: &Expr) -> Result<Vec<Conj>> {
         return Ok(read);
     }
     if let Some(read) = distinct_read(p) {
+        // Beside a bare NULL it tests the value itself, a composite's too.
+        if let Expr::IsNull(x) | Expr::IsNotNull(x) = &read {
+            if let Ok((side, Shape::Column(c))) = from.resolve(x) {
+                return Ok(vec![Conj::One(side, Piece::Null(c, matches!(read, Expr::IsNull(_))))]);
+            }
+        }
         return read_conjunct(from, &read);
     }
     match p {
@@ -3641,6 +3647,13 @@ fn conjunct(from: &From, p: &Expr) -> Result<Conj> {
             (side, Shape::Column(c)) => (side, c),
             _ => return Err(Error::new(format!("{p}: test a column itself for NULL"))),
         };
+        // A composite is NULL where every field is and NOT NULL where none is: a row at a time.
+        let ty = from.table(side).columns[c].ty;
+        if matches!(p, Expr::IsNull(_) | Expr::IsNotNull(_))
+            && matches!(ty, ColumnType::Composed(r) if matches!(r.def(), crate::composed::Composed::Record { .. }))
+        {
+            return Err(Error::new(format!("{p}: a composite is tested by its fields")));
+        }
         return Ok(Conj::One(side, Piece::Null(c, null)));
     }
     let (left, op, right) = match p {

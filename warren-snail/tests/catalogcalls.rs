@@ -741,13 +741,15 @@ fn obj_description_reads_each_built_in_objects_description_as_postgresql_does() 
     ] {
         asked(q, &[want]);
     }
-    // A snail of another schema opened alone holds no public, nor its description.
+    // A snail of another schema opened alone holds no public in pg_namespace; public's description
+    // is the release's, as 18.6 answers it, as `'public'::regnamespace` reads the release's.
     let ddl = "CREATE SCHEMA s; CREATE TABLE s.t (id int PRIMARY KEY, v text);";
     let mut s = Snail::open(&written("descriptions-no-public", ddl)).unwrap();
     for (q, want) in [
         (
-            "SELECT obj_description(2200, 'pg_namespace'), obj_description(2200)",
-            "NULL|NULL",
+            "SELECT obj_description(2200, 'pg_namespace'), obj_description(2200), \
+             obj_description('public'::regnamespace, 'pg_namespace')",
+            "standard public schema|standard public schema|standard public schema",
         ),
         (
             "SELECT count(*) FILTER (WHERE obj_description(oid, 'pg_namespace') IS NOT NULL), \

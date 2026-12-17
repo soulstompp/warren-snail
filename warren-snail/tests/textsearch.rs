@@ -8,7 +8,7 @@ use arrow::array::{Array, AsArray};
 use warren_snail::catalog::Catalog;
 use warren_snail::read::Snail;
 use warren_snail::write::Rows;
-use weather::{tmp, write};
+use weather::{ints64, tmp, write};
 
 /// A snail of one table, `s.t`, made empty from its DDL, then the statements run on it.
 fn snail_of(name: &str, ddl: &str, statements: &[&str]) -> Snail {
@@ -110,5 +110,63 @@ fn the_sets_of_text_search_make_a_row_an_item() {
             want,
             "{set}"
         );
+    }
+}
+
+#[test]
+fn a_tsvector_compared_with_a_literal_of_quoted_lexemes_answers_alike_in_a_pipeline() {
+    // PostgreSQL 18.6's answers, the same on the question path and in a pipeline.
+    let mut s = snail_of(
+        "quoted",
+        "CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY, v tsvector, k text);",
+        &[
+            "INSERT INTO s.t (id, v, k) VALUES (1, 'a:1,3 b:2', 'it''s'), (2, NULL, 'it''''s'), \
+             (3, '', 'x'), (4, 'a', 'x'), (5, 'a:1', 'x'), (6, 'b', 'x'), (7, 'ab', 'x'), \
+             (8, 'a:1,2', 'x'), (9, 'a:2', 'x'), (10, 'a b', 'x'), (11, 'a:1A', 'x'), \
+             (12, 'b a a:3 a:1 b:2,2', 'x'), (13, 'a:1 a:1A', 'x'), (14, 'a:20000', 'x'), \
+             (15, 'ab b B é', 'x'), (16, '''it''''s'' \"x y\"', 'x')",
+        ],
+    );
+    let lit = r#"'''"x'' ''it''''s'' ''y"'''"#;
+    let below: &[i64] = &[3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14];
+    let above: &[i64] = &[1, 12, 15];
+    let with = |more: &[i64], of: &[i64]| {
+        let mut v = [more, of].concat();
+        v.sort();
+        v
+    };
+    let ids = |s: &mut Snail, q: &str| -> Vec<i64> {
+        let (b, _) = s.ask(q, None).unwrap();
+        ints64(b.column(0).as_ref()).into_iter().flatten().collect()
+    };
+    for (op, flipped, want) in [
+        ("=", "=", vec![16]),
+        ("<>", "<>", with(below, above)),
+        ("<", ">", below.to_vec()),
+        ("<=", ">=", with(below, &[16])),
+        (">", "<", above.to_vec()),
+        (">=", "<=", with(above, &[16])),
+    ] {
+        for cond in [format!("v {op} {lit}"), format!("{lit} {flipped} v")] {
+            for q in [
+                format!("SELECT id FROM s.t WHERE {cond} ORDER BY id"),
+                format!(
+                    "WITH t AS (SELECT id, v FROM s.t) SELECT id FROM t WHERE ({cond}) ORDER BY id"
+                ),
+            ] {
+                assert_eq!(ids(&mut s, &q), want, "{q}");
+            }
+        }
+    }
+    // A text compared alike in a pipeline, two quotes in a row inside its literal.
+    let rest: Vec<i64> = (3..=16).collect();
+    for (cond, want) in [
+        ("k = 'it''''s'", vec![2]),
+        ("k > 'it''''s'", with(&[1], &rest)),
+        ("'it''''s' >= k", vec![2]),
+    ] {
+        let q =
+            format!("WITH t AS (SELECT id, k FROM s.t) SELECT id FROM t WHERE {cond} ORDER BY id");
+        assert_eq!(ids(&mut s, &q), want, "{q}");
     }
 }

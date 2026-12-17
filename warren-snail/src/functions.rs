@@ -1,4 +1,4 @@
-//! The functions PostgreSQL defines from 14 to 19, each by its signature, as the snail classes them
+//! The functions PostgreSQL defines from 16 to 19, each by its signature, as the snail classes them
 //! (`functions.txt`, drawn from each release's catalog): a type's, which the snail answers once its
 //! family is built, or the server's own, what only a running server has, which the snail refuses by
 //! name as the part of the server it reads.
@@ -30,7 +30,7 @@ pub struct Function {
     /// A type's family, as the build takes them in turn; or the part of the server the server's own
     /// reads.
     pub family: &'static str,
-    /// The releases that define it, a bit a release from 14.
+    /// The releases that define it, a bit a release from 16.
     releases: u8,
 }
 

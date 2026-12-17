@@ -328,6 +328,12 @@ pub(crate) fn constant_text(cat: &Cat, lit: &str, ty: u32, typmod: i32) -> Resul
         Some(crate::oids::Object::Array(n)) if typmod < 0 => {
             format!("{}[]", crate::path::spelled(&n))
         }
+        // A built-in type format_type writes as a quoted name (`"bit"` at no length, `"char"`) by
+        // pg_catalog's, which no table or type of the file's stands ahead of.
+        None if ty < crate::oids::FIRST => match print::format_type(cat, ty, typmod) {
+            quoted if quoted.starts_with('"') => format!("pg_catalog.{quoted}"),
+            other => other,
+        },
         _ => print::format_type(cat, ty, typmod),
     };
     let sql = format!(

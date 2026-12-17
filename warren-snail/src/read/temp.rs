@@ -53,12 +53,14 @@ pub(super) enum OnCommit {
     Drop,
 }
 
-/// The session's TEMP schema: its number, given back to the queue as the session ends, and what
-/// each TEMP table's ON COMMIT does, by the table's key.
+/// The session's TEMP schema: its number, given back to the queue as the session ends, what each
+/// TEMP table's ON COMMIT does, by the table's key, and the pages its file took as it was made,
+/// until the statement that made it counts them.
 pub(super) struct Temp {
     number: u32,
     pub(super) schema: String,
     pub(super) on_commit: std::collections::BTreeMap<String, OnCommit>,
+    pub(super) made_pages: u64,
 }
 
 impl Drop for Temp {
@@ -75,26 +77,28 @@ impl Drop for Temp {
 pub(super) fn made(release: u8) -> Result<(Temp, super::Snail, super::Snail)> {
     static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let number = taken();
-    let temp = Temp {
+    let mut temp = Temp {
         number,
         schema: format!("pg_temp_{number}"),
         on_commit: Default::default(),
+        made_pages: 0,
     };
     let path = std::env::temp_dir().join(format!(
         "warren-snail-temp-{}-{number}-{}",
         std::process::id(),
         MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let opened = (|| -> Result<(super::Snail, super::Snail)> {
+    let opened = (|| -> Result<(super::Snail, super::Snail, u64)> {
         let _temp = crate::path::temp_held(Some(&temp.schema));
         let catalog = crate::catalog::Catalog::parse(&format!("CREATE SCHEMA {}", temp.schema))?;
-        crate::write::write_released(&path, &catalog, &[], &[], SPAN, release)?;
+        let made = crate::write::write_empty(&path, &catalog, SPAN, release)?;
         let snail = super::Snail::open_writing_holding(&path, HELD_BYTES)?;
         let stand_in = super::Snail::open_holding(&path, 0)?;
-        Ok((snail, stand_in))
+        Ok((snail, stand_in, made))
     })();
     let _ = std::fs::remove_file(&path);
-    let (snail, stand_in) = opened?;
+    let (snail, stand_in, made) = opened?;
+    temp.made_pages = made;
     Ok((temp, snail, stand_in))
 }
 

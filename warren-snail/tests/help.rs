@@ -222,3 +222,14 @@ fn a_value_spelled_as_a_flag_is_the_flag_s_value() {
     assert!(!refused.contains("is no flag"), "{refused}");
     assert!(!refused.contains("usage:"), "{refused}");
 }
+
+#[test]
+fn each_command_taking_a_release_names_16_to_19() {
+    for c in ["write", "functions", "types", "operators", "opclasses"] {
+        let help = printed(&run(&[c, "--help"]));
+        assert!(help.contains("[--release <16..19>]"), "{c}: {help}");
+    }
+    let help = printed(&run(&["--help"]));
+    assert_eq!(help.matches("[--release <16..19>]").count(), 5, "{help}");
+    assert!(!help.contains("14") && !help.contains("15"), "{help}");
+}

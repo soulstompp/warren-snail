@@ -457,10 +457,10 @@ pub(super) fn names_a_sequence(catalog: &Catalog, q: &Query) -> bool {
 fn catalog_steps(catalog: &Catalog, q: &Query) -> Result<(Steps, HashMap<&'static str, Vec<crate::pgcatalog::Unread>>)> {
     let mut steps = Steps::new();
     let mut unread: HashMap<&'static str, Vec<crate::pgcatalog::Unread>> = HashMap::new();
-    let text = q.to_string();
+    let text = super::image::written(q);
     let viewed = views_read(catalog, q);
     if !crate::pgcatalog::names_catalog(&text)
-        && !viewed.iter().any(|v| crate::pgcatalog::names_catalog(&v.to_string()))
+        && !viewed.iter().any(|v| crate::pgcatalog::names_catalog(&super::image::written(v)))
     {
         return Ok((steps, unread));
     }
@@ -2515,6 +2515,7 @@ impl Laying<'_> {
         // Each function typed, its refusal first, then a list beside the call where it writes one
         // of its own, as PostgreSQL's transformRangeFunction meets them.
         let mut types = Vec::with_capacity(call.functions.len());
+        let mut unnested = Vec::with_capacity(call.functions.len());
         for c in &call.functions {
             let Expr::Function(f) = &c.expr else {
                 unreachable!("a call")
@@ -2559,6 +2560,27 @@ impl Laying<'_> {
                     "multiple column definition lists are not allowed for the same function",
                 ));
             }
+            // unnest of an array of row constructors' records returns `record` itself, as 18.6
+            // resolves its result from its argument, so it takes a column definition list.
+            let mut records = false;
+            if name == "unnest" {
+                if let sqlparser::ast::FunctionArguments::List(l) = &f.args {
+                    for a in &l.args {
+                        if let sqlparser::ast::FunctionArg::Unnamed(
+                            sqlparser::ast::FunctionArgExpr::Expr(e),
+                        ) = a
+                        {
+                            records |= typing.type_of(e)?.and_then(typed::element_of).is_some_and(
+                                |t| {
+                                    pipeline::anonymous_record(t)
+                                        || crate::composed::shapes(t).is_some()
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            unnested.push(records);
             types.push(ty);
         }
         if let Some(listed) = call.listed.take() {
@@ -2583,7 +2605,7 @@ impl Laying<'_> {
         }
         let mut cols: Vec<Col> = Vec::new();
         let mut names = Vec::new();
-        for (c, ty) in call.functions.iter_mut().zip(types) {
+        for ((c, ty), records) in call.functions.iter_mut().zip(types).zip(unnested) {
             let Expr::Function(f) = &c.expr else {
                 unreachable!("a call")
             };
@@ -2600,7 +2622,7 @@ impl Laying<'_> {
                     collated = Some(carried);
                     Some(record)
                 }
-                (None, true) => {
+                (None, of_none) if of_none || records => {
                     return Err(Error::coded(
                         "42601",
                         "a column definition list is required for functions returning \"record\"",
@@ -2622,7 +2644,7 @@ impl Laying<'_> {
                         }
                     }))
                 }
-                (None, false) => ty,
+                (None, _) => ty,
             };
             if !record_of_none && !pipeline::is_set_returning(&name) && !pipeline::gives_a_row(f) {
                 return Err(Error::new(format!(
@@ -3644,7 +3666,7 @@ fn outside_joins(q: &Query) -> String {
     if let SetExpr::Select(s) = q.body.as_mut() {
         s.from.iter_mut().for_each(blank);
     }
-    q.to_string()
+    super::image::written(&q)
 }
 
 /// The question the question path reads: the select list, the FROM and as many of the conditions as
@@ -3660,7 +3682,7 @@ pub(super) fn parsed(
         cs => format!(
             "SELECT {select} FROM {from} WHERE {}",
             cs.iter()
-                .map(|c| format!("({c})"))
+                .map(|c| format!("({})", super::image::written(*c)))
                 .collect::<Vec<_>>()
                 .join(" AND ")
         ),
@@ -3698,7 +3720,7 @@ fn own_wheres<'w>(from: &From, wheres: &[&'w Expr], node: &Node) -> Vec<&'w Expr
         .iter()
         .copied()
         .filter(|w| {
-            let ws = words(&w.to_string());
+            let ws = words(&super::image::written(*w));
             if ws.iter().any(|x| x.starts_with('$')) {
                 return false;
             }
@@ -3764,7 +3786,7 @@ fn ons_own<'f>(from: &'f From, release: u8) -> Vec<(*const Node, Vec<&'f Expr>)>
         pipeline::subqueries_in(c, &mut subqueries);
         if read.is_empty()
             || !subqueries.is_empty()
-            || words(&c.to_string()).iter().any(|w| w.starts_with('$'))
+            || words(&super::image::written(c)).iter().any(|w| w.starts_with('$'))
             || super::outputs::calls_volatile(c, release)
         {
             return false;
@@ -5096,7 +5118,7 @@ impl Reading<'_> {
                 if let Some(on) = on {
                     // A bare name a USING merged reads the merged column, which the question path
                     // does not name, nor one named through the USING's alias.
-                    let ws = words(&on.to_string());
+                    let ws = words(&super::image::written(on));
                     let merged = |p: usize| self.from.aliases.iter().any(|a| a.star.contains(&p));
                     if (node.at..node.at + node.width).any(|p| {
                         let c = &self.from.columns[p];
@@ -6222,7 +6244,7 @@ fn rows_written_out(
             types: seeded.iter().copied().collect(),
         };
         let ty = typing.type_of(x)?;
-        if let Some(fields) = super::image::fields_written(x, ty)? {
+        if let Some(fields) = super::image::fields_written(x, ty, &columns)? {
             let _ = sqlparser::ast::visit_expressions(x, |e| {
                 let at = e as *const Expr;
                 if let Some((_, t)) = seeded.iter().find(|(p, _)| *p == at) {
@@ -6965,6 +6987,9 @@ fn image(
     }
     let out = Run::new();
     out.last_reader();
+    // Rows alike as far as a row constructor's field of no comparison meet there, as the sort
+    // that finds them alike compares them: each row met once, in the first pass.
+    let mut reach = Some(pipeline::Met::default());
     let room = crate::room::current();
     loop {
         // Each distinct row, by its first coming, with how many times each arm holds it.
@@ -6977,6 +7002,9 @@ fn image(
         for (side, rows) in sides.iter().enumerate() {
             rows.each_chunk(&mut |c| {
                 for row in c {
+                    if let Some(r) = reach.as_mut() {
+                        r.meet(&row)?;
+                    }
                     let k = pipeline::row_key(&row, under)?;
                     let i = match at.ask(&k) {
                         Some(i) => i,
@@ -7015,6 +7043,7 @@ fn image(
                 Ok(())
             })?;
         }
+        reach = None;
         drop(at);
         for (i, &(x, y)) in times.iter().enumerate() {
             let row = groups.row(i);
@@ -7926,14 +7955,14 @@ pub(super) trait Taking {
 /// The words a step's text names: its query's, its functions' calls', its LATERAL subqueries' and
 /// its arms' steps.
 fn step_words(step: &Step) -> Vec<String> {
-    let mut text = step.query.to_string();
+    let mut text = super::image::written(&step.query);
     for c in step.calls.iter().flat_map(|c| &c.functions) {
         text.push(' ');
-        text.push_str(&c.expr.to_string());
+        text.push_str(&super::image::written(&c.expr));
     }
     for (q, _) in &step.laterals {
         text.push(' ');
-        text.push_str(&q.to_string());
+        text.push_str(&super::image::written(q));
     }
     let mut ws = words(&text);
     if let Some(a) = &step.set {
@@ -9786,7 +9815,7 @@ impl<'s> Ready<'s> {
             })
             .collect();
         wheres.retain(|w| {
-            !words(&w.to_string())
+            !words(&super::image::written(*w))
                 .iter()
                 .any(|x| around.contains(&x.as_str()))
         });
@@ -9796,7 +9825,7 @@ impl<'s> Ready<'s> {
         }
         // A join's ON naming the query around it meets other pairs for each row that asks.
         let on_around = joins.iter().any(|n| match &n.what {
-            What::Join { on: Some(e), .. } => words(&e.to_string())
+            What::Join { on: Some(e), .. } => words(&super::image::written(e))
                 .iter()
                 .any(|x| around.contains(&x.as_str())),
             _ => false,

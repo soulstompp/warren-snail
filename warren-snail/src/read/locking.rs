@@ -363,7 +363,7 @@ impl Plan {
             },
             None => condition,
         });
-        Ok(Some(parsed[0].to_string()))
+        Ok(Some(super::image::written(&parsed[0])))
     }
 
     /// The keys of a row's locked relations among the columns read past the question's own, each
@@ -528,10 +528,10 @@ impl Snail {
         }
         {
             let _probing = super::sequences::probing();
-            self.answer_with(&shut.to_string(), None, params)?;
+            self.answer_with(&super::image::written(&shut), None, params)?;
         }
         let item = |e: Option<&Expr>| match e {
-            Some(e) if !written_out(e) => format!("CAST(({e}) AS bigint)"),
+            Some(e) if !written_out(e) => format!("CAST(({}) AS bigint)", super::image::written(e)),
             _ => "NULL".to_string(),
         };
         let (b, _) =
@@ -902,7 +902,7 @@ impl Snail {
             }
             Some(other) => return Err(Error::new(format!("{other} is not read beside {first}"))),
         }
-        let asked = q.to_string();
+        let asked = super::image::written(&q);
         let capped = limit
             .filter(|_| one_table)
             .map(|n| format!("{asked} LIMIT {}", offset.saturating_add(n)));

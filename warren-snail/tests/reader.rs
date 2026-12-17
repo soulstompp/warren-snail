@@ -2385,7 +2385,7 @@ fn fr_of(name: &str, release: u8) -> Snail {
 }
 
 // Before 18 PostgreSQL reads its set alone: CST is the set's, six hours west, under any zone, and
-// the set is pg_timezone_abbrevs()'s. No server of 14 to 17 is asked here: these are the snail's
+// the set is pg_timezone_abbrevs()'s. No server of 16 or 17 is asked here: these are the snail's
 // own, read from 18.6's source, which reads the session zone's own first from 18 on.
 #[cfg(feature = "zones")]
 #[test]

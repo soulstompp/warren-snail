@@ -467,7 +467,7 @@ fn computed(catalog: &Catalog, q: &sqlparser::ast::Query) -> Result<Option<sqlpa
             .iter()
             .any(|&i| catalog.tables[i].columns.iter().any(|c| &c.name == a))
     });
-    let text = q.to_string();
+    let text = image::written(&q);
     let words: Vec<String> =
         image::read_plain(&text)?
             .into_iter()
@@ -512,7 +512,7 @@ fn computed(catalog: &Catalog, q: &sqlparser::ast::Query) -> Result<Option<sqlpa
             .iter()
             .filter(|c| !(c.is_arrival() || c.is_keyed()) || words.contains(&c.name))
             .map(|c| match &c.generated {
-                Some(g) if !g.stored => format!("({}) AS {}", g.expr, quote(&c.name)),
+                Some(g) if !g.stored => format!("({}) AS {}", image::written(&g.expr), quote(&c.name)),
                 _ => quote(&c.name),
             })
             .collect();
@@ -2469,7 +2469,7 @@ impl Snail {
                 // Unless a column taken up carries its collation, which its text cannot: the
                 // pipeline takes it up as it reads it, choosing its orders itself.
                 if !collate::carries(&up) {
-                    return self.answer_in_room(&up.to_string(), order, params);
+                    return self.answer_in_room(&image::written(&up), order, params);
                 }
                 if order.is_some() {
                     return Err(Error::new(
@@ -2525,7 +2525,7 @@ impl Snail {
             // the table's own names, each output keeping its name.
             if order.is_some() && relations::renames_columns(q) {
                 if let Some(back) = renamed::named_back(&self.catalog, q)? {
-                    return self.answer_in_room(&back.to_string(), order, params);
+                    return self.answer_in_room(&image::written(&back), order, params);
                 }
             }
             let relations = relations::is_set_operation(q)
@@ -2636,7 +2636,7 @@ impl Snail {
         let q = &q;
         // A question naming a system column reads it where each table holds it past its own.
         let names_system = {
-            let t = q.to_string().to_lowercase();
+            let t = image::written(q).to_lowercase();
             t.contains("ctid") || t.contains("tableoid") || crate::pgcatalog::names_catalog(&t)
         };
         if relations::several(&self.catalog, q)

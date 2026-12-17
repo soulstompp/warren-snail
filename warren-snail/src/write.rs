@@ -1034,7 +1034,7 @@ fn held(tables: &[(String, Rows)]) -> Vec<(String, Given<'_>)> {
 }
 
 /// A new snail as `write_spanned` writes it, its OIDs from PostgreSQL `release`, whose catalog
-/// names its reg* values: 14 to 19.
+/// names its reg* values: 16 to 19.
 pub fn write_released(
     path: &Path,
     catalog: &Catalog,
@@ -1053,6 +1053,12 @@ pub fn write_released(
         None,
         ROUND_BYTES,
     )
+}
+
+/// A new snail of `catalog` holding no rows, as `write_released` writes it: the pages it wrote,
+/// its root's two among them.
+pub(crate) fn write_empty(path: &Path, catalog: &Catalog, span: u64, release: u8) -> Result<u64> {
+    write_made_counted(path, catalog, &[], &[], span, release, None, ROUND_BYTES).map(|(_, p)| p)
 }
 
 /// What a snail written afresh from another carries over of it beyond its rows: where its
@@ -1107,6 +1113,22 @@ fn write_made(
     carried: Option<&Carried>,
     room: u64,
 ) -> Result<Vec<Written>> {
+    write_made_counted(path, catalog, tables, sources, span, release, carried, room)
+        .map(|(w, _)| w)
+}
+
+/// A new snail as `write_made` writes it, and the pages it wrote.
+#[allow(clippy::too_many_arguments)]
+fn write_made_counted(
+    path: &Path,
+    catalog: &Catalog,
+    tables: &[(String, Given)],
+    sources: &[(String, Source)],
+    span: u64,
+    release: u8,
+    carried: Option<&Carried>,
+    room: u64,
+) -> Result<(Vec<Written>, u64)> {
     for (name, _) in tables {
         if catalog.table(name).is_none() {
             return Err(Error::new(format!("{name} is not in the DDL")));
@@ -1169,7 +1191,7 @@ fn write_made(
     // What routing wrote aside past the room and read back, and held at most, the first partitioned
     // table's to say: the most it held while routing, or what it still held beside a partition's
     // write.
-    let mut written = written?;
+    let (mut written, pages) = written?;
     let beside = written
         .iter()
         .filter(|w| routing.writes(&w.table))
@@ -1185,11 +1207,11 @@ fn write_made(
         (w.spill_pages_written, w.spill_pages_read) = (pages, read);
         w.bytes_held = most.max(routing.holding() + beside);
     }
-    Ok(written)
+    Ok((written, pages))
 }
 
 /// Every table of the catalog written into a new snail, and the root committed. A table given no
-/// rows is written empty.
+/// rows is written empty. With what each table wrote, the pages the writer wrote.
 fn write_tables(
     mut w: Writer,
     catalog: &Catalog,
@@ -1197,7 +1219,7 @@ fn write_tables(
     sources: &[(String, &Source)],
     carried: Option<&Carried>,
     room: u64,
-) -> Result<Vec<Written>> {
+) -> Result<(Vec<Written>, u64)> {
     let mut root = Root {
         generation: 1,
         turn: 1,
@@ -1249,7 +1271,7 @@ fn write_tables(
         root.free = w.place_end(&encode_free(&passed, &[]))?;
     }
     w.commit(&mut root)?;
-    Ok(out)
+    Ok((out, w.pages_written()))
 }
 
 /// Every table of the catalog written one at a time, its rows a chunk at a time: each order's rows

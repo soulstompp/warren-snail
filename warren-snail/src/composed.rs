@@ -117,6 +117,64 @@ pub fn type_of(c: Composed) -> ColumnType {
     ColumnType::Composed(TypeRef::of(c))
 }
 
+/// The name of the record a value of one of several records is held as, where PostgreSQL's type
+/// is `record` alone: an element of an ARRAY of row constructors' records that differ, a field for
+/// each of them, a value holding its own record in its own field and nothing in the others.
+pub const SHAPED: &str = "\u{3}shaped";
+
+/// The record a value of one of `shapes` is held as.
+pub fn shaped_of(shapes: &[ColumnType]) -> ColumnType {
+    type_of(Composed::Record {
+        name: SHAPED.into(),
+        fields: shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| Field::new(&format!("s{}", i + 1), t))
+            .collect(),
+    })
+}
+
+/// The records a value of `ty` may be, where `ty` holds one of several.
+pub fn shapes(ty: ColumnType) -> Option<Vec<ColumnType>> {
+    match ty {
+        ColumnType::Composed(r) => match r.def() {
+            Composed::Record { name, fields } if name == SHAPED => {
+                Some(fields.iter().map(|f| f.ty).collect())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Of a value of one of several records, its own record and its fields.
+pub fn shaped(ty: ColumnType, item: &Item) -> Option<(ColumnType, &Item)> {
+    let shapes = shapes(ty)?;
+    let Item::Record(values) = item else {
+        return None;
+    };
+    shapes
+        .into_iter()
+        .zip(values)
+        .find(|(_, v)| !v.is_null())
+}
+
+/// A value of the record `from` held as one of `to`'s records: its own record in its own field.
+pub fn reshaped(to: ColumnType, from: ColumnType, item: &Item) -> Option<Item> {
+    let (from, item) = match shaped(from, item) {
+        Some((t, i)) => (t, i),
+        None if item.is_null() => return Some(Item::Null),
+        None => (from, item),
+    };
+    let shapes = shapes(to)?;
+    let at = shapes.iter().position(|&t| t == from)?;
+    Some(Item::Record(
+        (0..shapes.len())
+            .map(|i| if i == at { item.clone() } else { Item::Null })
+            .collect(),
+    ))
+}
+
 /// The range types PostgreSQL has built in over the element types the snail holds, each with its
 /// multirange: their names, the subtype, and whether each value is made canonical.
 pub const BUILT_IN_RANGES: [(&str, &str, ColumnType, bool); 6] = [
@@ -223,6 +281,7 @@ impl Composed {
                 domain: Some(d), ..
             } => format!("{d}[]"),
             Composed::Array { element, .. } => format!("{}[]", element.pg_name()),
+            Composed::Record { name, .. } if name == SHAPED => "record".into(),
             Composed::Record { name, .. }
             | Composed::Range { name, .. }
             | Composed::Multirange { name, .. }
@@ -466,6 +525,12 @@ fn key_into(out: &mut Vec<u8>, ty: ColumnType, item: &Item) {
                 lower,
             },
         ) => array_key(out, *element, elements, dims, lower),
+        // One of several records by its own fields, as record_cmp compares two records.
+        (Some(Composed::Record { name, .. }), Item::Record(_)) if name == SHAPED => {
+            if let Some((t, own)) = shaped(ty, item) {
+                key_into(out, t, own);
+            }
+        }
         (Some(Composed::Record { fields, .. }), Item::Record(values)) => {
             for (f, v) in fields.iter().zip(values) {
                 field_into(out, f, v);
@@ -983,6 +1048,109 @@ pub fn compare_reaches(ty: ColumnType, a: &Item, b: &Item) -> Option<ColumnType>
         }
     }
     None
+}
+
+/// Whether a row constructor's field is a literal's, of the type `unknown`.
+pub fn unknown_field(f: &Field) -> bool {
+    f.domain.as_deref() == Some("unknown")
+}
+
+/// Whether a field of a row constructor's record, in a value of the type or inside it, is one a
+/// comparison finds no function for: a literal's, and where it orders (not `equal`), one of a type
+/// of no B-tree.
+pub fn holds_unreached(ty: ColumnType, equal: bool) -> bool {
+    let ColumnType::Composed(r) = ty else {
+        return false;
+    };
+    match r.def() {
+        Composed::Array { element, .. } => holds_unreached(*element, equal),
+        Composed::Record { name, fields } => fields.iter().any(|f| {
+            holds_unreached(f.ty, equal)
+                || name == "record" && (unknown_field(f) || !equal && !f.ty.ordered())
+        }),
+        _ => false,
+    }
+}
+
+/// The field of a row constructor's record that a comparison of two values reaches with no
+/// function for it, walked as array_eq (`equal`) or array_cmp walks two arrays and record_eq or
+/// record_cmp two records: a literal's field either way, a field of a type of no B-tree where it
+/// orders; none where the two part before one, or two fields are of unlike types first. Its type
+/// named as PostgreSQL's refusal names it.
+pub fn reached(a: ColumnType, x: &Item, b: ColumnType, y: &Item, equal: bool) -> Option<String> {
+    use std::ops::ControlFlow::{self, Break, Continue};
+    if !holds_unreached(a, equal) || !holds_unreached(b, equal) {
+        return None;
+    }
+    let (a, x) = shaped(a, x).unwrap_or((a, x));
+    let (b, y) = shaped(b, y).unwrap_or((b, y));
+    let (ColumnType::Composed(r), ColumnType::Composed(s)) = (a, b) else {
+        return None;
+    };
+    // Two parts met: NULLs alike pass on, a NULL beside a value ends the walk, two values are
+    // walked into, then compared.
+    let met = |t: ColumnType, p: &Item, u: ColumnType, q: &Item| -> ControlFlow<Option<String>> {
+        match (p.is_null(), q.is_null()) {
+            (true, true) => Continue(()),
+            (false, false) => match reached(t, p, u, q, equal) {
+                Some(part) => Break(Some(part)),
+                None if key(t, p) == key(u, q) => Continue(()),
+                None => Break(None),
+            },
+            _ => Break(None),
+        }
+    };
+    match (r.def(), s.def(), x, y) {
+        (
+            Composed::Record { name, fields: fa },
+            Composed::Record { fields: fb, .. },
+            Item::Record(va),
+            Item::Record(vb),
+        ) => {
+            for ((f, v), (g, w)) in fa.iter().zip(va).zip(fb.iter().zip(vb)) {
+                let typed = |f: &Field| (crate::read::typed::unmodified(f.ty), f.domain.clone());
+                if typed(f) != typed(g) {
+                    return None;
+                }
+                if name == "record" && unknown_field(f) {
+                    return Some("unknown".into());
+                }
+                if name == "record" && !equal && !f.ty.ordered() {
+                    return Some(f.ty.pg_name());
+                }
+                if let Break(part) = met(f.ty, v, g.ty, w) {
+                    return part;
+                }
+            }
+            None
+        }
+        (
+            Composed::Array { element: ea, .. },
+            Composed::Array { element: eb, .. },
+            Item::Array {
+                elements: ex,
+                dims: d1,
+                lower: l1,
+            },
+            Item::Array {
+                elements: ey,
+                dims: d2,
+                lower: l2,
+            },
+        ) => {
+            // array_eq compares no element of two arrays of unlike dimensions.
+            if equal && (ex.len() != ey.len() || d1 != d2 || l1 != l2) {
+                return None;
+            }
+            for (p, q) in ex.iter().zip(ey) {
+                if let Break(part) = met(*ea, p, *eb, q) {
+                    return part;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// A value of an element type read from its text, as the type's input function reads it.
@@ -1912,15 +2080,28 @@ fn quoted(t: &str, doubled: bool) -> String {
 
 /// A composed value as its type's output function writes it.
 pub fn text_out(ty: ColumnType, item: &Item) -> String {
+    text_as(ty, item, true)
+}
+
+/// A composed value's text that `text_in` reads back to it: as `text_out` writes it, but a value of
+/// one of several records written with the field that names its record.
+pub fn held_text(ty: ColumnType, item: &Item) -> String {
+    text_as(ty, item, false)
+}
+
+fn text_as(ty: ColumnType, item: &Item, out: bool) -> String {
     let ColumnType::Composed(r) = ty else {
         return match item {
             Item::Scalar(d) => scalar_out(ty, d),
             _ => String::new(),
         };
     };
+    if let Some((t, own)) = shaped(ty, item).filter(|_| out) {
+        return text_as(t, own, out);
+    }
     let part_text = |t: ColumnType, i: &Item| match i {
         Item::Scalar(d) => scalar_out(t, d),
-        other => text_out(t, other),
+        other => text_as(t, other, out),
     };
     match (r.def(), item) {
         (_, Item::Null) => String::new(),
@@ -3831,8 +4012,20 @@ pub fn resolve(dt: &sqlparser::ast::DataType) -> Option<ColumnType> {
             if let Some(t) = built_in(&n) {
                 return Some(t);
             }
-            // A built-in type's name is the built-in type, as PostgreSQL searches pg_catalog first.
-            if crate::catalog::held_type(dt).is_ok_and(|t| !matches!(t, ColumnType::Composed(_))) {
+            // A built-in type's name is the built-in type, where the search path searches
+            // pg_catalog before any schema holding a table or a type of the name.
+            let own_ahead = !n.contains('.')
+                && crate::path::searched(|_| true)
+                    .iter()
+                    .take_while(|s| *s != "pg_catalog")
+                    .any(|s| {
+                        let k = crate::path::key(s, &n);
+                        crate::read::handed::table_row(&k).is_some()
+                            || crate::read::handed::declared(&k).flatten().is_some()
+                    });
+            if !own_ahead
+                && crate::catalog::held_type(dt).is_ok_and(|t| !matches!(t, ColumnType::Composed(_)))
+            {
                 return None;
             }
             if crate::rowtypes::is_row_type(&n) {
@@ -4620,6 +4813,9 @@ pub fn array_op(ty: ColumnType, op: &str, a: &Item, b: &Item) -> Result<bool> {
     }) else {
         return Err(Error::new("not an array"));
     };
+    if matches!(op, "@>" | "<@" | "&&") && holds_unreached(*element, true) {
+        return contained_walked(*element, op, a, b);
+    }
     let (x, y) = (element_keys(*element, a), element_keys(*element, b));
     let contains = |big: &[Option<Vec<u8>>], small: &[Option<Vec<u8>>]| {
         small.iter().all(|s| {
@@ -4640,6 +4836,46 @@ pub fn array_op(ty: ColumnType, op: &str, a: &Item, b: &Item) -> Result<bool> {
             )))
         }
     })
+}
+
+/// `@>`, `<@` and `&&` over arrays of row constructors' records, walked pair by pair as
+/// array_contain_compare walks them: each element of the side it takes in turn (`b` for `@>`)
+/// against each element of the other until one is equal, a NULL matching nothing; refused where a
+/// pair reaches a field of no equality.
+fn contained_walked(element: ColumnType, op: &str, a: &Item, b: &Item) -> Result<bool> {
+    let (outer, inner, all) = match op {
+        "@>" => (b, a, true),
+        "<@" => (a, b, true),
+        _ => (a, b, false),
+    };
+    let (Item::Array { elements: outer, .. }, Item::Array { elements: inner, .. }) = (outer, inner)
+    else {
+        return Ok(all);
+    };
+    for p in outer {
+        if p.is_null() {
+            if all {
+                return Ok(false);
+            }
+            continue;
+        }
+        let mut found = false;
+        for q in inner.iter().filter(|q| !q.is_null()) {
+            if let Some(part) = reached(element, p, element, q, true) {
+                return Err(Error::new(format!(
+                    "could not identify an equality operator for type {part}"
+                )));
+            }
+            if key(element, p) == key(element, q) {
+                found = true;
+                break;
+            }
+        }
+        if found != all {
+            return Ok(found);
+        }
+    }
+    Ok(all)
 }
 
 /// Two arrays of type `ty` concatenated as `array_cat` does, or an element put before or after one
@@ -4792,7 +5028,8 @@ pub fn field(ty: ColumnType, item: &Item, name: &str) -> Result<(ColumnType, Ite
             ty.pg_name()
         )));
     };
-    let i = fields.iter().position(|f| f.name == name).ok_or_else(|| {
+    let shaped = shapes(ty).is_some();
+    let i = fields.iter().position(|f| f.name == name && !shaped).ok_or_else(|| {
         Error::new(format!(
             "could not identify column \"{name}\" in record data type"
         ))

@@ -379,3 +379,42 @@ fn a_typed_literal_of_any_types_name_takes_an_alias_as_18_6_reads_it() {
         asked(&mut w, q, &[want]);
     }
 }
+
+#[test]
+fn an_integers_text_is_read_as_18_6_s_input_wherever_text_becomes_an_integer() {
+    // Each answered or refused as PostgreSQL 18.6 did on 28818 (2026-12-16), W491: text becomes an
+    // integer by the type's input, underscores between digits and the 0x, 0o and 0b prefixes among
+    // it, in a cast, a typed literal and an assignment.
+    let path = declared(
+        "integers",
+        "CREATE SCHEMA k7; CREATE TABLE k7.t (k integer PRIMARY KEY, v smallint);",
+        &[],
+    );
+    let mut w = Snail::open_writing(&path).unwrap();
+    for (q, want) in [
+        ("SELECT '1_000'::int4, '1_000_000'::int8, '0x1F'::int4", "1000|1000000|31"),
+        ("SELECT int2 '1_000'", "1000"),
+        ("SELECT CAST('1_000' AS integer)", "1000"),
+        ("SELECT ('1_000'::text)::int2", "1000"),
+        ("SELECT ' 12 '::int4, ' -0b101 '::int8, '0o17'::int2", "12|-5|15"),
+        ("SELECT '0x7FFFFFFF'::int4, '-0x80000000'::int4", "2147483647|-2147483648"),
+    ] {
+        asked(&mut w, q, &[want]);
+    }
+    for (q, words) in [
+        ("SELECT '1__0'::int4", "invalid input syntax for type integer: \"1__0\""),
+        ("SELECT '0x'::int4", "invalid input syntax for type integer: \"0x\""),
+        ("SELECT '_1'::int4", "invalid input syntax for type integer: \"_1\""),
+        ("SELECT '1_'::int4", "invalid input syntax for type integer: \"1_\""),
+        ("SELECT '40_000'::int2", "value \"40_000\" is out of range for type smallint"),
+        ("SELECT '0x80000000'::int4", "value \"0x80000000\" is out of range for type integer"),
+        ("SELECT 'abc'::int8", "invalid input syntax for type bigint: \"abc\""),
+        ("INSERT INTO k7.t VALUES (9, '1__0')", "invalid input syntax for type smallint: \"1__0\""),
+    ] {
+        let e = w.execute(q).expect_err(q).to_string();
+        assert_eq!(e, words, "{q}");
+    }
+    assert_eq!(changed(&mut w, "INSERT INTO k7.t VALUES (1, '1_000')"), 1);
+    assert_eq!(changed(&mut w, "INSERT INTO k7.t VALUES ('0x2', '0b11')"), 1);
+    asked(&mut w, "SELECT k, v FROM k7.t ORDER BY k", &["1|1000", "2|3"]);
+}

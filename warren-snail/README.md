@@ -49,6 +49,10 @@ them deletes it. A snail made since 0.2.0 is of format 9, which 0.1.0 and 0.1.1 
 either made, of format 7 or 8, is refused by name when it is opened: `out` it with 0.1.x and
 `write` it afresh with 0.2.0.
 
+A snail is of one release of PostgreSQL, 16, 17, 18 or 19: its OIDs and its catalog's built-in
+objects are that release's, 19 unless `write --release` names another. Any other release is
+refused by name.
+
 ## A first snail
 
 A shop's orders, declared as PostgreSQL declares them, in `shop.sql`:
@@ -130,7 +134,7 @@ warren-snail exec shop.snail orders.sql --out done.parquet
 ```
 
 ```text
-1 statement, 20 pages written, generation 2
+1 statement, 18 pages written, generation 2
 ```
 
 The statement wrote each of the three orders' new pages, and then the root, which names them. Each
@@ -149,7 +153,7 @@ warren-snail read shop.snail customer.sql --out answer.parquet
 ```text
 customer.sql, round 1: 2 rows, along orders_customer
     pages: 3 as it began, 2 of the directory (0 held), 5 of columns predicted, 0 of them held and 5 read
-    from the file: 10 pages, 40960 bytes as the system counts them; 0 pages found held
+    from the file: 12 pages, 52772 bytes as the system counts them; 0 pages found held
     the directory's entries: 1 looked at, 0 holding none of its rows, 1 some, 0 all; 1 block read
     orders_customer: 2 pages of its directory; 5 to 5 column pages by its directory, 5 predicted, 0 of them held
 ```
@@ -164,15 +168,17 @@ customer.sql, round 1: 2 rows, along orders_customer
 The round read along `orders_customer`, the one order that holds every column the question reads.
 As it began, it read the root's two copies and the catalog: 3 pages. It read 2 pages of the
 order's directory, and from them it predicted that the question's rows lie in 5 column pages,
-before it read any. It read those 5. That is 10 pages from the file, and the system's own count of
-the bytes the program read agrees: 40,960 bytes.
+before it read any. It read those 5. That is 10 pages; a first round also reads the root's two
+copies a second time, so 12 pages came from the file. The system's own count of the bytes the
+program read is a little more than those pages, and varies from run to run.
 
 ## The table's order, and its indexes
 
-The DDL says how each table lies. `ALTER TABLE … CLUSTER ON` names the index that is the table's
-order; a table with none lies in its primary key. Each of its other indexes is an order of its own,
-holding its key's columns and those it includes, then the table's order's key. A primary key that
-is not the table's order is one too, and keeps its key unique.
+The DDL says how each table lies. `ALTER TABLE … CLUSTER ON` names the index that is the
+table's order; a table with none lies in its primary key, and one with neither along every
+column it orders, in the DDL's order, equal rows sharing a place. Each of its other indexes is
+an order of its own, holding its key's columns and those it includes, then the table's order's
+key. A primary key that is not the table's order is one too, and keeps its key unique.
 
 A key column's NULLs lie on a run of their own after its values, as PostgreSQL's B-tree holds
 them, or before them under `NULLS FIRST`, and the run is cut on the key's columns after it. So an
@@ -194,27 +200,28 @@ SP-GiST index on a range, a multirange, an `inet` or text is an order on the typ
 block keeping the span of the values it holds. One on a point, a box, a polygon or a circle is an
 order on x's and y's bits taken in turn, a shape by the centre of its bounding box, each block
 keeping the bounding box of the shapes it holds, so that a box reads the blocks it meets and no
-others, and `ORDER BY v <-> point LIMIT n` reads the nearest blocks first, stopping once its rows lie
-nearer than the next block's box, a column the strand does not hold read after by the keys found,
-where that reads fewer pages than the table's own read and its sort. A distance rounds as the
-release the file records rounds it: 18 and 19 part in its last digit. A GIN index on an array, a
-`jsonb` or a `tsvector`, and a GiST index on a `tsvector` or a `tsquery`, is a strand of what each row holds, an element and the row's key, on the element's order:
-an operator finds its rows' keys there and the rows by them on the table's order, where that reads
-the fewest pages, and one element's count comes from its counts. Every operator of those classes
-reads so: a jsonpath's `@?` and `@@` by what must hold of a row it passes, a tsquery's `|`, `&`, `!`
-and `<->`, an `OR` over them, `NOT` being held to each row. A GiST index with such a key beside a key
-of another kind holds a strand of each. A BRIN index, on any of its operator
-classes, stores no order of its own: each block of the table's order, and each directory entry above
-the blocks, keeps a summary of the key, its least and greatest, its span, its runs of values, or its
-bloom filter, and a block no value of which can hold the question's condition is never read. A
-condition on a box column is read alike on any table: a block is ruled out by what it keeps of the
-column, a strand's bounding box or the least and greatest of the box's corners every block keeps. A
-partial index, its `WHERE` comparing its columns with values,
-holds only the rows it names, and serves a question whose conditions imply its own. A question that
-reads a column no order holds in the question's own order still reads along the table's order.
-Cluster each table on the index most of its questions lead with: a key handed out as rows arrive,
-such as a sequence or `uuidv7()`, lays the table out in the order the rows came, which few
-questions ask for, and `gen_random_uuid()` scatters the rows across the blocks.
+others, and `ORDER BY v <-> point LIMIT n` reads the nearest blocks first, stopping once its rows
+lie nearer than the next block's box, a column the index does not hold read after by the keys
+found, where that reads fewer pages than the table's own read and its sort. A distance rounds as
+the release the file records rounds it: 18 and 19 part in its last digit. A GIN index on an array,
+a `jsonb` or a `tsvector`, and a GiST index on a `tsvector` or a `tsquery`, is an element index:
+an order of what each row holds, an element and the row's key, on the element's order. An operator
+finds its rows' keys there and the rows by them on the table's order, where that reads the fewest
+pages, and one element's count comes from its counts. Every operator of those classes reads so: a
+jsonpath's `@?` and `@@` by what must hold of a row it passes, a tsquery's `|`, `&`, `!` and
+`<->`, an `OR` over them, `NOT` being held to each row. A GiST index with such a key beside a key
+of another kind holds an order of each. A BRIN index, on any of its operator classes, stores no
+order of its own: each block of the table's order, and each directory entry above the blocks,
+keeps a summary of the key, its least and greatest, its span, its runs of values, or its bloom
+filter, and a block no value of which can hold the question's condition is never read. A condition
+on a box column is read alike on any table: a block is ruled out by what it keeps of the column, an
+index's bounding box or the least and greatest of the box's corners every block keeps. A partial
+index, its `WHERE` comparing its columns with values, holds only the rows it names, and serves a
+question whose conditions imply its own. A question that reads a column no order holds in the
+question's own order still reads along the table's order. Cluster each table on the index most of
+its questions lead with: a key handed out as rows arrive, such as a sequence or `uuidv7()`, lays
+the table out in the order the rows came, which few questions ask for, and `gen_random_uuid()`
+scatters the rows across the blocks.
 
 ## Blocks, and the counts they keep
 
@@ -241,7 +248,7 @@ WHERE extract(month FROM shop.clock(o.placed_at))::smallint = 2
 ```text
 february_count.sql, round 1: 1 row, along orders_customer
     pages: 3 as it began, 3 of the directory (0 held), 0 of columns predicted, 0 of them held and 0 read
-    from the file: 6 pages, 24576 bytes as the system counts them; 0 pages found held
+    from the file: 8 pages, 36388 bytes as the system counts them; 0 pages found held
     the directory's entries: 1 looked at, 0 holding none of its rows, 1 some, 0 all; 0 blocks read
     orders_customer: 1 page of its directory; 0 to 0 column pages by its directory, 0 predicted, 0 of them held
     orders_pkey: 1 page of its directory; 0 to 0 column pages by its directory, 0 predicted, 0 of them held
@@ -279,8 +286,8 @@ WHERE extract(month FROM shop.clock(o.placed_at))::smallint = 2
 
 ```text
 february.sql, round 1: 2 rows, along orders_customer
-    pages: 3 as it began, 4 of the directory (0 held), 3 of columns predicted, 0 of them held and 3 read
-    from the file: 10 pages, 40960 bytes as the system counts them; 0 pages found held
+    pages: 3 as it began, 4 of the directory (1 held), 3 of columns predicted, 0 of them held and 3 read
+    from the file: 11 pages, 48676 bytes as the system counts them; 1 page found held
     the directory's entries: 1 looked at, 0 holding none of its rows, 1 some, 0 all; 1 block read
     orders_customer: 2 pages of its directory; 3 to 3 column pages by its directory, 3 predicted, 0 of them held
     orders_month: 2 pages of its directory; 3 to 3 column pages by its directory, 3 predicted, 0 of them held
@@ -293,7 +300,7 @@ warren-snail read shop.snail february.sql --out february.parquet --order orders_
 ```text
 february.sql, round 1: 2 rows, along orders_month
     pages: 3 as it began, 2 of the directory (0 held), 3 of columns predicted, 0 of them held and 3 read
-    from the file: 8 pages, 32768 bytes as the system counts them; 0 pages found held
+    from the file: 10 pages, 44580 bytes as the system counts them; 0 pages found held
     the directory's entries: 1 looked at, 0 holding none of its rows, 1 some, 0 all; 1 block read
     orders_month: 2 pages of its directory; 3 to 3 column pages by its directory, 3 predicted, 0 of them held
 ```
@@ -302,7 +309,8 @@ On five rows both orders come to 3 column pages. Where two tie, the fewer pages 
 then the fewer pages of the directory, then the order named first.
 
 **Where it stops.** No statistics, no estimate: an order's price is its own pages, read from its
-directory. A question's pages are predicted exactly once its order walks down to its page maps.
+directory. A question's pages are predicted exactly once its order walks down to its page maps;
+under a LIMIT the round may stop before the last of them, and reads no more than predicted.
 
 ## Pages held between rounds
 
@@ -322,8 +330,8 @@ warren-snail read shop.snail february.sql --out february.parquet --rounds 2
 
 ```text
 february.sql, round 1: 2 rows, along orders_customer
-    pages: 3 as it began, 4 of the directory (0 held), 3 of columns predicted, 0 of them held and 3 read
-    from the file: 10 pages, 40960 bytes as the system counts them; 0 pages found held
+    pages: 3 as it began, 4 of the directory (1 held), 3 of columns predicted, 0 of them held and 3 read
+    from the file: 11 pages, 48676 bytes as the system counts them; 1 page found held
     the directory's entries: 1 looked at, 0 holding none of its rows, 1 some, 0 all; 1 block read
     orders_customer: 2 pages of its directory; 3 to 3 column pages by its directory, 3 predicted, 0 of them held
     orders_month: 2 pages of its directory; 3 to 3 column pages by its directory, 3 predicted, 0 of them held
@@ -344,17 +352,21 @@ pages of its own.
 ## Writing
 
 `exec` runs each statement of a file in turn, as written: `INSERT`, from values or from a question,
-each column it leaves out or gives `DEFAULT` taking its `DEFAULT`; `UPDATE`, to values or to
-`DEFAULT`; `DELETE`; `BEGIN`, `COMMIT` and `ROLLBACK`; `SET CONSTRAINTS`; and the DDL the snail
-reads (*The DDL it reads*), a table's columns and its indexes changed only while it holds no rows,
-and `ALTER TABLE … ADD CHECK` and `ADD FOREIGN KEY` each checked against the rows held unless `NOT
-VALID`. Outside a transaction each statement commits on its own. A transaction runs at READ
-COMMITTED unless told otherwise, as PostgreSQL has each level: READ UNCOMMITTED run as READ
-COMMITTED, REPEATABLE READ, and SERIALIZABLE (below). `BEGIN` and `START TRANSACTION` may name one,
-`SET TRANSACTION` names one for the transaction begun, another only before its first statement that
-reads or writes, and `SET SESSION CHARACTERISTICS AS TRANSACTION` names one for the transactions
-after; each takes `READ ONLY` or `READ WRITE`, a write in a transaction `READ ONLY` refused in
-PostgreSQL's words, and `[NOT] DEFERRABLE`.
+each column it leaves out or gives `DEFAULT` taking its `DEFAULT`, `ON CONFLICT` and `RETURNING`
+among it; `UPDATE`, to values or to `DEFAULT`, `UPDATE … FROM`; `DELETE`, `DELETE … USING`;
+`MERGE`; `TRUNCATE`; `CALL`; `BEGIN`, `COMMIT` and `ROLLBACK`; `SET CONSTRAINTS`; a question; and
+the DDL the snail reads (*The DDL it reads*), and `ALTER TABLE … ADD CHECK` and `ADD FOREIGN KEY`
+each checked against the rows held unless `NOT VALID`. Its session is PostgreSQL's: `SAVEPOINT`,
+`ROLLBACK TO` and `RELEASE`; `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN`; `LOCK TABLE`; `SET`,
+`RESET` and `SHOW`; `PREPARE`, `EXECUTE` and `DEALLOCATE`; cursors; `COPY`; `EXPLAIN`, printing
+the snail's round; and a temporary table, for the session. Outside a transaction each statement
+commits on its own. A transaction runs at READ COMMITTED unless told otherwise, as PostgreSQL has
+each level: READ UNCOMMITTED run as READ COMMITTED, REPEATABLE READ, and SERIALIZABLE (below).
+`BEGIN` and `START TRANSACTION` may name one, `SET TRANSACTION` names one for the transaction
+begun, another only before its first statement that reads or writes, and `SET SESSION
+CHARACTERISTICS AS TRANSACTION` names one for the transactions after; each takes `READ ONLY` or
+`READ WRITE`, a write in a transaction `READ ONLY` refused in PostgreSQL's words, and `[NOT]
+DEFERRABLE`.
 
 **What a row is given.** An identity's or a serial's value, or a `DEFAULT nextval(…)`, is its
 sequence's next, drawn at the root's turn for the whole statement and never given back, as
@@ -443,15 +455,16 @@ generation 6: 30 pages named, 0 free, 17 waiting to be freed
 
 ### REPEATABLE READ
 
-A transaction at `REPEATABLE READ` keeps its first statement's snapshot to its end, and holds that
-generation, so the file grows while it runs. It reads each block as its snapshot holds it, with its
-own rows, and its commit writes those same rows into the newest version of the block, so two
-transactions writing different rows of one block both commit, neither waiting for the other. Only
-the same row changed since the snapshot is refused, found by the table's key, SQLSTATE `40001`, in
-PostgreSQL's words (`could not serialize access due to concurrent update`, or `delete`); a key another
-holds is waited for, as PostgreSQL's unique check waits, and refused once that writer commits. What it
-keeps of its rows until its commit counts in each round's room. A row changed and changed back since
-the snapshot, or set to the value it held, is no change to the snail, where PostgreSQL refuses it.
+A transaction at `REPEATABLE READ` keeps its first statement's snapshot to its end, and holds
+that generation, so the file grows while it runs. It reads each block as its snapshot holds
+it, with its own rows, and its commit writes those same rows into the newest version of the
+block, so two transactions writing different rows of one block both commit, neither waiting
+for the other. Only the same row changed since the snapshot is refused, found by the table's
+key, SQLSTATE `40001`, in PostgreSQL's words (`could not serialize access due to concurrent
+update`, or `delete`); a key another holds is waited for, as PostgreSQL's unique check waits,
+and refused once that writer commits. What it keeps of its rows until its commit counts in each
+round's room. A row changed and changed back since the snapshot, or set to the value it held,
+is no change to the snail, where PostgreSQL refuses it.
 
 ### SERIALIZABLE
 
@@ -459,26 +472,27 @@ A transaction at `SERIALIZABLE` reads one snapshot, as at `REPEATABLE READ`, and
 refuses the one that would keep the committed transactions from composing as one serial order, as
 PostgreSQL's does, SQLSTATE `40001`, the failing statement and its words the same:
 
-```text
+```console
 could not serialize access due to read/write dependencies among transactions
 DETAIL:  Reason code: Canceled on identification as a pivot, during commit attempt.
 HINT:  The transaction might succeed if retried.
 ```
 
 A retry is the application's, as on PostgreSQL. It blocks nothing but a `READ ONLY DEFERRABLE`
-transaction's first read, which waits for a snapshot no transaction beside it can hurt. A transaction
-marks each block its rounds look at, gaps and all, or an order whole past 32 of its blocks or where a
-round read no block of it, as PostgreSQL's locks on pages and relations. Blocks are coarser than
-PostgreSQL's tuples, so a transaction may be refused where a plan of PostgreSQL's that took its index
-would commit, as one that scanned the table is refused: two `UPDATE`s by key of rows of one block
-mark it, each its own scan, and the second to commit is refused; two `INSERT`s of one block read
-nothing, and both commit. A marked read costs no page: the marks are locks on bytes past the file's pages. A committed transaction's lie in records
-its root names, about a page a commit, while a round older than its commit runs; one that only read
-writes them only where a transaction that can write at the level is open. The level is refused on
-a snail marked a replica, in PostgreSQL's words. Across several snails opened together it holds as on one: the transaction takes its snapshot on
-all of them at one moment, its marks and edges lie in each of their files, the test walks every file
-the transactions it meets write, so a cycle through two snails is refused in the same words, and
-commits take one order from a clock their roots share.
+transaction's first read, which waits for a snapshot no transaction beside it can hurt. A
+transaction marks each block its rounds look at, gaps and all, or an order whole past 32 of its
+blocks or where a round read no block of it, as PostgreSQL's locks on pages and relations. Blocks
+are coarser than PostgreSQL's tuples, so a transaction may be refused where a plan of PostgreSQL's
+that took its index would commit, as one that scanned the table is refused: two `UPDATE`s by
+key of rows of one block mark it, each its own scan, and the second to commit is refused; two
+`INSERT`s of one block read nothing, and both commit. A marked read costs no page: the marks are
+locks on bytes past the file's pages. A committed transaction's lie in records its root names,
+about a page a commit, while a round older than its commit runs; one that only read writes them
+only where a transaction that can write at the level is open. The level is refused on a snail
+marked a replica, in PostgreSQL's words. Across several snails opened together it holds as on one:
+the transaction takes its snapshot on all of them at one moment, its marks and edges lie in each
+of their files, the test walks every file the transactions it meets write, so a cycle through
+two snails is refused in the same words, and commits take one order from a clock their roots share.
 
 ## Parquet, out and back in
 
@@ -574,7 +588,7 @@ warren-snail read copy.snail bo.sql --out bo.parquet
 ```text
 bo.sql, round 1: 3 rows, along customers_pkey+orders_customer
     pages: 3 as it began, 4 of the directory (0 held), 6 of columns predicted, 0 of them held and 6 read
-    from the file: 13 pages, 53248 bytes as the system counts them; 0 pages found held
+    from the file: 15 pages, 65060 bytes as the system counts them; 0 pages found held
     the directory's entries: 2 looked at, 0 holding none of its rows, 2 some, 0 all; 2 blocks read
     customers_pkey: 2 pages of its directory; 2 to 2 column pages by its directory, 2 predicted, 0 of them held
     orders_customer: 2 pages of its directory; 4 to 4 column pages by its directory, 4 predicted, 0 of them held
@@ -616,9 +630,9 @@ records them as `snails`.
 
 **Where it stops.** The snails hold no two tables of one name, as one database holds none.
 `--order` is refused beside `--with`. In `exec`, each statement writes the snail that holds its
-table, an `INSERT … SELECT` reading that snail alone, and no DDL is run. A transaction that writes
-several snails commits them together, the first it wrote deciding: read together,
-they stand all as they were before the commit, or all as it left them.
+table, an `INSERT … SELECT` reading that snail alone, and a DDL the snail that holds what it
+names. A transaction that writes several snails commits them together, the first it wrote
+deciding: read together, they stand all as they were before the commit, or all as it left them.
 
 ## Files past 1 GiB
 
@@ -725,8 +739,9 @@ followers', and `carry::apply` lands the leader's commits while a stray writer t
 
 **Where it stops.** A snail marked a replica of one source is refused another's mark until it is
 cleared; marking it as it is marked, or clearing a mark it does not hold, writes nothing. `recut`
-carries the mark; `write` makes no snail where a replica lies. The mark names a writer, and a source's name is presented by whoever writes it: PostgreSQL's
-privileges, or the file's own, say who may write at all.
+carries the mark; `write` makes no snail where a replica lies. The mark names a writer, and a
+source's name is presented by whoever writes it: PostgreSQL's privileges, or the file's own,
+say who may write at all.
 
 ## A question read as it goes: the pipeline
 
@@ -747,9 +762,9 @@ its rows met with each row by the `=`s that tie them, as PostgreSQL answers it, 
 NULL and `ALL` over no rows among it. `WITH RECURSIVE` makes a query that reads itself round by
 round, as PostgreSQL does: its non-recursive term once, then its recursive term over the rows the
 round before added, until a round adds none, `UNION` keeping only rows not made before; each
-column typed by the non-recursive term; its queries made in the order they read each other. A
-recursion that makes more than 1,048,576 rows, a row group's, is refused by name, as are its
-`SEARCH` and `CYCLE` clauses.
+column typed by the non-recursive term; its queries made in the order they read each other; its
+`SEARCH` and `CYCLE` clauses as PostgreSQL writes them. A recursion that makes more than 1,048,576
+rows, a row group's, is refused by name.
 
 **The read it cancels.** The table held whole, and a sort for the window. The table's order is the
 window's order already, and each step holds only its running folds, its groups or the rows it
@@ -792,7 +807,7 @@ FROM shop.payments p
 ```text
 balance.sql, round 1: 5 rows, along payments_pkey
     pages: 3 as it began, 2 of the directory (0 held), 4 of columns predicted, 0 of them held and 4 read
-    from the file: 9 pages, 36864 bytes as the system counts them; 0 pages found held
+    from the file: 11 pages, 48725 bytes as the system counts them; 0 pages found held
     the directory's entries: 1 looked at, 0 holding none of its rows, 0 some, 1 all; 1 block read
     payments_pkey: 2 pages of its directory; 4 to 4 column pages by its directory, 4 predicted, 0 of them held
 ```
@@ -808,8 +823,8 @@ balance.sql, round 1: 5 rows, along payments_pkey
 **Where it stops.** A window folds as the blocks come only along a table's order, where a step
 reads that table alone, ascending, where that order is one unique column, and its frame runs from
 the partition's first row to the current one; any other window, on another order, `DESC` or
-`NULLS FIRST`, over a join, a frame offset from the current row, `GROUPS` or `EXCLUDE`, reads its
-step's rows whole. A window over a grouped step is refused by name. `--param` gives `$1`, `$2` and
+`NULLS FIRST`, over a join or over a grouped step, a frame offset from the current row, `GROUPS`
+or `EXCLUDE`, reads its step's rows whole. `--param` gives `$1`, `$2` and
 on to a pipeline, as text. `warren-snail functions` counts the functions PostgreSQL defines: those
 the snail answers, those it does not read, and the server's own, which it refuses by name; `--out`
 lists each.
@@ -825,6 +840,17 @@ column's own collation orders it as PostgreSQL orders it: one that orders by byt
 and with the feature `collations` one of ICU's or the C library's. Each expression's collation is
 derived as PostgreSQL derives it: a column's own, a literal's the default, a `COLLATE` over
 either, and two that conflict refused.
+
+Where PostgreSQL's `=` holds two values equal that print otherwise, a group's value, a `min` and a
+`max` may be either, as on PostgreSQL, where the plan decides which. Such columns are compared by
+PostgreSQL's own equality, `IS NOT DISTINCT FROM`:
+
+- `character(n)`, whose trailing blanks are no part of its value;
+- text under a nondeterministic collation;
+- `interval` (`1 day` and `24 hours` are equal), a domain over it, and arrays of them;
+- `jsonb`, `tsvector` and `tsquery`, and arrays of `jsonb` and of `tsquery`;
+- arrays of `numrange` and of `nummultirange` (a bound's scale: `1.0` and `1.00`);
+- a composite of an `interval` and a `numrange`, and arrays of it.
 
 [warren-snail-pg](https://github.com/soulstompp/warren-surveyor/tree/HEAD/warren-snail-pg) mounts
 a snail in PostgreSQL as a schema of foreign tables, so the snail's answers and PostgreSQL's are
@@ -842,25 +868,32 @@ SQL in PostgreSQL's syntax, and the snail reads it as it reads any other questio
 command's alone.
 
 - `write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--file-pages <n>]
-  [--release <14..19>] [--lc-monetary <locale>] [--text-search-config <name>]
-  [--written <written.parquet>]`: a new snail, where no file is yet. A table given no rows is
-  written empty. The release of PostgreSQL the rows' OIDs came from, the locale their money was
-  written under and the `default_text_search_config` every round answers under are those the files
-  name; where they name none, `--release`, `--lc-monetary` and `--text-search-config` give them, 19,
-  `C` and `pg_catalog.simple` unless given, a configuration the snail does not read refused by
-  name. `--written` records each order's columns as Parquet.
+  [--release <16..19>] [--lc-monetary <locale>] [--text-search-config <name>]
+  [--written <written.parquet>] [--room <bytes>]`: a new snail, where no file is yet. A table
+  given no rows is written empty. The release of PostgreSQL the rows' OIDs came from, the locale
+  their money was written under and the `default_text_search_config` every round answers under are
+  those the files name; where they name none, `--release`, `--lc-monetary` and
+  `--text-search-config` give them, 19, `C` and `pg_catalog.simple` unless given, a configuration
+  the snail does not read refused by name. `--written` records each order's columns as Parquet.
+  `--room` gives the rows of an order that many bytes, the rows past them written once and read
+  back once.
 - `exec <file> <statements.sql> --out <done.parquet> [--with <file>]... [--host <command>
-  --host-server <name>] [--applier <source>]`: each statement in turn. `--host` writes a snail
-  PostgreSQL writes through its WAL, as one transaction of the server's (warren-snail-pg's *Writing
-  through PostgreSQL*); `--applier` writes as a source's applier, the one writer of its replica.
+  --host-server <name>] [--applier <source>] [--param <value> | --param-null]... [--answers <dir>]
+  [--go-on]`: each statement in turn. `--host` writes a snail PostgreSQL writes through its WAL,
+  as one transaction of the server that mounts it (*Checking an answer against PostgreSQL*);
+  `--applier` writes as a source's applier, the one writer of its replica. `--param` and
+  `--param-null` give `$1`, `$2` and on to every statement; `--answers` writes each statement's
+  answer to `<dir>/<n>.parquet`; `--go-on` records a statement's refusal and goes on, as psql
+  does without `ON_ERROR_STOP`.
 - `replica <file> [--of <source> | --clear]`: the source the snail is marked a replica of; `--of`
   marks it, `--clear` clears it.
-- `read <file> <question.sql> --out <answer.parquet> [--order <name>] [--param <value>]...
-  [--rounds <n>] [--hold <MiB>] [--room <bytes>] [--handed] [--round <round.parquet>] [--text]
-  [--with <file>]...`: the answer as Parquet, and each round. `--room` gives each round that many
-  bytes for its rows and the pages it keeps, the rows past them written once and read back once.
-  `--handed` reads it as a host hands it, what it holds of its answer counted in that room. `--text`
-  writes each value of a time type, a scalar's and an interval's, as PostgreSQL's output writes it.
+- `read <file> <question.sql> --out <answer.parquet> [--order <name>]
+  [--param <value> | --param-null]... [--rounds <n>] [--hold <MiB>] [--room <bytes>] [--handed]
+  [--round <round.parquet>] [--text] [--with <file>]...`: the answer as Parquet, and each round.
+  `--param-null` gives the next parameter as NULL. `--room` gives each round that many bytes for
+  its rows and the pages it keeps, the rows past them written once and read back once. `--handed`
+  reads it as a host hands it, what it holds of its answer counted in that room. `--text` writes
+  each value of a time type, a scalar's and an interval's, as PostgreSQL's output writes it.
 - `out <file> --dir <directory>`: each table as Parquet.
 - `blocks <file> --out <blocks.parquet>`: each column of each block, as the directory holds it.
 - `census <file>`: every page of the file, named by the newest root, free, or waiting.
@@ -869,14 +902,14 @@ command's alone.
 - `catalog (<file> | --ddl <ddl.sql> [--taken <taken.sql>] [--statements <statements.parquet>])
   [--out <catalog.parquet>]`: what the snail reads of a DDL, a statement at a time, each taken or
   refused by name, and the catalog's facts as Parquet.
-- `functions [--release <14..19>] [--out <functions.parquet>]`: every function PostgreSQL defines,
+- `functions [--release <16..19>] [--out <functions.parquet>]`: every function PostgreSQL defines,
   and whether the snail answers it.
-- `types [--release <14..19>] [--out <types.parquet>]`: every type PostgreSQL defines, and whether
+- `types [--release <16..19>] [--out <types.parquet>]`: every type PostgreSQL defines, and whether
   the snail takes a table's column of it, or why not.
-- `operators [--release <14..19>] [--out <operators.parquet>] [--setup <setup.sql>]`: every
+- `operators [--release <16..19>] [--out <operators.parquet>] [--setup <setup.sql>]`: every
   operator PostgreSQL defines, and whether a pipeline's step, a plain question and a WHERE each
   answer it, or why not.
-- `opclasses [--release <14..19>] [--out <opclasses.parquet>]`: every operator class PostgreSQL
+- `opclasses [--release <16..19>] [--out <opclasses.parquet>]`: every operator class PostgreSQL
   defines, and whether the snail takes an index of it, or why not.
 - `hold <file> --seconds <n>`: the snail held open, as a round that long holds it.
 
@@ -884,6 +917,8 @@ Each command exits 0, or prints why it refused and exits 1.
 
 ### The DDL it reads
 
+- `CREATE SCHEMA`: a snail is one schema, the one its DDL makes or names first; a second is
+  refused by name, a snail of its own.
 - `CREATE TABLE`, its columns `NOT NULL` or not, each with a `DEFAULT`, `GENERATED ALWAYS AS (…)
   STORED` or `VIRTUAL`, `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY (…)`, or of a serial type;
   a `PRIMARY KEY`; `UNIQUE`, `NULLS [NOT] DISTINCT`, `DEFERRABLE` and `INCLUDE`; `CHECK`, `NOT
@@ -898,18 +933,23 @@ Each command exits 0, or prints why it refused and exits 1.
   ON` is the table's order. Unnamed keys, checks, foreign keys and sequences are named as
   PostgreSQL names them. `write` checks each foreign key over the rows it is given, and says where
   its columns lead no order, so that a key taken from its parent reads the child whole. A table
-  needs a primary key or a `CLUSTER ON`; a temporary or an unlogged table, a partitioned one and
-  one that inherits are refused.
+  with neither a primary key nor a `CLUSTER ON` lies along every column it orders. A partitioned
+  table and its partitions, a table that inherits and an unlogged table are read as PostgreSQL
+  declares them; a temporary table is `exec`'s, for its session, and refused in a DDL.
 - `CREATE SEQUENCE` and `ALTER SEQUENCE`, their options as PostgreSQL reads them, a sequence's
   state kept in the file; `CREATE TYPE … AS ENUM`, a composite, `AS RANGE`, with `ALTER TYPE … ADD
   VALUE` and `RENAME VALUE`; `CREATE DOMAIN` and `ALTER DOMAIN`; `CREATE COLLATION`, of byte order,
-  and with the feature `collations` of ICU or of the C library; `CREATE FUNCTION … LANGUAGE sql`
-  whose body is one expression; `CREATE VIEW`, with its column list, its question read over the
-  tables and views before it as the view is made, and read as a step of each question that names
-  it.
-- `CREATE INDEX`: `USING btree`, `hash`, `gist`, `spgist`, `gin` or `brin`, as *The table's order, and its
-  indexes* says; a key on columns, on a column under its own `COLLATE`, on an instant on UTC's
-  clock, `(<column> AT TIME ZONE 'UTC')`, on its month, `(extract(month FROM
+  and with the feature `collations` of ICU or of the C library; `CREATE FUNCTION` and `CREATE
+  PROCEDURE … LANGUAGE sql`, a body of one statement or several, any other language refused by
+  name; `CREATE AGGREGATE` and `CREATE OPERATOR`; `CREATE VIEW`, with its column list, its question
+  read over the tables and views before it as the view is made, and read as a step of each
+  question that names it, and `CREATE MATERIALIZED VIEW`, with `REFRESH`.
+- `ALTER TABLE`, on a table holding rows too, and `DROP INDEX`; `CREATE RULE`, `CREATE POLICY`,
+  `CREATE STATISTICS`, `CREATE PUBLICATION`, `CREATE TEXT SEARCH CONFIGURATION` and `COMMENT`.
+  `catalog --ddl` says of each statement whether it is taken, or why it is refused.
+- `CREATE INDEX`: `USING btree`, `hash`, `gist`, `spgist`, `gin` or `brin`, as *The table's order,
+  and its indexes* says; a key on columns, on a column under its own `COLLATE`, on an instant on
+  UTC's clock, `(<column> AT TIME ZONE 'UTC')`, on its month, `(extract(month FROM
   <clock>(<column>))::smallint)`, or on a function the DDL declares, read through its body, as
   `shop.clock` above; `INCLUDE`; `UNIQUE`, which takes any number of NULLs unless it says `NULLS
   NOT DISTINCT`; a `WHERE` comparing its columns with values, or testing them for NULL or truth;
@@ -917,7 +957,7 @@ Each command exits 0, or prints why it refused and exits 1.
   read and doing nothing; a key column's `NULLS FIRST` or `NULLS LAST`; and `DESC`, its values held
   rising all the same, giving the side its NULLs take, which `catalog` names.
 - `ALTER TABLE … CLUSTER ON <index>`, a B-tree or a GiST index that is not partial, and not on a
-  `tsvector` or a `tsquery`, whose strand holds a row once per element. The index a
+  `tsvector` or a `tsquery`, whose element index holds a row once per element. The index a
   table is clustered on may include columns; the table's order holds every column already.
 
 ### The types it holds
@@ -936,7 +976,7 @@ and assigned from another type as PostgreSQL's casts take it.
 - `oid`, `oid8`, `xid`, `xid8`, `cid`, `pg_lsn` and `tid`; the reg* types, `regclass`, `regtype`,
   `regproc`, `regprocedure`, `regoper`, `regoperator`, `regnamespace`, `regrole`, `regcollation`,
   `regconfig`, `regdictionary` and `regdatabase`, each written and read as the name of a built-in
-  object of the release the file's OIDs came from, which the snail carries for 14 to 19, and any
+  object of the release the file's OIDs came from, which the snail carries for 16 to 19, and any
   other OID bare.
 - `macaddr`, `macaddr8`, `inet` and `cidr`; `json`, `jsonb` and `jsonpath`; `xml`; `tsvector` and
   `tsquery`; `refcursor`, `aclitem`, `pg_snapshot` and `txid_snapshot`; `point`, `line`, `lseg`,
@@ -976,15 +1016,21 @@ name.
   parameters `$1` and on. Each step's expressions are typed before
   any row is read, so a function or an aggregate PostgreSQL has no form of for its arguments is
   refused over no rows too.
+- **The catalog:** `pg_catalog`'s tables, `pg_class`, `pg_attribute`, `pg_type` and every other
+  initdb fills, each the built-in rows of the file's release beside the rows of the file's own
+  objects, which have OIDs from 16384 as PostgreSQL gives them; `tableoid` and `ctid`. A column
+  only a running server fills, and a table only a server holds, are refused by name.
+- **A lock on the rows a question returns:** `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and
+  `FOR KEY SHARE`, with `OF`, `NOWAIT` and `SKIP LOCKED`, each row held to the transaction's end.
 - **A statement:** as `exec` above.
 
-Anything else is refused, with a sentence that says what is not read: among it a recursive query's
-`SEARCH` and `CYCLE` clauses, a window over groups, a locking clause (`FOR UPDATE`, `FOR NO KEY
-UPDATE`, `FOR SHARE`, `FOR KEY SHARE`), the record image's order (`*<`, `*<=`, `*>`, `*>=` and `record_image_ops`), which is PostgreSQL's in-memory layout of each type, and in a write `RETURNING`, `ON CONFLICT`, `UPDATE …
-FROM`, `DELETE … USING`, `TRUNCATE`, `MERGE` and a savepoint. A statement sqlparser reads otherwise than it is written is refused too, so
-nothing it declares is dropped without a word: what PostgreSQL's grammar has no place for (`TOP`,
-`LATERAL VIEW`, `CONNECT BY`, `QUALIFY`, `FOR XML`, a string as a label, a table's hints) in its
-words, and `SELECT … INTO`, which makes a table with no key, a session's or an unlogged one, by why.
+Anything else is refused, with a sentence that says what is not read: among it the record image's
+order (`*<`, `*<=`, `*>`, `*>=` and `record_image_ops`), which is PostgreSQL's in-memory layout of
+each type, and a block in another language than SQL (`DO`). A statement the snail would read
+otherwise than it is written is refused too, so nothing it declares is dropped without a word:
+what PostgreSQL's grammar has no place for (`TOP`, `LATERAL VIEW`, `CONNECT BY`, `QUALIFY`, `FOR
+XML`, a string as a label, a table's hints) in its words, and `SELECT … INTO`, which makes a table
+with no key, a session's or an unlogged one, by why.
 
 ### What the commands record
 

@@ -720,7 +720,7 @@ fn merged_star(
                 let l = take(&mut cols, u)?;
                 let r = take(&mut right, u)?;
                 let e = match (full, from_right) {
-                    (true, _) => super::image::parse_expr(&format!("COALESCE({l}, {r})")).ok()?,
+                    (true, _) => super::image::parse_expr(&format!("COALESCE({}, {})", super::image::written(&l), super::image::written(&r))).ok()?,
                     (false, true) => r,
                     (false, false) => l,
                 };

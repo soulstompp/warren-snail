@@ -13,8 +13,8 @@
 "extract"(text,timestamp without time zone)		type	time
 "interval"(interval,integer)		type	an operator's, a cast's or an index's
 "interval"(time without time zone)		type	an operator's, a cast's or an index's
-"json_object"(text[])	16-19	type	JSON
-"json_object"(text[],text[])	16-19	type	JSON
+"json_object"(text[])		type	JSON
+"json_object"(text[],text[])		type	JSON
 "left"(text,integer)		type	strings and formatting
 "like"(bytea,bytea)		type	strings and formatting
 "like"(name,text)		type	strings and formatting
@@ -60,7 +60,7 @@
 "substring"(text,integer,integer)		type	strings and formatting
 "substring"(text,text)		type	strings and formatting
 "substring"(text,text,text)		type	regular expressions
-"system_user"()	16-19	server	roles and privileges
+"system_user"()		server	roles and privileges
 "time"(interval)		type	an operator's, a cast's or an index's
 "time"(time with time zone)		type	an operator's, a cast's or an index's
 "time"(time without time zone,integer)		type	an operator's, a cast's or an index's
@@ -100,8 +100,8 @@ age(xid)		server	sessions
 amvalidate(oid)		server	the server's catalog
 any_in(cstring)		type	input and output
 any_out("any")		type	input and output
-any_value(anyelement)	16-19	type	aggregates
-any_value_transfn(anyelement,anyelement)	16-19	type	aggregates' support
+any_value(anyelement)		type	aggregates
+any_value_transfn(anyelement,anyelement)		type	aggregates' support
 anyarray_in(cstring)		type	input and output
 anyarray_out(anyarray)		type	input and output
 anyarray_send(anyarray)		type	input and output
@@ -156,9 +156,9 @@ array_prepend(anycompatible,anycompatiblearray)		type	an operator's, a cast's or
 array_remove(anycompatiblearray,anycompatible)		type	arrays
 array_replace(anycompatiblearray,anycompatible,anycompatible)		type	arrays
 array_reverse(anyarray)	18-19	type	arrays
-array_sample(anyarray,integer)	16-19	type	arrays
+array_sample(anyarray,integer)		type	arrays
 array_send(anyarray)		type	input and output
-array_shuffle(anyarray)	16-19	type	arrays
+array_shuffle(anyarray)		type	arrays
 array_smaller(anyarray,anyarray)		type	aggregates' support
 array_sort(anyarray)	18-19	type	arrays
 array_sort(anyarray,boolean)	18-19	type	arrays
@@ -197,17 +197,17 @@ binary_upgrade_replorigin_advance(text,pg_lsn)	17-19	server	the server itself
 binary_upgrade_set_missing_value(oid,text,text)		server	the server itself
 binary_upgrade_set_next_array_pg_type_oid(oid)		server	the server itself
 binary_upgrade_set_next_heap_pg_class_oid(oid)		server	the server itself
-binary_upgrade_set_next_heap_relfilenode(oid)	15-19	server	the server itself
+binary_upgrade_set_next_heap_relfilenode(oid)		server	the server itself
 binary_upgrade_set_next_index_pg_class_oid(oid)		server	the server itself
-binary_upgrade_set_next_index_relfilenode(oid)	15-19	server	the server itself
+binary_upgrade_set_next_index_relfilenode(oid)		server	the server itself
 binary_upgrade_set_next_multirange_array_pg_type_oid(oid)		server	the server itself
 binary_upgrade_set_next_multirange_pg_type_oid(oid)		server	the server itself
 binary_upgrade_set_next_pg_authid_oid(oid)		server	the server itself
 binary_upgrade_set_next_pg_enum_oid(oid)		server	the server itself
-binary_upgrade_set_next_pg_tablespace_oid(oid)	15-19	server	the server itself
+binary_upgrade_set_next_pg_tablespace_oid(oid)		server	the server itself
 binary_upgrade_set_next_pg_type_oid(oid)		server	the server itself
 binary_upgrade_set_next_toast_pg_class_oid(oid)		server	the server itself
-binary_upgrade_set_next_toast_relfilenode(oid)	15-19	server	the server itself
+binary_upgrade_set_next_toast_relfilenode(oid)		server	the server itself
 binary_upgrade_set_record_init_privs(boolean)		server	the server itself
 bit_and(bigint)		type	aggregates
 bit_and(bit)		type	aggregates
@@ -475,14 +475,12 @@ circle_same(circle,circle)		type	an operator's, a cast's or an index's
 circle_send(circle)		type	input and output
 circle_sub_pt(circle,point)		type	an operator's, a cast's or an index's
 clock_timestamp()		type	time
-close_lb(line,box)	14	type	an operator's, a cast's or an index's
 close_ls(line,lseg)		type	an operator's, a cast's or an index's
 close_lseg(lseg,lseg)		type	an operator's, a cast's or an index's
 close_pb(point,box)		type	an operator's, a cast's or an index's
 close_pl(point,line)		type	an operator's, a cast's or an index's
 close_ps(point,lseg)		type	an operator's, a cast's or an index's
 close_sb(lseg,box)		type	an operator's, a cast's or an index's
-close_sl(lseg,line)	14	type	an operator's, a cast's or an index's
 col_description(oid,integer)		type	the file's catalog
 concat("any")		type	strings and formatting
 concat_ws(text,"any")		type	strings and formatting
@@ -520,8 +518,8 @@ database_to_xml_and_xmlschema(boolean,boolean,text)		type	xml
 database_to_xmlschema(boolean,boolean,text)		type	xml
 date(timestamp with time zone)		type	an operator's, a cast's or an index's
 date(timestamp without time zone)		type	an operator's, a cast's or an index's
-date_add(timestamp with time zone,interval)	16-19	type	time
-date_add(timestamp with time zone,interval,text)	16-19	type	time
+date_add(timestamp with time zone,interval)		type	time
+date_add(timestamp with time zone,interval,text)		type	time
 date_bin(interval,timestamp with time zone,timestamp with time zone)		type	time
 date_bin(interval,timestamp without time zone,timestamp without time zone)		type	time
 date_cmp(date,date)		type	an operator's, a cast's or an index's
@@ -561,8 +559,8 @@ date_pl_interval(date,interval)		type	an operator's, a cast's or an index's
 date_pli(date,integer)		type	an operator's, a cast's or an index's
 date_send(date)		type	input and output
 date_smaller(date,date)		type	aggregates' support
-date_subtract(timestamp with time zone,interval)	16-19	type	time
-date_subtract(timestamp with time zone,interval,text)	16-19	type	time
+date_subtract(timestamp with time zone,interval)		type	time
+date_subtract(timestamp with time zone,interval,text)		type	time
 date_trunc(text,interval)		type	time
 date_trunc(text,timestamp with time zone)		type	time
 date_trunc(text,timestamp with time zone,text)		type	time
@@ -584,12 +582,10 @@ dense_rank()		type	window functions
 dexp(double precision)		type	numbers
 diagonal(box)		type	geometric
 diameter(circle)		type	geometric
-dist_bl(box,line)	14	type	an operator's, a cast's or an index's
 dist_bp(box,point)		type	an operator's, a cast's or an index's
 dist_bs(box,lseg)		type	an operator's, a cast's or an index's
 dist_cpoint(circle,point)		type	an operator's, a cast's or an index's
 dist_cpoly(circle,polygon)		type	an operator's, a cast's or an index's
-dist_lb(line,box)	14	type	an operator's, a cast's or an index's
 dist_lp(line,point)		type	an operator's, a cast's or an index's
 dist_ls(line,lseg)		type	an operator's, a cast's or an index's
 dist_pathp(path,point)		type	an operator's, a cast's or an index's
@@ -631,8 +627,8 @@ enum_range(anyenum)		type	enums
 enum_range(anyenum,anyenum)		type	enums
 enum_send(anyenum)		type	enums
 enum_smaller(anyenum,anyenum)		type	aggregates' support
-erf(double precision)	16-19	type	numbers
-erfc(double precision)	16-19	type	numbers
+erf(double precision)		type	numbers
+erfc(double precision)		type	numbers
 error_on_null(anyelement)	19	type	the rest
 event_trigger_out(event_trigger)		type	input and output
 every(boolean)		type	aggregates the types carry
@@ -753,7 +749,7 @@ generate_series(integer,integer,integer)		type	numbers
 generate_series(numeric,numeric)		type	numbers
 generate_series(numeric,numeric,numeric)		type	numbers
 generate_series(timestamp with time zone,timestamp with time zone,interval)		type	time
-generate_series(timestamp with time zone,timestamp with time zone,interval,text)	16-19	type	time
+generate_series(timestamp with time zone,timestamp with time zone,interval,text)		type	time
 generate_series(timestamp without time zone,timestamp without time zone,interval)		type	time
 generate_subscripts(anyarray,integer)		type	arrays
 generate_subscripts(anyarray,integer,boolean)		type	arrays
@@ -814,9 +810,9 @@ has_language_privilege(text,text)		server	roles and privileges
 has_largeobject_privilege(name,oid,text)	18-19	server	roles and privileges
 has_largeobject_privilege(oid,oid,text)	18-19	server	roles and privileges
 has_largeobject_privilege(oid,text)	18-19	server	roles and privileges
-has_parameter_privilege(name,text,text)	15-19	server	roles and privileges
-has_parameter_privilege(oid,text,text)	15-19	server	roles and privileges
-has_parameter_privilege(text,text)	15-19	server	roles and privileges
+has_parameter_privilege(name,text,text)		server	roles and privileges
+has_parameter_privilege(oid,text,text)		server	roles and privileges
+has_parameter_privilege(text,text)		server	roles and privileges
 has_schema_privilege(name,oid,text)		server	roles and privileges
 has_schema_privilege(name,text,text)		server	roles and privileges
 has_schema_privilege(oid,oid,text)		server	roles and privileges
@@ -1150,11 +1146,11 @@ integer_pl_date(integer,date)		type	an operator's, a cast's or an index's
 inter_lb(line,box)		type	an operator's, a cast's or an index's
 inter_sb(lseg,box)		type	an operator's, a cast's or an index's
 inter_sl(lseg,line)		type	an operator's, a cast's or an index's
-interval_accum(interval[],interval)	14-16	type	aggregates' support
-interval_accum_inv(interval[],interval)	14-16	type	aggregates' support
-interval_avg(interval[])	14-16	type	aggregates' support
+interval_accum(interval[],interval)	16	type	aggregates' support
+interval_accum_inv(interval[],interval)	16	type	aggregates' support
+interval_avg(interval[])	16	type	aggregates' support
 interval_cmp(interval,interval)		type	an operator's, a cast's or an index's
-interval_combine(interval[],interval[])	14-16	type	aggregates' support
+interval_combine(interval[],interval[])	16	type	aggregates' support
 interval_div(interval,double precision)		type	an operator's, a cast's or an index's
 interval_eq(interval,interval)		type	an operator's, a cast's or an index's
 interval_ge(interval,interval)		type	an operator's, a cast's or an index's
@@ -1200,7 +1196,7 @@ isvertical(line)		type	geometric
 isvertical(lseg)		type	geometric
 isvertical(point,point)		type	geometric
 json_agg(anyelement)		type	JSON
-json_agg_strict(anyelement)	16-19	type	JSON
+json_agg_strict(anyelement)		type	JSON
 json_array_element(json,integer)		type	an operator's, a cast's or an index's
 json_array_element_text(json,integer)		type	an operator's, a cast's or an index's
 json_array_elements(json)		type	JSON
@@ -1215,12 +1211,10 @@ json_each_text(json)		type	JSON
 json_extract_path(json,text[])		type	an operator's, a cast's or an index's
 json_extract_path_text(json,text[])		type	an operator's, a cast's or an index's
 json_in(cstring)		type	input and output
-json_object(text[])	14-15	type	JSON
-json_object(text[],text[])	14-15	type	JSON
 json_object_agg("any","any")		type	JSON
-json_object_agg_strict("any","any")	16-19	type	JSON
-json_object_agg_unique("any","any")	16-19	type	JSON
-json_object_agg_unique_strict("any","any")	16-19	type	JSON
+json_object_agg_strict("any","any")		type	JSON
+json_object_agg_unique("any","any")		type	JSON
+json_object_agg_unique_strict("any","any")		type	JSON
 json_object_field(json,text)		type	an operator's, a cast's or an index's
 json_object_field_text(json,text)		type	an operator's, a cast's or an index's
 json_object_keys(json)		type	JSON
@@ -1228,7 +1222,7 @@ json_out(json)		type	input and output
 json_populate_record(anyelement,json,boolean)		type	JSON
 json_populate_recordset(anyelement,json,boolean)		type	JSON
 json_send(json)		type	input and output
-json_strip_nulls(json)	14-17	type	JSON
+json_strip_nulls(json)	16-17	type	JSON
 json_strip_nulls(json,boolean)	18-19	type	JSON
 json_to_record(json)		type	JSON
 json_to_recordset(json)		type	JSON
@@ -1236,7 +1230,7 @@ json_to_tsvector(json,jsonb)		type	JSON
 json_to_tsvector(regconfig,json,jsonb)		type	JSON
 json_typeof(json)		type	JSON
 jsonb_agg(anyelement)		type	JSON
-jsonb_agg_strict(anyelement)	16-19	type	JSON
+jsonb_agg_strict(anyelement)		type	JSON
 jsonb_array_element(jsonb,integer)		type	an operator's, a cast's or an index's
 jsonb_array_element_text(jsonb,integer)		type	an operator's, a cast's or an index's
 jsonb_array_elements(jsonb)		type	JSON
@@ -1274,9 +1268,9 @@ jsonb_ne(jsonb,jsonb)		type	an operator's, a cast's or an index's
 jsonb_object(text[])		type	JSON
 jsonb_object(text[],text[])		type	JSON
 jsonb_object_agg("any","any")		type	JSON
-jsonb_object_agg_strict("any","any")	16-19	type	JSON
-jsonb_object_agg_unique("any","any")	16-19	type	JSON
-jsonb_object_agg_unique_strict("any","any")	16-19	type	JSON
+jsonb_object_agg_strict("any","any")		type	JSON
+jsonb_object_agg_unique("any","any")		type	JSON
+jsonb_object_agg_unique_strict("any","any")		type	JSON
 jsonb_object_field(jsonb,text)		type	an operator's, a cast's or an index's
 jsonb_object_field_text(jsonb,text)		type	an operator's, a cast's or an index's
 jsonb_object_keys(jsonb)		type	JSON
@@ -1300,7 +1294,7 @@ jsonb_pretty(jsonb)		type	JSON
 jsonb_send(jsonb)		type	input and output
 jsonb_set(jsonb,text[],jsonb,boolean)		type	JSON
 jsonb_set_lax(jsonb,text[],jsonb,boolean,text)		type	JSON
-jsonb_strip_nulls(jsonb)	14-17	type	JSON
+jsonb_strip_nulls(jsonb)	16-17	type	JSON
 jsonb_strip_nulls(jsonb,boolean)	18-19	type	JSON
 jsonb_to_record(jsonb)		type	JSON
 jsonb_to_recordset(jsonb)		type	JSON
@@ -1468,7 +1462,7 @@ max(time with time zone)		type	aggregates the types carry
 max(time without time zone)		type	aggregates the types carry
 max(timestamp with time zone)		type	aggregates the types carry
 max(timestamp without time zone)		type	aggregates the types carry
-max(xid8)	15-19	type	aggregates the types carry
+max(xid8)		type	aggregates the types carry
 md5(bytea)		type	strings and formatting
 md5(text)		type	strings and formatting
 min(anyarray)		type	aggregates the types carry
@@ -1495,7 +1489,7 @@ min(time with time zone)		type	aggregates the types carry
 min(time without time zone)		type	aggregates the types carry
 min(timestamp with time zone)		type	aggregates the types carry
 min(timestamp without time zone)		type	aggregates the types carry
-min(xid8)	15-19	type	aggregates the types carry
+min(xid8)		type	aggregates the types carry
 min_scale(numeric)		type	numbers
 mod(bigint,bigint)		type	numbers
 mod(integer,integer)		type	numbers
@@ -1681,7 +1675,6 @@ parse_ident(text,boolean)		type	arrays
 path(polygon)		type	an operator's, a cast's or an index's
 path_add(path,path)		type	an operator's, a cast's or an index's
 path_add_pt(path,point)		type	an operator's, a cast's or an index's
-path_center(path)	14	type	an operator's, a cast's or an index's
 path_contain_pt(path,point)		type	an operator's, a cast's or an index's
 path_distance(path,path)		type	an operator's, a cast's or an index's
 path_div_pt(path,point)		type	an operator's, a cast's or an index's
@@ -1724,9 +1717,8 @@ pg_available_extension_versions()		server	the server's catalog
 pg_available_extensions()		server	the server's catalog
 pg_available_wal_summaries()	17-19	server	WAL and replication
 pg_backend_pid()		server	sessions
-pg_backup_start(text,boolean)	15-19	server	WAL and replication
-pg_backup_start_time()	14	server	WAL and replication
-pg_backup_stop(boolean)	15-19	server	WAL and replication
+pg_backup_start(text,boolean)		server	WAL and replication
+pg_backup_stop(boolean)		server	WAL and replication
 pg_basetype(regtype)	17-19	type	the rest
 pg_blocking_pids(integer)		server	locks
 pg_cancel_backend(integer)		server	sessions
@@ -1754,7 +1746,7 @@ pg_copy_logical_replication_slot(name,name,boolean)		server	WAL and replication
 pg_copy_logical_replication_slot(name,name,boolean,name)		server	WAL and replication
 pg_copy_physical_replication_slot(name,name)		server	WAL and replication
 pg_copy_physical_replication_slot(name,name,boolean)		server	WAL and replication
-pg_create_logical_replication_slot(name,name,boolean,boolean)	14-16	server	WAL and replication
+pg_create_logical_replication_slot(name,name,boolean,boolean)	16	server	WAL and replication
 pg_create_logical_replication_slot(name,name,boolean,boolean,boolean)	17-19	server	WAL and replication
 pg_create_physical_replication_slot(name,boolean,boolean)		server	WAL and replication
 pg_create_restore_point(text)		server	WAL and replication
@@ -1767,7 +1759,7 @@ pg_current_wal_lsn()		server	WAL and replication
 pg_current_xact_id()		server	sessions
 pg_current_xact_id_if_assigned()		server	sessions
 pg_cursor()		server	sessions
-pg_database_collation_actual_version(oid)	15-19	server	other databases
+pg_database_collation_actual_version(oid)		server	other databases
 pg_database_size(name)		server	statistics and sizes
 pg_database_size(oid)		server	statistics and sizes
 pg_ddl_command_in(cstring)		type	input and output
@@ -1814,8 +1806,7 @@ pg_get_object_address(text,text[],text[])		server	the server's catalog
 pg_get_partition_constraintdef(oid)		server	the server's catalog
 pg_get_partkeydef(oid)		server	the server's catalog
 pg_get_publication_sequences(text)	19	server	WAL and replication
-pg_get_publication_tables(text)	14-15	server	WAL and replication
-pg_get_publication_tables(text[])	16-19	server	WAL and replication
+pg_get_publication_tables(text[])		server	WAL and replication
 pg_get_publication_tables(text[],oid)	19	server	WAL and replication
 pg_get_replica_identity_index(regclass)		server	the server's catalog
 pg_get_replication_slots()		server	WAL and replication
@@ -1838,7 +1829,7 @@ pg_get_viewdef(text)		type	the file's catalog
 pg_get_viewdef(text,boolean)		type	the file's catalog
 pg_get_wait_events()	17-19	server	the server itself
 pg_get_wal_replay_pause_state()		server	WAL and replication
-pg_get_wal_resource_managers()	15-19	server	WAL and replication
+pg_get_wal_resource_managers()		server	WAL and replication
 pg_get_wal_summarizer_state()	17-19	server	WAL and replication
 pg_has_role(name,name,text)		server	roles and privileges
 pg_has_role(name,oid,text)		server	roles and privileges
@@ -1847,7 +1838,7 @@ pg_has_role(oid,name,text)		server	roles and privileges
 pg_has_role(oid,oid,text)		server	roles and privileges
 pg_has_role(oid,text)		server	roles and privileges
 pg_hba_file_rules()		server	files and logs
-pg_ident_file_mappings()	15-19	server	files and logs
+pg_ident_file_mappings()		server	files and logs
 pg_identify_object(oid,oid,integer)		server	the server's catalog
 pg_identify_object_as_address(oid,oid,integer)		server	the server's catalog
 pg_import_system_collations(regnamespace)		server	the server's catalog
@@ -1856,9 +1847,8 @@ pg_index_has_property(regclass,text)		server	the server's catalog
 pg_indexam_has_property(oid,text)		server	the server's catalog
 pg_indexam_progress_phasename(oid,bigint)		server	the server's catalog
 pg_indexes_size(regclass)		server	statistics and sizes
-pg_input_error_info(text,text)	16-19	type	input and output
-pg_input_is_valid(text,text)	16-19	type	input and output
-pg_is_in_backup()	14	server	WAL and replication
+pg_input_error_info(text,text)		type	input and output
+pg_input_is_valid(text,text)		type	input and output
 pg_is_in_recovery()		server	WAL and replication
 pg_is_other_temp_schema(oid)		type	settings
 pg_is_wal_replay_paused()		server	WAL and replication
@@ -1871,10 +1861,10 @@ pg_last_xact_replay_timestamp()		server	WAL and replication
 pg_listening_channels()		server	sessions
 pg_lock_status()		server	locks
 pg_log_backend_memory_contexts(integer)		server	the server itself
-pg_log_standby_snapshot()	16-19	server	WAL and replication
-pg_logical_emit_message(boolean,text,bytea)	14-16	server	WAL and replication
+pg_log_standby_snapshot()		server	WAL and replication
+pg_logical_emit_message(boolean,text,bytea)	16	server	WAL and replication
 pg_logical_emit_message(boolean,text,bytea,boolean)	17-19	server	WAL and replication
-pg_logical_emit_message(boolean,text,text)	14-16	server	WAL and replication
+pg_logical_emit_message(boolean,text,text)	16	server	WAL and replication
 pg_logical_emit_message(boolean,text,text,boolean)	17-19	server	WAL and replication
 pg_logical_slot_get_binary_changes(name,pg_lsn,integer,text[])		server	WAL and replication
 pg_logical_slot_get_changes(name,pg_lsn,integer,text[])		server	WAL and replication
@@ -1884,9 +1874,9 @@ pg_ls_archive_statusdir()		server	files and logs
 pg_ls_dir(text)		server	files and logs
 pg_ls_dir(text,boolean,boolean)		server	files and logs
 pg_ls_logdir()		server	files and logs
-pg_ls_logicalmapdir()	15-19	server	files and logs
-pg_ls_logicalsnapdir()	15-19	server	files and logs
-pg_ls_replslotdir(text)	15-19	server	files and logs
+pg_ls_logicalmapdir()		server	files and logs
+pg_ls_logicalsnapdir()		server	files and logs
+pg_ls_replslotdir(text)		server	files and logs
 pg_ls_summariesdir()	18-19	server	files and logs
 pg_ls_tmpdir()		server	files and logs
 pg_ls_tmpdir(oid)		server	files and logs
@@ -1938,12 +1928,12 @@ pg_promote(boolean,integer)		server	WAL and replication
 pg_read_binary_file(text)		server	files and logs
 pg_read_binary_file(text,bigint,bigint)		server	files and logs
 pg_read_binary_file(text,bigint,bigint,boolean)		server	files and logs
-pg_read_binary_file(text,boolean)	16-19	server	files and logs
+pg_read_binary_file(text,boolean)		server	files and logs
 pg_read_file(text)		server	files and logs
 pg_read_file(text,bigint,bigint)		server	files and logs
 pg_read_file(text,bigint,bigint,boolean)		server	files and logs
-pg_read_file(text,boolean)	16-19	server	files and logs
-pg_read_file_old(text,bigint,bigint)	14-16	server	files and logs
+pg_read_file(text,boolean)		server	files and logs
+pg_read_file_old(text,bigint,bigint)	16	server	files and logs
 pg_relation_filenode(regclass)		server	files and logs
 pg_relation_filepath(regclass)		server	files and logs
 pg_relation_is_publishable(regclass)		server	WAL and replication
@@ -1959,7 +1949,7 @@ pg_replication_origin_progress(text,boolean)		server	WAL and replication
 pg_replication_origin_session_is_setup()		server	WAL and replication
 pg_replication_origin_session_progress(boolean)		server	WAL and replication
 pg_replication_origin_session_reset()		server	WAL and replication
-pg_replication_origin_session_setup(text)	14-18	server	WAL and replication
+pg_replication_origin_session_setup(text)	16-18	server	WAL and replication
 pg_replication_origin_session_setup(text,integer)	19	server	WAL and replication
 pg_replication_origin_xact_reset()		server	WAL and replication
 pg_replication_origin_xact_setup(pg_lsn,timestamp with time zone)		server	WAL and replication
@@ -1968,11 +1958,11 @@ pg_restore_attribute_stats("any")	18-19	server	statistics and sizes
 pg_restore_extended_stats("any")	19	server	statistics and sizes
 pg_restore_relation_stats("any")	18-19	server	statistics and sizes
 pg_rotate_logfile()		server	files and logs
-pg_rotate_logfile_old()	14-16	server	files and logs
+pg_rotate_logfile_old()	16	server	files and logs
 pg_safe_snapshot_blocking_pids(integer)		server	locks
 pg_sequence_last_value(regclass)		type	sequences
 pg_sequence_parameters(oid)		server	the server's catalog
-pg_settings_get_flags(text)	15-19	server	the server itself
+pg_settings_get_flags(text)		server	the server itself
 pg_show_all_file_settings()		server	files and logs
 pg_show_all_settings()		server	the server itself
 pg_show_replication_origin_status()		server	WAL and replication
@@ -1988,12 +1978,11 @@ pg_snapshot_send(pg_snapshot)		type	input and output
 pg_snapshot_xip(pg_snapshot)		type	the rest
 pg_snapshot_xmax(pg_snapshot)		type	the rest
 pg_snapshot_xmin(pg_snapshot)		type	the rest
-pg_split_walfile_name(text)	16-19	server	WAL and replication
-pg_start_backup(text,boolean,boolean)	14	server	WAL and replication
+pg_split_walfile_name(text)		server	WAL and replication
 pg_stat_clear_snapshot()		server	statistics and sizes
 pg_stat_file(text)		server	files and logs
 pg_stat_file(text,boolean)		server	files and logs
-pg_stat_force_next_flush()	15-19	server	statistics and sizes
+pg_stat_force_next_flush()		server	statistics and sizes
 pg_stat_get_activity(integer)		server	statistics and sizes
 pg_stat_get_analyze_count(oid)		server	statistics and sizes
 pg_stat_get_archiver()		server	statistics and sizes
@@ -2009,25 +1998,25 @@ pg_stat_get_backend_idset()		server	statistics and sizes
 pg_stat_get_backend_io(integer)	18-19	server	statistics and sizes
 pg_stat_get_backend_pid(integer)		server	statistics and sizes
 pg_stat_get_backend_start(integer)		server	statistics and sizes
-pg_stat_get_backend_subxact(integer)	16-19	server	statistics and sizes
+pg_stat_get_backend_subxact(integer)		server	statistics and sizes
 pg_stat_get_backend_userid(integer)		server	statistics and sizes
 pg_stat_get_backend_wait_event(integer)		server	statistics and sizes
 pg_stat_get_backend_wait_event_type(integer)		server	statistics and sizes
 pg_stat_get_backend_wal(integer)	18-19	server	statistics and sizes
 pg_stat_get_backend_xact_start(integer)		server	statistics and sizes
-pg_stat_get_bgwriter_buf_written_checkpoints()	14-16	server	statistics and sizes
+pg_stat_get_bgwriter_buf_written_checkpoints()	16	server	statistics and sizes
 pg_stat_get_bgwriter_buf_written_clean()		server	statistics and sizes
 pg_stat_get_bgwriter_maxwritten_clean()		server	statistics and sizes
-pg_stat_get_bgwriter_requested_checkpoints()	14-16	server	statistics and sizes
+pg_stat_get_bgwriter_requested_checkpoints()	16	server	statistics and sizes
 pg_stat_get_bgwriter_stat_reset_time()		server	statistics and sizes
-pg_stat_get_bgwriter_timed_checkpoints()	14-16	server	statistics and sizes
+pg_stat_get_bgwriter_timed_checkpoints()	16	server	statistics and sizes
 pg_stat_get_blocks_fetched(oid)		server	statistics and sizes
 pg_stat_get_blocks_hit(oid)		server	statistics and sizes
 pg_stat_get_buf_alloc()		server	statistics and sizes
-pg_stat_get_buf_fsync_backend()	14-16	server	statistics and sizes
-pg_stat_get_buf_written_backend()	14-16	server	statistics and sizes
-pg_stat_get_checkpoint_sync_time()	14-16	server	statistics and sizes
-pg_stat_get_checkpoint_write_time()	14-16	server	statistics and sizes
+pg_stat_get_buf_fsync_backend()	16	server	statistics and sizes
+pg_stat_get_buf_written_backend()	16	server	statistics and sizes
+pg_stat_get_checkpoint_sync_time()	16	server	statistics and sizes
+pg_stat_get_checkpoint_write_time()	16	server	statistics and sizes
 pg_stat_get_checkpointer_buffers_written()	17-19	server	statistics and sizes
 pg_stat_get_checkpointer_num_performed()	18-19	server	statistics and sizes
 pg_stat_get_checkpointer_num_requested()	17-19	server	statistics and sizes
@@ -2049,7 +2038,7 @@ pg_stat_get_db_checksum_last_failure(oid)		server	statistics and sizes
 pg_stat_get_db_conflict_all(oid)		server	statistics and sizes
 pg_stat_get_db_conflict_bufferpin(oid)		server	statistics and sizes
 pg_stat_get_db_conflict_lock(oid)		server	statistics and sizes
-pg_stat_get_db_conflict_logicalslot(oid)	16-19	server	statistics and sizes
+pg_stat_get_db_conflict_logicalslot(oid)		server	statistics and sizes
 pg_stat_get_db_conflict_snapshot(oid)		server	statistics and sizes
 pg_stat_get_db_conflict_startup_deadlock(oid)		server	statistics and sizes
 pg_stat_get_db_conflict_tablespace(oid)		server	statistics and sizes
@@ -2079,25 +2068,25 @@ pg_stat_get_function_self_time(oid)		server	statistics and sizes
 pg_stat_get_function_stat_reset_time(oid)	19	server	statistics and sizes
 pg_stat_get_function_total_time(oid)		server	statistics and sizes
 pg_stat_get_ins_since_vacuum(oid)		server	statistics and sizes
-pg_stat_get_io()	16-19	server	statistics and sizes
+pg_stat_get_io()		server	statistics and sizes
 pg_stat_get_last_analyze_time(oid)		server	statistics and sizes
 pg_stat_get_last_autoanalyze_time(oid)		server	statistics and sizes
 pg_stat_get_last_autovacuum_time(oid)		server	statistics and sizes
 pg_stat_get_last_vacuum_time(oid)		server	statistics and sizes
-pg_stat_get_lastscan(oid)	16-19	server	statistics and sizes
+pg_stat_get_lastscan(oid)		server	statistics and sizes
 pg_stat_get_live_tuples(oid)		server	statistics and sizes
 pg_stat_get_lock()	19	server	statistics and sizes
 pg_stat_get_mod_since_analyze(oid)		server	statistics and sizes
 pg_stat_get_numscans(oid)		server	statistics and sizes
 pg_stat_get_progress_info(text)		server	statistics and sizes
 pg_stat_get_recovery()	19	server	statistics and sizes
-pg_stat_get_recovery_prefetch()	15-19	server	statistics and sizes
+pg_stat_get_recovery_prefetch()		server	statistics and sizes
 pg_stat_get_replication_slot(text)		server	WAL and replication
 pg_stat_get_slru()		server	statistics and sizes
 pg_stat_get_snapshot_timestamp()		server	statistics and sizes
 pg_stat_get_stat_reset_time(oid)	19	server	statistics and sizes
 pg_stat_get_subscription(oid)		server	statistics and sizes
-pg_stat_get_subscription_stats(oid)	15-19	server	statistics and sizes
+pg_stat_get_subscription_stats(oid)		server	statistics and sizes
 pg_stat_get_total_analyze_time(oid)	18-19	server	statistics and sizes
 pg_stat_get_total_autoanalyze_time(oid)	18-19	server	statistics and sizes
 pg_stat_get_total_autovacuum_time(oid)	18-19	server	statistics and sizes
@@ -2106,7 +2095,7 @@ pg_stat_get_tuples_deleted(oid)		server	statistics and sizes
 pg_stat_get_tuples_fetched(oid)		server	statistics and sizes
 pg_stat_get_tuples_hot_updated(oid)		server	statistics and sizes
 pg_stat_get_tuples_inserted(oid)		server	statistics and sizes
-pg_stat_get_tuples_newpage_updated(oid)	16-19	server	statistics and sizes
+pg_stat_get_tuples_newpage_updated(oid)		server	statistics and sizes
 pg_stat_get_tuples_returned(oid)		server	statistics and sizes
 pg_stat_get_tuples_updated(oid)		server	statistics and sizes
 pg_stat_get_vacuum_count(oid)		server	statistics and sizes
@@ -2123,11 +2112,11 @@ pg_stat_get_xact_tuples_deleted(oid)		server	statistics and sizes
 pg_stat_get_xact_tuples_fetched(oid)		server	statistics and sizes
 pg_stat_get_xact_tuples_hot_updated(oid)		server	statistics and sizes
 pg_stat_get_xact_tuples_inserted(oid)		server	statistics and sizes
-pg_stat_get_xact_tuples_newpage_updated(oid)	16-19	server	statistics and sizes
+pg_stat_get_xact_tuples_newpage_updated(oid)		server	statistics and sizes
 pg_stat_get_xact_tuples_returned(oid)		server	statistics and sizes
 pg_stat_get_xact_tuples_updated(oid)		server	statistics and sizes
 pg_stat_have_stats(text,oid,bigint)	18-19	server	statistics and sizes
-pg_stat_have_stats(text,oid,oid)	15-17	server	statistics and sizes
+pg_stat_have_stats(text,oid,oid)	16-17	server	statistics and sizes
 pg_stat_reset()		server	statistics and sizes
 pg_stat_reset_backend_stats(integer)	18-19	server	statistics and sizes
 pg_stat_reset_replication_slot(text)		server	WAL and replication
@@ -2135,11 +2124,9 @@ pg_stat_reset_shared(text)		server	statistics and sizes
 pg_stat_reset_single_function_counters(oid)		server	statistics and sizes
 pg_stat_reset_single_table_counters(oid)		server	statistics and sizes
 pg_stat_reset_slru(text)		server	statistics and sizes
-pg_stat_reset_subscription_stats(oid)	15-19	server	statistics and sizes
+pg_stat_reset_subscription_stats(oid)		server	statistics and sizes
 pg_statistics_obj_is_visible(oid)		server	the server's catalog
-pg_stop_backup()	14	server	WAL and replication
-pg_stop_backup(boolean,boolean)	14	server	WAL and replication
-pg_stop_making_pinned_objects()	15-19	server	the server's catalog
+pg_stop_making_pinned_objects()		server	the server's catalog
 pg_switch_wal()		server	WAL and replication
 pg_sync_replication_slots()	17-19	server	WAL and replication
 pg_table_is_visible(oid)		type	the file's catalog
@@ -2149,7 +2136,7 @@ pg_tablespace_location(oid)		server	files and logs
 pg_tablespace_size(name)		server	statistics and sizes
 pg_tablespace_size(oid)		server	statistics and sizes
 pg_terminate_backend(integer,bigint)		server	sessions
-pg_timezone_abbrevs()	14-17	type	time
+pg_timezone_abbrevs()	16-17	type	time
 pg_timezone_abbrevs_abbrevs()	18-19	type	time
 pg_timezone_abbrevs_zone()	18-19	type	time
 pg_timezone_names()		type	time
@@ -2189,7 +2176,6 @@ point(box)		type	an operator's, a cast's or an index's
 point(circle)		type	an operator's, a cast's or an index's
 point(double precision,double precision)		type	geometric
 point(lseg)		type	an operator's, a cast's or an index's
-point(path)	14	type	an operator's, a cast's or an index's
 point(polygon)		type	an operator's, a cast's or an index's
 point_above(point,point)		type	an operator's, a cast's or an index's
 point_add(point,point)		type	an operator's, a cast's or an index's
@@ -2256,12 +2242,12 @@ random(integer,integer)	17-19	type	numbers
 random(numeric,numeric)	17-19	type	numbers
 random(timestamp with time zone,timestamp with time zone)	19	type	numbers
 random(timestamp without time zone,timestamp without time zone)	19	type	numbers
-random_normal(double precision,double precision)	16-19	type	numbers
+random_normal(double precision,double precision)		type	numbers
 range_adjacent(anyrange,anyrange)		type	an operator's, a cast's or an index's
 range_adjacent_multirange(anyrange,anymultirange)		type	an operator's, a cast's or an index's
 range_after(anyrange,anyrange)		type	an operator's, a cast's or an index's
 range_after_multirange(anyrange,anymultirange)		type	an operator's, a cast's or an index's
-range_agg(anymultirange)	15-19	type	ranges and multiranges
+range_agg(anymultirange)		type	ranges and multiranges
 range_agg(anyrange)		type	ranges and multiranges
 range_before(anyrange,anyrange)		type	an operator's, a cast's or an index's
 range_before_multirange(anyrange,anymultirange)		type	an operator's, a cast's or an index's
@@ -2330,35 +2316,35 @@ regdatabasesend(regdatabase)	19	type	input and output
 regdictionaryin(cstring)		type	input and output
 regdictionaryout(regdictionary)		type	input and output
 regdictionarysend(regdictionary)		type	input and output
-regexp_count(text,text)	15-19	type	regular expressions
-regexp_count(text,text,integer)	15-19	type	regular expressions
-regexp_count(text,text,integer,text)	15-19	type	regular expressions
-regexp_instr(text,text)	15-19	type	regular expressions
-regexp_instr(text,text,integer)	15-19	type	regular expressions
-regexp_instr(text,text,integer,integer)	15-19	type	regular expressions
-regexp_instr(text,text,integer,integer,integer)	15-19	type	regular expressions
-regexp_instr(text,text,integer,integer,integer,text)	15-19	type	regular expressions
-regexp_instr(text,text,integer,integer,integer,text,integer)	15-19	type	regular expressions
-regexp_like(text,text)	15-19	type	regular expressions
-regexp_like(text,text,text)	15-19	type	regular expressions
+regexp_count(text,text)		type	regular expressions
+regexp_count(text,text,integer)		type	regular expressions
+regexp_count(text,text,integer,text)		type	regular expressions
+regexp_instr(text,text)		type	regular expressions
+regexp_instr(text,text,integer)		type	regular expressions
+regexp_instr(text,text,integer,integer)		type	regular expressions
+regexp_instr(text,text,integer,integer,integer)		type	regular expressions
+regexp_instr(text,text,integer,integer,integer,text)		type	regular expressions
+regexp_instr(text,text,integer,integer,integer,text,integer)		type	regular expressions
+regexp_like(text,text)		type	regular expressions
+regexp_like(text,text,text)		type	regular expressions
 regexp_match(text,text)		type	regular expressions
 regexp_match(text,text,text)		type	regular expressions
 regexp_matches(text,text)		type	regular expressions
 regexp_matches(text,text,text)		type	regular expressions
 regexp_replace(text,text,text)		type	regular expressions
-regexp_replace(text,text,text,integer)	15-19	type	regular expressions
-regexp_replace(text,text,text,integer,integer)	15-19	type	regular expressions
-regexp_replace(text,text,text,integer,integer,text)	15-19	type	regular expressions
+regexp_replace(text,text,text,integer)		type	regular expressions
+regexp_replace(text,text,text,integer,integer)		type	regular expressions
+regexp_replace(text,text,text,integer,integer,text)		type	regular expressions
 regexp_replace(text,text,text,text)		type	regular expressions
 regexp_split_to_array(text,text)		type	regular expressions
 regexp_split_to_array(text,text,text)		type	regular expressions
 regexp_split_to_table(text,text)		type	regular expressions
 regexp_split_to_table(text,text,text)		type	regular expressions
-regexp_substr(text,text)	15-19	type	regular expressions
-regexp_substr(text,text,integer)	15-19	type	regular expressions
-regexp_substr(text,text,integer,integer)	15-19	type	regular expressions
-regexp_substr(text,text,integer,integer,text)	15-19	type	regular expressions
-regexp_substr(text,text,integer,integer,text,integer)	15-19	type	regular expressions
+regexp_substr(text,text)		type	regular expressions
+regexp_substr(text,text,integer)		type	regular expressions
+regexp_substr(text,text,integer,integer)		type	regular expressions
+regexp_substr(text,text,integer,integer,text)		type	regular expressions
+regexp_substr(text,text,integer,integer,text,integer)		type	regular expressions
 regnamespacein(cstring)		type	input and output
 regnamespaceout(regnamespace)		type	input and output
 regnamespacesend(regnamespace)		type	input and output
@@ -2887,8 +2873,8 @@ width_bucket(anycompatible,anycompatiblearray)		type	arrays
 width_bucket(double precision,double precision,double precision,integer)		type	numbers
 width_bucket(numeric,numeric,numeric,integer)		type	numbers
 xid(xid8)		type	an operator's, a cast's or an index's
-xid8_larger(xid8,xid8)	15-19	type	aggregates' support
-xid8_smaller(xid8,xid8)	15-19	type	aggregates' support
+xid8_larger(xid8,xid8)		type	aggregates' support
+xid8_smaller(xid8,xid8)		type	aggregates' support
 xid8cmp(xid8,xid8)		type	an operator's, a cast's or an index's
 xid8eq(xid8,xid8)		type	an operator's, a cast's or an index's
 xid8ge(xid8,xid8)		type	an operator's, a cast's or an index's

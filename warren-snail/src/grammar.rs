@@ -440,7 +440,7 @@ pub(crate) fn bound(sql: &str) -> Option<String> {
     Some(
         marked
             .iter()
-            .map(ToString::to_string)
+            .map(crate::read::image::written)
             .collect::<Vec<_>>()
             .join("; "),
     )
@@ -448,7 +448,7 @@ pub(crate) fn bound(sql: &str) -> Option<String> {
 
 /// An expression PostgreSQL's dialect in sqlparser read, as PostgreSQL's grammar binds it.
 pub(crate) fn expression(e: Expr) -> Expr {
-    let text = e.to_string();
+    let text = crate::read::image::written(&e);
     if !binds_otherwise(&text) {
         return e;
     }
@@ -480,7 +480,7 @@ pub(crate) fn expression_of(tokens: &[Token]) -> Option<Expr> {
 
 /// A question PostgreSQL's dialect in sqlparser read, as PostgreSQL's grammar binds it.
 pub(crate) fn query(q: &sqlparser::ast::Query) -> sqlparser::ast::Query {
-    let read = bound(&q.to_string()).and_then(|b| crate::read::image::parse_sql(&b).ok());
+    let read = bound(&crate::read::image::written(q)).and_then(|b| crate::read::image::parse_sql(&b).ok());
     match read.as_deref() {
         Some([sqlparser::ast::Statement::Query(b)]) => (**b).clone(),
         _ => q.clone(),

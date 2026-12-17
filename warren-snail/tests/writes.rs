@@ -884,6 +884,81 @@ fn exec_reads_a_copy_from_stdin_s_rows_among_its_statements_as_psql_does() {
     );
 }
 
+/// `exec` of `sql` on a new snail of `t` and its procedures: what it printed, and each
+/// statement's pages written and whether the system's bytes agreed, from its Parquet.
+#[cfg(feature = "standalone")]
+fn exec_counted(name: &str, sql: &str) -> (String, Vec<u64>, Vec<bool>) {
+    use arrow::array::{Array, BooleanArray, UInt64Array};
+    let path = tmp(&format!("{name}.snail"));
+    let ddl = "CREATE TABLE t (k integer PRIMARY KEY, v integer);
+        CREATE PROCEDURE p() LANGUAGE sql AS $$ INSERT INTO t VALUES (1, 1) $$;
+        CREATE PROCEDURE u() LANGUAGE sql AS $$ UPDATE t SET v = v + 1 WHERE k = 1 $$;";
+    let catalog = warren_snail::catalog::Catalog::parse(ddl).unwrap();
+    warren_snail::write::write_released(&path, &catalog, &[], &[], span(), 18).unwrap();
+    let statements = tmp(&format!("{name}.sql"));
+    std::fs::write(&statements, sql).unwrap();
+    let done = tmp(&format!("{name}.parquet"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_warren-snail"))
+        .args(["exec", path.to_str().unwrap(), statements.to_str().unwrap(), "--out"])
+        .arg(&done)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    let (batches, _) = parquet_of(&done);
+    let (mut pages, mut agrees) = (Vec::new(), Vec::new());
+    for b in &batches {
+        let p = b.column_by_name("pages_written").unwrap();
+        let p = p.as_any().downcast_ref::<UInt64Array>().unwrap();
+        let a = b.column_by_name("system_agrees").unwrap();
+        let a = a.as_any().downcast_ref::<BooleanArray>().unwrap();
+        pages.extend((0..p.len()).map(|i| p.value(i)));
+        agrees.extend((0..a.len()).map(|i| a.value(i)));
+    }
+    (said, pages, agrees)
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn exec_counts_the_pages_a_call_s_statements_write() {
+    // A CALL's pages are its statements' and its own transaction's commit, as a plain INSERT's
+    // are its own: the procedure that inserts writes what the INSERT alone writes.
+    let (_, plain, agrees) = exec_counted("exec-call-plain", "INSERT INTO t VALUES (1, 1);\n");
+    assert_eq!(agrees, [true]);
+    let (said, pages, agrees) = exec_counted("exec-call", "CALL p();\nCALL u();\n");
+    assert_eq!(agrees, [true, true], "{said}");
+    assert_eq!(pages[0], plain[0], "{said}");
+    assert!(pages[1] > 0, "{said}");
+    assert!(said.contains(&format!("{} pages written", pages[0] + pages[1])), "{said}");
+    // In a block, each CALL's pages wait for the COMMIT, which writes them.
+    let (said, pages, agrees) =
+        exec_counted("exec-call-block", "BEGIN;\nCALL p();\nCALL u();\nCOMMIT;\n");
+    assert_eq!(agrees, [true; 4], "{said}");
+    assert!(pages[3] > 0, "{said}");
+}
+
+#[test]
+#[cfg(feature = "standalone")]
+fn exec_counts_the_pages_a_temp_table_s_writes_take() {
+    // The session's TEMP file, made by its first CREATE TEMP, and each write of a TEMP table count
+    // as the statement's own pages, beside a plain INSERT's.
+    let (said, pages, agrees) = exec_counted(
+        "exec-temp",
+        "CREATE TEMPORARY TABLE tt (a integer);\nINSERT INTO tt VALUES (1);\n\
+         INSERT INTO t VALUES (1, 1);\nUPDATE tt SET a = 2;\nSELECT a FROM tt;\n",
+    );
+    assert_eq!(agrees, [true; 5], "{said}");
+    let (_, plain, _) = exec_counted("exec-temp-plain", "INSERT INTO t VALUES (1, 1);\n");
+    assert_eq!(pages[2], plain[0], "{said}");
+    // In a block, the TEMP file made inside it.
+    let (said, _, agrees) = exec_counted(
+        "exec-temp-block",
+        "BEGIN;\nCREATE TEMPORARY TABLE tt (a integer);\nINSERT INTO tt VALUES (1);\n\
+         INSERT INTO t VALUES (1, 1);\nCOMMIT;\nINSERT INTO tt VALUES (2);\n",
+    );
+    assert_eq!(agrees, [true; 6], "{said}");
+}
+
 /// Each statement in a transaction rolled back, then the questions after it inside the same
 /// transaction: every answer, `;` between rows, or the refusal's SQLSTATE and words.
 #[cfg(feature = "standalone")]

@@ -153,11 +153,11 @@ fn the_releases_own_constraints_print_as_pg_get_constraintdef_prints_them() {
     );
 }
 
-// Each release's information_schema.sql, 14 to 19 (2026-11-19), writes the two CHECKs in the same
+// Each release's information_schema.sql, 16 to 19 (2026-11-19), writes the two CHECKs in the same
 // words, `value >= 0` and `value IN ('YES', 'NO')`; 18.6 prints them so.
 #[test]
 fn information_schemas_two_domain_checks_print_from_each_releases_own_words() {
-    for release in 14..=19 {
+    for release in 16..=19 {
         let paths = weather::released_apart(&format!("dep-information-schema-{release}"), &DDL, release);
         let mut snail = weather::opened_together(&paths);
         assert_eq!(

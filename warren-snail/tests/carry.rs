@@ -24,55 +24,6 @@ use warren_snail::read::Snail;
 #[cfg(feature = "standalone")]
 use weather::*;
 
-/// Every file of a snail: the first, then `<path>.1` and on.
-#[cfg(feature = "standalone")]
-fn files_of(path: &Path) -> Vec<PathBuf> {
-    let mut out = vec![path.to_path_buf()];
-    for n in 1.. {
-        let mut p = path.as_os_str().to_owned();
-        p.push(format!(".{n}"));
-        let p = PathBuf::from(p);
-        if !p.exists() {
-            break;
-        }
-        out.push(p);
-    }
-    out
-}
-
-/// Whether two snails' files are the same, file for file and byte for byte.
-#[cfg(feature = "standalone")]
-fn same_bytes(a: &Path, b: &Path) -> bool {
-    let (x, y) = (files_of(a), files_of(b));
-    x.len() == y.len()
-        && x.iter()
-            .zip(&y)
-            .all(|(p, q)| std::fs::read(p).unwrap() == std::fs::read(q).unwrap())
-}
-
-/// Nothing left at a snail's path, nor at any of its further files.
-#[cfg(feature = "standalone")]
-fn removed(path: &Path) -> PathBuf {
-    for p in files_of(path) {
-        let _ = std::fs::remove_file(p);
-    }
-    path.to_path_buf()
-}
-
-/// A copy of a snail's files, made with no snail open on them.
-#[cfg(feature = "standalone")]
-fn copied(from: &Path, to: &Path) -> PathBuf {
-    removed(to);
-    for (n, p) in files_of(from).iter().enumerate() {
-        let mut q = to.as_os_str().to_owned();
-        if n > 0 {
-            q.push(format!(".{n}"));
-        }
-        std::fs::copy(p, PathBuf::from(q)).unwrap();
-    }
-    to.to_path_buf()
-}
-
 #[cfg(feature = "standalone")]
 fn generation(path: &Path) -> u64 {
     Snail::open(path).unwrap().generation()

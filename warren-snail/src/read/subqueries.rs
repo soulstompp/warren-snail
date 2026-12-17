@@ -969,7 +969,7 @@ impl<'q> Plan<'q> {
             Err(_) => {
                 let (m, _) = asked_around(query_read, None)?;
                 let domains = made_domains.take();
-                let ws = relations::words(&query_read.to_string());
+                let ws = relations::words(&super::image::written(query_read));
                 let named: Vec<usize> = (0..columns.len())
                     .filter(|&i| ws.contains(&columns[i].name))
                     .collect();
@@ -1083,7 +1083,7 @@ impl<'q> Plan<'q> {
                 let fits = |rows: u64| rows.saturating_mul(hashed_width(&m.types)) <= HASH_MEMORY;
                 match asked.reads.summed(t.0)? {
                     Some(s) if fits(s.rows) => true,
-                    Some(_) => match super::question::parse(catalog, &query_read.to_string()) {
+                    Some(_) => match super::question::parse(catalog, &super::image::written(query_read)) {
                         Ok(q) if q.sides.len() == 1 => asked.reads.rows_left(&q)?.is_some_and(fits),
                         _ => false,
                     },
@@ -2159,7 +2159,7 @@ impl<'a, 'q> Subs<'a, 'q> {
             }
             // Its one-time conditions first, as its plan starts: where they shut out every row, it
             // is read over tables holding none.
-            let text = plan.query.to_string();
+            let text = super::image::written(plan.query.as_ref());
             let shut = super::folded::gated(
                 self.asked.reads.catalog(),
                 &text,

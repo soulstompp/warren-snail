@@ -1743,9 +1743,11 @@ fn a_distance_on_the_grid_reads_the_strand_s_nearest_blocks_as_their_pages_say()
     let (b, by_box) = s.ask(boxed, Some("t_p")).unwrap();
     exact(boxed, &by_box);
     assert_eq!(b.num_rows(), 400);
+    // In files of 64 pages the strand's directory lies in one page fewer, 7 read.
+    let directory = if weather::span() >= 128 { 8 } else { 7 };
     assert_eq!(
         (by_box.column_pages_read, by_box.directory_pages - by_box.directory_pages_held),
-        (24, 8),
+        (24, directory),
         "{by_box:?}"
     );
     let mut s = fresh(&grid("plane-near-2"));
@@ -1769,11 +1771,13 @@ fn a_distance_on_the_grid_reads_the_strand_s_nearest_blocks_as_their_pages_say()
     five.sort();
     assert_eq!(got, five);
     assert_eq!(in_order(&b)[0], grid_id(1500, 1500));
-    // Along the table's own key: every block, and every page.
+    // Along the table's own key: every block, and every page; in files of 64 pages its directory
+    // lies in more pages, 265 read.
     let mut s = fresh(&grid("plane-near-3"));
     let (b, whole) = s.ask(q, Some("t_pkey")).unwrap();
     assert_eq!(whole.column_pages_read, 12_288, "{whole:?}");
-    assert_eq!(whole.directory_pages, 197, "{whole:?}");
+    let directory = if weather::span() >= 128 { 197 } else { 265 };
+    assert_eq!(whole.directory_pages, directory, "{whole:?}");
     let mut own = in_order(&b);
     own.sort();
     assert_eq!(own, five);

@@ -613,3 +613,35 @@ fn query_to_xml_and_its_kin_are_refused_as_the_shared_18_6_refuses_them() {
          libxml support."
     );
 }
+
+#[test]
+fn a_geometric_type_s_name_over_a_value_no_cast_takes_is_no_function() {
+    // 18.6's answers (W504, 2026-12-17): a call of one argument by a geometric type's name is a
+    // cast only from a string or a geometric type pg_cast holds; any other refused before any row,
+    // a NULL among them.
+    let none = |f: &str| {
+        let e = format!("ERROR: function {f} does not exist");
+        [e.clone(), e.clone(), e]
+    };
+    let cases: Vec<(&str, [String; 3])> = vec![
+        ("point(n::float8)", none("point(double precision)")),
+        ("point(NULL::float8)", none("point(double precision)")),
+        ("point(n)", none("point(integer)")),
+        ("box(n::float8)", none("box(double precision)")),
+        ("circle(NULL::numeric)", none("circle(numeric)")),
+        ("point(pa)", none("point(path)")),
+        ("path(b)", none("path(box)")),
+        ("point(i)", none("point(inet)")),
+        ("point(b)", ["(2,3)", "(0,0)", "NULL"].map(String::from)),
+        ("point(t::text)", ["(7,9)", "(4294967295,65535)", "NULL"].map(String::from)),
+        ("lseg(b)", ["[(3,4),(1,2)]", "[(0,0),(0,0)]", "NULL"].map(String::from)),
+        ("box(p)", ["(1,2),(1,2)", "(1,2),(1,2)", "NULL"].map(String::from)),
+        ("point(sg)", ["(1.5,2)", "(1,3)", "NULL"].map(String::from)),
+        ("box(NULL)", ["NULL", "NULL", "NULL"].map(String::from)),
+    ];
+    let cases: Vec<(&str, [&str; 3])> = cases
+        .iter()
+        .map(|(e, w)| (*e, [w[0].as_str(), w[1].as_str(), w[2].as_str()]))
+        .collect();
+    check("rest-geo-casts", &cases);
+}

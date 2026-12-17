@@ -189,6 +189,7 @@ impl Snail {
             return Err(Error::new(super::super::change::ABORTED));
         }
         let begun = self.begun.is_some();
+        let (written0, reused0) = (self.written(), self.reused);
         let done = match self.procedure_of(&call) {
             Ok((g, slots)) => {
                 if !begun {
@@ -198,15 +199,22 @@ impl Snail {
             }
             Err(e) => Err(e),
         };
+        // Its pages are those its statements wrote, and its own transaction's commit.
         match done {
             Ok(done) if !begun => {
                 let end = self.execute("COMMIT")?;
                 Ok(Done {
                     generation: end.generation,
+                    pages_written: self.written() - written0,
+                    pages_reused: self.reused - reused0,
                     ..done
                 })
             }
-            Ok(done) => Ok(done),
+            Ok(done) => Ok(Done {
+                pages_written: self.written() - written0,
+                pages_reused: self.reused - reused0,
+                ..done
+            }),
             // A failure takes back the CALL's own transaction, or fails the block's.
             Err(e) => {
                 if self.begun.is_some() && !begun {

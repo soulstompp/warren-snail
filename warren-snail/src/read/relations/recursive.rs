@@ -42,7 +42,7 @@ pub(super) fn ordered(ctes: &[Cte]) -> Result<Vec<(&Cte, bool)>> {
         .collect();
     let mut items: Vec<(usize, HashSet<usize>, bool)> = Vec::with_capacity(ctes.len());
     for (i, c) in ctes.iter().enumerate() {
-        let read: HashSet<String> = named(&c.query.to_string())?
+        let read: HashSet<String> = named(&crate::read::image::written(&c.query))?
             .into_iter()
             .map(|(n, _)| n)
             .collect();
@@ -110,7 +110,7 @@ pub(super) fn lift(
     };
     if let Some(w) = &own {
         for c in &w.cte_tables {
-            if named(&c.query.to_string())?.iter().any(|(n, _)| *n == name) {
+            if named(&crate::read::image::written(&c.query))?.iter().any(|(n, _)| *n == name) {
                 return Err(Error::new(format!(
                     "recursive reference to query \"{shown}\" must not appear within a subquery"
                 )));
@@ -143,7 +143,7 @@ pub(super) fn lift(
         SetQuantifier::Distinct | SetQuantifier::None => false,
         q => return Err(Error::new(format!("UNION {q} is not read"))),
     };
-    if named(&left.to_string())?.iter().any(|(n, _)| *n == name) {
+    if named(&crate::read::image::written(left))?.iter().any(|(n, _)| *n == name) {
         return Err(Error::new(format!(
             "recursive reference to query \"{shown}\" must not appear within its non-recursive term"
         )));
@@ -154,7 +154,7 @@ pub(super) fn lift(
         aggregated: false,
     };
     walk.body(right, Within::Term)?;
-    if named(&right.to_string())?
+    if named(&crate::read::image::written(right))?
         .iter()
         .any(|(n, sub)| *sub && *n == name)
     {

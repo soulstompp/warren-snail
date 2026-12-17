@@ -633,7 +633,7 @@ fn keeps_its_answer(catalog: &Catalog, st: &Statement, text: &str) -> Option<usi
     let parsed = super::image::parse_sql(text)
         .or_else(|_| super::image::parse_sql(&text.replacen(" ONLY ", " ", 1)))
         .ok()?;
-    let written = parsed.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ");
+    let written = parsed.iter().map(super::image::written).collect::<Vec<_>>().join("; ");
     (!super::own::calls_volatile(catalog, &parsed)
         || !super::own::writing::calls_writing(catalog, &written))
     .then_some(*table)
@@ -651,7 +651,8 @@ fn reads_its_table_alone(find: &str) -> bool {
     }
 }
 
-/// A finder's question kept to the rows of `keys`, by its table's unique key.
+/// A finder's question kept to the rows of `keys`, by its table's unique key: each key's condition
+/// an arm of an OR held balanced, so that the statement does not grow a level a key.
 fn narrowed(t: &Table, find: &str, keys: &std::collections::HashSet<Vec<Datum>>) -> Result<String> {
     use sqlparser::ast::{BinaryOperator, Expr, SetExpr, Statement as Sql};
     let columns = unique_key(t).ok_or_else(|| Error::new(format!("{}: no unique key", t.name)))?;
@@ -673,12 +674,8 @@ fn narrowed(t: &Table, find: &str, keys: &std::collections::HashSet<Vec<Datum>>)
             .collect::<Vec<_>>()
             .join(" AND ")
     };
-    let condition = keys
-        .iter()
-        .map(|k| format!("({})", one(k)))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let condition = super::image::parse_expr(&condition)?;
+    let arms = keys.iter().map(|k| format!("({})", one(k))).collect::<Vec<_>>();
+    let condition = super::image::parse_expr(&either(&arms))?;
     let mut parsed = super::image::parse_sql(find)?;
     let [Sql::Query(q)] = parsed.as_mut_slice() else {
         return Err(Error::new("an UPDATE names a table"));
@@ -695,6 +692,18 @@ fn narrowed(t: &Table, find: &str, keys: &std::collections::HashSet<Vec<Datum>>)
         None => condition,
     });
     Ok(parsed[0].to_string())
+}
+
+/// Arms joined by OR, held balanced: each half in parentheses of its own.
+fn either(arms: &[String]) -> String {
+    match arms {
+        [] => String::new(),
+        [one] => one.clone(),
+        _ => {
+            let (a, b) = arms.split_at(arms.len() / 2);
+            format!("({} OR {})", either(a), either(b))
+        }
+    }
 }
 
 /// A finder's answer as first found, each row of a key in `changed` replaced in its place by the
@@ -842,7 +851,7 @@ fn from_columns(catalog: &Catalog, s: &sqlparser::ast::Select) -> Vec<super::typ
                     })
                     .collect::<Option<Vec<Vec<String>>>>()
                     .map(|n| n.concat());
-                let types = stated_types(catalog, &subquery.to_string());
+                let types = stated_types(catalog, &super::image::written(subquery));
                 let Some(names) = names.filter(|n| n.len() == types.len()) else {
                     continue;
                 };
@@ -2568,7 +2577,7 @@ fn returning_list(
                 }
             }
         });
-        e.to_string()
+        super::image::written(&e)
     };
     // A row's expansion of the row written, or of old's or new's, where no column bears the name:
     // its star.
@@ -5180,7 +5189,7 @@ impl Snail {
                 "SELECT {} FROM {relation}",
                 computed
                     .iter()
-                    .map(|(_, e)| format!("({e})"))
+                    .map(|(_, e)| format!("({})", super::image::written(e)))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -6827,7 +6836,7 @@ impl Snail {
         }
         {
             let _held = super::pulled::holding(steps.clone());
-            let (batch, _) = self.answer(&q.to_string(), None)?;
+            let (batch, _) = self.answer(&super::image::written(&q), None)?;
             done.rows = batch.num_rows() as u64;
             done.answer = Some(batch);
             // What no reader finished, the WITH's last write first, as 18.6 shuts its writes down.
@@ -7076,8 +7085,8 @@ impl Snail {
             }
             with.cte_tables = kept_ctes;
             let text = match with.cte_tables.is_empty() {
-                true => q.body.to_string(),
-                false => q.to_string(),
+                true => super::image::written(&*q.body),
+                false => super::image::written(&q),
             };
             let st = statement::parse(&self.catalog, &text)?;
             let _held = super::pulled::holding(steps);
@@ -7170,7 +7179,7 @@ impl Snail {
             q.with = None;
         }
         let _held = super::handed::holding(&handed);
-        let (batch, _) = self.answer(&q.to_string(), None)?;
+        let (batch, _) = self.answer(&super::image::written(&q), None)?;
         done.rows = batch.num_rows() as u64;
         done.answer = Some(batch);
         Ok(())
@@ -7195,7 +7204,7 @@ impl Snail {
         }
         for q in subqueries {
             let Expr::Subquery(_) = q else { continue };
-            let key = q.to_string();
+            let key = super::image::written(q);
             if ONCE.with(|o| o.borrow().iter().flatten().any(|(k, ..)| *k == key)) {
                 continue;
             }
@@ -9138,7 +9147,13 @@ impl Snail {
         match committed {
             Ok(root) => self.root = root,
             Err(e) => {
-                // A commit that fails lets go of what it held, as one that holds.
+                // A commit that fails lets go of what it held, as one that holds; one that declared
+                // reads the catalog again on the newest root, since its own names pages it staged.
+                if self.declared.is_some() || self.snapshot_catalog.is_some() {
+                    if let Ok(newest) = self.reader.peek_root() {
+                        self.root = newest;
+                    }
+                }
                 self.abandon()?;
                 return Err(e);
             }
@@ -11528,6 +11543,7 @@ impl Snail {
         // transaction's own statements are declared again on it first.
         self.snapshot_kept();
         let newest = self.reader.peek_root()?;
+        let locks_held = self.session.table_locks.len();
         let from = self
             .declared
             .as_ref()
@@ -11627,6 +11643,14 @@ impl Snail {
         // leaves the name standing, refused there, and else the declaration begins again on the
         // catalog its end leaves.
         if self.names_taken(&catalog, from)? {
+            return self.declare_after(ddl, waited);
+        }
+        // A lock taken at once, let go by a commit since the catalog it declares on was read: it
+        // begins again on the catalog that commit leaves, as 18.6 reads what changed once it holds
+        // its locks.
+        if self.session.table_locks.len() > locks_held
+            && self.reader.peek_root()?.catalog_named() != from
+        {
             return self.declare_after(ddl, waited);
         }
         // What it takes out, refused where a cursor still reads it or a check of it is pending, after
@@ -11743,7 +11767,7 @@ impl Snail {
                         .join(", ");
                     let q = format!(
                         "WITH r AS (SELECT {columns} FROM {}) SELECT count(*) AS n FROM r WHERE ({}) IS FALSE",
-                        t.name, k.expr
+                        t.name, super::image::written(&k.expr)
                     );
                     let (b, _) = self.answer(&q, None)?;
                     let n = b

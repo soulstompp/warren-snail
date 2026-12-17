@@ -1090,3 +1090,765 @@ fn a_unique_key_under_record_image_ops_over_a_geometric_or_an_aclitem_field_part
         "could not create unique index \"g2k\"\nDETAIL:  Key ((ROW(p)::s.tg2))=((\"(1,1)\")) is duplicated."
     );
 }
+
+#[test]
+fn an_empty_array_cast_to_records_holds_none() {
+    // 18.6's answers on 28818 (2026-12-16), W500.
+    let mut s = empty("empty-records");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT ROW(1) *= ANY(ARRAY[]::record[]) AS a, ROW(1) = ANY(ARRAY[]::record[]) AS b, \
+             ROW(1) *<> ALL(ARRAY[]::record[]) AS c, ROW(1) <> ALL(ARRAY[]::record[]) AS d, \
+             ROW(1) *< ANY(ARRAY[]::record[]) AS e"
+        ),
+        [["false", "false", "true", "true", "false"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT cardinality(ARRAY[]::record[]) AS n, (ARRAY[]::record[]) IS NULL AS z"),
+        [["0", "false"]]
+    );
+}
+
+#[test]
+fn a_record_beside_a_value_of_another_type_is_refused_before_any_row() {
+    // 18.6's answers on 28818 (2026-12-16), W502: refused whether the array holds elements or none,
+    // and where no row is read.
+    let mut s = empty("record-beside");
+    for (sql, why) in [
+        ("SELECT ROW(1) = ANY(ARRAY[]::int[]) AS x", "record = integer"),
+        ("SELECT ROW(1) = ANY(ARRAY[1]) AS x", "record = integer"),
+        ("SELECT ROW(1) <> ANY(ARRAY[1]) AS x", "record <> integer"),
+        ("SELECT ROW(1) <> ALL(ARRAY[]::int[]) AS x", "record <> integer"),
+        ("SELECT ROW(1) < ANY(ARRAY[1]) AS x", "record < integer"),
+        ("SELECT ROW(1) < ALL(ARRAY[]::int[]) AS x", "record < integer"),
+        ("SELECT ROW(1) = ALL(ARRAY[]::int[]) AS x", "record = integer"),
+        ("SELECT ROW(1) <= ANY(ARRAY[]::int[]) AS x", "record <= integer"),
+        ("SELECT ROW(1) >= ALL(ARRAY[1, 2]) AS x", "record >= integer"),
+        ("SELECT ROW(1) *= ANY(ARRAY[]::int[]) AS x", "record *= integer"),
+        ("SELECT ROW(1) *= ANY(ARRAY[1]) AS x", "record *= integer"),
+        ("SELECT ROW(1) *<> ALL(ARRAY[1]) AS x", "record *<> integer"),
+        ("SELECT ROW(1) *<= ALL(ARRAY[]::int[]) AS x", "record *<= integer"),
+        ("SELECT ROW(1) = ANY(ARRAY[]::text[]) AS x", "record = text"),
+        ("SELECT ROW(1) = ANY(ARRAY[NULL]) AS x", "record = text"),
+        ("SELECT ROW(1) = ANY('{}'::int[]) AS x", "record = integer"),
+        ("SELECT ROW(1) = ANY(NULL::int[]) AS x", "record = integer"),
+        ("SELECT ROW(1) = ANY(ARRAY[NULL::int]) AS x", "record = integer"),
+        ("SELECT ROW(1) = ANY(ARRAY[ARRAY[1]]) AS x", "record = integer"),
+        ("SELECT ROW(1) = ANY(ARRAY[1.5]) AS x", "record = numeric"),
+        ("SELECT ROW(1) = ANY(ARRAY[now()]) AS x", "record = timestamp with time zone"),
+        ("SELECT ROW(1) = ANY(ARRAY['{\"a\":1}'::jsonb]) AS x", "record = jsonb"),
+        ("SELECT ROW(1, 2) = ANY(ARRAY[1]) AS x", "record = integer"),
+        ("SELECT (1, 2) = ANY(ARRAY[]::int[]) AS x", "record = integer"),
+        ("SELECT 1 = ANY(ARRAY[ROW(1)]) AS x", "integer = record"),
+        ("SELECT 1 <> ANY(ARRAY[ROW(1)]) AS x", "integer <> record"),
+        ("SELECT 1::bigint <> ALL(ARRAY[ROW(1)]) AS x", "bigint <> record"),
+        ("SELECT ROW(1) = 1 AS x", "record = integer"),
+        ("SELECT ROW(1) <> 1 AS x", "record <> integer"),
+        ("SELECT ROW(1) < 1 AS x", "record < integer"),
+        ("SELECT ROW(1) > 1, ROW(1) >= 1 AS x", "record > integer"),
+        ("SELECT ROW(1) = 1::bigint AS x", "record = bigint"),
+        ("SELECT ROW(1) = NULL::int AS x", "record = integer"),
+        ("SELECT ROW(1) = ARRAY[1] AS x", "record = integer[]"),
+        ("SELECT ROW(1) = ARRAY[ROW(1)] AS x", "record = record[]"),
+        ("SELECT 1 = ROW(1) AS x", "integer = record"),
+        ("SELECT 'a'::text = ROW(1) AS x", "text = record"),
+        ("SELECT ROW(1) IS DISTINCT FROM 1 AS x", "record = integer"),
+        ("SELECT ROW(1) IS NOT DISTINCT FROM 1 AS x", "record = integer"),
+        ("SELECT ROW(1) IN (1) AS x", "record = integer"),
+        ("SELECT ROW(1) IN (1, 2) AS x", "record = integer"),
+        ("SELECT ROW(1) NOT IN (1) AS x", "record <> integer"),
+        ("SELECT ROW(1) IN (ROW(1), 1) AS x", "record = integer"),
+        ("SELECT ROW(1) NOT IN (ROW(1), 1) AS x", "record <> integer"),
+        ("SELECT ROW(1) IN (NULL::int) AS x", "record = integer"),
+        ("SELECT ROW(1, 2) IN (1, 2) AS x", "record = integer"),
+        ("SELECT 1 IN (ROW(1)) AS x", "integer = record"),
+        ("SELECT 1 NOT IN (ROW(1)) AS x", "integer <> record"),
+        ("SELECT e = ANY(ARRAY[]::int[]) AS x FROM s.e e", "s.e = integer"),
+        ("SELECT e <> 1 AS x FROM s.e e", "s.e <> integer"),
+        ("SELECT e IN (1) AS x FROM s.e", "s.e = integer"),
+        ("SELECT id FROM s.e WHERE ROW(id) = ANY(ARRAY[]::int[])", "record = integer"),
+        ("SELECT id FROM s.e WHERE ROW(id) > ALL(ARRAY[]::bigint[])", "record > bigint"),
+        ("SELECT ROW(1) = ANY(ARRAY[]::int[]) AS x FROM s.e WHERE false", "record = integer"),
+        ("SELECT ROW(1) IS DISTINCT FROM 1::bigint AS x FROM s.e", "record = bigint"),
+        ("SELECT 1 = ANY(ARRAY[]::record[]) AS x", "integer = record"),
+    ] {
+        let why = weather::hinted(&format!("operator does not exist: {why}"));
+        assert_eq!(refused(&mut s, sql), why, "{sql}");
+    }
+    // What 18.6 answers stays answered: a record beside records, an untyped NULL, a row beside a
+    // subquery's row, and a scalar alias of a function.
+    for (sql, answer) in [
+        ("SELECT ROW(1) = ANY(ARRAY[]::record[]) AS x", "false"),
+        ("SELECT ROW(1) *= ANY(ARRAY[]::record[]) AS x", "false"),
+        ("SELECT ROW(1) < ANY(ARRAY[]::record[]) AS x", "false"),
+        ("SELECT ROW(1) = ANY(ARRAY[ROW(1)]) AS x", "true"),
+        ("SELECT ROW(1) *= ANY(ARRAY[ROW(1)]) AS x", "true"),
+        ("SELECT ROW(1) = NULL AS x", "NULL"),
+        ("SELECT ROW(1) = ANY(NULL) AS x", "NULL"),
+        ("SELECT ROW(1) IN (NULL) AS x", "NULL"),
+        ("SELECT ROW(1) = (SELECT 1) AS x", "true"),
+        ("SELECT u = 1 AS x FROM unnest(ARRAY[1]) u", "true"),
+    ] {
+        assert_eq!(rows(&mut s, sql), [[answer]], "{sql}");
+    }
+    assert_eq!(
+        rows(&mut s, "SELECT g = 1 AS x FROM generate_series(1, 3) g"),
+        [["true"], ["false"], ["false"]]
+    );
+    // Refused before the record is read, as 18.6 reads the literal.
+    assert_eq!(
+        refused(&mut s, "SELECT ROW(1) = '(1)' AS x"),
+        "input of anonymous composite types is not implemented"
+    );
+}
+
+#[test]
+fn a_cast_to_records_takes_an_array_of_records_and_an_input_of_no_record() {
+    // 18.6's answers on 28818 (2026-12-17), W505: an array of records cast to record[] is itself; an
+    // array's input of no record takes no elements or NULLs alone.
+    let mut s = empty("records-cast");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT ROW(1) = ANY('{}') AS a, ROW(1) = ALL('{}') AS b, ROW(1) <> ANY('{}') AS c, \
+             ROW(1) = ANY('{NULL}') AS d, ROW(1) = ANY(ARRAY[ROW(1)]::record[]) AS e, \
+             ROW(2) = ANY(ARRAY[ROW(1), ROW(2)]::record[]) AS f, ROW(1) = ANY(NULL::record[]) AS g"
+        ),
+        [["false", "true", "false", "NULL", "true", "true", "NULL"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT (ARRAY[ROW(1)]::record[])::text AS a, \
+             (ARRAY[ROW(1), ROW(2)]::record[])::text AS b, \
+             ((ARRAY[ROW(1, 'x')]::record[])[1])::text AS c, ('{}'::record[])::text AS d, \
+             ('{NULL}'::record[])::text AS e, cardinality('{}'::record[]) AS f, \
+             ('{}'::record[]) IS NULL AS g, (CAST(ARRAY[ROW(1)] AS record[]))::text AS h, \
+             (ARRAY[ARRAY[ROW(1)]]::record[])::text AS i"
+        ),
+        [["{(1)}", "{(1),(2)}", "(1,x)", "{}", "{NULL}", "0", "false", "{(1)}", "{{(1)}}"]]
+    );
+    for (sql, why) in [
+        ("SELECT '{(1)}'::record[] AS x", "input of anonymous composite types is not implemented"),
+        ("SELECT ROW(1) = ANY('{(1)}') AS x", "input of anonymous composite types is not implemented"),
+        ("SELECT '{1}'::int[]::record[] AS x", "cannot cast type integer[] to record[]"),
+        ("SELECT 1::record[] AS x", "cannot cast type integer to record[]"),
+    ] {
+        let e = refused(&mut s, sql);
+        assert!(e.contains(why), "{sql}: {e}");
+    }
+}
+
+const SHAPES_DDL: &str = "CREATE SCHEMA s; CREATE TYPE s.c AS (a integer, b text);\n\
+    CREATE TABLE s.t (id integer PRIMARY KEY, n integer, w text, c s.c);";
+
+#[test]
+fn an_array_of_records_of_several_shapes_holds_each_as_18_6_does() {
+    // 18.6's answers on 28818 (2026-12-17), W506: an ARRAY's row constructors that differ are each
+    // `record`, the array `record[]`, each element its own record.
+    let mut s = Snail::open(&made("shapes", SHAPES_DDL)).unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT ARRAY[ROW(1), ROW(2,'a')]::text AS a, ARRAY[ROW(1), ROW('a')]::text AS b, \
+             ARRAY[ROW(1,2), ROW('a', true)]::text AS c, ARRAY[ROW(1), NULL, ROW(2,'a')]::text AS d, \
+             ARRAY[NULL, ROW(1), ROW(2,'a')]::text AS e, \
+             ARRAY[ROW(NULL), ROW(1,NULL), ROW()]::text AS f, ARRAY[ROW(), ROW(1)]::text AS g, \
+             ARRAY[(1, 'a'), (2, 'b', 'c')]::text AS h, \
+             ARRAY[ROW(1), ROW(2.5), ROW('2020-01-01'::date), ROW(true), ROW(1.5::float8), \
+             ROW('a b'::text), ROW(NULL::int), ROW('{1,2}'::int[])]::text AS i"
+        ),
+        [[
+            "{(1),\"(2,a)\"}",
+            "{(1),(a)}",
+            "{\"(1,2)\",\"(a,t)\"}",
+            "{(1),NULL,\"(2,a)\"}",
+            "{NULL,(1),\"(2,a)\"}",
+            "{(),\"(1,)\",()}",
+            "{(),(1)}",
+            "{\"(1,a)\",\"(2,b,c)\"}",
+            "{(1),(2.5),(2020-01-01),(t),(1.5),\"(\\\"a b\\\")\",(),\"(\\\"{1,2}\\\")\"}",
+        ]]
+    );
+    // Nested: arrays of them, records and arrays inside them.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT ARRAY[ARRAY[ROW(1)], ARRAY[ROW(2,'a')]]::text AS a, \
+             ARRAY[ARRAY[ROW(1), ROW(2,'a')], ARRAY[ROW(3,4,5), ROW(6)]]::text AS b, \
+             ARRAY[ROW(ROW(1)), ROW(ROW(1,2), 3)]::text AS c, \
+             ARRAY[ROW(ARRAY[1]), ROW(ARRAY['a','b'], 'c')]::text AS d, \
+             ARRAY[ROW(1, ROW(2, 'x')), ROW('y')]::text AS e, \
+             array_ndims(ARRAY[ARRAY[ROW(1)], ARRAY[ROW(2,'a')]]) AS f, \
+             array_dims(ARRAY[ARRAY[ROW(1)], ARRAY[ROW(2,'a')]]) AS g, \
+             (ARRAY[ARRAY[ROW(1)], ARRAY[ROW(2,'a')]])[2][1]::text AS h"
+        ),
+        [[
+            "{{(1)},{\"(2,a)\"}}",
+            "{{(1),\"(2,a)\"},{\"(3,4,5)\",(6)}}",
+            "{\"(\\\"(1)\\\")\",\"(\\\"(1,2)\\\",3)\"}",
+            "{\"({1})\",\"(\\\"{a,b}\\\",c)\"}",
+            "{\"(1,\\\"(2,x)\\\")\",(y)}",
+            "2",
+            "[1:2][1:1]",
+            "(2,a)",
+        ]]
+    );
+    // Its elements, its functions and its text.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT (ARRAY[ROW(1), ROW(2,'a')])[2]::text AS a, \
+             (ARRAY[ROW(1), ROW(2,'a')])[3] IS NULL AS b, (ARRAY[ROW(1), ROW(2,'a')])[1:2]::text AS c, \
+             cardinality(ARRAY[ROW(1), ROW(2,'a')]) AS d, array_length(ARRAY[ROW(1), ROW(2,'a')], 1) AS e, \
+             array_dims(ARRAY[ROW(1), ROW(2,'a')]) AS f, pg_typeof(ARRAY[ROW(1), ROW(2,'a')])::text AS g, \
+             pg_typeof((ARRAY[ROW(1), ROW(2,'a')])[1])::text AS h, \
+             array_to_string(ARRAY[ROW(1), ROW(2,'a')], ';') AS i, \
+             (ARRAY[ROW(1), ROW(2,'a')]::text[])::text AS j, ARRAY[ROW(1), ROW(2,'a')] IS NULL AS k, \
+             (ARRAY[ROW(NULL), ROW(2,'a')])[1] IS NULL AS l, \
+             (ARRAY[ROW(1,NULL), ROW(2,'a')])[1] IS NOT NULL AS m"
+        ),
+        [[
+            "(2,a)",
+            "true",
+            "{(1),\"(2,a)\"}",
+            "2",
+            "2",
+            "[1:2]",
+            "record[]",
+            "record",
+            "(1);(2,a)",
+            "{(1),\"(2,a)\"}",
+            "false",
+            "true",
+            "false",
+        ]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT to_jsonb(ARRAY[ROW(1), ROW(2,'a'::text)])::text AS a, \
+             array_to_json(ARRAY[ROW(1), ROW(2,'a'::text)])::text AS b, \
+             row_to_json((ARRAY[ROW(1), ROW(2,'a'::text)])[2])::text AS c, \
+             to_json(ARRAY[ROW(1), ROW(2,'a'::text), NULL])::text AS d"
+        ),
+        [[
+            "[{\"f1\": 1}, {\"f1\": 2, \"f2\": \"a\"}]",
+            "[{\"f1\":1},{\"f1\":2,\"f2\":\"a\"}]",
+            "{\"f1\":2,\"f2\":\"a\"}",
+            "[{\"f1\":1},{\"f1\":2,\"f2\":\"a\"},null]",
+        ]]
+    );
+    // Compared element by element, each pair as two records.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT ARRAY[ROW(1), ROW(2,'a'::text)] = ARRAY[ROW(1), ROW(2,'a'::text)] AS a, \
+             ARRAY[ROW(1), ROW(2,'a'::text)] = ARRAY[ROW(1), ROW(2,'b'::text)] AS b, \
+             ARRAY[ROW(1), ROW(2,'a'::text)] < ARRAY[ROW(1), ROW(2,'b'::text)] AS c, \
+             ARRAY[ROW(1), ROW(2,'a'::text)] = ARRAY[ROW(1), ROW(3)] AS d, \
+             ARRAY[ROW(1), ROW(2,'a'::text)] < ARRAY[ROW(1), ROW(3)] AS e, \
+             ARRAY[ROW(1), ROW(2,'a'::text)] = ARRAY[ROW(1,'q'::text)] AS f, \
+             ROW(1) = ANY(ARRAY[ROW(1), ROW(2,'a'::text)]) AS g, \
+             ROW(3) = ANY(ARRAY[ROW(1), ROW(2,'a'::text)]) AS h, \
+             ROW(2,'a'::text) = ANY(ARRAY[ROW(1), ROW(2,'a'::text)]) AS i"
+        ),
+        [["true", "false", "true", "false", "true", "false", "true", "false", "true"]]
+    );
+    // Sorted, grouped and made distinct as records, in a step.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT u::text AS t FROM (SELECT unnest(ARRAY[ROW(2), ROW(1,'a'::text), \
+             ROW(3,'b'::text)]) AS u) q ORDER BY u"
+        ),
+        [["(1,a)"], ["(2)"], ["(3,b)"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a::text AS t FROM (SELECT ARRAY[ROW(id), ROW(id, w)] AS a FROM (VALUES (1, 'x'), \
+             (2, 'y,z'), (3, NULL)) v(id, w)) q ORDER BY a DESC"
+        ),
+        [["{(3),\"(3,)\"}"], ["{(2),\"(2,\\\"y,z\\\")\"}"], ["{(1),\"(1,x)\"}"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) AS n FROM (VALUES (1), (2), (3)) v(id) \
+             GROUP BY ARRAY[ROW(id % 2), ROW(1, 'a'::text)] ORDER BY 1"
+        ),
+        [["1"], ["2"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a::text AS t FROM (SELECT DISTINCT ARRAY[ROW(id % 2), ROW(1, 'a'::text)] AS a \
+             FROM (VALUES (1), (2), (3)) v(id)) q ORDER BY a"
+        ),
+        [["{(0),\"(1,a)\"}"], ["{(1),\"(1,a)\"}"]]
+    );
+    for (sql, why) in [
+        (
+            "SELECT ARRAY[ROW(1), ROW(2,'a'::text)] = ARRAY[ROW(1), ROW(2)] AS x",
+            "cannot compare record types with different numbers of columns",
+        ),
+        (
+            "SELECT ARRAY[ROW(1), ROW(2,'a'::text)] = ARRAY[ROW(1), ROW('x'::text)] AS x",
+            "cannot compare dissimilar column types integer and text at record column 1",
+        ),
+        (
+            "SELECT ROW(2) = ANY(ARRAY[ROW(1), ROW(2,'a'::text)]) AS x",
+            "cannot compare record types with different numbers of columns",
+        ),
+        ("SELECT ARRAY[ROW(1,'x')::s.c, ROW(2)] AS x", "ARRAY types s.c and record cannot be matched"),
+        ("SELECT ARRAY[ROW(2,'y'), ROW(1,'x')::s.c] AS x", "ARRAY types record and s.c cannot be matched"),
+        (
+            "SELECT ((ARRAY[ROW(1), ROW(2,'a')])[2]).f2 AS x",
+            "could not identify column \"f2\" in record data type",
+        ),
+        (
+            "SELECT ((ARRAY[ROW(1), ROW(2,'a')])[2]).s2 AS x",
+            "could not identify column \"s2\" in record data type",
+        ),
+        (
+            "SELECT ARRAY[ARRAY[ROW(1)], ARRAY[ROW(2,'a'), ROW(3)]] AS x",
+            "multidimensional arrays must have array expressions with matching dimensions",
+        ),
+    ] {
+        let e = refused(&mut s, sql);
+        assert!(e.contains(why), "{sql}: {e}");
+    }
+}
+
+#[test]
+fn a_record_no_type_names_or_a_literal_s_field_is_refused_where_18_6_refuses_it() {
+    // 18.6's answers on 28818 (2026-12-17), W509: unnest in FROM of an array of row constructors'
+    // records returns `record` itself, so it takes a column definition list.
+    let mut s = Snail::open(&made("unregistered", SHAPES_DDL)).unwrap();
+    let listed = "a column definition list is required for functions returning \"record\"";
+    for sql in [
+        "SELECT * FROM unnest(ARRAY[ROW(1), ROW(2)]) AS a",
+        "SELECT * FROM unnest(ARRAY[ROW(1), ROW(2,'a')]) AS a",
+        "SELECT count(*) AS n FROM unnest(ARRAY[ROW(1), ROW(2)])",
+        "SELECT * FROM unnest(ARRAY[ROW(1), ROW(2)]) WITH ORDINALITY AS a",
+        "SELECT * FROM unnest(ARRAY[ROW(1)], ARRAY[2]) AS a",
+        "SELECT * FROM unnest(ARRAY[2], ARRAY[ROW(1)]) AS a",
+        "SELECT * FROM ROWS FROM (unnest(ARRAY[ROW(1)])) AS a",
+        "SELECT * FROM unnest(ARRAY[ARRAY[ROW(1)]]) AS a",
+        "SELECT * FROM unnest(ARRAY(SELECT ROW(id) FROM (VALUES (1), (2)) v(id))) AS a",
+        "SELECT 1 AS a WHERE EXISTS (SELECT * FROM unnest(ARRAY[ROW(1)]))",
+        "WITH w AS (SELECT * FROM unnest(ARRAY[ROW(1)])) SELECT 1 AS a",
+    ] {
+        let e = refused(&mut s, sql);
+        assert!(e.contains(listed), "{sql}: {e}");
+    }
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT * FROM unnest(ARRAY[ROW(1,'p')::s.c, ROW(2,'q')::s.c]) AS u"
+        ),
+        [["1", "p"], ["2", "q"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT unnest(ARRAY[ROW(1), ROW(2)])::text AS a"),
+        [["(1)"], ["(2)"]]
+    );
+    // W513: `.*` of an array's record element, by its subscripts or by unnest, is of a record no
+    // type names; a named composite's element expands.
+    for sql in [
+        "SELECT ((ARRAY[ROW(1), ROW(2)])[2]).*",
+        "SELECT ((ARRAY[ROW(1,'a')])[1]).*",
+        "SELECT ((ARRAY[ROW(1), ROW(2,'a')])[2]).*",
+        "SELECT ((ARRAY[[ROW(1)]])[1][1]).*",
+        "SELECT (unnest(ARRAY[ROW(1), ROW(2)])).*",
+        "SELECT * FROM (SELECT ((ARRAY[ROW(1,2)])[1]).*) q",
+        "SELECT ((ARRAY[ROW(id)])[1]).* FROM (VALUES (1)) v(id) WHERE false",
+    ] {
+        let e = refused(&mut s, sql);
+        assert!(e.contains("record type has not been registered"), "{sql}: {e}");
+    }
+    assert_eq!(
+        rows(&mut s, "SELECT ((ARRAY[ROW(1,'p')::s.c])[1]).*, (ROW(1,2)).*"),
+        [["1", "p", "1", "2"]]
+    );
+    // W511: a row constructor's literal field (`unknown`) is compared by no function, refused only
+    // where two values compared alike up to it meet there, as record_eq and record_cmp reach it.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT ARRAY[ROW(1,'a')] = ARRAY[ROW(2,'a')] AS a, \
+             ARRAY[ROW(1,'a')] < ARRAY[ROW(2,'b')] AS b, \
+             ARRAY[ROW(1,'a')] = ARRAY[ROW(1,'a'), ROW(2,'a')] AS c, \
+             ARRAY[NULL, ROW(1,'a')] = ARRAY[ROW(1,'a'), NULL] AS d, \
+             ARRAY[ROW(2), ROW(1,'a')] = ARRAY[ROW(3), ROW(1,'a')] AS e, \
+             ROW(3,'a') = ANY(ARRAY[ROW(1,'b'), ROW(2,'a')]) AS f, \
+             ARRAY[ROW(1,'a')] IS DISTINCT FROM ARRAY[ROW(2,'a')] AS g, \
+             ARRAY[ROW(1,'a')] @> ARRAY[ROW(2,'a')] AS h, \
+             array_position(ARRAY[ROW(1,'a'), ROW(2,'b')], ROW(3,'b')) AS i, \
+             ROW(1,'a') = ROW(1,'a') AS j, ROW(1,'a') < ROW(1,'b') AS k, \
+             ROW(1,'a') IN (ROW(1,'a'), ROW(2,'b')) AS l, \
+             ARRAY[ROW(1,'a')]::text AS m"
+        ),
+        [["false", "true", "false", "false", "false", "false", "true", "false", "NULL", "true",
+          "true", "true", "{\"(1,a)\"}"]]
+    );
+    let v = "(VALUES (1), (2), (3)) v(id)";
+    assert_eq!(
+        rows(&mut s, &format!("SELECT count(*) AS n FROM {v} GROUP BY ARRAY[ROW(id, 'a')] ORDER BY 1")),
+        [["1"], ["1"], ["1"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT count(*) AS n FROM {v} GROUP BY ARRAY[ROW(id, 'a'), ROW(1, 'b')] ORDER BY 1")
+        ),
+        [["1"], ["1"], ["1"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!(
+                "SELECT count(DISTINCT ARRAY[ROW(id, 'a')]) AS a, min(ARRAY[ROW(id, 'a')])::text AS b \
+                 FROM {v}"
+            )
+        ),
+        [["3", "{\"(1,a)\"}"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            &format!("SELECT a::text AS a FROM (SELECT ARRAY[ROW(id, 'a')] AS a FROM {v} \
+                      UNION SELECT ARRAY[ROW(9, 'a')]) q ORDER BY 1")
+        ),
+        [["{\"(1,a)\"}"], ["{\"(2,a)\"}"], ["{\"(3,a)\"}"], ["{\"(9,a)\"}"]]
+    );
+    let equality = "could not identify an equality operator for type unknown";
+    let comparison = "could not identify a comparison function for type unknown";
+    for (sql, why) in [
+        ("SELECT ROW(2,'a') = ANY(ARRAY[ROW(1,'b'), ROW(2,'a')]) AS x", equality),
+        ("SELECT ARRAY[ROW(1,'a')] = ARRAY[ROW(1,'a')] AS x", equality),
+        ("SELECT ARRAY[ROW(1,'a')] <> ARRAY[ROW(1,'a')] AS x", equality),
+        ("SELECT ARRAY[ROW(1,NULL)] = ARRAY[ROW(1,NULL)] AS x", equality),
+        ("SELECT ARRAY[ROW('a')] = ARRAY[ROW('a')] AS x", equality),
+        ("SELECT ARRAY[ROW(1,'a'), ROW(2)] = ARRAY[ROW(1,'b'), ROW(2)] AS x", equality),
+        ("SELECT ARRAY[ROW(ROW(1,'a'))] = ARRAY[ROW(ROW(1,'a'))] AS x", equality),
+        ("SELECT ARRAY[ROW(ARRAY[ROW(1,'a')])] = ARRAY[ROW(ARRAY[ROW(1,'a')])] AS x", equality),
+        ("SELECT ARRAY[ROW(1,'a')] IS NOT DISTINCT FROM ARRAY[ROW(1,'a')] AS x", equality),
+        ("SELECT ARRAY[ROW(1,'a')] IN (ARRAY[ROW(1,'a')]) AS x", equality),
+        ("SELECT ARRAY[ROW(1,'a')] @> ARRAY[ROW(1,'a')] AS x", equality),
+        ("SELECT ARRAY[ROW(1,'a')] && ARRAY[ROW(1,'a')] AS x", equality),
+        ("SELECT array_position(ARRAY[ROW(1,'a'), ROW(2,'b')], ROW(2,'b')) AS x", equality),
+        ("SELECT array_remove(ARRAY[ROW(1,'a'), ROW(2,'b')], ROW(2,'b')) AS x", equality),
+        ("SELECT x = x AS y FROM (SELECT ROW(1,'a') AS x) q", equality),
+        ("SELECT ARRAY[ROW(1,'a')] < ARRAY[ROW(1,'b')] AS x", comparison),
+        ("SELECT ARRAY[ROW(1,'a')] >= ARRAY[ROW(1,'a')] AS x", comparison),
+        ("SELECT ARRAY[ROW(1,NULL)] < ARRAY[ROW(1,NULL)] AS x", comparison),
+        ("SELECT ARRAY[ROW(1,'a')] < ARRAY[ROW(1,'a'), ROW(2,'a')] AS x", comparison),
+        ("SELECT ARRAY[ROW(1), ROW(2,'a')] < ARRAY[ROW(1), ROW(2,'a')] AS x", comparison),
+        (
+            "SELECT count(*) AS n FROM (VALUES (1), (2), (3)) v(id) GROUP BY ARRAY[ROW(id % 2, 'a')]",
+            comparison,
+        ),
+        (
+            "SELECT count(*) AS n FROM (VALUES (1), (2), (3)) v(id) \
+             GROUP BY ARRAY[ROW(1, 'b'), ROW(id, 'a')]",
+            comparison,
+        ),
+        (
+            "SELECT count(*) AS n FROM (VALUES (1), (2), (3)) v(id) GROUP BY ARRAY[ROW(id % 2, NULL)]",
+            comparison,
+        ),
+        ("SELECT DISTINCT ARRAY[ROW(id % 2, 'a')] AS a FROM (VALUES (1), (2), (3)) v(id)", comparison),
+        ("SELECT ARRAY[ROW(id % 2, 'a')] AS a FROM (VALUES (1), (2), (3)) v(id) ORDER BY 1", comparison),
+        (
+            "SELECT count(DISTINCT ARRAY[ROW(id % 2, 'a')]) AS n FROM (VALUES (1), (2), (3)) v(id)",
+            comparison,
+        ),
+        (
+            "SELECT array_agg(DISTINCT ARRAY[ROW(id % 2, 'a')]) AS n FROM (VALUES (1), (2), (3)) v(id)",
+            comparison,
+        ),
+        ("SELECT max(ARRAY[ROW(id % 2, 'a')]) AS a FROM (VALUES (1), (2), (3)) v(id)", comparison),
+        (
+            "SELECT ARRAY[ROW(id % 2, 'a')] AS a FROM (VALUES (1), (2), (3)) v(id) \
+             UNION SELECT ARRAY[ROW(1, 'a')]",
+            comparison,
+        ),
+        (
+            "SELECT ARRAY[ROW(id % 2, 'a')] AS a FROM (VALUES (1), (2), (3)) v(id) \
+             INTERSECT SELECT ARRAY[ROW(1, 'a')]",
+            comparison,
+        ),
+        (
+            "SELECT ARRAY[ROW(id % 2, 'a')] AS a FROM (VALUES (1), (2), (3)) v(id) \
+             EXCEPT SELECT ARRAY[ROW(1, 'a')]",
+            comparison,
+        ),
+    ] {
+        let e = refused(&mut s, sql);
+        assert!(e.contains(why), "{sql}: {e}");
+    }
+}
+
+#[test]
+fn a_field_of_a_record_no_type_names_is_refused_where_18_6_refuses_it() {
+    // 18.6's answers on 28818 (2026-12-17), W514: `.f` of an array's record element, by its
+    // subscripts or by unnest, as W513's `.*`; W515: `.f` and `.*` of a record COALESCE, NULLIF,
+    // GREATEST, LEAST or CASE gives, or of a record's record field.
+    let mut s = Snail::open(&made("nameless", SHAPES_DDL)).unwrap();
+    for (sql, f) in [
+        ("SELECT ((ARRAY[ROW(1), ROW(2)])[2]).f1 AS a", "f1"),
+        ("SELECT ((ARRAY[ROW(1,2)])[1]).f2 AS a", "f2"),
+        ("SELECT (unnest(ARRAY[ROW(1)])).f1 AS a", "f1"),
+        ("SELECT ((ARRAY[ROW(1), ROW(2,'a')])[2]).f1 AS a", "f1"),
+        ("SELECT ((ARRAY[[ROW(1)]])[1][1]).f1 AS a", "f1"),
+        ("SELECT 1 AS a WHERE ((ARRAY[ROW(1)])[1]).f1 = 1", "f1"),
+        ("SELECT ((ARRAY[ROW(id)])[1]).f1 AS a FROM (VALUES (1)) v(id) WHERE false", "f1"),
+        ("SELECT (COALESCE(ROW(1,2), ROW(3,4))).f1 AS a", "f1"),
+        ("SELECT (CASE WHEN true THEN ROW(1,2) END).f2 AS a", "f2"),
+        ("SELECT (NULLIF(ROW(1,2), ROW(3,4))).f1 AS a", "f1"),
+        ("SELECT (GREATEST(ROW(1,2), ROW(3,4))).f1 AS a", "f1"),
+        ("SELECT ((ROW(ROW(1,2))).f1).f2 AS a", "f2"),
+        ("SELECT (ROW(ROW(1,2))).f1.f2 AS a", "f2"),
+        ("SELECT ((x.r).f1).f2 AS a FROM (SELECT ROW(ROW(1,2)) AS r) x", "f2"),
+        ("SELECT ((r).f1).f2 AS a FROM (SELECT ROW(ROW(1,2)) AS r) x", "f2"),
+        ("SELECT (((x).r).f1).f2 AS a FROM (SELECT ROW(ROW(1,2)) AS r) x", "f2"),
+    ] {
+        let e = refused(&mut s, sql);
+        let why = format!("could not identify column \"{f}\" in record data type");
+        assert!(e.contains(&why), "{sql}: {e}");
+    }
+    for sql in [
+        "SELECT (COALESCE(ROW(1,2), ROW(3,4))).*",
+        "SELECT (CASE WHEN true THEN ROW(1,2) END).*",
+        "SELECT (LEAST(ROW(1,2), ROW(3,4))).*",
+        "SELECT ((ROW(ROW(1,2))).f1).*",
+        "SELECT ((x.r).f1).* FROM (SELECT ROW(ROW(1,2)) AS r) x",
+        "SELECT ((r).f1).* FROM (SELECT ROW(ROW(1,2)) AS r) x",
+        "SELECT * FROM (SELECT (COALESCE(ROW(1,2), ROW(3,4))).*) q",
+        "SELECT (x.r).* FROM (SELECT CASE WHEN true THEN ROW(1,2) END AS r) x",
+    ] {
+        let e = refused(&mut s, sql);
+        assert!(e.contains("record type has not been registered"), "{sql}: {e}");
+    }
+    // A step's column of such a record, read by its field: refused (18.6's words are the ones above).
+    refused(&mut s, "SELECT (x.r).f1 AS a FROM (SELECT COALESCE(ROW(1,2), ROW(3,4)) AS r) x");
+    refused(&mut s, "SELECT (x.r).f1 AS a FROM (SELECT (ARRAY[ROW(1,2)])[1] AS r) x");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT (ROW(1,2)).f2 AS a, ((ARRAY[ROW(1,'p')::s.c])[1]).b AS b, (x.r).f2 AS c, \
+             ((x).r).f1 AS d, (r).f1 AS e, ((ROW(ROW(1,2)::s.c)).f1).a AS f \
+             FROM (SELECT ROW(1,2) AS r) x"
+        ),
+        [["2", "p", "2", "1", "1", "1"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT ((x).r).* FROM (SELECT ROW(1,2) AS r) x"),
+        [["1", "2"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT row_to_json(COALESCE(ROW(1,2), ROW(3,4)))::text AS a"),
+        [["{\"f1\":1,\"f2\":2}"]]
+    );
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn a_field_of_a_record_no_type_names_is_refused_over_a_table_s_rows_as_18_6_refuses_it() {
+    // 18.6's answers on 28818 (2026-12-17), W514 and W515 over a table's rows: a named composite's
+    // field is read wherever it stands.
+    let mut w = Snail::open_writing(&made("nameless-rows", SHAPES_DDL)).unwrap();
+    w.execute(
+        "INSERT INTO s.t VALUES (1, 10, 'x', ROW(1,'p')), (2, NULL, 'y,z', NULL), \
+         (3, 30, NULL, ROW(NULL,NULL))",
+    )
+    .unwrap();
+    let mut ask = |sql: &str| -> Result<Vec<Vec<String>>, String> {
+        let (b, _): (RecordBatch, _) = w.ask(sql, None).map_err(|e| e.to_string())?;
+        Ok((0..b.num_rows())
+            .map(|r| {
+                b.columns()
+                    .iter()
+                    .map(|a| match a.is_null(r) {
+                        true => "NULL".to_string(),
+                        false => arrow::util::display::array_value_to_string(a, r).unwrap(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>())
+    };
+    for sql in [
+        "SELECT (COALESCE(c, ROW(1,'q')::s.c)).b AS a FROM s.t ORDER BY 1",
+        "SELECT ((ROW(c)).f1).b AS a FROM s.t ORDER BY 1",
+        "SELECT (unnest(ARRAY[c])).b AS a FROM s.t ORDER BY 1",
+        "SELECT ((t).c).b AS a FROM s.t ORDER BY 1",
+    ] {
+        let want = match sql.starts_with("SELECT (COALESCE") {
+            true => vec![["p"], ["q"], ["NULL"]],
+            false => vec![["p"], ["NULL"], ["NULL"]],
+        };
+        assert_eq!(ask(sql).unwrap(), want, "{sql}");
+    }
+    assert_eq!(
+        ask("SELECT (CASE WHEN id = 1 THEN c END).* FROM s.t ORDER BY 1").unwrap(),
+        [["1", "p"], ["NULL", "NULL"], ["NULL", "NULL"]]
+    );
+    for (sql, why) in [
+        (
+            "SELECT (CASE WHEN id > 1 THEN ROW(id, w) ELSE ROW(0, 'z') END).* FROM s.t",
+            "record type has not been registered",
+        ),
+        (
+            "SELECT (CASE id WHEN 1 THEN ROW(id) END).f1 AS a FROM s.t",
+            "could not identify column \"f1\" in record data type",
+        ),
+        (
+            "SELECT ((ARRAY[ROW(t.id)])[1]).f1 AS a FROM s.t",
+            "could not identify column \"f1\" in record data type",
+        ),
+        (
+            "SELECT ((array_agg(ROW(id)))[1]).f1 AS a FROM s.t",
+            "could not identify column \"f1\" in record data type",
+        ),
+    ] {
+        let e = ask(sql).err().unwrap_or_else(|| panic!("{sql} was taken"));
+        assert!(e.contains(why), "{sql}: {e}");
+    }
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn a_record_no_type_names_or_a_literal_s_field_is_refused_over_a_table_s_rows_as_18_6_refuses_it() {
+    // 18.6's answers on 28818 (2026-12-17), W509, W511, W513 over a table's rows: a literal's field
+    // is refused only where two rows' values compared alike up to it meet there.
+    let mut w = Snail::open_writing(&made("unregistered-rows", SHAPES_DDL)).unwrap();
+    w.execute(
+        "INSERT INTO s.t VALUES (1, 10, 'x', ROW(1,'p')), (2, NULL, 'y,z', NULL), \
+         (3, 30, NULL, ROW(NULL,NULL))",
+    )
+    .unwrap();
+    let mut ask = |sql: &str| -> Result<Vec<Vec<String>>, String> {
+        let (b, _): (RecordBatch, _) = w.ask(sql, None).map_err(|e| e.to_string())?;
+        Ok((0..b.num_rows())
+            .map(|r| {
+                b.columns()
+                    .iter()
+                    .map(|a| match a.is_null(r) {
+                        true => "NULL".to_string(),
+                        false => arrow::util::display::array_value_to_string(a, r).unwrap(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(
+        ask("SELECT ((ARRAY[c])[1]).* FROM s.t ORDER BY 1").unwrap(),
+        [["1", "p"], ["NULL", "NULL"], ["NULL", "NULL"]]
+    );
+    assert_eq!(
+        ask("SELECT count(*) AS n FROM s.t GROUP BY ARRAY[ROW(id, 'a')] ORDER BY 1").unwrap(),
+        [["1"], ["1"], ["1"]]
+    );
+    assert_eq!(
+        ask("SELECT ARRAY[ROW(id, 'a')] = ARRAY[ROW(2, 'a')] AS x FROM s.t WHERE id <> 2 ORDER BY id")
+            .unwrap(),
+        [["false"], ["false"]]
+    );
+    for (sql, why) in [
+        (
+            "SELECT u.* FROM s.t, LATERAL unnest(ARRAY[ROW(t.id, t.w)]) AS u",
+            "a column definition list is required for functions returning \"record\"",
+        ),
+        (
+            "SELECT ((ARRAY[ROW(id, w)])[1]).* FROM s.t",
+            "record type has not been registered",
+        ),
+        (
+            "SELECT count(*) AS n FROM s.t GROUP BY ARRAY[ROW(id % 2, 'a')]",
+            "could not identify a comparison function for type unknown",
+        ),
+        (
+            "SELECT ARRAY[ROW(id, 'a')] = ARRAY[ROW(2, 'a')] AS x FROM s.t",
+            "could not identify an equality operator for type unknown",
+        ),
+    ] {
+        let e = ask(sql).err().unwrap_or_else(|| panic!("{sql} was taken"));
+        assert!(e.contains(why), "{sql}: {e}");
+    }
+}
+
+#[cfg(feature = "standalone")]
+#[test]
+fn an_array_of_records_of_several_shapes_is_read_over_a_table_s_rows_as_18_6_reads_it() {
+    // 18.6's answers on 28818 (2026-12-17), W506: the ARRAY made of each row, in a round, in a
+    // WITH, sorted, compared and taken apart.
+    let mut w = Snail::open_writing(&made("shapes-rows", SHAPES_DDL)).unwrap();
+    w.execute(
+        "INSERT INTO s.t VALUES (1, 10, 'x', ROW(1,'p')), (2, NULL, 'y,z', NULL), \
+         (3, 30, NULL, ROW(NULL,NULL))",
+    )
+    .unwrap();
+    let mut ask = |sql: &str| {
+        let (b, _): (RecordBatch, _) = w.ask(sql, None).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        (0..b.num_rows())
+            .map(|r| {
+                b.columns()
+                    .iter()
+                    .map(|a| match a.is_null(r) {
+                        true => "NULL".to_string(),
+                        false => arrow::util::display::array_value_to_string(a, r).unwrap(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ask("SELECT ARRAY[ROW(id), ROW(id, w), ROW(n, w, c)]::text AS a FROM s.t ORDER BY id"),
+        [
+            ["{(1),\"(1,x)\",\"(10,x,\\\"(1,p)\\\")\"}"],
+            ["{(2),\"(2,\\\"y,z\\\")\",\"(,\\\"y,z\\\",)\"}"],
+            ["{(3),\"(3,)\",\"(30,,\\\"(,)\\\")\"}"],
+        ]
+    );
+    assert_eq!(
+        ask(
+            "WITH q AS (SELECT id, ARRAY[ROW(id), ROW(n, w)] AS a FROM s.t) \
+             SELECT id, a::text AS a, (a)[2]::text AS b FROM q ORDER BY id"
+        ),
+        [
+            ["1", "{(1),\"(10,x)\"}", "(10,x)"],
+            ["2", "{(2),\"(,\\\"y,z\\\")\"}", "(,\"y,z\")"],
+            ["3", "{(3),\"(30,)\"}", "(30,)"],
+        ]
+    );
+    assert_eq!(
+        ask("SELECT a::text AS t FROM (SELECT ARRAY[ROW(id), ROW(id, w)] AS a FROM s.t) q ORDER BY a DESC"),
+        [["{(3),\"(3,)\"}"], ["{(2),\"(2,\\\"y,z\\\")\"}"], ["{(1),\"(1,x)\"}"]]
+    );
+    assert_eq!(
+        ask(
+            "SELECT id, ARRAY[ROW(id), ROW(id, w)] = ARRAY[ROW(2), ROW(2, 'y,z'::text)] AS e, \
+             ARRAY[ROW(id), ROW(id, w)] < ARRAY[ROW(2), ROW(2, 'y,z'::text)] AS l FROM s.t ORDER BY id"
+        ),
+        [["1", "false", "true"], ["2", "true", "false"], ["3", "false", "false"]]
+    );
+    assert_eq!(
+        ask(
+            "SELECT id, u::text AS t FROM (SELECT id, unnest(ARRAY[ROW(id), ROW(n, w)]) AS u \
+             FROM s.t) q ORDER BY id, u"
+        ),
+        [
+            ["1", "(1)"],
+            ["1", "(10,x)"],
+            ["2", "(2)"],
+            ["2", "(,\"y,z\")"],
+            ["3", "(3)"],
+            ["3", "(30,)"],
+        ]
+    );
+    let e = w.ask("SELECT ARRAY[c, ROW(2,'y')] AS x FROM s.t", None).err().unwrap().to_string();
+    assert!(e.contains("ARRAY types s.c and record cannot be matched"), "{e}");
+}

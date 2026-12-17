@@ -389,25 +389,19 @@ impl Drop for Viewing {
     }
 }
 
-/// The columns of pg_prepared_statement()'s rows under a release, each its name and type:
-/// result_types from 16.
+/// The columns of pg_prepared_statement()'s rows under a release, each its name and type.
 fn columns(release: u8) -> Vec<(&'static str, ColumnType)> {
     let regtypes = super::typed::array_of(ColumnType::Reg(RegKind::Type, release));
-    let mut out = vec![
+    vec![
         ("name", ColumnType::Text(None)),
         ("statement", ColumnType::Text(None)),
         ("prepare_time", ColumnType::Timestamptz),
         ("parameter_types", regtypes),
-    ];
-    if release >= 16 {
-        out.push(("result_types", regtypes));
-    }
-    out.extend([
+        ("result_types", regtypes),
         ("from_sql", ColumnType::Boolean),
         ("generic_plans", ColumnType::Int8),
         ("custom_plans", ColumnType::Int8),
-    ]);
-    out
+    ]
 }
 
 /// The columns of pg_prepared_statement()'s rows only a plan cache fills: how many times each
@@ -783,7 +777,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pg_prepared_statements_rows_carry_result_types_from_16() {
+    fn pg_prepared_statements_rows_carry_result_types() {
         let names = |release: u8| -> Vec<String> {
             let Some(ColumnType::Composed(r)) = typed("pg_prepared_statement", release) else {
                 panic!("a record")
@@ -793,20 +787,22 @@ mod tests {
             };
             fields.iter().map(|f| f.name.clone()).collect()
         };
-        assert_eq!(
-            names(15),
-            [
-                "name",
-                "statement",
-                "prepare_time",
-                "parameter_types",
-                "from_sql",
-                "generic_plans",
-                "custom_plans"
-            ]
-        );
-        assert_eq!(names(16)[4], "result_types");
-        assert_eq!(names(18).len(), 8);
+        for release in 16..=19 {
+            assert_eq!(
+                names(release),
+                [
+                    "name",
+                    "statement",
+                    "prepare_time",
+                    "parameter_types",
+                    "result_types",
+                    "from_sql",
+                    "generic_plans",
+                    "custom_plans"
+                ],
+                "{release}"
+            );
+        }
         assert!(typed("pg_prepared_statements", 18).is_none());
     }
 }

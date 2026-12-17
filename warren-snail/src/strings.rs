@@ -206,8 +206,9 @@ pub fn bits_text(key: &[u8]) -> String {
 
 /// A bit string read as `bit_in` and `varbit_in` read one: `B` or `b` and binary digits, `X` or `x`
 /// and hex digits, or binary digits alone; for bit(`n`) exactly `n` of them, for bit varying(`n`)
-/// at most `n`, any without one. Its length and its bits.
+/// at most `n`, any without one or for bit(0), the bit string of no length. Its length and its bits.
 pub fn bits_in(s: &str, n: Option<u32>, varying: bool) -> Result<(u32, Vec<u8>)> {
+    let n = n.filter(|&n| n != 0);
     let (binary, digits) = match s.as_bytes().first() {
         Some(b'b' | b'B') => (true, &s[1..]),
         Some(b'x' | b'X') => (false, &s[1..]),
@@ -270,9 +271,9 @@ pub fn bits_parse(s: &str, n: Option<u32>, varying: bool) -> Result<Vec<u8>> {
 
 /// A bit string cast to bit(`n`), or to bit varying(`n`) where `varying`, as `bit` and `varbit`
 /// take it: of another length refused, unless `explicit`, where it is cut or padded with zeros to
-/// bit(`n`)'s, or cut to bit varying(`n`)'s. Without `n`, as it is.
+/// bit(`n`)'s, or cut to bit varying(`n`)'s. Without `n`, or to bit(0), as it is.
 pub fn bits_cast(key: &[u8], n: Option<u32>, varying: bool, explicit: bool) -> Result<Vec<u8>> {
-    let Some(n) = n else {
+    let Some(n) = n.filter(|&n| n != 0) else {
         return Ok(key.to_vec());
     };
     let (len, bits) = bits_of_key(key);

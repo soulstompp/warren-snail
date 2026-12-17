@@ -329,7 +329,7 @@ pub(crate) fn expr_text(names: &Names, text: &str) -> String {
         return text.to_string();
     };
     match expr(names, &mut e) {
-        true => e.to_string(),
+        true => crate::read::image::written(&e),
         false => text.to_string(),
     }
 }
@@ -357,7 +357,7 @@ pub(crate) fn statement_text(names: &Names, text: &str) -> String {
         }
     };
     match changed {
-        true => one.to_string(),
+        true => crate::read::image::written(&*one),
         false => text.to_string(),
     }
 }
@@ -576,7 +576,7 @@ pub(crate) fn text_renamed(renamed: &Renamed, text: &str) -> String {
             };
             let _ = one.visit(&mut r);
             return match r.changed {
-                true => one.to_string(),
+                true => crate::read::image::written(&*one),
                 false => text.to_string(),
             };
         }
@@ -585,7 +585,7 @@ pub(crate) fn text_renamed(renamed: &Renamed, text: &str) -> String {
         return text.to_string();
     };
     match expr_renamed(renamed, &mut e) {
-        true => e.to_string(),
+        true => crate::read::image::written(&e),
         false => text.to_string(),
     }
 }
@@ -651,7 +651,7 @@ pub(crate) fn column_text_renamed(text: &str, table: &str, from: &str, to: &str)
         }
     }
     match column_renamed(&mut e, table, from, to) {
-        true => e.to_string(),
+        true => crate::read::image::written(&e),
         false => text.to_string(),
     }
 }

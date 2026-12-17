@@ -157,7 +157,7 @@ fn the_files_constraints_indexes_and_sequences_are_their_catalogs_rows() {
 
 #[test]
 fn the_built_in_rows_are_the_files_releases() {
-    // A file of 14 answers with 14's catalog, one of 19 with 19's: each its own count of types and
+    // A file of 16 answers with 16's catalog, one of 19 with 19's: each its own count of types and
     // its own columns.
     let count = |release: u8| {
         let mut snail = written(&format!("pgc-release-{release}"), release);
@@ -170,8 +170,8 @@ fn the_built_in_rows_are_the_files_releases() {
             .parse::<u32>()
             .unwrap()
     };
-    let (fourteen, nineteen) = (count(14), count(19));
-    assert!(fourteen > 400 && nineteen > fourteen, "{fourteen} {nineteen}");
+    let (sixteen, nineteen) = (count(16), count(19));
+    assert!(sixteen > 400 && nineteen > sixteen, "{sixteen} {nineteen}");
     let mut snail = written("pgc-builtin", 19);
     assert_eq!(
         rows(

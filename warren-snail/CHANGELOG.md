@@ -7,6 +7,10 @@ at once, and a snail written inside a host that decides its commits.
 
 ### What a user of 0.1.1 meets
 
+- **PostgreSQL 16 to 19 only.** 0.2.0 reads and writes the releases 16, 17, 18 and 19; 14 and 15
+  are not read. A file whose OIDs came from 14 or 15, and a `--release 14` or `15` to `write`,
+  `functions`, `types`, `operators` or `opclasses`, are refused by name, as any release outside 16
+  to 19 is.
 - **MIT OR Apache-2.0, at the user's option,** where 0.1.0 and 0.1.1 were GPL-3.0-or-later. What
   the crate translates from PostgreSQL, its regular expression package and Snowball stays under
   the notices in NOTICE, each given whole.
@@ -28,13 +32,23 @@ at once, and a snail written inside a host that decides its commits.
   and 21 of 0.1.1's public structs, are `#[non_exhaustive]`. A `match` on one of the enums needs a
   wildcard arm, and those structs are not built by a literal outside the crate, nor taken apart
   without `..`.
+- **Some public items changed beside the closing:**
+  - `file::Root` is no longer `Send` or `Sync`; `read::Scan` and `file::Staged` are neither, nor
+    unwind-safe; `read::Done` is not unwind-safe.
+  - `catalog::shape` takes seven arguments, where it took six.
+  - `directory::decode_page` takes the page's upper bound, and `directory::Entry::over` the bound's
+    slots.
+  - `read::Snail::ask_with` takes its parameters as any type implementing `Param`.
+  - `write::Source` has no public `chunks`, and gains private fields, as `Error` does: neither is
+    built by a literal outside the crate.
+  - `Statement::Insert` has an `overriding` field.
 - Two types of the question reader that no public path reaches changed too: `Interval`'s bounds
   are 128 bits, where they were 64, and `Side`'s conditions are a `Cond` each.
 - **A `bigint`'s sum is a numeric,** a `Decimal128(38, 0)` named `numeric`, as PostgreSQL's
   `sum(bigint)` is, where 0.1.1 gave a `bigint` that wrapped past its range; a `smallint`'s and an
   `integer`'s are `bigint`s, in a pipeline too.
-- **A locking clause is refused by name,** `FOR UPDATE` and the others, where 0.1.1 answered the
-  question and took no lock.
+- **A locking clause locks the rows it returns,** `FOR UPDATE` and the others, to the
+  transaction's end, where 0.1.1 answered the question and took no lock.
 - **A read alone commits nothing,** as PostgreSQL's commits nothing: the blocks it finds wasted on
   a snail open to write are pruned in the writer's next commit that writes, counted in its
   `Done::blocks_pruned`, where 0.1.1's read pruned them and committed as it ended.
@@ -47,7 +61,7 @@ at once, and a snail written inside a host that decides its commits.
 - **pg_catalog's tables as relations:** `pg_class`, `pg_attribute`, `pg_type`, `pg_namespace`,
   `pg_constraint`, `pg_index`, `pg_attrdef`, `pg_enum`, `pg_sequence`, `pg_collation`, `pg_proc`,
   `pg_range`, `pg_rewrite` and every other table initdb fills, each the built-in rows of the file's
-  release, 14 to 19, beside the rows of the file's own objects, in that release's columns. `pg_class`
+  release, 16 to 19, beside the rows of the file's own objects, in that release's columns. `pg_class`
   alone names the catalog's, pg_catalog searched first. A column only a running server fills (an
   owner, privileges, a node tree, a planner's statistics) is refused by name where a statement asks
   it, a table only a server holds (`pg_authid`, `pg_database`, `pg_statistic` and their kin) whole,
@@ -79,7 +93,7 @@ at once, and a snail written inside a host that decides its commits.
 - The types: the integers and serials, the floats, `numeric` past 18 digits, `money`; `text`,
   `varchar`, `character`, `name`, `"char"`, `bytea`, the bit strings, `boolean`, `uuid`; the date
   and time types and `interval`; `oid`, `oid8`, `xid`, `xid8`, `cid`, `pg_lsn`, `tid` and the reg*
-  types, named by the release of 14 to 19 the file's OIDs came from; the network types, JSON,
+  types, named by the release of 16 to 19 the file's OIDs came from; the network types, JSON,
   `jsonpath`, XML, text search, the geometric types, the snapshots, `aclitem` and the planner's
   statistics types; arrays, `int2vector` and `oidvector`, enums, composites, ranges and multiranges,
   domains, a table's row type and the catalog's row types, each with the fields of the file's release.
@@ -137,10 +151,10 @@ at once, and a snail written inside a host that decides its commits.
 - `WITH RECURSIVE`: a query reading itself made round by round, `UNION` stopping on repeats and
   `UNION ALL` once a round adds nothing; each column typed by the non-recursive term; recursive and
   ordinary queries side by side, made in the order they read each other; what PostgreSQL's parser
-  refuses in a recursion refused in its words; a recursion past 1,048,576 rows, and the `SEARCH`
-  and `CYCLE` clauses, refused by name.
+  refuses in a recursion refused in its words; the `SEARCH` and `CYCLE` clauses as PostgreSQL
+  writes them; a recursion past 1,048,576 rows refused by name.
 - The commands `types`, `operators` and `opclasses` list every type, operator and operator class
-  PostgreSQL 14 to 19 defines, each held or refused in the snail's own words: a type by a table's
+  PostgreSQL 16 to 19 defines, each held or refused in the snail's own words: a type by a table's
   column of it, an operator by a pipeline's step, a plain question and a WHERE over columns of its
   types, an operator class by an index of it.
 - Every operator of the numbers, the strings and the documents by its own name, in a plain question,
@@ -222,7 +236,7 @@ at once, and a snail written inside a host that decides its commits.
   PostgreSQL's catalog holds as bytes.
 - `ORDER BY … USING` wherever it stands; `TABLESAMPLE SYSTEM` and `BERNOULLI`, drawn from the
   counts, reading only the pages of what they draw; integers written in bases 16, 8 and 2 and
-  digits parted by underscores, from release 16 on; strings a newline apart, `x ISNULL` and
+  digits parted by underscores; strings a newline apart, `x ISNULL` and
   `x NOTNULL`; a type-prefixed literal's modifier; a cast to a domain of the file's.
 
 ### Fixed

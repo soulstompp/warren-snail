@@ -228,6 +228,12 @@ pub(super) fn json_value(v: &Value) -> JsonValue {
         Value::Typed(ColumnType::Textual(Textual::Json), s) => JsonValue::Json(s.clone()),
         Value::Typed(ColumnType::Textual(Textual::Jsonb), s) => JsonValue::Jsonb(s.clone()),
         Value::Composed(ty, c) => match (ty, &c.item) {
+            (ty, item) if crate::composed::shapes(*ty).is_some() => {
+                match crate::composed::shaped(*ty, item) {
+                    Some((t, own)) => json_value(&part_value(t, own)),
+                    None => JsonValue::Null,
+                }
+            }
             (ColumnType::Composed(r), Item::Array { elements, dims, .. }) => {
                 let (Composed::Array { element, .. } | Composed::Vector { element }) = r.def() else {
                     return JsonValue::Other(v.text().unwrap_or_default());

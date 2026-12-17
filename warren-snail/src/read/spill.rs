@@ -128,7 +128,7 @@ fn encode(v: &Value, named: &mut Named, out: &mut Vec<u8>) {
         Value::Composed(ty, c) => {
             out.push(COMPOSED);
             out.extend_from_slice(&named.ty(*ty).to_le_bytes());
-            bytes_of(out, crate::composed::text_out(*ty, &c.item).as_bytes());
+            bytes_of(out, crate::composed::held_text(*ty, &c.item).as_bytes());
         }
         Value::Interval(i) => {
             out.push(INTERVAL);

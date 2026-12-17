@@ -1,7 +1,8 @@
 //! `warren-snail <command> …`: writes a snail from its DDL and Parquet rows, runs SQL statements
 //! on it, asks it a question, writes its tables out as Parquet, lists its blocks and its pages,
-//! writes it afresh under its collations' versions, reads a DDL as the snail reads it, lists the
-//! functions PostgreSQL defines, and holds it open. Everything it records is typed Parquet.
+//! writes it afresh under its collations' versions, reads a DDL as the snail reads it, marks it a
+//! replica, lists the functions, types, operators and operator classes PostgreSQL defines, and
+//! holds it open. Everything it records is typed Parquet.
 
 #![deny(unsafe_code)]
 
@@ -26,7 +27,7 @@ const USAGE: &str =
 PostgreSQL's SQL. It runs on Linux.
 
 usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--file-pages <n>]
-                          [--release <14..19>] [--lc-monetary <locale>]
+                          [--release <16..19>] [--lc-monetary <locale>]
                           [--text-search-config <name>]
                           [--written <written.parquet>] [--room <bytes>]
        warren-snail exec <file> <statements.sql> --out <done.parquet> [--with <file>]...
@@ -43,10 +44,10 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
        warren-snail recut <file> --to <new file>
        warren-snail catalog (<file> | --ddl <ddl.sql> [--taken <taken.sql>]
                             [--statements <statements.parquet>]) [--out <catalog.parquet>]
-       warren-snail functions [--release <14..19>] [--out <functions.parquet>]
-       warren-snail types [--release <14..19>] [--out <types.parquet>]
-       warren-snail operators [--release <14..19>] [--out <operators.parquet>] [--setup <setup.sql>]
-       warren-snail opclasses [--release <14..19>] [--out <opclasses.parquet>]
+       warren-snail functions [--release <16..19>] [--out <functions.parquet>]
+       warren-snail types [--release <16..19>] [--out <types.parquet>]
+       warren-snail operators [--release <16..19>] [--out <operators.parquet>] [--setup <setup.sql>]
+       warren-snail opclasses [--release <16..19>] [--out <opclasses.parquet>]
        warren-snail hold <file> --seconds <n>
 
   write   a new snail at <file>, where no file may be yet, from the DDL: each table given its rows
@@ -61,21 +62,21 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
           feature collations. A flag naming another than the files name is refused. The
           default_text_search_config every round answers under, the configuration a call naming
           none reads, is likewise what the files name, else --text-search-config, else
-          pg_catalog.simple: a configuration the snail reads, simple or english, any other refused
+          pg_catalog.simple: a configuration the snail reads, simple or a Snowball stemmer's it holds, any other refused
           by name. --written
           records each order's columns as Parquet. A table is written one order at a time, its
           rows read from its files a batch at a time, each block written as it closes; --room
           gives the rows of an order that many bytes (128 MB unless given), the rows past them
           written once and read back once.
-  exec    each statement in turn, on the snail open to write: INSERT, UPDATE and DELETE; BEGIN,
-          COMMIT, ROLLBACK and SET CONSTRAINTS; READ COMMITTED, and READ UNCOMMITTED run as it,
-          named by BEGIN, START TRANSACTION, SET TRANSACTION and SET SESSION CHARACTERISTICS; and
-          the DDL `write` reads, a table's columns and indexes changed only while it holds no
-          rows. Outside a transaction each statement commits. --out records each statement as
-          Parquet: its rows, its generation, and the pages it read, wrote and reused. Each --with
-          opens one more snail with <file>, as one writer of them all: a statement writes the
-          snail that holds its table, and a transaction's COMMIT commits every snail it wrote,
-          one root deciding.
+  exec    each statement in turn, on the snail open to write: INSERT, ON CONFLICT and RETURNING
+          among it, UPDATE, DELETE, MERGE, TRUNCATE and CALL; a question; BEGIN, COMMIT, ROLLBACK
+          and SET CONSTRAINTS; READ COMMITTED, READ UNCOMMITTED run as it, REPEATABLE READ and
+          SERIALIZABLE, named by BEGIN, START TRANSACTION, SET TRANSACTION and SET SESSION
+          CHARACTERISTICS; and the DDL `write` reads. Outside a transaction each statement commits.
+          --out records each statement as Parquet: its rows, its generation, and the pages it
+          read, wrote and reused. Each --with opens one more snail with <file>, as one writer of
+          them all: a statement writes the snail that holds its table, and a transaction's COMMIT
+          commits every snail it wrote, one root deciding.
           Its session is PostgreSQL's: SAVEPOINT, ROLLBACK TO and RELEASE; COMMIT AND CHAIN and
           ROLLBACK AND CHAIN; LOCK TABLE; SET, RESET and SHOW; PREPARE, EXECUTE and DEALLOCATE;
           cursors; COPY, the rows of COPY … FROM STDIN after it up to a line \\., as psql reads
@@ -102,12 +103,12 @@ usage: warren-snail write <file> --ddl <ddl.sql> [<table>=<rows.parquet>]... [--
           pages it predicted and read. --order names the order to read along; each --param gives
           the next of $1, $2 and on, as text, and each --param-null the next as NULL. --rounds asks
           it again on the one open snail, which holds the pages its rounds read, --hold MiB of them
-          (128 unless given). --room gives each
-          round that many bytes for its rows and the pages it keeps (128 MB unless given), the rows
-          past them written once and read back once. --handed reads it as a host hands it: what it
-          holds of its answer counted in that room, the round read whole before its answer comes,
-          --order and --param refused. --round records each round as Parquet. --text writes each value of a time type, a scalar's and an
-          interval's, as PostgreSQL's output writes it, text exactly as the value. Each --with
+          (128 unless given). --room gives each round that many bytes for its rows and the pages
+          it keeps (128 MB unless given), the rows past them written once and read back once.
+          --handed reads it as a host hands it: what it holds of its answer counted in that room,
+          the round read whole before its answer comes, --order and --param refused. --round
+          records each round as Parquet. --text writes each value of a time type, a scalar's and
+          an interval's, as PostgreSQL's output writes it, text exactly as the value. Each --with
           opens one more snail with <file>, each holding --hold MiB: every round reads one moment
           of them all, and a join of their tables reads each table from its own snail.
   out     each table to <directory>/<table>.parquet, a row group for each block of its order, its
@@ -793,7 +794,7 @@ fn cmd_write(args: &[String]) -> Result<()> {
     let release = flag(args, "--release")
         .map(|r| {
             r.parse()
-                .map_err(|_| Error::new("--release takes PostgreSQL's major release, 14 to 19"))
+                .map_err(|_| Error::new("--release takes PostgreSQL's major release, 16 to 19"))
         })
         .transpose()?;
     // The DDL read as a session begun under the lc_monetary and the text search configuration the
@@ -1470,7 +1471,7 @@ fn release_flag(args: &[String]) -> Result<u8> {
             .parse()
             .ok()
             .filter(|r| warren_snail::regs::RELEASES.contains(r))
-            .ok_or_else(|| Error::new(format!("--release {r}: the list holds 14 to 19"))),
+            .ok_or_else(|| Error::new(format!("--release {r}: the list holds 16 to 19"))),
         None => Ok(warren_snail::regs::LATEST),
     }
 }

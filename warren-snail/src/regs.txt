@@ -161,7 +161,6 @@
 223	float8larger
 224	float8smaller
 225	lseg_center
-226 14	path_center
 227	poly_center
 228	dround
 229	dtrunc
@@ -396,7 +395,6 @@
 698	broadcast
 699	host
 702	dist_lp
-703 14	dist_bl
 704	dist_ls
 710	getpgusername
 711	family
@@ -410,7 +408,6 @@
 723	pg_catalog.get_bit
 724	pg_catalog.set_bit
 725	dist_pl
-726 14	dist_lb
 727	dist_sl
 728	dist_cpoly
 729	poly_distance
@@ -554,8 +551,6 @@
 959	on_pl
 960	on_sl
 961	close_pl
-962 14	close_sl
-963 14	close_lb
 964	lo_unlink
 972	hashbpcharextended
 973	path_inter
@@ -926,7 +921,6 @@
 1530	pg_catalog.length
 1531	pg_catalog.length
 1532	pg_catalog.point
-1533 14	pg_catalog.point
 1534	pg_catalog.point
 1540	pg_catalog.point
 1541	pg_catalog.lseg
@@ -955,7 +949,7 @@
 1595	bitlt
 1596	bitcmp
 1597	pg_encoding_to_char
-1598 14-16	random
+1598 16	random
 1598 17-19	pg_catalog.random
 1599	setseed
 1600	asin
@@ -1146,7 +1140,7 @@
 1840	int2_sum
 1841	int4_sum
 1842	int8_sum
-1843 14-16	interval_accum
+1843 16	interval_accum
 1843 17-19	interval_avg_accum
 1844	interval_avg
 1845	pg_catalog.to_ascii
@@ -1355,7 +1349,7 @@
 2134	pg_catalog.min
 2135	pg_catalog.min
 2136	pg_catalog.min
-2137 15-19	pg_stat_force_next_flush
+2137	pg_stat_force_next_flush
 2138	pg_catalog.min
 2139	pg_catalog.min
 2140	pg_catalog.min
@@ -1390,9 +1384,7 @@
 2169	pg_catalog.power
 2170	pg_catalog.width_bucket
 2171	pg_cancel_backend
-2172 14	pg_start_backup
-2172 15-19	pg_backup_start
-2173 14	pg_catalog.pg_stop_backup
+2172	pg_backup_start
 2174	bpchar_pattern_lt
 2175	bpchar_pattern_le
 2176	array_length
@@ -1717,7 +1709,7 @@
 2596	numeric_stddev_pop
 2597	domain_in
 2598	domain_recv
-2599 14-17	pg_timezone_abbrevs
+2599 16-17	pg_timezone_abbrevs
 2599 18-19	pg_timezone_abbrevs_abbrevs
 2614	"xmlexists"
 2621	pg_reload_conf
@@ -1777,8 +1769,7 @@
 2736	cosd
 2737	tand
 2738	cotd
-2739 14	pg_catalog.pg_stop_backup
-2739 15-19	pg_backup_stop
+2739	pg_backup_stop
 2740	numeric_avg_serialize
 2741	numeric_avg_deserialize
 2743	pg_catalog.ginarrayextract
@@ -1798,16 +1789,16 @@
 2766	pg_catalog.regexp_split_to_table
 2767	pg_catalog.regexp_split_to_array
 2768	pg_catalog.regexp_split_to_array
-2769 14-16	pg_stat_get_bgwriter_timed_checkpoints
+2769 16	pg_stat_get_bgwriter_timed_checkpoints
 2769 17-19	pg_stat_get_checkpointer_num_timed
-2770 14-16	pg_stat_get_bgwriter_requested_checkpoints
+2770 16	pg_stat_get_bgwriter_requested_checkpoints
 2770 17-19	pg_stat_get_checkpointer_num_requested
-2771 14-16	pg_stat_get_bgwriter_buf_written_checkpoints
+2771 16	pg_stat_get_bgwriter_buf_written_checkpoints
 2771 17-19	pg_stat_get_checkpointer_buffers_written
 2772	pg_stat_get_bgwriter_buf_written_clean
 2773	pg_stat_get_bgwriter_maxwritten_clean
 2774	ginqueryarrayextract
-2775 14-16	pg_stat_get_buf_written_backend
+2775 16	pg_stat_get_buf_written_backend
 2777	anynonarray_in
 2778	anynonarray_out
 2781	pg_stat_get_last_vacuum_time
@@ -2027,9 +2018,9 @@
 3059	concat_ws
 3060	"left"
 3061	"right"
-3062 14-17	reverse
+3062 16-17	reverse
 3062 18-19	pg_catalog.reverse
-3063 14-16	pg_stat_get_buf_fsync_backend
+3063 16	pg_stat_get_buf_fsync_backend
 3064	gist_point_distance
 3065	pg_stat_get_db_conflict_tablespace
 3066	pg_stat_get_db_conflict_lock
@@ -2109,9 +2100,9 @@
 3157	numeric_support
 3158	varbit_support
 3159	pg_catalog.pg_get_viewdef
-3160 14-16	pg_stat_get_checkpoint_write_time
+3160 16	pg_stat_get_checkpoint_write_time
 3160 17-19	pg_stat_get_checkpointer_write_time
-3161 14-16	pg_stat_get_checkpoint_sync_time
+3161 16	pg_stat_get_checkpoint_sync_time
 3161 17-19	pg_stat_get_checkpointer_sync_time
 3162	pg_collation_for
 3163	pg_trigger_depth
@@ -2145,10 +2136,8 @@
 3199	pg_catalog.json_build_array
 3200	pg_catalog.json_build_object
 3201	pg_catalog.json_build_object
-3202 14-15	pg_catalog.json_object
-3202 16-19	pg_catalog."json_object"
-3203 14-15	pg_catalog.json_object
-3203 16-19	pg_catalog."json_object"
+3202	pg_catalog."json_object"
+3203	pg_catalog."json_object"
 3204	json_to_record
 3205	json_to_recordset
 3207	jsonb_array_length
@@ -2231,7 +2220,7 @@
 3322	pg_catalog.unnest
 3323	pg_catalog.ts_delete
 3324	int4_avg_combine
-3325 14-16	interval_combine
+3325 16	interval_combine
 3325 17-19	interval_avg_combine
 3326	tsvector_to_array
 3327	array_to_tsvector
@@ -2399,7 +2388,7 @@
 3546	int8dec
 3547	int8dec_any
 3548	numeric_accum_inv
-3549 14-16	interval_accum_inv
+3549 16	interval_accum_inv
 3549 17-19	interval_avg_accum_inv
 3551	network_overlap
 3553	inet_gist_consistent
@@ -2588,9 +2577,7 @@
 3810	pg_is_in_recovery
 3811	pg_catalog.money
 3812	pg_catalog.money
-3813 14	pg_is_in_backup
 3813 17-19	xmltext
-3814 14	pg_backup_start_time
 3815	pg_collation_is_visible
 3816	array_typanalyze
 3817	arraycontsel
@@ -2790,9 +2777,9 @@
 4094	regrolerecv
 4095	regrolesend
 4098	regrolein
-4099 14-16	pg_rotate_logfile_old
+4099 16	pg_rotate_logfile_old
 4099 18-19	pg_numa_available
-4100 14-16	pg_read_file_old
+4100 16	pg_read_file_old
 4100 18-19	pg_get_shmem_allocations_numa
 4101	binary_upgrade_set_missing_value
 4105	brin_inclusion_opcinfo
@@ -2936,16 +2923,15 @@
 4298	multirange
 4299	range_agg_transfn
 4300	range_agg_finalfn
-4301 14	range_agg
-4301 15-19	pg_catalog.range_agg
-4302 14-18	koi8r_to_mic
-4303 14-18	mic_to_koi8r
-4304 14-18	iso_to_mic
-4305 14-18	mic_to_iso
-4306 14-18	win1251_to_mic
-4307 14-18	mic_to_win1251
-4308 14-18	win866_to_mic
-4309 14-18	mic_to_win866
+4301	pg_catalog.range_agg
+4302 16-18	koi8r_to_mic
+4303 16-18	mic_to_koi8r
+4304 16-18	iso_to_mic
+4305 16-18	mic_to_iso
+4306 16-18	win1251_to_mic
+4307 16-18	mic_to_win1251
+4308 16-18	win866_to_mic
+4309 16-18	mic_to_win866
 4310	koi8r_to_win1251
 4311	win1251_to_koi8r
 4312	koi8r_to_win866
@@ -2958,34 +2944,34 @@
 4319	win1251_to_iso
 4320	iso_to_win866
 4321	win866_to_iso
-4322 14-18	euc_cn_to_mic
-4323 14-18	mic_to_euc_cn
+4322 16-18	euc_cn_to_mic
+4323 16-18	mic_to_euc_cn
 4324	euc_jp_to_sjis
 4325	sjis_to_euc_jp
-4326 14-18	euc_jp_to_mic
-4327 14-18	sjis_to_mic
-4328 14-18	mic_to_euc_jp
-4329 14-18	mic_to_sjis
-4330 14-18	euc_kr_to_mic
-4331 14-18	mic_to_euc_kr
+4326 16-18	euc_jp_to_mic
+4327 16-18	sjis_to_mic
+4328 16-18	mic_to_euc_jp
+4329 16-18	mic_to_sjis
+4330 16-18	euc_kr_to_mic
+4331 16-18	mic_to_euc_kr
 4332	euc_tw_to_big5
 4333	big5_to_euc_tw
-4334 14-18	euc_tw_to_mic
-4335 14-18	big5_to_mic
-4336 14-18	mic_to_euc_tw
-4337 14-18	mic_to_big5
-4338 14-18	latin2_to_mic
-4339 14-18	mic_to_latin2
-4340 14-18	win1250_to_mic
-4341 14-18	mic_to_win1250
+4334 16-18	euc_tw_to_mic
+4335 16-18	big5_to_mic
+4336 16-18	mic_to_euc_tw
+4337 16-18	mic_to_big5
+4338 16-18	latin2_to_mic
+4339 16-18	mic_to_latin2
+4340 16-18	win1250_to_mic
+4341 16-18	mic_to_win1250
 4342	latin2_to_win1250
 4343	win1250_to_latin2
-4344 14-18	latin1_to_mic
-4345 14-18	mic_to_latin1
-4346 14-18	latin3_to_mic
-4347 14-18	mic_to_latin3
-4348 14-18	latin4_to_mic
-4349 14-18	mic_to_latin4
+4344 16-18	latin1_to_mic
+4345 16-18	mic_to_latin1
+4346 16-18	latin3_to_mic
+4347 16-18	mic_to_latin3
+4348 16-18	latin4_to_mic
+4349 16-18	mic_to_latin4
 4350	"normalize"
 4351	is_normalized
 4352	big5_to_utf8
@@ -3033,10 +3019,10 @@
 4541	range_contains_multirange
 4542	multirange_contained_by_range
 4543	pg_log_backend_memory_contexts
-4545 15-19	binary_upgrade_set_next_heap_relfilenode
-4546 15-19	binary_upgrade_set_next_index_relfilenode
-4547 15-19	binary_upgrade_set_next_toast_relfilenode
-4548 15-19	binary_upgrade_set_next_pg_tablespace_oid
+4545	binary_upgrade_set_next_heap_relfilenode
+4546	binary_upgrade_set_next_index_relfilenode
+4547	binary_upgrade_set_next_toast_relfilenode
+4548	binary_upgrade_set_next_pg_tablespace_oid
 4549 17-19	unicode_version
 4566	pg_event_trigger_table_rewrite_oid
 4567	pg_event_trigger_table_rewrite_reason
@@ -3150,10 +3136,10 @@
 5094	anycompatiblerange_in
 5095	anycompatiblerange_out
 5096	xid8cmp
-5097 15-19	xid8_larger
-5098 15-19	xid8_smaller
-5099 15-19	pg_catalog.max
-5100 15-19	pg_catalog.min
+5097	xid8_larger
+5098	xid8_smaller
+5099	pg_catalog.max
+5100	pg_catalog.min
 6003	pg_replication_origin_create
 6004	pg_replication_origin_drop
 6005	pg_replication_origin_oid
@@ -3170,9 +3156,9 @@
 6099 17-19	icu_unicode_version
 6103	pg_lsn
 6105 17-19	unicode_assigned
-6107 16-19	pg_stat_get_backend_subxact
+6107	pg_stat_get_backend_subxact
 6118	pg_stat_get_subscription
-6119 14-18	pg_get_publication_tables
+6119 16-18	pg_get_publication_tables
 6119 19	pg_catalog.pg_get_publication_tables
 6120	pg_get_replica_identity_index
 6121	pg_relation_is_publishable
@@ -3218,100 +3204,100 @@
 6202	pg_catalog."extract"
 6203	pg_catalog."extract"
 6204	pg_catalog."extract"
-6205 15-19	pg_catalog.has_parameter_privilege
-6206 15-19	pg_catalog.has_parameter_privilege
-6207 15-19	pg_catalog.has_parameter_privilege
-6208 16-19	pg_catalog.pg_read_file
-6209 16-19	pg_catalog.pg_read_binary_file
-6210 16-19	pg_input_is_valid
-6211 16-19	pg_input_error_info
-6212 16-19	random_normal
-6213 16-19	pg_split_walfile_name
-6214 16-19	pg_stat_get_io
-6215 16-19	array_shuffle
-6216 16-19	array_sample
-6217 16-19	pg_stat_get_tuples_newpage_updated
-6218 16-19	pg_stat_get_xact_tuples_newpage_updated
-6219 16-19	erf
-6220 16-19	erfc
-6221 16-19	pg_catalog.date_add
-6222 16-19	pg_catalog.date_add
-6223 16-19	pg_catalog.date_subtract
-6224 15-19	pg_get_wal_resource_managers
-6225 15-19	multirange_agg_transfn
-6226 15-19	multirange_agg_finalfn
-6227 15-19	pg_catalog.range_agg
-6230 15-19	pg_stat_have_stats
-6231 15-19	pg_stat_get_subscription_stats
-6232 15-19	pg_stat_reset_subscription_stats
-6233 15-19	window_row_number_support
-6234 15-19	window_rank_support
-6235 15-19	window_dense_rank_support
-6236 15-19	int8inc_support
-6240 15-19	pg_settings_get_flags
-6241 15-19	pg_stop_making_pinned_objects
-6242 15-19	text_starts_with_support
-6248 15-19	pg_stat_get_recovery_prefetch
-6249 15-19	pg_database_collation_actual_version
-6250 15-19	pg_ident_file_mappings
-6251 15-19	pg_catalog.regexp_replace
-6252 15-19	pg_catalog.regexp_replace
-6253 15-19	pg_catalog.regexp_replace
-6254 15-19	pg_catalog.regexp_count
-6255 15-19	pg_catalog.regexp_count
-6256 15-19	pg_catalog.regexp_count
-6257 15-19	pg_catalog.regexp_instr
-6258 15-19	pg_catalog.regexp_instr
-6259 15-19	pg_catalog.regexp_instr
-6260 15-19	pg_catalog.regexp_instr
-6261 15-19	pg_catalog.regexp_instr
-6262 15-19	pg_catalog.regexp_instr
-6263 15-19	pg_catalog.regexp_like
-6264 15-19	pg_catalog.regexp_like
-6265 15-19	pg_catalog.regexp_substr
-6266 15-19	pg_catalog.regexp_substr
-6267 15-19	pg_catalog.regexp_substr
-6268 15-19	pg_catalog.regexp_substr
-6269 15-19	pg_catalog.regexp_substr
-6270 15-19	pg_ls_logicalsnapdir
-6271 15-19	pg_ls_logicalmapdir
-6272 15-19	pg_ls_replslotdir
-6273 16-19	pg_catalog.date_subtract
-6274 16-19	pg_catalog.generate_series
-6275 16-19	json_agg_strict_transfn
-6276 16-19	json_agg_strict
-6277 16-19	json_object_agg_strict_transfn
-6278 16-19	json_object_agg_unique_transfn
-6279 16-19	json_object_agg_unique_strict_transfn
-6280 16-19	json_object_agg_strict
-6281 16-19	json_object_agg_unique
-6282 16-19	json_object_agg_unique_strict
-6283 16-19	jsonb_agg_strict_transfn
-6284 16-19	jsonb_agg_strict
-6285 16-19	jsonb_object_agg_strict_transfn
-6286 16-19	jsonb_object_agg_unique_transfn
-6287 16-19	jsonb_object_agg_unique_strict_transfn
-6288 16-19	jsonb_object_agg_strict
-6289 16-19	jsonb_object_agg_unique
-6290 16-19	jsonb_object_agg_unique_strict
-6291 16-19	any_value
-6292 16-19	any_value_transfn
-6293 16-19	array_agg_combine
-6294 16-19	array_agg_serialize
-6295 16-19	array_agg_deserialize
-6296 16-19	array_agg_array_combine
-6297 16-19	array_agg_array_serialize
-6298 16-19	array_agg_array_deserialize
-6299 16-19	string_agg_combine
-6300 16-19	string_agg_serialize
-6301 16-19	string_agg_deserialize
-6305 16-19	pg_log_standby_snapshot
-6306 16-19	window_percent_rank_support
-6307 16-19	window_cume_dist_support
-6308 16-19	window_ntile_support
-6309 16-19	pg_stat_get_db_conflict_logicalslot
-6310 16-19	pg_stat_get_lastscan
-6311 16-19	"system_user"
+6205	pg_catalog.has_parameter_privilege
+6206	pg_catalog.has_parameter_privilege
+6207	pg_catalog.has_parameter_privilege
+6208	pg_catalog.pg_read_file
+6209	pg_catalog.pg_read_binary_file
+6210	pg_input_is_valid
+6211	pg_input_error_info
+6212	random_normal
+6213	pg_split_walfile_name
+6214	pg_stat_get_io
+6215	array_shuffle
+6216	array_sample
+6217	pg_stat_get_tuples_newpage_updated
+6218	pg_stat_get_xact_tuples_newpage_updated
+6219	erf
+6220	erfc
+6221	pg_catalog.date_add
+6222	pg_catalog.date_add
+6223	pg_catalog.date_subtract
+6224	pg_get_wal_resource_managers
+6225	multirange_agg_transfn
+6226	multirange_agg_finalfn
+6227	pg_catalog.range_agg
+6230	pg_stat_have_stats
+6231	pg_stat_get_subscription_stats
+6232	pg_stat_reset_subscription_stats
+6233	window_row_number_support
+6234	window_rank_support
+6235	window_dense_rank_support
+6236	int8inc_support
+6240	pg_settings_get_flags
+6241	pg_stop_making_pinned_objects
+6242	text_starts_with_support
+6248	pg_stat_get_recovery_prefetch
+6249	pg_database_collation_actual_version
+6250	pg_ident_file_mappings
+6251	pg_catalog.regexp_replace
+6252	pg_catalog.regexp_replace
+6253	pg_catalog.regexp_replace
+6254	pg_catalog.regexp_count
+6255	pg_catalog.regexp_count
+6256	pg_catalog.regexp_count
+6257	pg_catalog.regexp_instr
+6258	pg_catalog.regexp_instr
+6259	pg_catalog.regexp_instr
+6260	pg_catalog.regexp_instr
+6261	pg_catalog.regexp_instr
+6262	pg_catalog.regexp_instr
+6263	pg_catalog.regexp_like
+6264	pg_catalog.regexp_like
+6265	pg_catalog.regexp_substr
+6266	pg_catalog.regexp_substr
+6267	pg_catalog.regexp_substr
+6268	pg_catalog.regexp_substr
+6269	pg_catalog.regexp_substr
+6270	pg_ls_logicalsnapdir
+6271	pg_ls_logicalmapdir
+6272	pg_ls_replslotdir
+6273	pg_catalog.date_subtract
+6274	pg_catalog.generate_series
+6275	json_agg_strict_transfn
+6276	json_agg_strict
+6277	json_object_agg_strict_transfn
+6278	json_object_agg_unique_transfn
+6279	json_object_agg_unique_strict_transfn
+6280	json_object_agg_strict
+6281	json_object_agg_unique
+6282	json_object_agg_unique_strict
+6283	jsonb_agg_strict_transfn
+6284	jsonb_agg_strict
+6285	jsonb_object_agg_strict_transfn
+6286	jsonb_object_agg_unique_transfn
+6287	jsonb_object_agg_unique_strict_transfn
+6288	jsonb_object_agg_strict
+6289	jsonb_object_agg_unique
+6290	jsonb_object_agg_unique_strict
+6291	any_value
+6292	any_value_transfn
+6293	array_agg_combine
+6294	array_agg_serialize
+6295	array_agg_deserialize
+6296	array_agg_array_combine
+6297	array_agg_array_serialize
+6298	array_agg_array_deserialize
+6299	string_agg_combine
+6300	string_agg_serialize
+6301	string_agg_deserialize
+6305	pg_log_standby_snapshot
+6306	window_percent_rank_support
+6307	window_cume_dist_support
+6308	window_ntile_support
+6309	pg_stat_get_db_conflict_logicalslot
+6310	pg_stat_get_lastscan
+6311	"system_user"
 6312 17-18	binary_upgrade_logical_slot_has_caught_up
 6312 19	binary_upgrade_check_logical_slot_pending_wal
 6313 18-19	pg_stat_get_backend_wal
@@ -3637,7 +3623,6 @@
 223	float8larger(double precision,double precision)
 224	float8smaller(double precision,double precision)
 225	lseg_center(lseg)
-226 14	path_center(path)
 227	poly_center(polygon)
 228	dround(double precision)
 229	dtrunc(double precision)
@@ -3872,7 +3857,6 @@
 698	broadcast(inet)
 699	host(inet)
 702	dist_lp(line,point)
-703 14	dist_bl(box,line)
 704	dist_ls(line,lseg)
 710	getpgusername()
 711	family(inet)
@@ -3886,7 +3870,6 @@
 723	get_bit(bytea,bigint)
 724	set_bit(bytea,bigint,integer)
 725	dist_pl(point,line)
-726 14	dist_lb(line,box)
 727	dist_sl(lseg,line)
 728	dist_cpoly(circle,polygon)
 729	poly_distance(polygon,polygon)
@@ -4030,8 +4013,6 @@
 959	on_pl(point,line)
 960	on_sl(lseg,line)
 961	close_pl(point,line)
-962 14	close_sl(lseg,line)
-963 14	close_lb(line,box)
 964	lo_unlink(oid)
 972	hashbpcharextended(character,bigint)
 973	path_inter(path,path)
@@ -4402,7 +4383,6 @@
 1530	length(lseg)
 1531	length(path)
 1532	point(lseg)
-1533 14	point(path)
 1534	point(box)
 1540	point(polygon)
 1541	lseg(box)
@@ -4621,9 +4601,9 @@
 1840	int2_sum(bigint,smallint)
 1841	int4_sum(bigint,integer)
 1842	int8_sum(numeric,bigint)
-1843 14-16	interval_accum(interval[],interval)
+1843 16	interval_accum(interval[],interval)
 1843 17-19	interval_avg_accum(internal,interval)
-1844 14-16	interval_avg(interval[])
+1844 16	interval_avg(interval[])
 1844 17-19	interval_avg(internal)
 1845	to_ascii(text)
 1846	to_ascii(text,integer)
@@ -4831,7 +4811,7 @@
 2134	min(oid)
 2135	min(real)
 2136	min(double precision)
-2137 15-19	pg_stat_force_next_flush()
+2137	pg_stat_force_next_flush()
 2138	min(date)
 2139	min(time without time zone)
 2140	min(time with time zone)
@@ -4866,9 +4846,7 @@
 2169	power(numeric,numeric)
 2170	width_bucket(numeric,numeric,numeric,integer)
 2171	pg_cancel_backend(integer)
-2172 14	pg_start_backup(text,boolean,boolean)
-2172 15-19	pg_backup_start(text,boolean)
-2173 14	pg_stop_backup()
+2172	pg_backup_start(text,boolean)
 2174	bpchar_pattern_lt(character,character)
 2175	bpchar_pattern_le(character,character)
 2176	array_length(anyarray,integer)
@@ -5193,7 +5171,7 @@
 2596	numeric_stddev_pop(internal)
 2597	domain_in(cstring,oid,integer)
 2598	domain_recv(internal,oid,integer)
-2599 14-17	pg_timezone_abbrevs()
+2599 16-17	pg_timezone_abbrevs()
 2599 18-19	pg_timezone_abbrevs_abbrevs()
 2614	"xmlexists"(text,xml)
 2621	pg_reload_conf()
@@ -5253,8 +5231,7 @@
 2736	cosd(double precision)
 2737	tand(double precision)
 2738	cotd(double precision)
-2739 14	pg_stop_backup(boolean,boolean)
-2739 15-19	pg_backup_stop(boolean)
+2739	pg_backup_stop(boolean)
 2740	numeric_avg_serialize(internal)
 2741	numeric_avg_deserialize(bytea,internal)
 2743	ginarrayextract(anyarray,internal,internal)
@@ -5274,16 +5251,16 @@
 2766	regexp_split_to_table(text,text,text)
 2767	regexp_split_to_array(text,text)
 2768	regexp_split_to_array(text,text,text)
-2769 14-16	pg_stat_get_bgwriter_timed_checkpoints()
+2769 16	pg_stat_get_bgwriter_timed_checkpoints()
 2769 17-19	pg_stat_get_checkpointer_num_timed()
-2770 14-16	pg_stat_get_bgwriter_requested_checkpoints()
+2770 16	pg_stat_get_bgwriter_requested_checkpoints()
 2770 17-19	pg_stat_get_checkpointer_num_requested()
-2771 14-16	pg_stat_get_bgwriter_buf_written_checkpoints()
+2771 16	pg_stat_get_bgwriter_buf_written_checkpoints()
 2771 17-19	pg_stat_get_checkpointer_buffers_written()
 2772	pg_stat_get_bgwriter_buf_written_clean()
 2773	pg_stat_get_bgwriter_maxwritten_clean()
 2774	ginqueryarrayextract(anyarray,internal,smallint,internal,internal,internal,internal)
-2775 14-16	pg_stat_get_buf_written_backend()
+2775 16	pg_stat_get_buf_written_backend()
 2777	anynonarray_in(cstring)
 2778	anynonarray_out(anynonarray)
 2781	pg_stat_get_last_vacuum_time(oid)
@@ -5504,7 +5481,7 @@
 3060	"left"(text,integer)
 3061	"right"(text,integer)
 3062	reverse(text)
-3063 14-16	pg_stat_get_buf_fsync_backend()
+3063 16	pg_stat_get_buf_fsync_backend()
 3064	gist_point_distance(internal,point,smallint,oid,internal)
 3065	pg_stat_get_db_conflict_tablespace(oid)
 3066	pg_stat_get_db_conflict_lock(oid)
@@ -5584,9 +5561,9 @@
 3157	numeric_support(internal)
 3158	varbit_support(internal)
 3159	pg_get_viewdef(oid,integer)
-3160 14-16	pg_stat_get_checkpoint_write_time()
+3160 16	pg_stat_get_checkpoint_write_time()
 3160 17-19	pg_stat_get_checkpointer_write_time()
-3161 14-16	pg_stat_get_checkpoint_sync_time()
+3161 16	pg_stat_get_checkpoint_sync_time()
 3161 17-19	pg_stat_get_checkpointer_sync_time()
 3162	pg_collation_for("any")
 3163	pg_trigger_depth()
@@ -5620,10 +5597,8 @@
 3199	json_build_array()
 3200	json_build_object("any")
 3201	json_build_object()
-3202 14-15	json_object(text[])
-3202 16-19	"json_object"(text[])
-3203 14-15	json_object(text[],text[])
-3203 16-19	"json_object"(text[],text[])
+3202	"json_object"(text[])
+3203	"json_object"(text[],text[])
 3204	json_to_record(json)
 3205	json_to_recordset(json)
 3207	jsonb_array_length(jsonb)
@@ -5652,9 +5627,9 @@
 3255	bttextsortsupport(internal)
 3259	generate_series(numeric,numeric,numeric)
 3260	generate_series(numeric,numeric)
-3261 14-17	json_strip_nulls(json)
+3261 16-17	json_strip_nulls(json)
 3261 18-19	json_strip_nulls(json,boolean)
-3262 14-17	jsonb_strip_nulls(jsonb)
+3262 16-17	jsonb_strip_nulls(jsonb)
 3262 18-19	jsonb_strip_nulls(jsonb,boolean)
 3263	jsonb_object(text[])
 3264	jsonb_object(text[],text[])
@@ -5708,7 +5683,7 @@
 3322	unnest(tsvector)
 3323	ts_delete(tsvector,text[])
 3324	int4_avg_combine(bigint[],bigint[])
-3325 14-16	interval_combine(interval[],interval[])
+3325 16	interval_combine(interval[],interval[])
 3325 17-19	interval_avg_combine(internal,internal)
 3326	tsvector_to_array(tsvector)
 3327	array_to_tsvector(text[])
@@ -5876,7 +5851,7 @@
 3546	int8dec(bigint)
 3547	int8dec_any(bigint,"any")
 3548	numeric_accum_inv(internal,numeric)
-3549 14-16	interval_accum_inv(interval[],interval)
+3549 16	interval_accum_inv(interval[],interval)
 3549 17-19	interval_avg_accum_inv(internal,interval)
 3551	network_overlap(inet,inet)
 3553	inet_gist_consistent(internal,inet,smallint,oid,internal)
@@ -5900,9 +5875,9 @@
 3571	int4_avg_accum_inv(bigint[],integer)
 3572	int2int4_sum(bigint[])
 3573	inet_gist_fetch(internal)
-3577 14-16	pg_logical_emit_message(boolean,text,text)
+3577 16	pg_logical_emit_message(boolean,text,text)
 3577 17-19	pg_logical_emit_message(boolean,text,text,boolean)
-3578 14-16	pg_logical_emit_message(boolean,text,bytea)
+3578 16	pg_logical_emit_message(boolean,text,bytea)
 3578 17-19	pg_logical_emit_message(boolean,text,bytea,boolean)
 3579	jsonb_insert(jsonb,text[],jsonb,boolean)
 3581	pg_xact_commit_timestamp(xid)
@@ -6043,7 +6018,7 @@
 3783	pg_logical_slot_get_binary_changes(name,pg_lsn,integer,text[])
 3784	pg_logical_slot_peek_changes(name,pg_lsn,integer,text[])
 3785	pg_logical_slot_peek_binary_changes(name,pg_lsn,integer,text[])
-3786 14-16	pg_create_logical_replication_slot(name,name,boolean,boolean)
+3786 16	pg_create_logical_replication_slot(name,name,boolean,boolean)
 3786 17-19	pg_create_logical_replication_slot(name,name,boolean,boolean,boolean)
 3787	to_jsonb(anyelement)
 3788	pg_stat_get_snapshot_timestamp()
@@ -6068,9 +6043,7 @@
 3810	pg_is_in_recovery()
 3811	money(integer)
 3812	money(bigint)
-3813 14	pg_is_in_backup()
 3813 17-19	xmltext(text)
-3814 14	pg_backup_start_time()
 3815	pg_collation_is_visible(oid)
 3816	array_typanalyze(internal)
 3817	arraycontsel(internal,oid,internal,integer)
@@ -6270,9 +6243,9 @@
 4094	regrolerecv(internal)
 4095	regrolesend(regrole)
 4098	regrolein(cstring)
-4099 14-16	pg_rotate_logfile_old()
+4099 16	pg_rotate_logfile_old()
 4099 18-19	pg_numa_available()
-4100 14-16	pg_read_file_old(text,bigint,bigint)
+4100 16	pg_read_file_old(text,bigint,bigint)
 4100 18-19	pg_get_shmem_allocations_numa()
 4101	binary_upgrade_set_missing_value(oid,text,text)
 4105	brin_inclusion_opcinfo(internal)
@@ -6417,14 +6390,14 @@
 4299	range_agg_transfn(internal,anyrange)
 4300	range_agg_finalfn(internal,anyrange)
 4301	range_agg(anyrange)
-4302 14-18	koi8r_to_mic(integer,integer,cstring,internal,integer,boolean)
-4303 14-18	mic_to_koi8r(integer,integer,cstring,internal,integer,boolean)
-4304 14-18	iso_to_mic(integer,integer,cstring,internal,integer,boolean)
-4305 14-18	mic_to_iso(integer,integer,cstring,internal,integer,boolean)
-4306 14-18	win1251_to_mic(integer,integer,cstring,internal,integer,boolean)
-4307 14-18	mic_to_win1251(integer,integer,cstring,internal,integer,boolean)
-4308 14-18	win866_to_mic(integer,integer,cstring,internal,integer,boolean)
-4309 14-18	mic_to_win866(integer,integer,cstring,internal,integer,boolean)
+4302 16-18	koi8r_to_mic(integer,integer,cstring,internal,integer,boolean)
+4303 16-18	mic_to_koi8r(integer,integer,cstring,internal,integer,boolean)
+4304 16-18	iso_to_mic(integer,integer,cstring,internal,integer,boolean)
+4305 16-18	mic_to_iso(integer,integer,cstring,internal,integer,boolean)
+4306 16-18	win1251_to_mic(integer,integer,cstring,internal,integer,boolean)
+4307 16-18	mic_to_win1251(integer,integer,cstring,internal,integer,boolean)
+4308 16-18	win866_to_mic(integer,integer,cstring,internal,integer,boolean)
+4309 16-18	mic_to_win866(integer,integer,cstring,internal,integer,boolean)
 4310	koi8r_to_win1251(integer,integer,cstring,internal,integer,boolean)
 4311	win1251_to_koi8r(integer,integer,cstring,internal,integer,boolean)
 4312	koi8r_to_win866(integer,integer,cstring,internal,integer,boolean)
@@ -6437,34 +6410,34 @@
 4319	win1251_to_iso(integer,integer,cstring,internal,integer,boolean)
 4320	iso_to_win866(integer,integer,cstring,internal,integer,boolean)
 4321	win866_to_iso(integer,integer,cstring,internal,integer,boolean)
-4322 14-18	euc_cn_to_mic(integer,integer,cstring,internal,integer,boolean)
-4323 14-18	mic_to_euc_cn(integer,integer,cstring,internal,integer,boolean)
+4322 16-18	euc_cn_to_mic(integer,integer,cstring,internal,integer,boolean)
+4323 16-18	mic_to_euc_cn(integer,integer,cstring,internal,integer,boolean)
 4324	euc_jp_to_sjis(integer,integer,cstring,internal,integer,boolean)
 4325	sjis_to_euc_jp(integer,integer,cstring,internal,integer,boolean)
-4326 14-18	euc_jp_to_mic(integer,integer,cstring,internal,integer,boolean)
-4327 14-18	sjis_to_mic(integer,integer,cstring,internal,integer,boolean)
-4328 14-18	mic_to_euc_jp(integer,integer,cstring,internal,integer,boolean)
-4329 14-18	mic_to_sjis(integer,integer,cstring,internal,integer,boolean)
-4330 14-18	euc_kr_to_mic(integer,integer,cstring,internal,integer,boolean)
-4331 14-18	mic_to_euc_kr(integer,integer,cstring,internal,integer,boolean)
+4326 16-18	euc_jp_to_mic(integer,integer,cstring,internal,integer,boolean)
+4327 16-18	sjis_to_mic(integer,integer,cstring,internal,integer,boolean)
+4328 16-18	mic_to_euc_jp(integer,integer,cstring,internal,integer,boolean)
+4329 16-18	mic_to_sjis(integer,integer,cstring,internal,integer,boolean)
+4330 16-18	euc_kr_to_mic(integer,integer,cstring,internal,integer,boolean)
+4331 16-18	mic_to_euc_kr(integer,integer,cstring,internal,integer,boolean)
 4332	euc_tw_to_big5(integer,integer,cstring,internal,integer,boolean)
 4333	big5_to_euc_tw(integer,integer,cstring,internal,integer,boolean)
-4334 14-18	euc_tw_to_mic(integer,integer,cstring,internal,integer,boolean)
-4335 14-18	big5_to_mic(integer,integer,cstring,internal,integer,boolean)
-4336 14-18	mic_to_euc_tw(integer,integer,cstring,internal,integer,boolean)
-4337 14-18	mic_to_big5(integer,integer,cstring,internal,integer,boolean)
-4338 14-18	latin2_to_mic(integer,integer,cstring,internal,integer,boolean)
-4339 14-18	mic_to_latin2(integer,integer,cstring,internal,integer,boolean)
-4340 14-18	win1250_to_mic(integer,integer,cstring,internal,integer,boolean)
-4341 14-18	mic_to_win1250(integer,integer,cstring,internal,integer,boolean)
+4334 16-18	euc_tw_to_mic(integer,integer,cstring,internal,integer,boolean)
+4335 16-18	big5_to_mic(integer,integer,cstring,internal,integer,boolean)
+4336 16-18	mic_to_euc_tw(integer,integer,cstring,internal,integer,boolean)
+4337 16-18	mic_to_big5(integer,integer,cstring,internal,integer,boolean)
+4338 16-18	latin2_to_mic(integer,integer,cstring,internal,integer,boolean)
+4339 16-18	mic_to_latin2(integer,integer,cstring,internal,integer,boolean)
+4340 16-18	win1250_to_mic(integer,integer,cstring,internal,integer,boolean)
+4341 16-18	mic_to_win1250(integer,integer,cstring,internal,integer,boolean)
 4342	latin2_to_win1250(integer,integer,cstring,internal,integer,boolean)
 4343	win1250_to_latin2(integer,integer,cstring,internal,integer,boolean)
-4344 14-18	latin1_to_mic(integer,integer,cstring,internal,integer,boolean)
-4345 14-18	mic_to_latin1(integer,integer,cstring,internal,integer,boolean)
-4346 14-18	latin3_to_mic(integer,integer,cstring,internal,integer,boolean)
-4347 14-18	mic_to_latin3(integer,integer,cstring,internal,integer,boolean)
-4348 14-18	latin4_to_mic(integer,integer,cstring,internal,integer,boolean)
-4349 14-18	mic_to_latin4(integer,integer,cstring,internal,integer,boolean)
+4344 16-18	latin1_to_mic(integer,integer,cstring,internal,integer,boolean)
+4345 16-18	mic_to_latin1(integer,integer,cstring,internal,integer,boolean)
+4346 16-18	latin3_to_mic(integer,integer,cstring,internal,integer,boolean)
+4347 16-18	mic_to_latin3(integer,integer,cstring,internal,integer,boolean)
+4348 16-18	latin4_to_mic(integer,integer,cstring,internal,integer,boolean)
+4349 16-18	mic_to_latin4(integer,integer,cstring,internal,integer,boolean)
 4350	"normalize"(text,text)
 4351	is_normalized(text,text)
 4352	big5_to_utf8(integer,integer,cstring,internal,integer,boolean)
@@ -6512,10 +6485,10 @@
 4541	range_contains_multirange(anyrange,anymultirange)
 4542	multirange_contained_by_range(anymultirange,anyrange)
 4543	pg_log_backend_memory_contexts(integer)
-4545 15-19	binary_upgrade_set_next_heap_relfilenode(oid)
-4546 15-19	binary_upgrade_set_next_index_relfilenode(oid)
-4547 15-19	binary_upgrade_set_next_toast_relfilenode(oid)
-4548 15-19	binary_upgrade_set_next_pg_tablespace_oid(oid)
+4545	binary_upgrade_set_next_heap_relfilenode(oid)
+4546	binary_upgrade_set_next_index_relfilenode(oid)
+4547	binary_upgrade_set_next_toast_relfilenode(oid)
+4548	binary_upgrade_set_next_pg_tablespace_oid(oid)
 4549 17-19	unicode_version()
 4566	pg_event_trigger_table_rewrite_oid()
 4567	pg_event_trigger_table_rewrite_reason()
@@ -6629,14 +6602,14 @@
 5094	anycompatiblerange_in(cstring,oid,integer)
 5095	anycompatiblerange_out(anycompatiblerange)
 5096	xid8cmp(xid8,xid8)
-5097 15-19	xid8_larger(xid8,xid8)
-5098 15-19	xid8_smaller(xid8,xid8)
-5099 15-19	max(xid8)
-5100 15-19	min(xid8)
+5097	xid8_larger(xid8,xid8)
+5098	xid8_smaller(xid8,xid8)
+5099	max(xid8)
+5100	min(xid8)
 6003	pg_replication_origin_create(text)
 6004	pg_replication_origin_drop(text)
 6005	pg_replication_origin_oid(text)
-6006 14-18	pg_replication_origin_session_setup(text)
+6006 16-18	pg_replication_origin_session_setup(text)
 6006 19	pg_replication_origin_session_setup(text,integer)
 6007	pg_replication_origin_session_reset()
 6008	pg_replication_origin_session_is_setup()
@@ -6650,10 +6623,9 @@
 6099 17-19	icu_unicode_version()
 6103	pg_lsn(numeric)
 6105 17-19	unicode_assigned(text)
-6107 16-19	pg_stat_get_backend_subxact(integer)
+6107	pg_stat_get_backend_subxact(integer)
 6118	pg_stat_get_subscription(oid)
-6119 14-15	pg_get_publication_tables(text)
-6119 16-19	pg_get_publication_tables(text[])
+6119	pg_get_publication_tables(text[])
 6120	pg_get_replica_identity_index(regclass)
 6121	pg_relation_is_publishable(regclass)
 6154	multirange_gist_consistent(internal,anymultirange,smallint,oid,internal)
@@ -6698,101 +6670,101 @@
 6202	"extract"(text,timestamp without time zone)
 6203	"extract"(text,timestamp with time zone)
 6204	"extract"(text,interval)
-6205 15-19	has_parameter_privilege(name,text,text)
-6206 15-19	has_parameter_privilege(oid,text,text)
-6207 15-19	has_parameter_privilege(text,text)
-6208 16-19	pg_read_file(text,boolean)
-6209 16-19	pg_read_binary_file(text,boolean)
-6210 16-19	pg_input_is_valid(text,text)
-6211 16-19	pg_input_error_info(text,text)
-6212 16-19	random_normal(double precision,double precision)
-6213 16-19	pg_split_walfile_name(text)
-6214 16-19	pg_stat_get_io()
-6215 16-19	array_shuffle(anyarray)
-6216 16-19	array_sample(anyarray,integer)
-6217 16-19	pg_stat_get_tuples_newpage_updated(oid)
-6218 16-19	pg_stat_get_xact_tuples_newpage_updated(oid)
-6219 16-19	erf(double precision)
-6220 16-19	erfc(double precision)
-6221 16-19	date_add(timestamp with time zone,interval)
-6222 16-19	date_add(timestamp with time zone,interval,text)
-6223 16-19	date_subtract(timestamp with time zone,interval)
-6224 15-19	pg_get_wal_resource_managers()
-6225 15-19	multirange_agg_transfn(internal,anymultirange)
-6226 15-19	multirange_agg_finalfn(internal,anymultirange)
-6227 15-19	range_agg(anymultirange)
-6230 15-17	pg_stat_have_stats(text,oid,oid)
+6205	has_parameter_privilege(name,text,text)
+6206	has_parameter_privilege(oid,text,text)
+6207	has_parameter_privilege(text,text)
+6208	pg_read_file(text,boolean)
+6209	pg_read_binary_file(text,boolean)
+6210	pg_input_is_valid(text,text)
+6211	pg_input_error_info(text,text)
+6212	random_normal(double precision,double precision)
+6213	pg_split_walfile_name(text)
+6214	pg_stat_get_io()
+6215	array_shuffle(anyarray)
+6216	array_sample(anyarray,integer)
+6217	pg_stat_get_tuples_newpage_updated(oid)
+6218	pg_stat_get_xact_tuples_newpage_updated(oid)
+6219	erf(double precision)
+6220	erfc(double precision)
+6221	date_add(timestamp with time zone,interval)
+6222	date_add(timestamp with time zone,interval,text)
+6223	date_subtract(timestamp with time zone,interval)
+6224	pg_get_wal_resource_managers()
+6225	multirange_agg_transfn(internal,anymultirange)
+6226	multirange_agg_finalfn(internal,anymultirange)
+6227	range_agg(anymultirange)
+6230 16-17	pg_stat_have_stats(text,oid,oid)
 6230 18-19	pg_stat_have_stats(text,oid,bigint)
-6231 15-19	pg_stat_get_subscription_stats(oid)
-6232 15-19	pg_stat_reset_subscription_stats(oid)
-6233 15-19	window_row_number_support(internal)
-6234 15-19	window_rank_support(internal)
-6235 15-19	window_dense_rank_support(internal)
-6236 15-19	int8inc_support(internal)
-6240 15-19	pg_settings_get_flags(text)
-6241 15-19	pg_stop_making_pinned_objects()
-6242 15-19	text_starts_with_support(internal)
-6248 15-19	pg_stat_get_recovery_prefetch()
-6249 15-19	pg_database_collation_actual_version(oid)
-6250 15-19	pg_ident_file_mappings()
-6251 15-19	regexp_replace(text,text,text,integer,integer,text)
-6252 15-19	regexp_replace(text,text,text,integer,integer)
-6253 15-19	regexp_replace(text,text,text,integer)
-6254 15-19	regexp_count(text,text)
-6255 15-19	regexp_count(text,text,integer)
-6256 15-19	regexp_count(text,text,integer,text)
-6257 15-19	regexp_instr(text,text)
-6258 15-19	regexp_instr(text,text,integer)
-6259 15-19	regexp_instr(text,text,integer,integer)
-6260 15-19	regexp_instr(text,text,integer,integer,integer)
-6261 15-19	regexp_instr(text,text,integer,integer,integer,text)
-6262 15-19	regexp_instr(text,text,integer,integer,integer,text,integer)
-6263 15-19	regexp_like(text,text)
-6264 15-19	regexp_like(text,text,text)
-6265 15-19	regexp_substr(text,text)
-6266 15-19	regexp_substr(text,text,integer)
-6267 15-19	regexp_substr(text,text,integer,integer)
-6268 15-19	regexp_substr(text,text,integer,integer,text)
-6269 15-19	regexp_substr(text,text,integer,integer,text,integer)
-6270 15-19	pg_ls_logicalsnapdir()
-6271 15-19	pg_ls_logicalmapdir()
-6272 15-19	pg_ls_replslotdir(text)
-6273 16-19	date_subtract(timestamp with time zone,interval,text)
-6274 16-19	generate_series(timestamp with time zone,timestamp with time zone,interval,text)
-6275 16-19	json_agg_strict_transfn(internal,anyelement)
-6276 16-19	json_agg_strict(anyelement)
-6277 16-19	json_object_agg_strict_transfn(internal,"any","any")
-6278 16-19	json_object_agg_unique_transfn(internal,"any","any")
-6279 16-19	json_object_agg_unique_strict_transfn(internal,"any","any")
-6280 16-19	json_object_agg_strict("any","any")
-6281 16-19	json_object_agg_unique("any","any")
-6282 16-19	json_object_agg_unique_strict("any","any")
-6283 16-19	jsonb_agg_strict_transfn(internal,anyelement)
-6284 16-19	jsonb_agg_strict(anyelement)
-6285 16-19	jsonb_object_agg_strict_transfn(internal,"any","any")
-6286 16-19	jsonb_object_agg_unique_transfn(internal,"any","any")
-6287 16-19	jsonb_object_agg_unique_strict_transfn(internal,"any","any")
-6288 16-19	jsonb_object_agg_strict("any","any")
-6289 16-19	jsonb_object_agg_unique("any","any")
-6290 16-19	jsonb_object_agg_unique_strict("any","any")
-6291 16-19	any_value(anyelement)
-6292 16-19	any_value_transfn(anyelement,anyelement)
-6293 16-19	array_agg_combine(internal,internal)
-6294 16-19	array_agg_serialize(internal)
-6295 16-19	array_agg_deserialize(bytea,internal)
-6296 16-19	array_agg_array_combine(internal,internal)
-6297 16-19	array_agg_array_serialize(internal)
-6298 16-19	array_agg_array_deserialize(bytea,internal)
-6299 16-19	string_agg_combine(internal,internal)
-6300 16-19	string_agg_serialize(internal)
-6301 16-19	string_agg_deserialize(bytea,internal)
-6305 16-19	pg_log_standby_snapshot()
-6306 16-19	window_percent_rank_support(internal)
-6307 16-19	window_cume_dist_support(internal)
-6308 16-19	window_ntile_support(internal)
-6309 16-19	pg_stat_get_db_conflict_logicalslot(oid)
-6310 16-19	pg_stat_get_lastscan(oid)
-6311 16-19	"system_user"()
+6231	pg_stat_get_subscription_stats(oid)
+6232	pg_stat_reset_subscription_stats(oid)
+6233	window_row_number_support(internal)
+6234	window_rank_support(internal)
+6235	window_dense_rank_support(internal)
+6236	int8inc_support(internal)
+6240	pg_settings_get_flags(text)
+6241	pg_stop_making_pinned_objects()
+6242	text_starts_with_support(internal)
+6248	pg_stat_get_recovery_prefetch()
+6249	pg_database_collation_actual_version(oid)
+6250	pg_ident_file_mappings()
+6251	regexp_replace(text,text,text,integer,integer,text)
+6252	regexp_replace(text,text,text,integer,integer)
+6253	regexp_replace(text,text,text,integer)
+6254	regexp_count(text,text)
+6255	regexp_count(text,text,integer)
+6256	regexp_count(text,text,integer,text)
+6257	regexp_instr(text,text)
+6258	regexp_instr(text,text,integer)
+6259	regexp_instr(text,text,integer,integer)
+6260	regexp_instr(text,text,integer,integer,integer)
+6261	regexp_instr(text,text,integer,integer,integer,text)
+6262	regexp_instr(text,text,integer,integer,integer,text,integer)
+6263	regexp_like(text,text)
+6264	regexp_like(text,text,text)
+6265	regexp_substr(text,text)
+6266	regexp_substr(text,text,integer)
+6267	regexp_substr(text,text,integer,integer)
+6268	regexp_substr(text,text,integer,integer,text)
+6269	regexp_substr(text,text,integer,integer,text,integer)
+6270	pg_ls_logicalsnapdir()
+6271	pg_ls_logicalmapdir()
+6272	pg_ls_replslotdir(text)
+6273	date_subtract(timestamp with time zone,interval,text)
+6274	generate_series(timestamp with time zone,timestamp with time zone,interval,text)
+6275	json_agg_strict_transfn(internal,anyelement)
+6276	json_agg_strict(anyelement)
+6277	json_object_agg_strict_transfn(internal,"any","any")
+6278	json_object_agg_unique_transfn(internal,"any","any")
+6279	json_object_agg_unique_strict_transfn(internal,"any","any")
+6280	json_object_agg_strict("any","any")
+6281	json_object_agg_unique("any","any")
+6282	json_object_agg_unique_strict("any","any")
+6283	jsonb_agg_strict_transfn(internal,anyelement)
+6284	jsonb_agg_strict(anyelement)
+6285	jsonb_object_agg_strict_transfn(internal,"any","any")
+6286	jsonb_object_agg_unique_transfn(internal,"any","any")
+6287	jsonb_object_agg_unique_strict_transfn(internal,"any","any")
+6288	jsonb_object_agg_strict("any","any")
+6289	jsonb_object_agg_unique("any","any")
+6290	jsonb_object_agg_unique_strict("any","any")
+6291	any_value(anyelement)
+6292	any_value_transfn(anyelement,anyelement)
+6293	array_agg_combine(internal,internal)
+6294	array_agg_serialize(internal)
+6295	array_agg_deserialize(bytea,internal)
+6296	array_agg_array_combine(internal,internal)
+6297	array_agg_array_serialize(internal)
+6298	array_agg_array_deserialize(bytea,internal)
+6299	string_agg_combine(internal,internal)
+6300	string_agg_serialize(internal)
+6301	string_agg_deserialize(bytea,internal)
+6305	pg_log_standby_snapshot()
+6306	window_percent_rank_support(internal)
+6307	window_cume_dist_support(internal)
+6308	window_ntile_support(internal)
+6309	pg_stat_get_db_conflict_logicalslot(oid)
+6310	pg_stat_get_lastscan(oid)
+6311	"system_user"()
 6312 17-18	binary_upgrade_logical_slot_has_caught_up(name)
 6312 19	binary_upgrade_check_logical_slot_pending_wal(name,pg_lsn)
 6313 18-19	pg_stat_get_backend_wal(integer)
@@ -7238,7 +7210,6 @@
 967	pg_catalog.-
 968	pg_catalog.@>
 969	pg_catalog.@@
-970 14	pg_catalog.@@
 971	pg_catalog.@@
 974	pg_catalog.=
 1038	pg_catalog.^
@@ -7339,7 +7310,6 @@
 1361	pg_catalog.+
 1363	pg_catalog.+
 1366	pg_catalog.+
-1382 14	pg_catalog.<->
 1383	pg_catalog.<->
 1399	pg_catalog.-
 1420	pg_catalog.@@
@@ -7367,7 +7337,6 @@
 1521	pg_catalog.#
 1522	pg_catalog.<->
 1523	pg_catalog.<->
-1524 14	pg_catalog.<->
 1525	pg_catalog.?#
 1526	pg_catalog.?||
 1527	pg_catalog.?-|
@@ -7391,9 +7360,7 @@
 1557	pg_catalog.##
 1558	pg_catalog.##
 1559	pg_catalog.##
-1566 14	pg_catalog.##
 1567	pg_catalog.##
-1568 14	pg_catalog.##
 1577	pg_catalog.##
 1578	pg_catalog.##
 1583	pg_catalog.*
@@ -8049,7 +8016,6 @@
 967	-(aclitem[],aclitem)
 968	@>(aclitem[],aclitem)
 969	@@(NONE,lseg)
-970 14	@@(NONE,path)
 971	@@(NONE,polygon)
 974	=(aclitem,aclitem)
 1038	^(numeric,numeric)
@@ -8150,7 +8116,6 @@
 1361	+(date,time with time zone)
 1363	+(time without time zone,date)
 1366	+(time with time zone,date)
-1382 14	<->(box,line)
 1383	<->(polygon,circle)
 1399	-(time without time zone,time without time zone)
 1420	@@(NONE,circle)
@@ -8178,7 +8143,6 @@
 1521	#(NONE,polygon)
 1522	<->(point,circle)
 1523	<->(circle,polygon)
-1524 14	<->(line,box)
 1525	?#(lseg,lseg)
 1526	?||(lseg,lseg)
 1527	?-|(lseg,lseg)
@@ -8202,9 +8166,7 @@
 1557	##(point,line)
 1558	##(point,lseg)
 1559	##(point,box)
-1566 14	##(lseg,line)
 1567	##(lseg,box)
-1568 14	##(line,box)
 1577	##(line,lseg)
 1578	##(lseg,lseg)
 1583	*(interval,double precision)
@@ -8728,8 +8690,7 @@
 3429	pg_statistic_ext_data
 3430	pg_toast.pg_toast_3429
 3431	pg_toast.pg_toast_3429_index
-3433 14	pg_statistic_ext_data_stxoid_index
-3433 15-19	pg_statistic_ext_data_stxoid_inh_index
+3433	pg_statistic_ext_data_stxoid_inh_index
 3439	pg_toast.pg_toast_3381
 3440	pg_toast.pg_toast_3381_index
 3455	pg_class_tblspc_relfilenode_index
@@ -8799,12 +8760,12 @@
 4172	pg_toast.pg_toast_1247_index
 4173	pg_toast.pg_toast_1418
 4174	pg_toast.pg_toast_1418_index
-4175 14-17	pg_toast.pg_toast_1260
-4176 14-17	pg_toast.pg_toast_1260_index
+4175 16-17	pg_toast.pg_toast_1260
+4176 16-17	pg_toast.pg_toast_1260_index
 4177	pg_toast.pg_toast_1262
 4178	pg_toast.pg_toast_1262_index
-4181 14-17	pg_toast.pg_toast_6000
-4182 14-17	pg_toast.pg_toast_6000_index
+4181 16-17	pg_toast.pg_toast_6000
+4182 16-17	pg_toast.pg_toast_6000_index
 4183	pg_toast.pg_toast_6100
 4184	pg_toast.pg_toast_6100_index
 4185	pg_toast.pg_toast_1213
@@ -8823,22 +8784,22 @@
 6113	pg_publication_rel_prrelid_prpubid_index
 6114	pg_subscription_oid_index
 6115	pg_subscription_subname_index
-6116 15-19	pg_publication_rel_prpubid_index
+6116	pg_publication_rel_prpubid_index
 6117	pg_subscription_rel_srrelid_srsubid_index
 6175	pg_toast.pg_toast_3456
 6176	pg_toast.pg_toast_3456_index
-6228 15-19	pg_toast.pg_toast_6106
-6229 15-19	pg_toast.pg_toast_6106_index
-6237 15-19	pg_publication_namespace
-6238 15-19	pg_publication_namespace_oid_index
-6239 15-19	pg_publication_namespace_pnnspid_pnpubid_index
-6243 15-19	pg_parameter_acl
-6244 15-19	pg_toast.pg_toast_6243
-6245 15-19	pg_toast.pg_toast_6243_index
-6246 15-19	pg_parameter_acl_parname_index
-6247 15-19	pg_parameter_acl_oid_index
-6302 16-19	pg_auth_members_grantor_index
-6303 16-19	pg_auth_members_oid_index
+6228	pg_toast.pg_toast_6106
+6229	pg_toast.pg_toast_6106_index
+6237	pg_publication_namespace
+6238	pg_publication_namespace_oid_index
+6239	pg_publication_namespace_pnnspid_pnpubid_index
+6243	pg_parameter_acl
+6244	pg_toast.pg_toast_6243
+6245	pg_toast.pg_toast_6243_index
+6246	pg_parameter_acl_parname_index
+6247	pg_parameter_acl_oid_index
+6302	pg_auth_members_grantor_index
+6303	pg_auth_members_oid_index
 6351 18-19	pg_toast.pg_toast_2610
 6352 18-19	pg_toast.pg_toast_2610_index
 = type
@@ -9045,138 +9006,138 @@
 6442 19	oid8[]
 6490 19	regdatabase
 6491 19	regdatabase[]
-10000 15-19	pg_attrdef[]
-10001 15-19	pg_attrdef
-10002 15-19	pg_constraint[]
-10003 15-19	pg_constraint
-10004 15-19	pg_inherits[]
-10005 15-19	pg_inherits
-10006 15-19	pg_index[]
-10007 15-19	pg_index
-10008 15-19	pg_operator[]
-10009 15-19	pg_operator
-10010 15-19	pg_opfamily[]
-10011 15-19	pg_opfamily
-10012 15-19	pg_opclass[]
-10013 15-19	pg_opclass
-10014 15-19	pg_am[]
-10015 15-19	pg_am
-10016 15-19	pg_amop[]
-10017 15-19	pg_amop
-10018 15-19	pg_amproc[]
-10019 15-19	pg_amproc
-10020 15-19	pg_language[]
-10021 15-19	pg_language
-10022 15-19	pg_largeobject_metadata[]
-10023 15-19	pg_largeobject_metadata
-10024 15-19	pg_largeobject[]
-10025 15-19	pg_largeobject
-10026 15-19	pg_aggregate[]
-10027 15-19	pg_aggregate
-10028 15-19	pg_statistic[]
-10029 15-19	pg_statistic
-10030 15-19	pg_statistic_ext[]
-10031 15-19	pg_statistic_ext
-10032 15-19	pg_statistic_ext_data[]
-10033 15-19	pg_statistic_ext_data
-10034 15-19	pg_rewrite[]
-10035 15-19	pg_rewrite
-10036 15-19	pg_trigger[]
-10037 15-19	pg_trigger
-10038 15-19	pg_event_trigger[]
-10039 15-19	pg_event_trigger
-10040 15-19	pg_description[]
-10041 15-19	pg_description
-10042 15-19	pg_cast[]
-10043 15-19	pg_cast
-10044 15-19	pg_enum[]
-10045 15-19	pg_enum
-10046 15-19	pg_namespace[]
-10047 15-19	pg_namespace
-10048 15-19	pg_conversion[]
-10049 15-19	pg_conversion
-10050 15-19	pg_depend[]
-10051 15-19	pg_depend
-10052 15-19	pg_database[]
-10053 15-19	pg_db_role_setting[]
-10054 15-19	pg_db_role_setting
-10055 15-19	pg_tablespace[]
-10056 15-19	pg_tablespace
-10057 15-19	pg_authid[]
-10058 15-19	pg_auth_members[]
-10059 15-19	pg_shdepend[]
-10060 15-19	pg_shdepend
-10061 15-19	pg_shdescription[]
-10062 15-19	pg_shdescription
-10063 15-19	pg_ts_config[]
-10064 15-19	pg_ts_config
-10065 15-19	pg_ts_config_map[]
-10066 15-19	pg_ts_config_map
-10067 15-19	pg_ts_dict[]
-10068 15-19	pg_ts_dict
-10069 15-19	pg_ts_parser[]
-10070 15-19	pg_ts_parser
-10071 15-19	pg_ts_template[]
-10072 15-19	pg_ts_template
-10073 15-19	pg_extension[]
-10074 15-19	pg_extension
-10075 15-19	pg_foreign_data_wrapper[]
-10076 15-19	pg_foreign_data_wrapper
-10077 15-19	pg_foreign_server[]
-10078 15-19	pg_foreign_server
-10079 15-19	pg_user_mapping[]
-10080 15-19	pg_user_mapping
-10081 15-19	pg_foreign_table[]
-10082 15-19	pg_foreign_table
-10083 15-19	pg_policy[]
-10084 15-19	pg_policy
-10085 15-19	pg_replication_origin[]
-10086 15-19	pg_replication_origin
-10087 15-19	pg_default_acl[]
-10088 15-19	pg_default_acl
-10089 15-19	pg_init_privs[]
-10090 15-19	pg_init_privs
-10091 15-19	pg_seclabel[]
-10092 15-19	pg_seclabel
-10093 15-19	pg_shseclabel[]
-10094 15-19	pg_collation[]
-10095 15-19	pg_collation
-10096 15-19	pg_parameter_acl[]
-10097 15-18	pg_parameter_acl
+10000	pg_attrdef[]
+10001	pg_attrdef
+10002	pg_constraint[]
+10003	pg_constraint
+10004	pg_inherits[]
+10005	pg_inherits
+10006	pg_index[]
+10007	pg_index
+10008	pg_operator[]
+10009	pg_operator
+10010	pg_opfamily[]
+10011	pg_opfamily
+10012	pg_opclass[]
+10013	pg_opclass
+10014	pg_am[]
+10015	pg_am
+10016	pg_amop[]
+10017	pg_amop
+10018	pg_amproc[]
+10019	pg_amproc
+10020	pg_language[]
+10021	pg_language
+10022	pg_largeobject_metadata[]
+10023	pg_largeobject_metadata
+10024	pg_largeobject[]
+10025	pg_largeobject
+10026	pg_aggregate[]
+10027	pg_aggregate
+10028	pg_statistic[]
+10029	pg_statistic
+10030	pg_statistic_ext[]
+10031	pg_statistic_ext
+10032	pg_statistic_ext_data[]
+10033	pg_statistic_ext_data
+10034	pg_rewrite[]
+10035	pg_rewrite
+10036	pg_trigger[]
+10037	pg_trigger
+10038	pg_event_trigger[]
+10039	pg_event_trigger
+10040	pg_description[]
+10041	pg_description
+10042	pg_cast[]
+10043	pg_cast
+10044	pg_enum[]
+10045	pg_enum
+10046	pg_namespace[]
+10047	pg_namespace
+10048	pg_conversion[]
+10049	pg_conversion
+10050	pg_depend[]
+10051	pg_depend
+10052	pg_database[]
+10053	pg_db_role_setting[]
+10054	pg_db_role_setting
+10055	pg_tablespace[]
+10056	pg_tablespace
+10057	pg_authid[]
+10058	pg_auth_members[]
+10059	pg_shdepend[]
+10060	pg_shdepend
+10061	pg_shdescription[]
+10062	pg_shdescription
+10063	pg_ts_config[]
+10064	pg_ts_config
+10065	pg_ts_config_map[]
+10066	pg_ts_config_map
+10067	pg_ts_dict[]
+10068	pg_ts_dict
+10069	pg_ts_parser[]
+10070	pg_ts_parser
+10071	pg_ts_template[]
+10072	pg_ts_template
+10073	pg_extension[]
+10074	pg_extension
+10075	pg_foreign_data_wrapper[]
+10076	pg_foreign_data_wrapper
+10077	pg_foreign_server[]
+10078	pg_foreign_server
+10079	pg_user_mapping[]
+10080	pg_user_mapping
+10081	pg_foreign_table[]
+10082	pg_foreign_table
+10083	pg_policy[]
+10084	pg_policy
+10085	pg_replication_origin[]
+10086	pg_replication_origin
+10087	pg_default_acl[]
+10088	pg_default_acl
+10089	pg_init_privs[]
+10090	pg_init_privs
+10091	pg_seclabel[]
+10092	pg_seclabel
+10093	pg_shseclabel[]
+10094	pg_collation[]
+10095	pg_collation
+10096	pg_parameter_acl[]
+10097 16-18	pg_parameter_acl
 10097 19	pg_partitioned_table[]
-10098 15-18	pg_partitioned_table[]
+10098 16-18	pg_partitioned_table[]
 10098 19	pg_partitioned_table
-10099 15-18	pg_partitioned_table
+10099 16-18	pg_partitioned_table
 10099 19	pg_range[]
-10100 15-18	pg_range[]
+10100 16-18	pg_range[]
 10100 19	pg_range
-10101 15-18	pg_range
+10101 16-18	pg_range
 10101 19	pg_transform[]
-10102 15-18	pg_transform[]
+10102 16-18	pg_transform[]
 10102 19	pg_transform
-10103 15-18	pg_transform
+10103 16-18	pg_transform
 10103 19	pg_sequence[]
-10104 15-18	pg_sequence[]
+10104 16-18	pg_sequence[]
 10104 19	pg_sequence
-10105 15-18	pg_sequence
+10105 16-18	pg_sequence
 10105 19	pg_publication[]
-10106 15-18	pg_publication[]
+10106 16-18	pg_publication[]
 10106 19	pg_publication
-10107 15-18	pg_publication
+10107 16-18	pg_publication
 10107 19	pg_publication_namespace[]
-10108 15-18	pg_publication_namespace[]
+10108 16-18	pg_publication_namespace[]
 10108 19	pg_publication_namespace
-10109 15-18	pg_publication_namespace
+10109 16-18	pg_publication_namespace
 10109 19	pg_publication_rel[]
-10110 15-18	pg_publication_rel[]
+10110 16-18	pg_publication_rel[]
 10110 19	pg_publication_rel
-10111 15-18	pg_publication_rel
+10111 16-18	pg_publication_rel
 10111 19	pg_subscription[]
-10112 15-18	pg_subscription[]
+10112 16-18	pg_subscription[]
 10112 19	pg_subscription_rel[]
-10113 15-18	pg_subscription_rel[]
+10113 16-18	pg_subscription_rel[]
 10113 19	pg_subscription_rel
-10114 15-18	pg_subscription_rel
+10114 16-18	pg_subscription_rel
 = namespace
 11	pg_catalog
 99	pg_toast
@@ -9186,8 +9147,8 @@
 811 17-19	pg_c_utf8
 950	"C"
 951	"POSIX"
-962 16-19	ucs_basic
-963 16-19	unicode
+962	ucs_basic
+963	unicode
 6411 18-19	pg_unicode_fast
 = config
 3748	simple
@@ -9401,138 +9362,138 @@
 6442 19	_oid8
 6490 19	regdatabase
 6491 19	_regdatabase
-10000 15-19	_pg_attrdef
-10001 15-19	pg_attrdef
-10002 15-19	_pg_constraint
-10003 15-19	pg_constraint
-10004 15-19	_pg_inherits
-10005 15-19	pg_inherits
-10006 15-19	_pg_index
-10007 15-19	pg_index
-10008 15-19	_pg_operator
-10009 15-19	pg_operator
-10010 15-19	_pg_opfamily
-10011 15-19	pg_opfamily
-10012 15-19	_pg_opclass
-10013 15-19	pg_opclass
-10014 15-19	_pg_am
-10015 15-19	pg_am
-10016 15-19	_pg_amop
-10017 15-19	pg_amop
-10018 15-19	_pg_amproc
-10019 15-19	pg_amproc
-10020 15-19	_pg_language
-10021 15-19	pg_language
-10022 15-19	_pg_largeobject_metadata
-10023 15-19	pg_largeobject_metadata
-10024 15-19	_pg_largeobject
-10025 15-19	pg_largeobject
-10026 15-19	_pg_aggregate
-10027 15-19	pg_aggregate
-10028 15-19	_pg_statistic
-10029 15-19	pg_statistic
-10030 15-19	_pg_statistic_ext
-10031 15-19	pg_statistic_ext
-10032 15-19	_pg_statistic_ext_data
-10033 15-19	pg_statistic_ext_data
-10034 15-19	_pg_rewrite
-10035 15-19	pg_rewrite
-10036 15-19	_pg_trigger
-10037 15-19	pg_trigger
-10038 15-19	_pg_event_trigger
-10039 15-19	pg_event_trigger
-10040 15-19	_pg_description
-10041 15-19	pg_description
-10042 15-19	_pg_cast
-10043 15-19	pg_cast
-10044 15-19	_pg_enum
-10045 15-19	pg_enum
-10046 15-19	_pg_namespace
-10047 15-19	pg_namespace
-10048 15-19	_pg_conversion
-10049 15-19	pg_conversion
-10050 15-19	_pg_depend
-10051 15-19	pg_depend
-10052 15-19	_pg_database
-10053 15-19	_pg_db_role_setting
-10054 15-19	pg_db_role_setting
-10055 15-19	_pg_tablespace
-10056 15-19	pg_tablespace
-10057 15-19	_pg_authid
-10058 15-19	_pg_auth_members
-10059 15-19	_pg_shdepend
-10060 15-19	pg_shdepend
-10061 15-19	_pg_shdescription
-10062 15-19	pg_shdescription
-10063 15-19	_pg_ts_config
-10064 15-19	pg_ts_config
-10065 15-19	_pg_ts_config_map
-10066 15-19	pg_ts_config_map
-10067 15-19	_pg_ts_dict
-10068 15-19	pg_ts_dict
-10069 15-19	_pg_ts_parser
-10070 15-19	pg_ts_parser
-10071 15-19	_pg_ts_template
-10072 15-19	pg_ts_template
-10073 15-19	_pg_extension
-10074 15-19	pg_extension
-10075 15-19	_pg_foreign_data_wrapper
-10076 15-19	pg_foreign_data_wrapper
-10077 15-19	_pg_foreign_server
-10078 15-19	pg_foreign_server
-10079 15-19	_pg_user_mapping
-10080 15-19	pg_user_mapping
-10081 15-19	_pg_foreign_table
-10082 15-19	pg_foreign_table
-10083 15-19	_pg_policy
-10084 15-19	pg_policy
-10085 15-19	_pg_replication_origin
-10086 15-19	pg_replication_origin
-10087 15-19	_pg_default_acl
-10088 15-19	pg_default_acl
-10089 15-19	_pg_init_privs
-10090 15-19	pg_init_privs
-10091 15-19	_pg_seclabel
-10092 15-19	pg_seclabel
-10093 15-19	_pg_shseclabel
-10094 15-19	_pg_collation
-10095 15-19	pg_collation
-10096 15-19	_pg_parameter_acl
-10097 15-18	pg_parameter_acl
+10000	_pg_attrdef
+10001	pg_attrdef
+10002	_pg_constraint
+10003	pg_constraint
+10004	_pg_inherits
+10005	pg_inherits
+10006	_pg_index
+10007	pg_index
+10008	_pg_operator
+10009	pg_operator
+10010	_pg_opfamily
+10011	pg_opfamily
+10012	_pg_opclass
+10013	pg_opclass
+10014	_pg_am
+10015	pg_am
+10016	_pg_amop
+10017	pg_amop
+10018	_pg_amproc
+10019	pg_amproc
+10020	_pg_language
+10021	pg_language
+10022	_pg_largeobject_metadata
+10023	pg_largeobject_metadata
+10024	_pg_largeobject
+10025	pg_largeobject
+10026	_pg_aggregate
+10027	pg_aggregate
+10028	_pg_statistic
+10029	pg_statistic
+10030	_pg_statistic_ext
+10031	pg_statistic_ext
+10032	_pg_statistic_ext_data
+10033	pg_statistic_ext_data
+10034	_pg_rewrite
+10035	pg_rewrite
+10036	_pg_trigger
+10037	pg_trigger
+10038	_pg_event_trigger
+10039	pg_event_trigger
+10040	_pg_description
+10041	pg_description
+10042	_pg_cast
+10043	pg_cast
+10044	_pg_enum
+10045	pg_enum
+10046	_pg_namespace
+10047	pg_namespace
+10048	_pg_conversion
+10049	pg_conversion
+10050	_pg_depend
+10051	pg_depend
+10052	_pg_database
+10053	_pg_db_role_setting
+10054	pg_db_role_setting
+10055	_pg_tablespace
+10056	pg_tablespace
+10057	_pg_authid
+10058	_pg_auth_members
+10059	_pg_shdepend
+10060	pg_shdepend
+10061	_pg_shdescription
+10062	pg_shdescription
+10063	_pg_ts_config
+10064	pg_ts_config
+10065	_pg_ts_config_map
+10066	pg_ts_config_map
+10067	_pg_ts_dict
+10068	pg_ts_dict
+10069	_pg_ts_parser
+10070	pg_ts_parser
+10071	_pg_ts_template
+10072	pg_ts_template
+10073	_pg_extension
+10074	pg_extension
+10075	_pg_foreign_data_wrapper
+10076	pg_foreign_data_wrapper
+10077	_pg_foreign_server
+10078	pg_foreign_server
+10079	_pg_user_mapping
+10080	pg_user_mapping
+10081	_pg_foreign_table
+10082	pg_foreign_table
+10083	_pg_policy
+10084	pg_policy
+10085	_pg_replication_origin
+10086	pg_replication_origin
+10087	_pg_default_acl
+10088	pg_default_acl
+10089	_pg_init_privs
+10090	pg_init_privs
+10091	_pg_seclabel
+10092	pg_seclabel
+10093	_pg_shseclabel
+10094	_pg_collation
+10095	pg_collation
+10096	_pg_parameter_acl
+10097 16-18	pg_parameter_acl
 10097 19	_pg_partitioned_table
-10098 15-18	_pg_partitioned_table
+10098 16-18	_pg_partitioned_table
 10098 19	pg_partitioned_table
-10099 15-18	pg_partitioned_table
+10099 16-18	pg_partitioned_table
 10099 19	_pg_range
-10100 15-18	_pg_range
+10100 16-18	_pg_range
 10100 19	pg_range
-10101 15-18	pg_range
+10101 16-18	pg_range
 10101 19	_pg_transform
-10102 15-18	_pg_transform
+10102 16-18	_pg_transform
 10102 19	pg_transform
-10103 15-18	pg_transform
+10103 16-18	pg_transform
 10103 19	_pg_sequence
-10104 15-18	_pg_sequence
+10104 16-18	_pg_sequence
 10104 19	pg_sequence
-10105 15-18	pg_sequence
+10105 16-18	pg_sequence
 10105 19	_pg_publication
-10106 15-18	_pg_publication
+10106 16-18	_pg_publication
 10106 19	pg_publication
-10107 15-18	pg_publication
+10107 16-18	pg_publication
 10107 19	_pg_publication_namespace
-10108 15-18	_pg_publication_namespace
+10108 16-18	_pg_publication_namespace
 10108 19	pg_publication_namespace
-10109 15-18	pg_publication_namespace
+10109 16-18	pg_publication_namespace
 10109 19	_pg_publication_rel
-10110 15-18	_pg_publication_rel
+10110 16-18	_pg_publication_rel
 10110 19	pg_publication_rel
-10111 15-18	pg_publication_rel
+10111 16-18	pg_publication_rel
 10111 19	_pg_subscription
-10112 15-18	_pg_subscription
+10112 16-18	_pg_subscription
 10112 19	_pg_subscription_rel
-10113 15-18	_pg_subscription_rel
+10113 16-18	_pg_subscription_rel
 10113 19	pg_subscription_rel
-10114 15-18	pg_subscription_rel
+10114 16-18	pg_subscription_rel
 = array
 16	1000
 17	1001
@@ -9577,8 +9538,7 @@
 1114	1115
 1184	1185
 1186	1187
-1248 14	12052
-1248 15-19	10052
+1248	10052
 1266	1270
 1560	1561
 1562	1563
@@ -9592,10 +9552,8 @@
 2206	2211
 2249	2287
 2275	1263
-2842 14	12057
-2842 15-19	10057
-2843 14	12058
-2843 15-19	10058
+2842	10057
+2843	10058
 2950	2951
 2970	2949
 3220	3221
@@ -9611,8 +9569,7 @@
 3910	3911
 3912	3913
 3926	3927
-4066 14	12093
-4066 15-19	10093
+4066	10093
 4072	4073
 4089	4090
 4096	4097
@@ -9625,71 +9582,70 @@
 4536	6157
 5038	5039
 5069	271
-6101 14	12108
-6101 15-18	10112
+6101 16-18	10112
 6101 19	10111
 6437 19	6442
 6490 19	6491
-10001 15-19	10000
-10003 15-19	10002
-10005 15-19	10004
-10007 15-19	10006
-10009 15-19	10008
-10011 15-19	10010
-10013 15-19	10012
-10015 15-19	10014
-10017 15-19	10016
-10019 15-19	10018
-10021 15-19	10020
-10023 15-19	10022
-10025 15-19	10024
-10027 15-19	10026
-10029 15-19	10028
-10031 15-19	10030
-10033 15-19	10032
-10035 15-19	10034
-10037 15-19	10036
-10039 15-19	10038
-10041 15-19	10040
-10043 15-19	10042
-10045 15-19	10044
-10047 15-19	10046
-10049 15-19	10048
-10051 15-19	10050
-10054 15-19	10053
-10056 15-19	10055
-10060 15-19	10059
-10062 15-19	10061
-10064 15-19	10063
-10066 15-19	10065
-10068 15-19	10067
-10070 15-19	10069
-10072 15-19	10071
-10074 15-19	10073
-10076 15-19	10075
-10078 15-19	10077
-10080 15-19	10079
-10082 15-19	10081
-10084 15-19	10083
-10086 15-19	10085
-10088 15-19	10087
-10090 15-19	10089
-10092 15-19	10091
-10095 15-19	10094
-10097 15-18	10096
+10001	10000
+10003	10002
+10005	10004
+10007	10006
+10009	10008
+10011	10010
+10013	10012
+10015	10014
+10017	10016
+10019	10018
+10021	10020
+10023	10022
+10025	10024
+10027	10026
+10029	10028
+10031	10030
+10033	10032
+10035	10034
+10037	10036
+10039	10038
+10041	10040
+10043	10042
+10045	10044
+10047	10046
+10049	10048
+10051	10050
+10054	10053
+10056	10055
+10060	10059
+10062	10061
+10064	10063
+10066	10065
+10068	10067
+10070	10069
+10072	10071
+10074	10073
+10076	10075
+10078	10077
+10080	10079
+10082	10081
+10084	10083
+10086	10085
+10088	10087
+10090	10089
+10092	10091
+10095	10094
+10097 16-18	10096
 10098 19	10097
-10099 15-18	10098
+10099 16-18	10098
 10100 19	10099
-10101 15-18	10100
+10101 16-18	10100
 10102 19	10101
-10103 15-18	10102
+10103 16-18	10102
 10104 19	10103
-10105 15-18	10104
+10105 16-18	10104
 10106 19	10105
-10107 15-18	10106
+10107 16-18	10106
 10108 19	10107
-10109 15-18	10108
+10109 16-18	10108
 10110 19	10109
-10111 15-18	10110
+10111 16-18	10110
 10113 19	10112
-10114 15-18	10113
+10114 16-18	10113

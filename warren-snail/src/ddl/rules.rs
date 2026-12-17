@@ -248,7 +248,7 @@ impl Draft {
             std::ops::ControlFlow::<()>::Continue(())
         });
         Ok(match changed {
-            true => parsed.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "),
+            true => parsed.iter().map(crate::read::image::written).collect::<Vec<_>>().join("; "),
             false => action.to_string(),
         })
     }

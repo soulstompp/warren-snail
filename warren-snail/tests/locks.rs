@@ -112,8 +112,12 @@ fn waits(rx: &mpsc::Receiver<Result<Done, String>>) -> bool {
     rx.try_recv().is_err()
 }
 
+/// A statement's end, waited for ten seconds; in a debug build five minutes, since there a write
+/// calling a function's body on each of 20,000 rows runs about twelve times slower than in a release
+/// build, near a minute on an idle machine.
 fn next(rx: &mpsc::Receiver<Result<Done, String>>) -> Result<Done, String> {
-    rx.recv_timeout(Duration::from_secs(10))
+    let wait = if cfg!(debug_assertions) { 300 } else { 10 };
+    rx.recv_timeout(Duration::from_secs(wait))
         .expect("a statement ended")
 }
 

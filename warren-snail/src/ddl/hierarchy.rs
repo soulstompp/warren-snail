@@ -285,7 +285,7 @@ impl Draft {
                 if !checks.iter().any(|(n, _, _)| *n == k.name) {
                     checks.push((
                         k.name.clone(),
-                        format!("CONSTRAINT {} CHECK ({}){unenforced}", q(&k.name), k.expr),
+                        format!("CONSTRAINT {} CHECK ({}){unenforced}", q(&k.name), crate::read::image::written(&k.expr)),
                         k.expr.to_string(),
                     ));
                 }

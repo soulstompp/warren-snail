@@ -1,4 +1,4 @@
-//! The functions: the list of every function PostgreSQL defines from 14 to 19, each a type's or the
+//! The functions: the list of every function PostgreSQL defines from 16 to 19, each a type's or the
 //! server's own; the numbers' functions in a pipeline, each in the form PostgreSQL resolves, an
 //! integer's answer held to its type's range; what the pipeline refuses before any row is read; and
 //! a question the question path does not read, handed to the pipeline.
@@ -92,10 +92,8 @@ fn no_function(call: &str) -> String {
 
 #[test]
 fn the_list_names_each_release_s_functions_by_its_census_count() {
-    // The census's count of every function SQL calls on 14 to 19 (FINDINGS-28.md).
+    // The census's count of every function SQL calls on 16 to 19 (FINDINGS-28.md).
     for (release, count) in [
-        (14, 2685),
-        (15, 2720),
         (16, 2753),
         (17, 2777),
         (18, 2845),

@@ -1005,10 +1005,12 @@ fn a_snail_held_open_reads_again_only_the_root_and_what_did_not_fit() {
     let mut snail = Snail::open(&path).unwrap();
     let (a1, r1) = snail.ask(&q, None).unwrap();
     // The pages it finds held are its own: the page maps the distinct values' count reads, packed
-    // several to a page, found again for each block it counts.
+    // several to a page, found again for each block it counts: in files of 64 pages they lie in one
+    // page fewer, 11 found held.
+    let held = if span() >= 128 { 12 } else { 11 };
     assert_eq!(
         (snail.pages_held(), r1.directory_pages_held, r1.column_pages_held),
-        (12, 12, 0),
+        (held, held, 0),
         "{r1:?}"
     );
     let read = snail.pages_read();

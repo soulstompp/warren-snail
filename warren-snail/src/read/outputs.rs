@@ -489,13 +489,13 @@ fn star_of(
             };
             let cast = |e: &Expr, t: crate::catalog::ColumnType| match t == ty {
                 true => Some(e.clone()),
-                false => super::image::parse_expr(&format!("CAST({e} AS {})", ty.pg_name())).ok(),
+                false => super::image::parse_expr(&format!("CAST({} AS {})", super::image::written(e), ty.pg_name())).ok(),
             };
             let e = match (full, right_kept) {
                 (true, _) => super::image::parse_expr(&format!(
                     "COALESCE({}, {})",
-                    cast(&l.2, lt)?,
-                    cast(&r.2, rt)?
+                    super::image::written(&cast(&l.2, lt)?),
+                    super::image::written(&cast(&r.2, rt)?)
                 ))
                 .ok()?,
                 (false, true) => cast(&r.2, rt)?,

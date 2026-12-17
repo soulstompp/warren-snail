@@ -8,7 +8,7 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
-/// One definition of a row type: the releases that define it so, a bit a release from 14, and its
+/// One definition of a row type: the releases that define it so, a bit a release from 16, and its
 /// fields in order, each its name and its type as `format_type` writes it.
 struct Definition {
     releases: u8,

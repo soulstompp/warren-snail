@@ -1,4 +1,4 @@
-//! The lists of types, operators and operator classes PostgreSQL defines from 14 to 19, each object
+//! The lists of types, operators and operator classes PostgreSQL defines from 16 to 19, each object
 //! held or refused by name as the snail's own paths answer it: a type by a table's column of it, an
 //! operator class by an index of it, an operator by a pipeline's step, a plain question and a WHERE
 //! over columns of its types.
@@ -9,12 +9,12 @@ mod weather;
 use warren_snail::catalog::Catalog;
 use warren_snail::lists::{all, opclasses, types, Kind, Probed};
 
-/// The census's count of each list's objects on 14 to 19 (FINDINGS-28.md): every type, every
+/// The census's count of each list's objects on 16 to 19 (FINDINGS-28.md): every type, every
 /// operator, every operator class.
-const COUNTS: [(Kind, [usize; 6]); 3] = [
-    (Kind::Type, [453, 463, 465, 469, 473, 489]),
-    (Kind::Operator, [804, 799, 799, 799, 799, 805]),
-    (Kind::Opclass, [177, 177, 177, 177, 177, 179]),
+const COUNTS: [(Kind, [usize; 4]); 3] = [
+    (Kind::Type, [465, 469, 473, 489]),
+    (Kind::Operator, [799, 799, 799, 805]),
+    (Kind::Opclass, [177, 177, 177, 179]),
 ];
 
 fn named<'a>(probed: &'a [Probed], name: &str) -> &'a Probed {
@@ -36,7 +36,7 @@ fn refusal_of(ddl: &str) -> Option<String> {
 #[test]
 fn each_list_names_each_release_s_objects_by_its_census_count() {
     for (kind, counts) in COUNTS {
-        for (release, count) in (14..=19).zip(counts) {
+        for (release, count) in (16..=19).zip(counts) {
             assert_eq!(
                 all(kind).iter().filter(|o| o.in_release(release)).count(),
                 count,

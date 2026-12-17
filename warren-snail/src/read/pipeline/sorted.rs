@@ -404,15 +404,15 @@ impl Ord for Held {
 }
 
 /// Two values as a sort compares them: two row constructors' records field by field as far as
-/// their fields are alike, refused where that reaches a field of a type PostgreSQL compares by no
-/// function.
+/// their fields are alike, in a value or inside it, refused where that reaches a field of a type
+/// PostgreSQL compares by no function.
 fn sort_compare(a: &Value, b: &Value) -> Result<Option<Ordering>> {
-    if let (Value::Composed(ty, x), Value::Composed(_, y)) = (a, b) {
+    if let (Value::Composed(ty, x), Value::Composed(tb, y)) = (a, b) {
+        if let Some(part) = crate::composed::reached(*ty, &x.item, *tb, &y.item, false) {
+            return Err(super::no_comparison(&part));
+        }
         if super::anonymous_record(*ty) {
-            return match crate::composed::compare_reaches(*ty, &x.item, &y.item) {
-                Some(part) => Err(super::no_comparison(part)),
-                None => Ok(Some(x.key.cmp(&y.key))),
-            };
+            return Ok(Some(x.key.cmp(&y.key)));
         }
     }
     compare(a, b)

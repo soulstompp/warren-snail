@@ -120,7 +120,7 @@ fn information_schema_reads_the_files_tables_constraints_and_schemas() {
             s(&["t_pkey", "PRIMARY KEY"]),
         ]
     );
-    // public is owned by pg_database_owner from 15 on, and listed all the same.
+    // public is owned by pg_database_owner, and listed all the same.
     assert_eq!(
         rows(
             &mut snail,

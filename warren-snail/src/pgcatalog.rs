@@ -33,7 +33,7 @@ const SERVERS_OWN: [(&str, &str); 16] = [
     ("pg_subscription_rel", "replication"),
 ];
 
-/// One definition of a carried table: the releases it holds for, a bit a release from 14; its
+/// One definition of a carried table: the releases it holds for, a bit a release from 16; its
 /// columns; and its rows, each the releases it holds for and its text as COPY writes it.
 struct Definition {
     releases: u8,
@@ -158,7 +158,8 @@ pub(crate) fn built_in(table: &str, release: u8) -> Vec<HashMap<&'static str, Op
 /// obj_description: the description pg_description holds for an object, of sub-object 0, of the
 /// catalog `class` names, pg_catalog's relation of exactly that name, or of any where none is
 /// given, the first held. The file's own objects' are those COMMENT ON gave them; the built-in
-/// objects' are carried, public's gone where the file dropped public or given another.
+/// objects' are carried, public's among them where the snail is another schema, as `public` is
+/// read as the release's there.
 pub(crate) fn description(objoid: u32, class: Option<&str>, release: u8) -> Option<String> {
     let classoid = match class {
         Some(name) => Some(crate::regs::catalog_class(name, release)?),
@@ -210,13 +211,9 @@ fn described(objoid: u32, classoid: Option<u32>, sub: i32, release: u8) -> Optio
             })
             .clone()
     };
-    let dropped = crate::oids::held_each(|o| o.public_dropped()).unwrap_or(false);
     index
         .get(&objoid)?
         .iter()
-        .filter(|(c, _, _)| {
-            !(dropped && objoid == crate::oids::PUBLIC && *c == crate::deparse::depend::NAMESPACE)
-        })
         .find(|(c, s, _)| *s == sub && classoid.is_none_or(|k| k == *c))
         .map(|(_, _, d)| d.clone())
 }
@@ -2684,12 +2681,7 @@ impl<'a> File<'a> {
             let Some((q, _)) = &read else {
                 continue;
             };
-            // Before 16 a view's question kept OLD and NEW, the view itself, in its range table.
-            let mut refs = d::of_query(&cat, q);
-            if self.release < 16 {
-                refs.push(view);
-                refs = d::eliminated(refs);
-            }
+            let refs = d::of_query(&cat, q);
             out.all(rule, &refs, 'n');
         }
         // A rule CREATE RULE made: on its relation, and on what its actions and its WHERE read.
@@ -2813,11 +2805,7 @@ impl<'a> File<'a> {
             let Some((q, _)) = &read else {
                 continue;
             };
-            let mut refs = d::of_query(&cat, q);
-            if self.release < 16 {
-                refs.push(view);
-                refs = d::eliminated(refs);
-            }
+            let refs = d::of_query(&cat, q);
             out.all(rule, &refs, 'n');
         }
         let own_types = self.pg_types();

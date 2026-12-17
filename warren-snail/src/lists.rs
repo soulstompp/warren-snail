@@ -1,4 +1,4 @@
-//! The types, operators and operator classes PostgreSQL defines from 14 to 19 (`types.txt`,
+//! The types, operators and operator classes PostgreSQL defines from 16 to 19 (`types.txt`,
 //! `operators.txt` and `opclasses.txt`, drawn from each release's catalog), each held or refused by
 //! name as the snail's own paths answer it: a type where a table's column of it is taken and an
 //! operator class where an index of it is, as the DDL reader reads them; an operator where a
@@ -29,7 +29,7 @@ pub struct Listed {
     pub family: &'static str,
     /// An operator class's key type, as `regtype` prints it; empty for the others.
     pub input: &'static str,
-    /// The releases that define it, a bit a release from 14.
+    /// The releases that define it, a bit a release from 16.
     releases: u8,
 }
 

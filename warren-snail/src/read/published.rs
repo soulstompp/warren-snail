@@ -19,17 +19,14 @@ pub(super) const NAME: &str = "pg_get_publication_tables";
 /// name two snails of a round may each hold; no name a statement can write.
 pub(super) const BY_OID: &str = "\u{1}pg_publication_tables";
 
-/// The record of its rows under a release: the publication (since 16), the table, its columns'
-/// numbers and its WHERE (since 15).
-pub(super) fn record(release: u8) -> ColumnType {
-    let mut fields = vec![Field::new("relid", ColumnType::Oid)];
-    if release >= 15 {
-        fields.push(Field::new("attrs", int2vector()));
-        fields.push(Field::new("qual", ColumnType::Internal(Internal::NodeTree)));
-    }
-    if release >= 16 {
-        fields.insert(0, Field::new("pubid", ColumnType::Oid));
-    }
+/// The record of its rows: the publication, the table, its columns' numbers and its WHERE.
+pub(super) fn record() -> ColumnType {
+    let fields = vec![
+        Field::new("pubid", ColumnType::Oid),
+        Field::new("relid", ColumnType::Oid),
+        Field::new("attrs", int2vector()),
+        Field::new("qual", ColumnType::Internal(Internal::NodeTree)),
+    ];
     crate::composed::type_of(Composed::Record {
         name: "record".into(),
         fields,
@@ -54,7 +51,6 @@ pub(super) fn rows(
     name: &str,
     args: &[(Value, bool)],
     reads: Option<&dyn super::relations::Reads>,
-    release: u8,
 ) -> Result<Vec<Value>> {
     let Some(reads) = reads else {
         return Err(Error::new(format!(
@@ -230,7 +226,7 @@ pub(super) fn rows(
         });
     }
     let attributes = file("pg_attribute");
-    let ty = record(release);
+    let ty = record();
     infos
         .into_iter()
         .map(|(p, relid)| {
@@ -266,13 +262,7 @@ pub(super) fn rows(
                 });
             }
             let oid = |o: &str| super::pipeline::part_of(ColumnType::Oid, Value::Text(o.into()), true);
-            let mut items = vec![oid(&relid)?];
-            if release >= 16 {
-                items.insert(0, oid(pubid)?);
-            }
-            if release < 15 {
-                return Ok(super::pipeline::composed(ty, Item::Record(items)));
-            }
+            let mut items = vec![oid(pubid)?, oid(&relid)?];
             items.extend([
                 match attrs {
                     Some(a) => super::pipeline::part_of(int2vector(), Value::Text(a.into()), true)?,

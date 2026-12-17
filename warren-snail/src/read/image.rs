@@ -657,7 +657,7 @@ fn columns_subscripted(mut t: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             }) else {
                 return t;
             };
-            let inner: String = t[solid[n] + 1..solid[m]].iter().map(|x| x.token.to_string()).collect();
+            let inner: String = t[solid[n] + 1..solid[m]].iter().map(|x| crate::ddl::token_written(&x.token)).collect();
             subs.push(subscript_arg(&inner));
             n = m + 1;
         }
@@ -697,7 +697,7 @@ fn tuples_assigned(t: Vec<TokenWithSpan>) -> std::result::Result<Vec<TokenWithSp
         .collect();
     let word = |i: usize, k: Keyword| matches!(&t[i].token, Token::Word(w) if w.quote_style.is_none() && w.keyword == k);
     let text = |from: usize, to: usize| -> String {
-        t[from..to].iter().map(|x| x.token.to_string()).collect()
+        t[from..to].iter().map(|x| crate::ddl::token_written(&x.token)).collect()
     };
     // The place among `solid` of the parenthesis closing the one at `open`, and each item between
     // them at its depth, by its first and last places.
@@ -894,7 +894,7 @@ fn subscripts_assigned(t: Vec<TokenWithSpan>) -> std::result::Result<Vec<TokenWi
         .collect();
     let word = |i: usize, k: Keyword| matches!(&t[i].token, Token::Word(w) if w.quote_style.is_none() && w.keyword == k);
     let text = |from: usize, to: usize| -> String {
-        t[from..to].iter().map(|x| x.token.to_string()).collect()
+        t[from..to].iter().map(|x| crate::ddl::token_written(&x.token)).collect()
     };
     // The name the table a write names goes by, its name read from `at` among `solid`: its alias,
     // else the last part of its name.
@@ -1168,7 +1168,11 @@ pub(super) fn expansion_refused() -> Error {
 /// The values a row's expansion stands for, each field of the row's composite type in its order,
 /// `(x).f`, with its name; refused where the type is no composite, or a field is a literal of no
 /// type, as PostgreSQL refuses them; none where the type is not known.
-pub(super) fn fields_written(x: &Expr, ty: Option<ColumnType>) -> Result<Option<Vec<(Expr, String)>>> {
+pub(super) fn fields_written(
+    x: &Expr,
+    ty: Option<ColumnType>,
+    columns: &[super::typed::TypedColumn],
+) -> Result<Option<Vec<(Expr, String)>>> {
     // A call of a set of records of no OUT parameters gives a record no type names.
     let mut bare = x;
     while let Expr::Nested(inner) = bare {
@@ -1180,6 +1184,11 @@ pub(super) fn fields_written(x: &Expr, ty: Option<ColumnType>) -> Result<Option<
     let Some(ty) = ty else {
         return Ok(None);
     };
+    if nameless(bare, columns)
+        && (super::pipeline::anonymous_record(ty) || crate::composed::shapes(ty).is_some())
+    {
+        return Err(Error::coded("42809", "record type has not been registered"));
+    }
     let ColumnType::Composed(r) = ty else {
         return Err(not_composite(ty));
     };
@@ -1212,6 +1221,51 @@ pub(super) fn fields_written(x: &Expr, ty: Option<ColumnType>) -> Result<Option<
     ))
 }
 
+/// Whether a record standing as `x` over `columns` is one whose fields 18.6's parser does not know,
+/// where it is of no named type: an element of an array or a field of a record but a relation's
+/// whole row's, a call of unnest, COALESCE, NULLIF, GREATEST or LEAST, or a CASE.
+pub(super) fn nameless(x: &Expr, columns: &[super::typed::TypedColumn]) -> bool {
+    let mut bare = x;
+    while let Expr::Nested(inner) = bare {
+        bare = inner;
+    }
+    match bare {
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            !(matches!(access_chain.as_slice(), [sqlparser::ast::AccessExpr::Dot(_)])
+                && whole_row(root, columns))
+        }
+        Expr::Case { .. } => true,
+        Expr::Function(f) => matches!(
+            super::pipeline::function_name(f).as_str(),
+            "unnest" | "coalesce" | "nullif" | "greatest" | "least"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `x` over `columns` is a relation's whole row: a name no column in reach bears, or the row
+/// of its columns it is read as.
+pub(super) fn whole_row(x: &Expr, columns: &[super::typed::TypedColumn]) -> bool {
+    let mut bare = x;
+    while let Expr::Nested(inner) = bare {
+        bare = inner;
+    }
+    let merged = |e: &Expr| {
+        matches!(e, Expr::Identifier(i) if i.value.starts_with(super::pipeline::MERGED))
+    };
+    match bare {
+        Expr::Identifier(i) => super::pipeline::naming(
+            columns.iter().map(|(q, n, _)| (q.as_deref(), n.as_str())),
+            None,
+            &crate::catalog::ident(i),
+        )
+        .is_empty(),
+        Expr::Tuple(parts) => !parts.is_empty() && parts.iter().all(merged),
+        Expr::Function(f) => super::pipeline::function_name(f) == super::typed::WHOLE,
+        _ => false,
+    }
+}
+
 /// A VALUES list's rows with each row's expansion they hold written out as its fields' values, its
 /// row typed over no column; none where no row holds one.
 pub(super) fn values_written(
@@ -1233,7 +1287,7 @@ pub(super) fn values_written(
                 return Err(expansion_refused());
             };
             let types = super::pipeline::typed_on(x, &[], release)?;
-            match fields_written(x, types.get(&(x as *const Expr)).copied())? {
+            match fields_written(x, types.get(&(x as *const Expr)).copied(), &[])? {
                 Some(fields) => row.extend(fields.into_iter().map(|(f, _)| f)),
                 None => return Err(fields_unknown(x)),
             }
@@ -2455,6 +2509,39 @@ fn values_called(sql: &str) -> Option<Error> {
         let bare = VALUE_WORDS.contains(&word.as_str()) && word != "current_schema";
         bare.then(|| near(&t[k + 1]))
     })
+}
+
+/// A statement, a question or an expression as text that reads back as itself: each quoted
+/// string's quotes doubled before sqlparser prints it, since it leaves two quotes in a row, and a
+/// quote after a backslash, as they stand. Every place that writes one out to read it again
+/// writes it here.
+pub(crate) fn written<T>(t: &T) -> String
+where
+    T: sqlparser::ast::VisitMut + Clone + std::fmt::Display,
+{
+    struct Doubled;
+    impl sqlparser::ast::VisitorMut for Doubled {
+        type Break = ();
+        fn post_visit_value(
+            &mut self,
+            v: &mut sqlparser::ast::ValueWithSpan,
+        ) -> std::ops::ControlFlow<()> {
+            use sqlparser::ast::Value;
+            if let Value::SingleQuotedString(s) | Value::NationalStringLiteral(s) = &mut v.value {
+                if s.contains('\'') {
+                    *s = s.replace('\'', "''");
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let plain = t.to_string();
+    if !plain.contains("''") && !plain.contains("\\'") {
+        return plain;
+    }
+    let mut t = t.clone();
+    let _ = t.visit(&mut Doubled);
+    t.to_string()
 }
 
 /// The statements of `sql`, as sqlparser's PostgreSQL dialect reads them, these operators among them,

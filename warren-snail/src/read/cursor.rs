@@ -585,7 +585,7 @@ impl Cursor {
                 s2.projection.push(ps.projection[0].clone());
             }
         }
-        Some((ti, key, q2.to_string()))
+        Some((ti, key, super::image::written(&q2)))
     }
 
     /// FETCH or MOVE: the rows taken, as the cursor's answer holds them, and the cursor moved.

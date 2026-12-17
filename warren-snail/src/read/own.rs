@@ -253,7 +253,7 @@ fn write_refused(
         };
         names_refused(q, f, release, relations)
     };
-    let shown = |items: &[sqlparser::ast::SelectItem]| items.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+    let shown = |items: &[sqlparser::ast::SelectItem]| items.iter().map(super::image::written).collect::<Vec<_>>();
     match st {
         Statement::Insert(i) => {
             let TableObject::TableName(name) = &i.table else {
@@ -281,17 +281,17 @@ fn write_refused(
             i.returning.as_ref().and_then(|r| asked(shown(r), format!("{name}{alias}")))
         }
         Statement::Update(u) => {
-            let mut from = vec![u.table.to_string()];
+            let mut from = vec![super::image::written(&u.table)];
             if let Some(sqlparser::ast::UpdateTableFromKind::AfterSet(t)) = &u.from {
-                from.extend(t.iter().map(|t| t.to_string()));
+                from.extend(t.iter().map(super::image::written));
             }
-            let mut items: Vec<String> = u.selection.iter().map(|e| e.to_string()).collect();
+            let mut items: Vec<String> = u.selection.iter().map(super::image::written).collect();
             items.extend(u.returning.as_deref().map(shown).unwrap_or_default());
             items.extend(
                 (u.assignments.iter())
                     .filter(|a| matches!(a.target, AssignmentTarget::ColumnName(_)))
                     .filter(|a| !is_default(&a.value))
-                    .map(|a| a.value.to_string()),
+                    .map(|a| super::image::written(&a.value)),
             );
             if let Some(why) = asked(items, from.join(", ")) {
                 return Some(why);
@@ -311,9 +311,9 @@ fn write_refused(
         }
         Statement::Delete(d) => {
             let (FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t)) = &d.from;
-            let mut from: Vec<String> = t.iter().map(|t| t.to_string()).collect();
-            from.extend(d.using.iter().flatten().map(|t| t.to_string()));
-            let mut items: Vec<String> = d.selection.iter().map(|e| e.to_string()).collect();
+            let mut from: Vec<String> = t.iter().map(super::image::written).collect();
+            from.extend(d.using.iter().flatten().map(super::image::written));
+            let mut items: Vec<String> = d.selection.iter().map(super::image::written).collect();
             items.extend(d.returning.as_deref().map(shown).unwrap_or_default());
             asked(items, from.join(", "))
         }
@@ -2769,7 +2769,7 @@ fn gathered(
 /// type.
 fn gathered_text(to: ColumnType, args: &[&Expr]) -> String {
     let element = super::typed::element_of(to).unwrap_or(to).pg_name();
-    let each: Vec<String> = args.iter().map(|x| format!("CAST(({x}) AS {element})")).collect();
+    let each: Vec<String> = args.iter().map(|x| format!("CAST(({}) AS {element})", super::image::written(*x))).collect();
     format!("CAST((ARRAY[{}]) AS {})", each.join(", "), to.pg_name())
 }
 
@@ -3654,7 +3654,7 @@ fn statement_rows(
             limit_by: Vec::new(),
         });
     }
-    let text = q.to_string();
+    let text = super::image::written(&q);
     let shut = super::folded::folded(catalog, &text, Some(reads))?
         && !crate::pgcatalog::names_catalog(&text);
     let q = super::pipeline::windows::written(&super::spelled::between_written(&q))?;
@@ -4136,7 +4136,7 @@ pub(super) fn inlined_rows(
                     return Ok(None);
                 };
                 if t.map(super::typed::unmodified) != Some(super::typed::unmodified(*to)) {
-                    *e = super::image::parse_expr(&format!("CAST(({e}) AS {})", to.pg_name()))?;
+                    *e = super::image::parse_expr(&format!("CAST(({}) AS {})", super::image::written(&*e), to.pg_name()))?;
                 }
             }
             false
@@ -4163,7 +4163,7 @@ pub(super) fn inlined_rows(
                 }
                 (true, _) => Ok(Expr::Nested(Box::new(x.clone()))),
                 (false, _) => {
-                    super::image::parse_expr(&format!("CAST(({x}) AS {})", to.pg_name()))
+                    super::image::parse_expr(&format!("CAST(({}) AS {})", super::image::written(x), to.pg_name()))
                 }
             }
         })
@@ -4277,8 +4277,13 @@ pub(super) fn constant(v: &Value, t: ColumnType) -> Result<Expr> {
 /// takes `c4.down(8422)` and refuses `c4.down(8423)` under its default `max_stack_depth` (2048kB).
 const CALLS: usize = 8423;
 
-/// The stack the calls may take from the outermost, on a thread whose host gave none.
-const STACK: usize = 1 << 20;
+/// The stack the calls may take from the outermost, on a thread whose host gave none. A build with
+/// debug assertions takes several times a release build's frames a call, so it is given that
+/// build's, as a statement's levels are (`image`).
+const STACK: usize = if cfg!(debug_assertions) { 10 << 20 } else { 1 << 20 };
+
+/// What a thread whose host gave none keeps below the deepest call, whatever its size.
+const KEPT: usize = 512 << 10;
 
 /// What a thread's stack keeps past the calls' own: the deepest call's reading, and what its host
 /// stands on below the stack it gave.
@@ -4299,9 +4304,9 @@ thread_local! {
 
 /// Says that the thread this is called on was given a stack of `bytes`, from about where it is
 /// called: calls of a snail's functions inside one another then take up to it, less a mebibyte,
-/// before the next is refused. A thread told nothing gives them a mebibyte from the outermost.
-/// Either way they are refused past PostgreSQL's own count, as it refuses them under its default
-/// `max_stack_depth`.
+/// before the next is refused. A thread told nothing gives them a mebibyte from the outermost, ten
+/// in a build with debug assertions, and keeps half a mebibyte below the deepest. Either way they
+/// are refused past PostgreSQL's own count, as it refuses them under its default `max_stack_depth`.
 pub fn stack_given(bytes: usize) {
     let here = 0u8;
     let at = std::ptr::addr_of!(here) as usize;
@@ -4330,7 +4335,9 @@ fn deeper() -> Result<Deeper> {
         .map_or((at, 1), |(base, n)| (base, n + 1));
     let within = match GIVEN.with(|g| g.get()) {
         Some((top, bytes)) => top.abs_diff(at) <= bytes.saturating_sub(MARGIN),
-        None => base.abs_diff(at) <= STACK,
+        None => {
+            base.abs_diff(at) <= STACK && crate::sys::stack::left().is_none_or(|l| l > KEPT)
+        }
     };
     if n > CALLS || !within {
         return Err(Error::new(TOO_DEEP));

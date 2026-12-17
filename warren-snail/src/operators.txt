@@ -12,10 +12,8 @@
 !~~*(character,text)		string types
 !~~*(name,text)		string types
 !~~*(text,text)		string types
-##(line,box)	14	geometric types
 ##(line,lseg)		geometric types
 ##(lseg,box)		geometric types
-##(lseg,line)	14	geometric types
 ##(lseg,lseg)		geometric types
 ##(point,box)		geometric types
 ##(point,line)		geometric types
@@ -304,13 +302,11 @@
 <(uuid,uuid)		user-defined types
 <(xid8,xid8)		user-defined types
 <->(box,box)		geometric types
-<->(box,line)	14	geometric types
 <->(box,lseg)		geometric types
 <->(box,point)		geometric types
 <->(circle,circle)		geometric types
 <->(circle,point)		geometric types
 <->(circle,polygon)		geometric types
-<->(line,box)	14	geometric types
 <->(line,line)		geometric types
 <->(line,lseg)		geometric types
 <->(line,point)		geometric types
@@ -737,7 +733,6 @@
 @@(NONE,box)		geometric types
 @@(NONE,circle)		geometric types
 @@(NONE,lseg)		geometric types
-@@(NONE,path)	14	geometric types
 @@(NONE,polygon)		geometric types
 @@(jsonb,jsonpath)		user-defined types
 @@(text,text)		string types
