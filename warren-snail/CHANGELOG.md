@@ -209,7 +209,9 @@ at once, and a snail written inside a host that decides its commits.
 - Followers: `Snail::carried_by`, `carry::Commit`, `carry::apply` and `carry::copy` carry each
   commit to other copies of the file.
 - A host that decides its commits: `Snail::open_carried`, `Snail::open_judged`, `carry::Judge`,
-  `carry::replay`; and `exec --host`, a snail written through PostgreSQL's WAL.
+  `carry::replay`; and `exec --host`, a snail written through PostgreSQL's WAL. `carry::replay_over`
+  writes a commit over a copy taken while commits ran, as a host replays a base backup before it is
+  consistent.
 - A replica of a named source: `Snail::mark_replica`, `Snail::replica`, `Snail::applying` and
   `Commit::replica`; the command `replica` and `exec --applier`. While the mark stands, every writer
   is refused by name but the source's applier.
