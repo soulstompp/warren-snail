@@ -453,6 +453,65 @@ pub fn replay(
     Ok(replayed)
 }
 
+/// Replays a commit on a copy of the snail its host cannot trust yet, as a host's recovery reads its
+/// log again from a base backup, before it is consistent: the copy taken while commits ran may hold
+/// any of their pages and roots. The commit's pages are written and brought to the disk, then its
+/// root, over whatever the copy holds, nothing of the copy read but its roots: the root goes where it
+/// lies already, else into the copy its parent does not lie in, else over the older copy. Replayed so
+/// in the log's order to where the host is consistent, the snail stands as its writer left it there.
+pub fn replay_over(path: &Path, commit: &Commit) -> Result<Replayed> {
+    let files = Files::open(path, true, false)?;
+    crate::lock::take_root_turn(&files.first)?;
+    let replayed = over_at_turn(&files, commit);
+    let given = crate::lock::give_root_turn(&files.first);
+    let replayed = replayed?;
+    given?;
+    Ok(replayed)
+}
+
+fn over_at_turn(files: &Files, commit: &Commit) -> Result<Replayed> {
+    let mut both = vec![0u8; 2 * PAGE];
+    files.first.read_exact_at(&mut both, 0)?;
+    let mut page = commit.root.clone();
+    page.resize(PAGE, 0);
+    let theirs = whole_root(commit, &page)?;
+    let decoded = [Root::decode(&both[..PAGE]), Root::decode(&both[PAGE..])];
+    let parent = (0..2usize)
+        .filter(|&c| {
+            decoded[c]
+                .as_ref()
+                .is_some_and(|r| r.generation == commit.parent)
+        })
+        .max_by_key(|&c| decoded[c].as_ref().map(|r| r.turn));
+    let older = |c: usize| decoded[c].as_ref().map(|r| (r.generation, r.turn));
+    let c = if both[..PAGE] == page[..] {
+        0
+    } else if both[PAGE..] == page[..] {
+        1
+    } else if let Some(p) = parent {
+        1 - p
+    } else if older(1) < older(0) {
+        1
+    } else {
+        0
+    };
+    if let Some(p) = parent {
+        let span = decoded[p].as_ref().unwrap().span;
+        if theirs.span != span {
+            return Err(Error::new(format!(
+                "the commit is in files of {} pages, and the snail in files of {}",
+                theirs.span, span
+            )));
+        }
+    }
+    files.span.set(theirs.span);
+    let pages = pages_of(commit, theirs.span)?;
+    write_pages(files, &pages)?;
+    files.first.write_all_at(&page, (c * PAGE) as u64)?;
+    files.first.sync_data()?;
+    Ok(Replayed::Landed)
+}
+
 /// `replay`, by a host that keeps the root, for a commit whose writer holds the root's turn while
 /// its host writes the root: the turn is not taken again.
 pub fn replay_held(

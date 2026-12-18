@@ -357,6 +357,33 @@ fn a_replay_on_a_snail_past_one_file_lands_its_pages_in_every_file() {
 }
 
 #[test]
+fn a_replay_over_a_copy_taken_while_commits_ran_leaves_it_as_its_writer_did() {
+    let s = sample(2_000);
+    let base = snail_spanned("hosted-over", &s, 64);
+    let statements = vec![
+        station(1, "Sagres 1"),
+        station(2, "Sagres 2"),
+        "UPDATE weather.stations SET name = 'Sagres 9' WHERE network_id = 9001 AND station_no = 1"
+            .to_string(),
+        station(3, "Sagres 3"),
+    ];
+    let (early, _, _) = logged(&base, "hosted-over-early", &statements[..1]);
+    let (leader, log, said) = logged(&base, "hosted-over", &statements);
+    // The copy: its roots read after the first commit, every page after the last.
+    let torn = copied(&leader, &tmp("hosted-over-torn.snail"));
+    let mut first = std::fs::read(&torn).unwrap();
+    first[..2 * 4096].copy_from_slice(&std::fs::read(&early).unwrap()[..2 * 4096]);
+    std::fs::write(&torn, &first).unwrap();
+    assert!(!same_bytes(&torn, &leader));
+    for c in &log {
+        assert_eq!(carry::replay_over(&torn, c).unwrap(), Replayed::Landed);
+    }
+    assert!(same_bytes(&torn, &leader));
+    assert_eq!(read_as(&torn, Some(&said), "Sagres 9").1, 1);
+    assert_eq!(read_as(&torn, Some(&said), "Sagres 3").1, 1);
+}
+
+#[test]
 fn a_replay_lands_a_later_root_of_one_generation_over_an_earlier_one_its_host_never_took() {
     let s = sample(2_000);
     let base = snail("hosted-siblings", &s);
