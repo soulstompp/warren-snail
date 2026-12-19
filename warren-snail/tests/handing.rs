@@ -449,8 +449,9 @@ fn a_second_round_begun_while_the_first_hands_out_takes_a_room_of_its_own() {
     assert_eq!(a.spill_pages_read, b.spill_pages_read);
 }
 
-/// An answer past its room lies past it: the round holds no more than its room and a chunk or two in
-/// the hands of its places, however many rows it answers.
+/// An answer past its room lies past it: the round holds no more than its room, a chunk or two in the
+/// hands of its places and the blocks a join read along its tables' orders meets, each held whole,
+/// however many rows it answers.
 #[test]
 fn what_a_round_holds_keeps_to_its_room() {
     let path = one("most");
