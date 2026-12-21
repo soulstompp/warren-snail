@@ -573,6 +573,44 @@ fn hash_join(
     batches(keys, pairs, keeps_left, keeps_right, lrows, rrows, 0, share, out)
 }
 
+/// A FROM's first item, a table, met by WHERE's =s with the one relation after it where the room
+/// does not hold that relation whole: by a hash of their keys, in batches where neither side fits,
+/// as a JOIN … ON meets its sides. `pairs` each the relation's place and the table's among the
+/// FROM's; a pair of rows is handed on as the two make it, WHERE read on it after, as on each pair
+/// the two crossed would make.
+pub(super) fn keyed_past_the_room(
+    first: &Node,
+    item: &Node,
+    pairs: &[(usize, usize)],
+    rows: &Rows,
+    xs: &Rows,
+    each: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<()>,
+) -> Result<()> {
+    let keys = JoinKeys {
+        pairs: pairs
+            .iter()
+            .map(|&(x, t)| (t - first.at, first.width + x - item.at))
+            .collect(),
+        made: Vec::new(),
+        frame: None,
+        lw: first.width,
+        rw: item.width,
+        around: &[],
+        taken: Vec::new(),
+    };
+    let holds = |_: &[Value]| -> Result<bool> { Ok(true) };
+    let finish = |pair: Vec<Value>| -> Result<Vec<Value>> { Ok(pair) };
+    let pairs = Pairs {
+        holds: &holds,
+        finish: &finish,
+        lw: first.width,
+        width: first.width + item.width,
+    };
+    let mut out = Chunk::new(each);
+    hash_join(&keys, &pairs, Kind::Inner, rows, xs, &mut out)?;
+    out.finish()
+}
+
 /// The two sides met pair by pair: each chunk of the left with each of the right, the right's rows
 /// in one where the room holds them.
 fn nested_loop(

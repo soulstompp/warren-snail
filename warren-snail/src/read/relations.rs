@@ -8478,7 +8478,8 @@ fn read_from(
         return chunk.finish();
     }
     // A table met by WHERE's =s with the one relation after it, a step's or a function's: that
-    // relation read first, and where it is held whole the table read kept to its keys.
+    // relation read first, and where it is held whole the table read kept to its keys; where it is
+    // not, the table read whole and the two met by a hash of their keys, as a JOIN … ON meets them.
     if let ([item], What::Table { .. }) = (rest, &first.what) {
         let pairs = match item.holds_lateral()
             || matches!(item.what, What::Table { .. })
@@ -8493,22 +8494,8 @@ fn read_from(
                 return keyed_from(&mut reading, first, item.at, &pairs, &xs, each);
             }
             let rows = reading.place(first, None, true)?;
-            let order = reading.order.filter(|_| xs.len() == 1);
-            let mut hand = |c: Vec<Vec<Value>>| each(c, order);
-            let mut chunk = Chunk::new(&mut hand);
-            rows.each_chunk(&mut |c| {
-                xs.each_chunk(&mut |xc| {
-                    for r in &c {
-                        for x in &xc {
-                            let mut row = r.clone();
-                            row.extend(x.iter().cloned());
-                            chunk.push(row)?;
-                        }
-                    }
-                    Ok(())
-                })
-            })?;
-            return chunk.finish();
+            let mut hand = |c: Vec<Vec<Value>>| each(c, None);
+            return met::keyed_past_the_room(first, item, &pairs, &rows, &xs, &mut hand);
         }
         // A table crossed with one relation it meets by nothing, held whole: the table read a block
         // at a time, each of its rows crossed with that relation's and handed on, and read no

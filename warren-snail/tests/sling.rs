@@ -4048,6 +4048,80 @@ fn an_update_from_a_values_list_on_the_whole_key_reads_the_table_by_its_keys() {
     assert!(read[1] <= read[0] + read[0] / 2, "{read:?}");
 }
 
+/// warren-sling's ask 24: a table met by WHERE's =s with a VALUES list the round cannot hold whole,
+/// the room taken by the pages the open write staged, is met by their keys as a JOIN … ON is. The
+/// list's rows past the room are written once and read back once, never once for each chunk of the
+/// table's, in a SELECT of the two by a comma as in the UPDATE sling sends, which changes the rows
+/// 18.6 changes (`UPDATE 1000`: a key the table lacks and a NULL key meet none) in no more than a
+/// few times the JOIN … ON of the same list.
+#[test]
+fn an_update_from_a_values_list_past_the_room_meets_the_table_by_its_keys() {
+    let ddl = "CREATE SCHEMA s;
+        CREATE TABLE s.t (k integer PRIMARY KEY, v text);
+        CREATE TABLE s.staged (k integer PRIMARY KEY, w text);";
+    let path = tmp("sling-keyed-past-the-room.snail");
+    write(&path, &Catalog::parse(ddl).unwrap(), &[]).unwrap();
+    let mut w = Snail::open_writing(&path).unwrap();
+    w.execute("INSERT INTO s.t SELECT i, 'v' FROM generate_series(0, 3999) i")
+        .unwrap();
+    let dir = tmp("sling-keyed-past-the-room");
+    std::fs::create_dir_all(&dir).unwrap();
+    w.size_rounds(warren_snail::room::Sizes::of(64 << 10).in_dir(&dir));
+    w.execute("BEGIN").unwrap();
+    w.execute("INSERT INTO s.staged SELECT i, repeat('w', 100) FROM generate_series(0, 3999) i")
+        .unwrap();
+    let list: Vec<String> = (0..1_000)
+        .map(|i| format!("({}, 'x')", 3 * i))
+        .chain(["(99999, 'x')".into(), "(NULL::integer, 'x')".into()])
+        .collect();
+    let list = list.join(", ");
+    let comma = format!("SELECT count(*) FROM s.t, (VALUES {list}) AS r (k, v) WHERE t.k = r.k");
+    let on = format!("SELECT count(*) FROM s.t JOIN (VALUES {list}) AS r (k, v) ON t.k = r.k");
+    let (_, round) = w.ask(&comma, None).unwrap();
+    eprintln!(
+        "comma: spill {} written, {} read",
+        round.spill_pages_written, round.spill_pages_read
+    );
+    assert!(
+        round.spill_pages_written > 0,
+        "the list is held whole: {round:?}"
+    );
+    assert!(
+        round.spill_pages_read <= 2 * round.spill_pages_written,
+        "{} spill pages written, {} read",
+        round.spill_pages_written,
+        round.spill_pages_read
+    );
+    answered(&mut w, &[(comma.as_str(), &["1000"][..])]);
+    let start = Instant::now();
+    answered(&mut w, &[(on.as_str(), &["1000"][..])]);
+    let joined = start.elapsed();
+    let start = Instant::now();
+    let done = w
+        .execute(&format!(
+            "UPDATE s.t SET v = r.v FROM (VALUES {list}) AS r (k, v) WHERE t.k = r.k"
+        ))
+        .unwrap();
+    let updated = start.elapsed();
+    eprintln!("JOIN … ON {joined:?}, UPDATE {updated:?}");
+    assert_eq!(done.rows, 1_000);
+    assert!(
+        updated <= 5 * joined + Duration::from_millis(500),
+        "{updated:?} against {joined:?}"
+    );
+    w.execute("COMMIT").unwrap();
+    answered(
+        &mut w,
+        &[
+            ("SELECT count(*) FROM s.t WHERE v = 'x'", &["1000"][..]),
+            (
+                "SELECT k, v FROM s.t WHERE k BETWEEN 2996 AND 3001 ORDER BY k",
+                &["2996|v", "2997|x", "2998|v", "2999|v", "3000|v", "3001|v"][..],
+            ),
+        ],
+    );
+}
+
 /// An OR of key pairs, as warren-sling's `rows_at_sql` writes its key reads and its DELETEs, answered
 /// as 18.6 answers it: a key written twice, a key two arms fix with another condition beside each,
 /// the one holding written second, an arm that keeps no row, a key the table lacks, and a condition
