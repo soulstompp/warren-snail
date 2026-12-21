@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- A table met by WHERE's `=`s with a relation after it in the FROM, such as `UPDATE t … FROM
+  (VALUES …) AS r WHERE t.k = r.k`, is met by their keys when the round's room cannot hold that
+  relation whole, just as a JOIN … ON is. Until now, every row of the table was met with every row
+  of the relation. This happened inside a transaction whose staged pages had filled the room,
+  however short the list.
+
 ## 0.2.0
 
 PostgreSQL's types, its other index methods, questions over any number of tables, several snails
